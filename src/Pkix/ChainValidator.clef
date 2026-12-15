@@ -1,0 +1,1193 @@
+///{ SafeSSL.Pkix.ChainValidator: flat bounded-depth RFC 5280 PKIX path builder & validator
+     (SafeSSL#5, SAFESSL-ADL-00, SAFESSL-ADL-01, SAFESSL-ADL-06, SAFESSL-ADL-07).
+     - Flat fixed-depth iterative backtracking path builder (maxChainDepth = 8, maxExploredStates = 64,
+       zero recursion, zero inner closures, order-independent within the bounded search budget).
+     - Enforces SafeSSL.Policy admission on BOTH signatureAlgorithm AND publicKeyAlgorithm
+       for EVERY certificate in the validated path (prevents cross-issuer CNSA-2.0 bypass).
+     - Enforces validity window (now: DerTime), BasicConstraints (cA=TRUE, critical),
+       pathLenConstraint (non-self-issued intermediates below each CA), KeyUsage (keyCertSign
+       on CAs, digitalSignature on leaf for TLS/CodeSigning), EKU purpose intersection across
+       chain, cycle detection, and untrusted root rejection.
+     - Enforces SAN-only RFC 6125 / RFC 9525 DNS (strict RFC 1123 target host, case-insensitive,
+       leftmost single-label wildcard with >=2 suffix labels), IPv4/IPv6 exact, and URI-ID
+       (case-insensitive scheme + DNS host, exact port/path) matching with zero CN fallback.
+     - Enforces RFC 5280 §4.2.1.10 / §6.1.3 NameConstraints (permitted & excluded) across all CAs
+       above each subordinate certificate for DNS (exact 1-label wildcard overlap), IP CIDR
+       (including IPv4-mapped IPv6 against IPv4 CIDR), rfc822 (strict dot-atom + RFC 1123 domain
+       fail-closed, including Subject DN emailAddress when SAN lacks rfc822Name), URI (fail-closed
+       on IP-literal or authority-less URIs), DirectoryName (ASCII case/space normalization across
+       PrintableString/UTF8String, failing closed on non-ASCII mismatches), and canonical DER registeredID.
+     Signature-sealed, gradeZero.
+}///
+module SafeSSL.Pkix.ChainValidator
+
+open Fidelity.Cryptography.Core.Octets
+open SafeSSL.Policy.Policy
+open SafeSSL.Asn1.Asn1
+open SafeSSL.Asn1.DerCodec
+open SafeSSL.Pkix.Pkix
+open SafeSSL.Pkix.PkixOids
+open SafeSSL.Pkix.X509Parser
+open SafeSSL.Pkix.X509Verify
+
+type ChainPurpose =
+    | PurposeServerAuth
+    | PurposeClientAuth
+    | PurposeCodeSigning
+    | PurposeEmailProtection
+    | PurposeAny
+
+type ChainTarget =
+    | TargetNone
+    | TargetDns of ReadOnlyView<int>
+    | TargetIp of ReadOnlyView<int>
+    | TargetUri of ReadOnlyView<int>
+
+type ValidatedChain = {
+    ChainLength: int
+    LeafSigAlg: PqSignatureAlg
+    LeafSpkiAlg: PqSignatureAlg
+    AnchorIndex: int
+}
+
+signature
+    val maxChainDepth : int
+    val maxIntermediates : int
+    val maxTrustAnchors : int
+    val matchDnsSan (sanBytes: ReadOnlyView<int>) (targetHost: ReadOnlyView<int>) : bool
+    val matchDnsSubtree (nameBytes: ReadOnlyView<int>) (constraintBytes: ReadOnlyView<int>) : bool
+    val matchIpCidr (ipBytes: ReadOnlyView<int>) (cidrBytes: ReadOnlyView<int>) : bool
+    val namesEqualNormalizedDer (aDer: ReadOnlyView<int>) (bDer: ReadOnlyView<int>) : bool
+    val issuerMatchesSubjectNormalized (child: ParsedCertificate) (issuer: ParsedCertificate) : bool
+    val checkSubordinateAgainstCaNc (ca: ParsedCertificate) (sub: ParsedCertificate) : Result<unit, PkixError>
+    val verifyCertificateChain
+        (opts: PolicyOptions)
+        (leaf: ParsedCertificate)
+        (intermediates: ParsedCertificate array)
+        (trustAnchors: ParsedCertificate array)
+        (now: DerTime)
+        (purpose: ChainPurpose)
+        (target: ChainTarget) : Result<ValidatedChain, PkixError>
+end
+module ChainValidator : gradeZero =
+    let maxChainDepth : int = 8
+    let maxIntermediates : int = 16
+    let maxTrustAnchors : int = 64
+    let maxExploredStates : int = 64
+
+    let expectEndOk (dec: FlatDecoder) : bool =
+        match Asn1.expectEnd dec with
+        | Ok () -> true
+        | Error _ -> false
+
+    // emailAddress OID: 1.2.840.113549.1.9.1
+    let oidEmailAddress : int array = [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x09; 0x01 ]
+
+    let toLowerAscii (b: int) : int =
+        if b >= 65 && b <= 90 then b + 32 else b
+
+    let viewsEqualExact (a: ReadOnlyView<int>) (b: ReadOnlyView<int>) : bool =
+        let n = View.length a
+        if n <> View.length b then false
+        else
+            let mutable eq = true
+            let mutable i = 0
+            while i < n && eq do
+                if a.[i] <> b.[i] then eq <- false
+                i <- i + 1
+            eq
+
+    let viewRangesEqualExact (a: ReadOnlyView<int>) (aOff: int) (aLen: int) (b: ReadOnlyView<int>) (bOff: int) (bLen: int) : bool =
+        if aLen <> bLen then false
+        else
+            let mutable eq = true
+            let mutable i = 0
+            while i < aLen && eq do
+                if a.[aOff + i] <> b.[bOff + i] then eq <- false
+                i <- i + 1
+            eq
+
+    let viewMatchesArr (v: ReadOnlyView<int>) (off: int) (len: int) (arr: int array) : bool =
+        if len <> arr.Length then false
+        else
+            let mutable eq = true
+            let mutable i = 0
+            while i < len && eq do
+                if v.[off + i] <> arr.[i] then eq <- false
+                i <- i + 1
+            eq
+
+    let viewsEqualAsciiCI (a: ReadOnlyView<int>) (aOff: int) (b: ReadOnlyView<int>) (bOff: int) (len: int) : bool =
+        let mutable eq = true
+        let mutable i = 0
+        while i < len && eq do
+            if toLowerAscii a.[aOff + i] <> toLowerAscii b.[bOff + i] then eq <- false
+            i <- i + 1
+        eq
+
+    let sanKindCode (k: SanKind) : int =
+        match k with
+        | SanRfc822Name -> 1
+        | SanDnsName -> 2
+        | SanDirectoryName -> 4
+        | SanUri -> 6
+        | SanIpAddress -> 7
+        | SanOther -> 0
+
+    let isDnsLabelChar (b: int) : bool =
+        (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b = 45
+
+    // Detect dotted-quad IPv4 literal (e.g. "10.1.2.3") so DNS-ID and URI NameConstraints distinguish DNS from IP literals.
+    let isIpv4Literal (v: ReadOnlyView<int>) (off: int) (len: int) : bool =
+        if len < 7 || len > 15 then false
+        else
+            let mutable dots = 0
+            let mutable segDigits = 0
+            let mutable segVal = 0
+            let mutable ok = true
+            let mutable i = 0
+            while i < len && ok do
+                let c = v.[off + i]
+                if c = 46 then
+                    if segDigits = 0 || segVal > 255 then ok <- false
+                    dots <- dots + 1
+                    segDigits <- 0
+                    segVal <- 0
+                elif c >= 48 && c <= 57 then
+                    segDigits <- segDigits + 1
+                    segVal <- segVal * 10 + (c - 48)
+                    if segDigits > 3 || segVal > 255 then ok <- false
+                else
+                    ok <- false
+                i <- i + 1
+            ok && dots = 3 && segDigits > 0 && segVal <= 255
+
+    let isValidDnsTargetHost (h: ReadOnlyView<int>) : bool =
+        let n = View.length h
+        if n <= 0 || n > 253 then false
+        elif h.[0] = 46 || h.[n - 1] = 46 then false
+        elif isIpv4Literal h 0 n then false
+        else
+            let mutable ok = true
+            let mutable lblLen = 0
+            let mutable i = 0
+            while i < n && ok do
+                let c = h.[i]
+                if c = 46 then
+                    if lblLen = 0 || h.[i - 1] = 45 then ok <- false
+                    lblLen <- 0
+                elif not (isDnsLabelChar c) then
+                    ok <- false
+                else
+                    if lblLen = 0 && c = 45 then ok <- false
+                    lblLen <- lblLen + 1
+                    if lblLen > 63 then ok <- false
+                i <- i + 1
+            if ok && (lblLen = 0 || h.[n - 1] = 45) then ok <- false
+            ok
+
+    // RFC 6125 / RFC 9525 DNS matching:
+    // - Case-insensitive ASCII exact match, OR
+    // - Leftmost single-label wildcard "*.suffix" matching "<label>.suffix" where <label> has no '.'.
+    // - Never matches bare apex "suffix", never matches multi-level "a.b.suffix", never matches "*.".
+    // - Target host MUST be a valid non-wildcard RFC 1123 hostname.
+    let matchDnsSan (sanBytes: ReadOnlyView<int>) (targetHost: ReadOnlyView<int>) : bool =
+        let sLen = View.length sanBytes
+        let tLen = View.length targetHost
+        if sLen <= 0 || not (isValidDnsTargetHost targetHost) then false
+        elif sLen >= 3 && sanBytes.[0] = 42 && sanBytes.[1] = 46 then
+            // Require at least two labels in suffix (e.g. "*.example.com", reject "*.com")
+            let mutable dotInSuffix = false
+            let mutable si = 2
+            while si < sLen do
+                if sanBytes.[si] = 46 then dotInSuffix <- true
+                si <- si + 1
+            if not dotInSuffix then false
+            else
+                let mutable firstDot = -1
+                let mutable ti = 0
+                while ti < tLen && firstDot < 0 do
+                    if targetHost.[ti] = 46 then firstDot <- ti
+                    ti <- ti + 1
+                if firstDot <= 0 then false
+                else
+                    let suffixLen = sLen - 1
+                    let targetRestLen = tLen - firstDot
+                    if suffixLen <> targetRestLen then false
+                    else viewsEqualAsciiCI sanBytes 1 targetHost firstDot suffixLen
+        else
+            if sLen <> tLen then false
+            else viewsEqualAsciiCI sanBytes 0 targetHost 0 sLen
+
+    // RFC 5280 §4.2.1.10 DNS NameConstraints subtree matching:
+    // - Constraint without leading '.': matches exact host OR any subdomain ending in "." + constraint.
+    // - Constraint with leading '.': matches any subdomain ending in constraint (NOT bare host without dot).
+    // - If nameBytes is a SAN wildcard "*.foo.bar", strip "*." and check if the base suffix falls in subtree.
+    let matchDnsSubtree (nameBytes: ReadOnlyView<int>) (constraintBytes: ReadOnlyView<int>) : bool =
+        let nLen = View.length nameBytes
+        let cLen = View.length constraintBytes
+        if nLen <= 0 || cLen <= 0 then false
+        else
+            let (nameStart, effNLen, isWild) =
+                if nLen >= 3 && nameBytes.[0] = 42 && nameBytes.[1] = 46 then (2, nLen - 2, true)
+                else (0, nLen, false)
+            if constraintBytes.[0] = 46 then
+                if isWild then
+                    let bareLen = cLen - 1
+                    if effNLen = bareLen && viewsEqualAsciiCI nameBytes nameStart constraintBytes 1 bareLen then true
+                    elif effNLen > cLen && viewsEqualAsciiCI nameBytes (nameStart + effNLen - cLen) constraintBytes 0 cLen then true
+                    else false
+                else
+                    if effNLen <= cLen then false
+                    else viewsEqualAsciiCI nameBytes (nameStart + effNLen - cLen) constraintBytes 0 cLen
+            else
+                if effNLen = cLen then
+                    viewsEqualAsciiCI nameBytes nameStart constraintBytes 0 cLen
+                elif effNLen > cLen then
+                    let dotIdx = nameStart + effNLen - cLen - 1
+                    nameBytes.[dotIdx] = 46 && viewsEqualAsciiCI nameBytes (dotIdx + 1) constraintBytes 0 cLen
+                else
+                    false
+
+    // Exact 1-label excluded-subtree match for DNS wildcards:
+    // - Direct match via matchDnsSubtree (covers exact/parent constraints like "example.com" or ".example.com"), OR
+    // - If SAN is single-label wildcard "*.suffix" and excluded constraint is "<singleLabel>.suffix" (no leading '.',
+    //   exactly one label before ".suffix"), they overlap because "*.suffix" can match "<singleLabel>.suffix".
+    // - Deeper multi-label exclusions like "a.b.suffix" do NOT overlap "*.suffix" because RFC 6125 wildcards match 1 label only.
+    let matchDnsExcluded (nameBytes: ReadOnlyView<int>) (constraintBytes: ReadOnlyView<int>) : bool =
+        if matchDnsSubtree nameBytes constraintBytes then true
+        else
+            let nLen = View.length nameBytes
+            let cLen = View.length constraintBytes
+            if nLen >= 3 && nameBytes.[0] = 42 && nameBytes.[1] = 46 && cLen > 0 && constraintBytes.[0] <> 46 then
+                let suffixLen = nLen - 1 // includes leading '.'
+                let mutable firstDot = -1
+                let mutable ci = 0
+                while ci < cLen && firstDot < 0 do
+                    if constraintBytes.[ci] = 46 then firstDot <- ci
+                    ci <- ci + 1
+                if firstDot <= 0 then false
+                else
+                    let cRestLen = cLen - firstDot
+                    cRestLen = suffixLen && viewsEqualAsciiCI nameBytes 1 constraintBytes firstDot suffixLen
+            else
+                false
+
+    let isIpv4MappedIpv6 (ipBytes: ReadOnlyView<int>) : bool =
+        if View.length ipBytes <> 16 then false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while i < 10 && ok do
+                if ipBytes.[i] <> 0 then ok <- false
+                i <- i + 1
+            ok && ipBytes.[10] = 255 && ipBytes.[11] = 255
+
+    // RFC 5280 §4.2.1.10 IP CIDR matching: ipBytes (4 or 16) vs cidrBytes (8 or 32 = addr || mask),
+    // including IPv4-mapped IPv6 (::ffff:a.b.c.d) against 8-byte IPv4 CIDR constraints.
+    let matchIpCidr (ipBytes: ReadOnlyView<int>) (cidrBytes: ReadOnlyView<int>) : bool =
+        let ipLen = View.length ipBytes
+        let cLen = View.length cidrBytes
+        if (ipLen = 4 && cLen = 8) || (ipLen = 16 && cLen = 32) then
+            let mutable ok = true
+            let mutable i = 0
+            while i < ipLen && ok do
+                let mask = cidrBytes.[ipLen + i]
+                if (ipBytes.[i] &&& mask) <> (cidrBytes.[i] &&& mask) then
+                    ok <- false
+                i <- i + 1
+            ok
+        elif ipLen = 16 && cLen = 8 && isIpv4MappedIpv6 ipBytes then
+            let mutable ok = true
+            let mutable i = 0
+            while i < 4 && ok do
+                let mask = cidrBytes.[4 + i]
+                if (ipBytes.[12 + i] &&& mask) <> (cidrBytes.[i] &&& mask) then
+                    ok <- false
+                i <- i + 1
+            ok
+        else
+            false
+
+    let isRfc822Atext (b: int) : bool =
+        (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+        || b = 33 || b = 35 || b = 36 || b = 37 || b = 38 || b = 39 || b = 42 || b = 43
+        || b = 45 || b = 47 || b = 61 || b = 63 || b = 94 || b = 95 || b = 96 || b = 123
+        || b = 124 || b = 125 || b = 126
+
+    let isValidDotAtomLocal (v: ReadOnlyView<int>) (len: int) : bool =
+        if len <= 0 || len > 64 || v.[0] = 46 || v.[len - 1] = 46 then false
+        else
+            let mutable ok = true
+            let mutable prevDot = false
+            let mutable i = 0
+            while i < len && ok do
+                let c = v.[i]
+                if c = 46 then
+                    if prevDot then ok <- false
+                    prevDot <- true
+                elif isRfc822Atext c then
+                    prevDot <- false
+                else
+                    ok <- false
+                i <- i + 1
+            ok
+
+    // RFC 5280 §4.2.1.10 rfc822Name NameConstraints (fail-closed on malformed/quoted/non-dot-atom mailboxes!):
+    // Rejects quoted local parts (e.g. "bob@x"@domain), missing '@', multiple '@', or non-RFC1123 domains
+    // (e.g. trailing '.') with Error PkixNameConstraintViolation so malformed Subject emailAddress cannot bypass exclusions.
+    let matchRfc822Subtree (mailBytes: ReadOnlyView<int>) (constraintBytes: ReadOnlyView<int>) : Result<bool, PkixError> =
+        let mLen = View.length mailBytes
+        let cLen = View.length constraintBytes
+        if mLen <= 0 || cLen <= 0 then Error PkixNameConstraintViolation
+        else
+            let mutable atCount = 0
+            let mutable mAt = -1
+            let mutable mi = 0
+            while mi < mLen do
+                if mailBytes.[mi] = 64 then
+                    atCount <- atCount + 1
+                    if mAt < 0 then mAt <- mi
+                mi <- mi + 1
+            if atCount <> 1 || mAt <= 0 || mAt >= mLen - 1 then
+                Error PkixNameConstraintViolation
+            else
+                let domView = View.slice (mAt + 1) (mLen - 1) mailBytes
+                if not (isValidDotAtomLocal mailBytes mAt) || not (isValidDnsTargetHost domView) then
+                    Error PkixNameConstraintViolation
+                else
+                    let mutable cAt = -1
+                    let mutable ci = 0
+                    while ci < cLen && cAt < 0 do
+                        if constraintBytes.[ci] = 64 then cAt <- ci
+                        ci <- ci + 1
+                    if cAt >= 0 then
+                        if cAt <> mAt || cLen <> mLen then Ok false
+                        else
+                            let mutable localEq = true
+                            let mutable li = 0
+                            while li < mAt && localEq do
+                                if mailBytes.[li] <> constraintBytes.[li] then localEq <- false
+                                li <- li + 1
+                            Ok (localEq && viewsEqualAsciiCI mailBytes (mAt + 1) constraintBytes (cAt + 1) (mLen - mAt - 1))
+                    else
+                        if constraintBytes.[0] = 46 then
+                            Ok (matchDnsSubtree domView constraintBytes)
+                        else
+                            let domLen = mLen - mAt - 1
+                            Ok (domLen = cLen && viewsEqualAsciiCI mailBytes (mAt + 1) constraintBytes 0 cLen)
+
+    let extractUriHostRange (uriBytes: ReadOnlyView<int>) : int * int =
+        // Returns (startOff, len) of DNS reg-name host in "scheme://[userinfo@]host[:port]/..."
+        // or (-1, 0) if authority-less (e.g. urn:...), IPv6 literal ([...]), or IPv4 literal (10.1.2.3).
+        let n = View.length uriBytes
+        let mutable colon = -1
+        let mutable i = 0
+        while i < n && colon < 0 do
+            if uriBytes.[i] = 58 then colon <- i
+            i <- i + 1
+        if colon < 0 || colon + 2 >= n || uriBytes.[colon + 1] <> 47 || uriBytes.[colon + 2] <> 47 then
+            (-1, 0)
+        else
+            let authStart = colon + 3
+            let mutable authEnd = authStart
+            while authEnd < n && uriBytes.[authEnd] <> 47 && uriBytes.[authEnd] <> 63 && uriBytes.[authEnd] <> 35 do
+                authEnd <- authEnd + 1
+            let mutable hostStart = authStart
+            let mutable j = authStart
+            while j < authEnd do
+                if uriBytes.[j] = 64 then hostStart <- j + 1
+                j <- j + 1
+            if hostStart >= authEnd || uriBytes.[hostStart] = 91 then
+                (-1, 0)
+            else
+                let mutable hostEnd = hostStart
+                while hostEnd < authEnd && uriBytes.[hostEnd] <> 58 do
+                    hostEnd <- hostEnd + 1
+                let hLen = hostEnd - hostStart
+                if hLen <= 0 || isIpv4Literal uriBytes hostStart hLen then (-1, 0)
+                else (hostStart, hLen)
+
+    // RFC 5280 §4.2.1.10 URI NameConstraints:
+    // Returns Error PkixNameConstraintViolation if URI has no valid constrainable RFC 1123 DNS host (fail-closed!).
+    let matchUriSubtree (uriBytes: ReadOnlyView<int>) (constraintBytes: ReadOnlyView<int>) : Result<bool, PkixError> =
+        let (hStart, hLen) = extractUriHostRange uriBytes
+        if hStart < 0 || hLen <= 0 then
+            Error PkixNameConstraintViolation
+        else
+            let hostView = View.slice hStart (hStart + hLen - 1) uriBytes
+            if not (isValidDnsTargetHost hostView) then
+                Error PkixNameConstraintViolation
+            elif View.length constraintBytes > 0 && constraintBytes.[0] = 46 then
+                Ok (matchDnsSubtree hostView constraintBytes)
+            else
+                let cLen = View.length constraintBytes
+                Ok (hLen = cLen && viewsEqualAsciiCI uriBytes hStart constraintBytes 0 cLen)
+
+    let isStringAttrTag (tagClass: int) (constructed: bool) (tagNumber: int) : bool =
+        tagClass = DerCodec.classUniversal && not constructed
+        && (tagNumber = DerCodec.tagNumUtf8String
+            || tagNumber = DerCodec.tagNumPrintableString
+            || tagNumber = DerCodec.tagNumIa5String)
+
+    let hasNonAscii (v: ReadOnlyView<int>) (off: int) (len: int) : bool =
+        let mutable found = false
+        let mutable i = 0
+        while i < len && not found do
+            if v.[off + i] > 127 then found <- true
+            i <- i + 1
+        found
+
+    // ASCII RFC 4518 DirectoryString comparison across PrintableString/UTF8String/IA5String:
+    // - Trims leading/trailing ASCII spaces (0x20), collapses internal space runs to single 0x20,
+    //   and ASCII case-folds A-Z -> a-z.
+    // - Non-ASCII UTF-8 bytes: exact byte equality returns Ok true; any non-identical comparison
+    //   involving non-ASCII bytes fails closed with Error PkixNameConstraintViolation (no silent bypass
+    //   of Unicode case/NFKC exclusions!).
+    let normalizedDnStringsEqual (a: ReadOnlyView<int>) (aOff: int) (aLen: int) (b: ReadOnlyView<int>) (bOff: int) (bLen: int) : Result<bool, PkixError> =
+        if hasNonAscii a aOff aLen || hasNonAscii b bOff bLen then
+            if viewRangesEqualExact a aOff aLen b bOff bLen then Ok true
+            else Error PkixNameConstraintViolation
+        else
+            let mutable aStart = aOff
+            let mutable aEnd = aOff + aLen
+            while aStart < aEnd && a.[aStart] = 32 do aStart <- aStart + 1
+            while aEnd > aStart && a.[aEnd - 1] = 32 do aEnd <- aEnd - 1
+            let mutable bStart = bOff
+            let mutable bEnd = bOff + bLen
+            while bStart < bEnd && b.[bStart] = 32 do bStart <- bStart + 1
+            while bEnd > bStart && b.[bEnd - 1] = 32 do bEnd <- bEnd - 1
+            let mutable ai = aStart
+            let mutable bi = bStart
+            let mutable eq = true
+            while ai < aEnd && bi < bEnd && eq do
+                let ac = a.[ai]
+                let bc = b.[bi]
+                if ac = 32 && bc = 32 then
+                    while ai < aEnd && a.[ai] = 32 do ai <- ai + 1
+                    while bi < bEnd && b.[bi] = 32 do bi <- bi + 1
+                elif ac = 32 || bc = 32 then
+                    eq <- false
+                else
+                    if toLowerAscii ac <> toLowerAscii bc then eq <- false
+                    ai <- ai + 1
+                    bi <- bi + 1
+            Ok (eq && ai = aEnd && bi = bEnd)
+
+    let atvMatchesNormalized
+        (subDer: ReadOnlyView<int>) (sOidStart: int) (sOidLen: int) (sTc: int) (sCon: bool) (sTn: int) (sVs: int) (sVl: int)
+        (baseDer: ReadOnlyView<int>) (bOidStart: int) (bOidLen: int) (bTc: int) (bCon: bool) (bTn: int) (bVs: int) (bVl: int) : Result<bool, PkixError> =
+        if not (viewRangesEqualExact subDer sOidStart sOidLen baseDer bOidStart bOidLen) then
+            Ok false
+        elif isStringAttrTag sTc sCon sTn && isStringAttrTag bTc bCon bTn then
+            normalizedDnStringsEqual subDer sVs sVl baseDer bVs bVl
+        else
+            Ok (sTc = bTc && sCon = bCon && sTn = bTn && viewRangesEqualExact subDer sVs sVl baseDer bVs bVl)
+
+    // Compare two single RDN SETs (each `SET OF SEQUENCE { OID, value }`) under fail-closed ASCII normalization.
+    let rdnsEqualNormalized (subDer: ReadOnlyView<int>) (sRdnStart: int) (sRdnLen: int) (baseDer: ReadOnlyView<int>) (bRdnStart: int) (bRdnLen: int) : Result<bool, PkixError> =
+        let sView = View.slice sRdnStart (sRdnStart + sRdnLen - 1) subDer
+        let bView = View.slice bRdnStart (bRdnStart + bRdnLen - 1) baseDer
+        match Asn1.initDecoderForSlice sView, Asn1.initDecoderForSlice bView with
+        | Ok sRoot, Ok bRoot ->
+            match DerCodec.enterCanonicalSetOf sRoot, DerCodec.enterCanonicalSetOf bRoot with
+            | Ok sSet, Ok bSet when expectEndOk sRoot && expectEndOk bRoot ->
+                let sOidS : int array = Array.zeroCreate 16
+                let sOidL : int array = Array.zeroCreate 16
+                let sTc : int array = Array.zeroCreate 16
+                let sCon : int array = Array.zeroCreate 16
+                let sTn : int array = Array.zeroCreate 16
+                let sVs : int array = Array.zeroCreate 16
+                let sVl : int array = Array.zeroCreate 16
+                let mutable sCnt = 0
+                let mutable sOk = true
+                let mutable inS = true
+                while inS && sOk do
+                    match Asn1.remaining sSet with
+                    | Ok 0 -> inS <- false
+                    | Error _ -> sOk <- false
+                    | Ok _ ->
+                        if sCnt >= 16 then sOk <- false
+                        else
+                            match DerCodec.enterSequence sSet with
+                            | Error _ -> sOk <- false
+                            | Ok atvDec ->
+                                match DerCodec.readOid atvDec with
+                                | Error _ -> sOk <- false
+                                | Ok oTok ->
+                                    let oSp = DerCodec.oidSpan oTok
+                                    match DerCodec.readTlv atvDec with
+                                    | Error _ -> sOk <- false
+                                    | Ok vTlv ->
+                                        if not (expectEndOk atvDec) then sOk <- false
+                                        else
+                                            sOidS.[sCnt] <- sRdnStart + oSp.ValueStart
+                                            sOidL.[sCnt] <- oSp.ValueLength
+                                            sTc.[sCnt] <- vTlv.TagClass
+                                            sCon.[sCnt] <- if vTlv.Constructed then 1 else 0
+                                            sTn.[sCnt] <- vTlv.TagNumber
+                                            sVs.[sCnt] <- sRdnStart + vTlv.ValueStart
+                                            sVl.[sCnt] <- vTlv.ValueLength
+                                            sCnt <- sCnt + 1
+                let bOidS : int array = Array.zeroCreate 16
+                let bOidL : int array = Array.zeroCreate 16
+                let bTc : int array = Array.zeroCreate 16
+                let bCon : int array = Array.zeroCreate 16
+                let bTn : int array = Array.zeroCreate 16
+                let bVs : int array = Array.zeroCreate 16
+                let bVl : int array = Array.zeroCreate 16
+                let mutable bCnt = 0
+                let mutable bOk = sOk
+                let mutable inB = sOk
+                while inB && bOk do
+                    match Asn1.remaining bSet with
+                    | Ok 0 -> inB <- false
+                    | Error _ -> bOk <- false
+                    | Ok _ ->
+                        if bCnt >= 16 then bOk <- false
+                        else
+                            match DerCodec.enterSequence bSet with
+                            | Error _ -> bOk <- false
+                            | Ok atvDec ->
+                                match DerCodec.readOid atvDec with
+                                | Error _ -> bOk <- false
+                                | Ok oTok ->
+                                    let oSp = DerCodec.oidSpan oTok
+                                    match DerCodec.readTlv atvDec with
+                                    | Error _ -> bOk <- false
+                                    | Ok vTlv ->
+                                        if not (expectEndOk atvDec) then bOk <- false
+                                        else
+                                            bOidS.[bCnt] <- bRdnStart + oSp.ValueStart
+                                            bOidL.[bCnt] <- oSp.ValueLength
+                                            bTc.[bCnt] <- vTlv.TagClass
+                                            bCon.[bCnt] <- if vTlv.Constructed then 1 else 0
+                                            bTn.[bCnt] <- vTlv.TagNumber
+                                            bVs.[bCnt] <- bRdnStart + vTlv.ValueStart
+                                            bVl.[bCnt] <- vTlv.ValueLength
+                                            bCnt <- bCnt + 1
+                if not bOk || sCnt <> bCnt || sCnt = 0 then Ok false
+                else
+                    let used : int array = Array.zeroCreate 16
+                    let mutable allMatched = true
+                    let mutable errOpt : Option<PkixError> = None
+                    let mutable bi = 0
+                    while bi < bCnt && allMatched && (match errOpt with | None -> true | Some _ -> false) do
+                        let mutable found = false
+                        let mutable si = 0
+                        while si < sCnt && not found && (match errOpt with | None -> true | Some _ -> false) do
+                            if used.[si] = 0 then
+                                match atvMatchesNormalized subDer sOidS.[si] sOidL.[si] sTc.[si] (sCon.[si] <> 0) sTn.[si] sVs.[si] sVl.[si] baseDer bOidS.[bi] bOidL.[bi] bTc.[bi] (bCon.[bi] <> 0) bTn.[bi] bVs.[bi] bVl.[bi] with
+                                | Error pe -> errOpt <- Some pe
+                                | Ok true ->
+                                    used.[si] <- 1
+                                    found <- true
+                                | Ok false -> ()
+                            si <- si + 1
+                        if not found && (match errOpt with | None -> true | Some _ -> false) then allMatched <- false
+                        bi <- bi + 1
+                    match errOpt with
+                    | Some pe -> Error pe
+                    | None -> Ok allMatched
+            | _ -> Error PkixNameConstraintViolation
+        | _ -> Error PkixNameConstraintViolation
+
+    // RFC 5280 §4.2.1.10 DirectoryName subtree matching (normalized RDN prefix, fail-closed on non-ASCII mismatches).
+    let matchDirectorySubtree (subDer: ReadOnlyView<int>) (baseDer: ReadOnlyView<int>) : Result<bool, PkixError> =
+        match Asn1.initDecoderForSlice subDer, Asn1.initDecoderForSlice baseDer with
+        | Ok sRoot, Ok bRoot ->
+            match DerCodec.enterSequence sRoot, DerCodec.enterSequence bRoot with
+            | Ok sSeq, Ok bSeq ->
+                let mutable ok = true
+                let mutable errOpt : Option<PkixError> = None
+                let mutable inLoop = true
+                while inLoop && ok && (match errOpt with | None -> true | Some _ -> false) do
+                    match Asn1.remaining bSeq with
+                    | Ok 0 -> inLoop <- false
+                    | Error _ -> errOpt <- Some PkixNameConstraintViolation
+                    | Ok _ ->
+                        match Asn1.remaining sSeq with
+                        | Ok 0 -> ok <- false
+                        | Error _ -> errOpt <- Some PkixNameConstraintViolation
+                        | Ok _ ->
+                            match DerCodec.readTlv bSeq, DerCodec.readTlv sSeq with
+                            | Ok bTlv, Ok sTlv ->
+                                let bTot = (bTlv.ValueStart - bTlv.HeaderStart) + bTlv.ValueLength
+                                let sTot = (sTlv.ValueStart - sTlv.HeaderStart) + sTlv.ValueLength
+                                match rdnsEqualNormalized subDer sTlv.HeaderStart sTot baseDer bTlv.HeaderStart bTot with
+                                | Error pe -> errOpt <- Some pe
+                                | Ok false -> ok <- false
+                                | Ok true -> ()
+                            | _ -> errOpt <- Some PkixNameConstraintViolation
+                match errOpt with
+                | Some pe -> Error pe
+                | None -> Ok ok
+            | _ -> Error PkixNameConstraintViolation
+        | _ -> Error PkixNameConstraintViolation
+
+    // Full RFC 5280 §7.1 DN equality (identical RDN count + normalized RDN match; fast-path byte equality).
+    let namesEqualNormalizedDer (aDer: ReadOnlyView<int>) (bDer: ReadOnlyView<int>) : bool =
+        if viewsEqualExact aDer bDer then true
+        else
+            match Asn1.initDecoderForSlice aDer, Asn1.initDecoderForSlice bDer with
+            | Ok aRoot, Ok bRoot ->
+                match DerCodec.enterSequence aRoot, DerCodec.enterSequence bRoot with
+                | Ok aSeq, Ok bSeq when expectEndOk aRoot && expectEndOk bRoot ->
+                    let mutable ok = true
+                    let mutable inLoop = true
+                    while inLoop && ok do
+                        match Asn1.remaining aSeq, Asn1.remaining bSeq with
+                        | Ok 0, Ok 0 -> inLoop <- false
+                        | Ok 0, Ok _ -> ok <- false
+                        | Ok _, Ok 0 -> ok <- false
+                        | Ok _, Ok _ ->
+                            match DerCodec.readTlv aSeq, DerCodec.readTlv bSeq with
+                            | Ok aTlv, Ok bTlv ->
+                                let aTot = (aTlv.ValueStart - aTlv.HeaderStart) + aTlv.ValueLength
+                                let bTot = (bTlv.ValueStart - bTlv.HeaderStart) + bTlv.ValueLength
+                                match rdnsEqualNormalized aDer aTlv.HeaderStart aTot bDer bTlv.HeaderStart bTot with
+                                | Ok true -> ()
+                                | _ -> ok <- false
+                            | _ -> ok <- false
+                        | _ -> ok <- false
+                    ok
+                | _ -> false
+            | _ -> false
+
+    let issuerMatchesSubjectNormalized (child: ParsedCertificate) (issuer: ParsedCertificate) : bool =
+        if X509Parser.issuerMatchesCertSubject child issuer then true
+        else
+            let cLen = X509Parser.issuerLength child
+            let iLen = X509Parser.subjectLength issuer
+            if cLen <= 2 || iLen <= 2 then false
+            else
+                let cBuf : int array = Array.zeroCreate cLen
+                let iBuf : int array = Array.zeroCreate iLen
+                match X509Parser.copyIssuerDerInto child (View.ofArray cBuf), X509Parser.copySubjectDerInto issuer (View.ofArray iBuf) with
+                | Ok _, Ok _ -> namesEqualNormalizedDer (View.asReadOnly (View.ofArray cBuf)) (View.asReadOnly (View.ofArray iBuf))
+                | _ -> false
+
+    let isSelfIssuedNormalized (cert: ParsedCertificate) : bool =
+        if X509Parser.issuerEqualsSubject cert then true
+        else
+            let iLen = X509Parser.issuerLength cert
+            let sLen = X509Parser.subjectLength cert
+            if iLen <= 2 || sLen <= 2 then false
+            else
+                let iBuf : int array = Array.zeroCreate iLen
+                let sBuf : int array = Array.zeroCreate sLen
+                match X509Parser.copyIssuerDerInto cert (View.ofArray iBuf), X509Parser.copySubjectDerInto cert (View.ofArray sBuf) with
+                | Ok _, Ok _ -> namesEqualNormalizedDer (View.asReadOnly (View.ofArray iBuf)) (View.asReadOnly (View.ofArray sBuf))
+                | _ -> false
+
+    let matchGeneralNameToConstraint (kind: SanKind) (isExcluded: bool) (nameBytes: ReadOnlyView<int>) (constraintBytes: ReadOnlyView<int>) : Result<bool, PkixError> =
+        match kind with
+        | SanDnsName ->
+            if isExcluded then Ok (matchDnsExcluded nameBytes constraintBytes)
+            else Ok (matchDnsSubtree nameBytes constraintBytes)
+        | SanIpAddress -> Ok (matchIpCidr nameBytes constraintBytes)
+        | SanRfc822Name -> matchRfc822Subtree nameBytes constraintBytes
+        | SanUri -> matchUriSubtree nameBytes constraintBytes
+        | SanDirectoryName -> matchDirectorySubtree nameBytes constraintBytes
+        | SanOther -> Ok (viewsEqualExact nameBytes constraintBytes)
+
+    // Check ONE name (kind + bytes) against ONE CA's NameConstraints (excluded first, then permitted).
+    let checkSingleNameAgainstCaNc (ca: ParsedCertificate) (kind: SanKind) (nameBytes: ReadOnlyView<int>) : Result<unit, PkixError> =
+        let ex = X509Parser.extensions ca
+        if not ex.HasNameConstraints then Ok ()
+        else
+            let kCode = sanKindCode kind
+            // 1. Excluded subtrees: ANY match or unconstrainable error of the same kind -> PkixNameConstraintViolation
+            let mutable exclErr : Option<PkixError> = None
+            let mutable ei = 0
+            while ei < ex.ExcludedSubtreeCount && (match exclErr with | None -> true | Some _ -> false) do
+                match X509Parser.excludedSubtreeKind ca ei, X509Parser.excludedSubtreeLength ca ei with
+                | Ok ek, Ok eLen when sanKindCode ek = kCode ->
+                    if eLen <= 0 then
+                        exclErr <- Some PkixNameConstraintViolation
+                    else
+                        let eBuf : int array = Array.zeroCreate eLen
+                        match X509Parser.copyExcludedSubtreeInto ca ei (View.ofArray eBuf) with
+                        | Error pe -> exclErr <- Some pe
+                        | Ok _ ->
+                            match matchGeneralNameToConstraint kind true nameBytes (View.asReadOnly (View.ofArray eBuf)) with
+                            | Error pe -> exclErr <- Some pe
+                            | Ok true -> exclErr <- Some PkixNameConstraintViolation
+                            | Ok false -> ()
+                | Error pe, _ -> exclErr <- Some pe
+                | _, Error pe -> exclErr <- Some pe
+                | _ -> ()
+                ei <- ei + 1
+            match exclErr with
+            | Some pe -> Error pe
+            | None ->
+                // 2. Permitted subtrees: if at least one permitted subtree of this kind exists, AT LEAST ONE must match!
+                let mutable hasPermOfKind = false
+                let mutable permMatched = false
+                let mutable permErr : Option<PkixError> = None
+                let mutable pi = 0
+                while pi < ex.PermittedSubtreeCount && not permMatched && (match permErr with | None -> true | Some _ -> false) do
+                    match X509Parser.permittedSubtreeKind ca pi, X509Parser.permittedSubtreeLength ca pi with
+                    | Ok pk, Ok pLen when sanKindCode pk = kCode ->
+                        hasPermOfKind <- true
+                        if pLen <= 0 then
+                            permMatched <- true
+                        else
+                            let pBuf : int array = Array.zeroCreate pLen
+                            match X509Parser.copyPermittedSubtreeInto ca pi (View.ofArray pBuf) with
+                            | Error pe -> permErr <- Some pe
+                            | Ok _ ->
+                                match matchGeneralNameToConstraint kind false nameBytes (View.asReadOnly (View.ofArray pBuf)) with
+                                | Error pe -> permErr <- Some pe
+                                | Ok true -> permMatched <- true
+                                | Ok false -> ()
+                    | Error pe, _ -> permErr <- Some pe
+                    | _, Error pe -> permErr <- Some pe
+                    | _ -> ()
+                    pi <- pi + 1
+                match permErr with
+                | Some pe -> Error pe
+                | None ->
+                    if hasPermOfKind && not permMatched then
+                        Error PkixNameConstraintViolation
+                    else
+                        Ok ()
+
+    // RFC 5280 §6.1.3(c): When SAN contains no rfc822Name, enforce rfc822Name constraints on Subject emailAddress ATVs.
+    let checkSubjectEmailsAgainstCaNc (ca: ParsedCertificate) (subjDer: ReadOnlyView<int>) : Result<unit, PkixError> =
+        match Asn1.initDecoderForSlice subjDer with
+        | Error _ -> Error PkixMalformedCertificate
+        | Ok root ->
+            match DerCodec.enterSequence root with
+            | Error _ -> Error PkixMalformedCertificate
+            | Ok seqDec ->
+                let mutable errOpt : Option<PkixError> = None
+                let mutable inSeq = true
+                while inSeq && (match errOpt with | None -> true | Some _ -> false) do
+                    match Asn1.remaining seqDec with
+                    | Ok 0 -> inSeq <- false
+                    | Error _ -> errOpt <- Some PkixMalformedCertificate
+                    | Ok _ ->
+                        match DerCodec.enterCanonicalSetOf seqDec with
+                        | Error _ -> errOpt <- Some PkixMalformedCertificate
+                        | Ok rdnDec ->
+                            let mutable inRdn = true
+                            while inRdn && (match errOpt with | None -> true | Some _ -> false) do
+                                match Asn1.remaining rdnDec with
+                                | Ok 0 -> inRdn <- false
+                                | Error _ -> errOpt <- Some PkixMalformedCertificate
+                                | Ok _ ->
+                                    match DerCodec.enterSequence rdnDec with
+                                    | Error _ -> errOpt <- Some PkixMalformedCertificate
+                                    | Ok atvDec ->
+                                        match DerCodec.readOid atvDec with
+                                        | Error _ -> errOpt <- Some PkixMalformedCertificate
+                                        | Ok oTok ->
+                                            let oSp = DerCodec.oidSpan oTok
+                                            match DerCodec.readTlv atvDec with
+                                            | Error _ -> errOpt <- Some PkixMalformedCertificate
+                                            | Ok vTlv ->
+                                                if viewMatchesArr subjDer oSp.ValueStart oSp.ValueLength oidEmailAddress && vTlv.ValueLength > 0 then
+                                                    let mailView = View.slice vTlv.ValueStart (vTlv.ValueStart + vTlv.ValueLength - 1) subjDer
+                                                    match checkSingleNameAgainstCaNc ca SanRfc822Name mailView with
+                                                    | Ok () -> ()
+                                                    | Error pe -> errOpt <- Some pe
+                match errOpt with
+                | Some pe -> Error pe
+                | None -> Ok ()
+
+    // Enforce CA NameConstraints over a subordinate certificate's Subject DN, Subject emailAddress, and all SAN entries.
+    let checkSubordinateAgainstCaNc (ca: ParsedCertificate) (sub: ParsedCertificate) : Result<unit, PkixError> =
+        let caEx = X509Parser.extensions ca
+        if not caEx.HasNameConstraints then Ok ()
+        else
+            let subjLen = X509Parser.subjectLength sub
+            let subEx = X509Parser.extensions sub
+            let mutable hasSanRfc822 = false
+            let mutable errOpt : Option<PkixError> = None
+            let mutable si = 0
+            while si < subEx.SanCount && (match errOpt with | None -> true | Some _ -> false) do
+                match X509Parser.sanEntryKind sub si, X509Parser.sanEntryLength sub si with
+                | Ok sk, Ok sLen ->
+                    if sanKindCode sk = 1 then hasSanRfc822 <- true
+                    if sLen <= 0 then
+                        errOpt <- Some PkixMalformedExtension
+                    else
+                        let b : int array = Array.zeroCreate sLen
+                        match X509Parser.copySanEntryInto sub si (View.ofArray b) with
+                        | Error pe -> errOpt <- Some pe
+                        | Ok _ ->
+                            match checkSingleNameAgainstCaNc ca sk (View.asReadOnly (View.ofArray b)) with
+                            | Ok () -> ()
+                            | Error pe -> errOpt <- Some pe
+                | Error pe, _ -> errOpt <- Some pe
+                | _, Error pe -> errOpt <- Some pe
+                si <- si + 1
+            match errOpt with
+            | Some pe -> Error pe
+            | None ->
+                if subjLen > 2 then
+                    let sBuf : int array = Array.zeroCreate subjLen
+                    match X509Parser.copySubjectDerInto sub (View.ofArray sBuf) with
+                    | Error pe -> Error pe
+                    | Ok _ ->
+                        let sView = View.asReadOnly (View.ofArray sBuf)
+                        match checkSingleNameAgainstCaNc ca SanDirectoryName sView with
+                        | Error pe -> Error pe
+                        | Ok () ->
+                            if hasSanRfc822 then Ok ()
+                            else checkSubjectEmailsAgainstCaNc ca sView
+                else
+                    Ok ()
+
+    // RFC 6125 §6.5.2 / RFC 9525 URI-ID matching:
+    // - Scheme compared ASCII case-insensitively before "://".
+    // - Reg-name DNS host validated via isValidDnsTargetHost (no wildcards in URI-ID!) and compared ASCII case-insensitively.
+    // - Optional :port/path?query#fragment compared byte-for-byte after the host.
+    let matchUriSan (sanUri: ReadOnlyView<int>) (targetUri: ReadOnlyView<int>) : bool =
+        let (sHostStart, sHostLen) = extractUriHostRange sanUri
+        let (tHostStart, tHostLen) = extractUriHostRange targetUri
+        if sHostStart < 3 || sHostLen <= 0 || tHostStart < 3 || tHostLen <= 0 then false
+        elif sHostStart <> tHostStart || sHostLen <> tHostLen then false
+        else
+            let sHostView = View.slice sHostStart (sHostStart + sHostLen - 1) sanUri
+            let tHostView = View.slice tHostStart (tHostStart + tHostLen - 1) targetUri
+            if not (isValidDnsTargetHost sHostView) || not (isValidDnsTargetHost tHostView) then false
+            else
+                // Compare prefix up to hostStart (scheme://[userinfo@]): scheme CI, userinfo exact if present
+                let mutable sColon = -1
+                let mutable ci = 0
+                while ci < sHostStart && sColon < 0 do
+                    if sanUri.[ci] = 58 then sColon <- ci
+                    ci <- ci + 1
+                if sColon <= 0 || not (viewsEqualAsciiCI sanUri 0 targetUri 0 sColon) then false
+                elif not (viewRangesEqualExact sanUri sColon (sHostStart - sColon) targetUri sColon (tHostStart - sColon)) then false
+                elif not (viewsEqualAsciiCI sanUri sHostStart targetUri tHostStart sHostLen) then false
+                else
+                    let sRestStart = sHostStart + sHostLen
+                    let tRestStart = tHostStart + tHostLen
+                    let sRestLen = View.length sanUri - sRestStart
+                    let tRestLen = View.length targetUri - tRestStart
+                    viewRangesEqualExact sanUri sRestStart sRestLen targetUri tRestStart tRestLen
+
+    let checkTargetMatch (leaf: ParsedCertificate) (target: ChainTarget) : Result<unit, PkixError> =
+        match target with
+        | TargetNone -> Ok ()
+        | TargetDns hostView ->
+            if not (Octets.allOctetsValid hostView) || View.length hostView = 0 then
+                Error PkixHostnameMismatch
+            else
+                let ex = X509Parser.extensions leaf
+                if not ex.HasSan || ex.SanCount = 0 then
+                    Error PkixHostnameMismatch
+                else
+                    let mutable matched = false
+                    let mutable i = 0
+                    while i < ex.SanCount && not matched do
+                        match X509Parser.sanEntryKind leaf i, X509Parser.sanEntryLength leaf i with
+                        | Ok SanDnsName, Ok sLen when sLen > 0 ->
+                            let b : int array = Array.zeroCreate sLen
+                            match X509Parser.copySanEntryInto leaf i (View.ofArray b) with
+                            | Ok _ ->
+                                if matchDnsSan (View.asReadOnly (View.ofArray b)) hostView then
+                                    matched <- true
+                            | Error _ -> ()
+                        | _ -> ()
+                        i <- i + 1
+                    if matched then Ok () else Error PkixHostnameMismatch
+        | TargetIp ipView ->
+            let ipLen = View.length ipView
+            if not (Octets.allOctetsValid ipView) || (ipLen <> 4 && ipLen <> 16) then
+                Error PkixHostnameMismatch
+            else
+                let ex = X509Parser.extensions leaf
+                if not ex.HasSan || ex.SanCount = 0 then
+                    Error PkixHostnameMismatch
+                else
+                    let mutable matched = false
+                    let mutable i = 0
+                    while i < ex.SanCount && not matched do
+                        match X509Parser.sanEntryKind leaf i, X509Parser.sanEntryLength leaf i with
+                        | Ok SanIpAddress, Ok sLen when sLen = ipLen ->
+                            let b : int array = Array.zeroCreate sLen
+                            match X509Parser.copySanEntryInto leaf i (View.ofArray b) with
+                            | Ok _ ->
+                                if viewsEqualExact (View.asReadOnly (View.ofArray b)) ipView then
+                                    matched <- true
+                            | Error _ -> ()
+                        | _ -> ()
+                        i <- i + 1
+                    if matched then Ok () else Error PkixHostnameMismatch
+        | TargetUri uriView ->
+            if not (Octets.allOctetsValid uriView) || View.length uriView = 0 then
+                Error PkixHostnameMismatch
+            else
+                let ex = X509Parser.extensions leaf
+                if not ex.HasSan || ex.SanCount = 0 then
+                    Error PkixHostnameMismatch
+                else
+                    let mutable matched = false
+                    let mutable i = 0
+                    while i < ex.SanCount && not matched do
+                        match X509Parser.sanEntryKind leaf i, X509Parser.sanEntryLength leaf i with
+                        | Ok SanUri, Ok sLen when sLen > 0 ->
+                            let b : int array = Array.zeroCreate sLen
+                            match X509Parser.copySanEntryInto leaf i (View.ofArray b) with
+                            | Ok _ ->
+                                if matchUriSan (View.asReadOnly (View.ofArray b)) uriView then
+                                    matched <- true
+                            | Error _ -> ()
+                        | _ -> ()
+                        i <- i + 1
+                    if matched then Ok () else Error PkixHostnameMismatch
+
+    let requiredEkuBit (purpose: ChainPurpose) : int =
+        match purpose with
+        | PurposeServerAuth -> PkixOids.ekuServerAuth
+        | PurposeClientAuth -> PkixOids.ekuClientAuth
+        | PurposeCodeSigning -> PkixOids.ekuCodeSigning
+        | PurposeEmailProtection -> PkixOids.ekuEmailProtection
+        | PurposeAny -> 0
+
+    let checkValidityWindow (cert: ParsedCertificate) (now: DerTime) : Result<unit, PkixError> =
+        if X509Parser.compareDerTime now (X509Parser.notBefore cert) < 0 then
+            Error PkixCertificateNotYetValid
+        elif X509Parser.compareDerTime now (X509Parser.notAfter cert) > 0 then
+            Error PkixCertificateExpired
+        else
+            Ok ()
+
+    let checkCertPolicy (opts: PolicyOptions) (cert: ParsedCertificate) : Result<unit, PkixError> =
+        match Pkix.checkCertificateAlgorithm opts (PkixOids.corePrimitiveOf (X509Parser.signatureAlgorithm cert)) with
+        | Error pe -> Error pe
+        | Ok _ ->
+            match Pkix.checkCertificateAlgorithm opts (PkixOids.corePrimitiveOf (X509Parser.publicKeyAlgorithm cert)) with
+            | Error pe -> Error pe
+            | Ok _ -> Ok ()
+
+    let akiMatchesSkiIfPresent (child: ParsedCertificate) (issuer: ParsedCertificate) : bool =
+        let cEx = X509Parser.extensions child
+        let iEx = X509Parser.extensions issuer
+        if cEx.HasAki && cEx.AkiKeyIdLength > 0 && iEx.HasSki && iEx.SkiLength > 0 then
+            if cEx.AkiKeyIdLength <> iEx.SkiLength then false
+            else
+                let aBuf : int array = Array.zeroCreate cEx.AkiKeyIdLength
+                let sBuf : int array = Array.zeroCreate iEx.SkiLength
+                match X509Parser.copyAkiKeyIdInto child (View.ofArray aBuf), X509Parser.copySkiInto issuer (View.ofArray sBuf) with
+                | Ok _, Ok _ -> viewsEqualExact (View.asReadOnly (View.ofArray aBuf)) (View.asReadOnly (View.ofArray sBuf))
+                | _ -> false
+        else
+            true
+
+    let isValidCaIssuer (ca: ParsedCertificate) : bool =
+        let ex = X509Parser.extensions ca
+        if not ex.HasBasicConstraints || not ex.IsCa || not ex.BasicConstraintsCritical then false
+        elif ex.HasKeyUsage && (ex.KeyUsageMask &&& PkixOids.kuKeyCertSign) = 0 then false
+        else true
+
+    let verifySignatureByIssuer (opts: PolicyOptions) (child: ParsedCertificate) (issuer: ParsedCertificate) : Result<unit, PkixError> =
+        let pkLen = X509Parser.publicKeyLength issuer
+        let pkBuf : int array = Array.zeroCreate pkLen
+        match X509Parser.copyPublicKeyInto issuer (View.ofArray pkBuf) with
+        | Error pe ->
+            Octets.zeroize (View.ofArray pkBuf)
+            Error pe
+        | Ok _ ->
+            let res = X509Verify.verifyCertificateSignature opts child (X509Parser.publicKeyAlgorithm issuer) (View.asReadOnly (View.ofArray pkBuf))
+            Octets.zeroize (View.ofArray pkBuf)
+            res
+
+    // Top-level slot lookup (zero inner closures!)
+    let getChainCertAt (leaf: ParsedCertificate) (intermediates: ParsedCertificate array) (chainInterIdx: int array) (chainCount: int) (anchor: ParsedCertificate) (slot: int) : ParsedCertificate =
+        if slot = 0 then leaf
+        elif slot < chainCount then intermediates.[chainInterIdx.[slot]]
+        else anchor
+
+    // Validate EKU intersection, pathLenConstraint, and NameConstraints over a complete candidate chain.
+    let validateCompletePath
+        (leaf: ParsedCertificate)
+        (intermediates: ParsedCertificate array)
+        (chainInterIdx: int array)
+        (chainCount: int)
+        (anchor: ParsedCertificate)
+        (anchorIdx: int)
+        (reqEku: int) : Result<ValidatedChain, PkixError> =
+        let totalCerts = chainCount + 1
+        let mutable postErr : Option<PkixError> = None
+        let mutable caSlot = 1
+        while caSlot < totalCerts && (match postErr with | None -> true | Some _ -> false) do
+            let ca = getChainCertAt leaf intermediates chainInterIdx chainCount anchor caSlot
+            let caEx = X509Parser.extensions ca
+            if reqEku <> 0 && caEx.HasEku && (caEx.EkuMask &&& reqEku) = 0 then
+                postErr <- Some PkixPurposeViolation
+            else
+                let mutable nonSelfIssuedBelow = 0
+                let mutable s = 1
+                while s < caSlot do
+                    let mid = getChainCertAt leaf intermediates chainInterIdx chainCount anchor s
+                    if not (isSelfIssuedNormalized mid) then
+                        nonSelfIssuedBelow <- nonSelfIssuedBelow + 1
+                    s <- s + 1
+                if caEx.HasPathLen && nonSelfIssuedBelow > caEx.PathLen then
+                    postErr <- Some PkixPathLenExceeded
+                elif caEx.HasNameConstraints then
+                    let mutable subSlot = 0
+                    while subSlot < caSlot && (match postErr with | None -> true | Some _ -> false) do
+                        let sub = getChainCertAt leaf intermediates chainInterIdx chainCount anchor subSlot
+                        if subSlot = 0 || not (isSelfIssuedNormalized sub) then
+                            match checkSubordinateAgainstCaNc ca sub with
+                            | Ok () -> ()
+                            | Error pe -> postErr <- Some pe
+                        subSlot <- subSlot + 1
+            caSlot <- caSlot + 1
+        match postErr with
+        | Some pe -> Error pe
+        | None ->
+            Ok {
+                ChainLength = totalCerts
+                LeafSigAlg = X509Parser.signatureAlgorithm leaf
+                LeafSpkiAlg = X509Parser.publicKeyAlgorithm leaf
+                AnchorIndex = anchorIdx
+            }
+
+    let verifyCertificateChain
+        (opts: PolicyOptions)
+        (leaf: ParsedCertificate)
+        (intermediates: ParsedCertificate array)
+        (trustAnchors: ParsedCertificate array)
+        (now: DerTime)
+        (purpose: ChainPurpose)
+        (target: ChainTarget) : Result<ValidatedChain, PkixError> =
+        if intermediates.Length > maxIntermediates || trustAnchors.Length > maxTrustAnchors then
+            Error PkixCapacityExceeded
+        elif trustAnchors.Length = 0 then
+            Error PkixUntrustedRoot
+        else
+            // 1. Leaf-local checks: policy (sig + spki), validity, leaf KeyUsage/EKU, SAN target match
+            match checkCertPolicy opts leaf with
+            | Error pe -> Error pe
+            | Ok () ->
+                match checkValidityWindow leaf now with
+                | Error pe -> Error pe
+                | Ok () ->
+                    let reqEku = requiredEkuBit purpose
+                    let leafEx = X509Parser.extensions leaf
+                    let leafKuOk =
+                        if not leafEx.HasKeyUsage then true
+                        else
+                            match purpose with
+                            | PurposeServerAuth -> (leafEx.KeyUsageMask &&& PkixOids.kuDigitalSignature) <> 0
+                            | PurposeClientAuth -> (leafEx.KeyUsageMask &&& PkixOids.kuDigitalSignature) <> 0
+                            | PurposeCodeSigning -> (leafEx.KeyUsageMask &&& PkixOids.kuDigitalSignature) <> 0
+                            | PurposeEmailProtection -> (leafEx.KeyUsageMask &&& (PkixOids.kuDigitalSignature ||| PkixOids.kuContentCommitment)) <> 0
+                            | PurposeAny -> true
+                    if not leafKuOk then
+                        Error PkixPurposeViolation
+                    elif reqEku <> 0 && leafEx.HasEku && (leafEx.EkuMask &&& reqEku) = 0 then
+                        Error PkixPurposeViolation
+                    else
+                        match checkTargetMatch leaf target with
+                        | Error pe -> Error pe
+                        | Ok () ->
+                            // 2. Flat explicit-stack bounded iterative DFS with backtracking across cross-signed issuers
+                            let chainInterIdx : int array = Array.zeroCreate maxChainDepth
+                            let frameNextInter : int array = Array.zeroCreate maxChainDepth
+                            let frameTaTried : int array = Array.zeroCreate maxChainDepth
+                            let usedInter : int array = Array.zeroCreate intermediates.Length
+                            let mutable depth = 0 // current chainCount = depth + 1 (slot 0 = leaf, slots 1..depth = intermediates)
+                            let mutable statesExplored = 0
+                            let mutable validatedOpt : Option<ValidatedChain> = None
+                            let mutable bestErr : Option<PkixError> = None
+                            let mutable searching = true
+                            while searching do
+                                let chainCount = depth + 1
+                                let curCert = if depth = 0 then leaf else intermediates.[chainInterIdx.[depth]]
+                                // 2a. Try terminating at every matching trust anchor once per frame
+                                if frameTaTried.[depth] = 0 then
+                                    frameTaTried.[depth] <- 1
+                                    let mutable ai = 0
+                                    while ai < trustAnchors.Length && (match validatedOpt with | None -> true | Some _ -> false) do
+                                        let ta = trustAnchors.[ai]
+                                        if issuerMatchesSubjectNormalized curCert ta && akiMatchesSkiIfPresent curCert ta then
+                                            let mutable taOnPath = X509Parser.rawDerEquals leaf ta
+                                            let mutable tpi = 1
+                                            while tpi <= depth && not taOnPath do
+                                                if X509Parser.rawDerEquals intermediates.[chainInterIdx.[tpi]] ta then
+                                                    taOnPath <- true
+                                                tpi <- tpi + 1
+                                            if taOnPath then
+                                                bestErr <- Some PkixCycleDetected
+                                            elif not (isValidCaIssuer ta) then
+                                                bestErr <- Some PkixPurposeViolation
+                                            else
+                                                match checkCertPolicy opts ta with
+                                                | Error pe -> bestErr <- Some pe
+                                                | Ok () ->
+                                                    match checkValidityWindow ta now with
+                                                    | Error pe -> bestErr <- Some pe
+                                                    | Ok () ->
+                                                        match verifySignatureByIssuer opts curCert ta with
+                                                        | Error pe -> bestErr <- Some pe
+                                                        | Ok () ->
+                                                            if chainCount >= maxChainDepth then
+                                                                bestErr <- Some PkixChainDepthExceeded
+                                                            else
+                                                                match validateCompletePath leaf intermediates chainInterIdx chainCount ta ai reqEku with
+                                                                | Ok vc -> validatedOpt <- Some vc
+                                                                | Error pe -> bestErr <- Some pe
+                                        ai <- ai + 1
+                                match validatedOpt with
+                                | Some _ -> searching <- false
+                                | None ->
+                                    // 2b. Advance to next candidate intermediate at current depth
+                                    let mutable pushed = false
+                                    while frameNextInter.[depth] < intermediates.Length && not pushed do
+                                        let ii = frameNextInter.[depth]
+                                        frameNextInter.[depth] <- ii + 1
+                                        let cand = intermediates.[ii]
+                                        if issuerMatchesSubjectNormalized curCert cand && akiMatchesSkiIfPresent curCert cand then
+                                            let mutable onActivePath = usedInter.[ii] <> 0 || X509Parser.rawDerEquals leaf cand
+                                            let mutable pi = 1
+                                            while pi <= depth && not onActivePath do
+                                                if X509Parser.rawDerEquals intermediates.[chainInterIdx.[pi]] cand then
+                                                    onActivePath <- true
+                                                pi <- pi + 1
+                                            if onActivePath then
+                                                bestErr <- Some PkixCycleDetected
+                                            elif not (isValidCaIssuer cand) then
+                                                bestErr <- Some PkixPurposeViolation
+                                            else
+                                                match checkCertPolicy opts cand with
+                                                | Error pe -> bestErr <- Some pe
+                                                | Ok () ->
+                                                    match checkValidityWindow cand now with
+                                                    | Error pe -> bestErr <- Some pe
+                                                    | Ok () ->
+                                                        if chainCount >= maxChainDepth - 1 then
+                                                            bestErr <- Some PkixChainDepthExceeded
+                                                        elif statesExplored >= maxExploredStates then
+                                                            bestErr <- Some PkixCapacityExceeded
+                                                        else
+                                                            match verifySignatureByIssuer opts curCert cand with
+                                                            | Error pe -> bestErr <- Some pe
+                                                            | Ok () ->
+                                                                statesExplored <- statesExplored + 1
+                                                                usedInter.[ii] <- 1
+                                                                depth <- depth + 1
+                                                                chainInterIdx.[depth] <- ii
+                                                                frameNextInter.[depth] <- 0
+                                                                frameTaTried.[depth] <- 0
+                                                                pushed <- true
+                                    if not pushed then
+                                        // Backtrack
+                                        if depth = 0 then
+                                            searching <- false
+                                        else
+                                            usedInter.[chainInterIdx.[depth]] <- 0
+                                            depth <- depth - 1
+                            match validatedOpt with
+                            | Some vc -> Ok vc
+                            | None ->
+                                match bestErr with
+                                | Some pe -> Error pe
+                                | None -> Error PkixUntrustedRoot

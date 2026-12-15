@@ -1,0 +1,1253 @@
+///{ SafeSSL.PkixChainTests (SafeSSL#5):
+     1. RFC 5280 flat bounded-depth backtracking PKIX path building & validation:
+        - 3-tier ML-DSA-87 Root -> Intermediate -> Leaf (DefaultPq + CNSA-2.0)
+        - Cross-signed intermediate order-permutation backtracking control (both orders pass!)
+        - BasicConstraints (cA=FALSE / pathLen=0), KeyUsage (missing keyCertSign), EKU intersection,
+          expired leaf/intermediate/anchor, cycle detection, untrusted root, cross-issuer CNSA-2.0
+        - SAN-only RFC 6125/9525 DNS (exact CI, leftmost wildcard, rejecting bare apex / multi-level /
+          wildcard target / IPv4 literal / CN-only), IPv4, and TargetUri (CI scheme/host) controls
+        - RFC 5280 §7.1 normalized DN issuer chaining across PrintableString/UTF8String/case/whitespace
+        - Complete RFC 5280 NameConstraints: DNS (exact 1-label wildcard overlap vs deeper exclusion),
+          IP CIDR (including IPv4-mapped IPv6 against IPv4 CIDR), rfc822 (fail-closed, including Subject DN
+          emailAddress), URI (fail-closed on urn:/IPv6/invalid host), ASCII-normalized DirectoryName
+          (non-ASCII fail-closed), and canonical DER registeredID
+     2. RFC 5280 §5 X.509v2 CRL & RFC 6960 OCSP stapling (PQ-only, authoritative target-to-issuer sig binding):
+        - CRL: good, inclusive nextUpdate boundary, expired, revoked, tampered sig, unknown critical ext,
+          critical AKI/CRLNumber/reasonCode rejection, malformed non-critical CRLNumber/AKI (SKI mismatch,
+          non-canonical serial), missing cRLSign, rogue same-DN wrong-issuer-key rejection
+        - OCSP: RFC 6960 standard byName[1] direct CA & delegated OCSPSigning + mandatory signing KeyUsage,
+          unconditional byKey[2] SHA-1 retirement, SHA-256/384/512 CertIDs (SHA-256 blocked under CNSA-2.0,
+          SHA-384/512 pass under CNSA-2.0, SHA-1/MD5 retired), normalized all-entry duplicate CertID rejection
+          (including NULL vs absent params), explicit default v1 rejection, RevokedInfo reasonCode range check,
+          non-target digest-length check, singleExtensions Nonce ban, future producedAt, rogue same-DN rejection
+     3. IETF draft-ietf-plants-merkle-tree-certs (PLANTS MTC) via Fidelity.Cryptography.Merkle.MerkleTree:
+        - Independent OpenSSL-computed RFC 9162 SHA-256 4-leaf reference vectors (inclusion + failed-inclusion controls)
+        - Bound SafeMtcTrustState with ML-DSA-65 primary AND real SLH-DSA-SHA2-128f cosigner
+     4. Strict CLI live OpenSSL 4.1.1 oracle modes (--verify-chain, --verify-chain-dup-root, --verify-crl, --verify-ocsp).
+}///
+module SafeSSL.PkixChainTests
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Sha256
+open Fidelity.Cryptography.Hash.Sha384
+open Fidelity.Cryptography.Hash.Sha512
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.MlDsa
+open Fidelity.Cryptography.Signature.SlhDsa
+open Fidelity.Cryptography.Merkle.MerkleTree
+open SafeSSL.Policy.Policy
+open SafeSSL.Asn1.Asn1
+open SafeSSL.Asn1.DerCodec
+open SafeSSL.Pkix.Pkix
+open SafeSSL.Pkix.PkixOids
+open SafeSSL.Pkix.X509Parser
+open SafeSSL.Pkix.X509Verify
+open SafeSSL.Pkix.ChainValidator
+open SafeSSL.Pkix.Revocation
+open SafeSSL.Pkix.PlantsMtc
+
+let toRoView (arr: int array) : ReadOnlyView<int> =
+    View.asReadOnly (View.ofArray arr)
+
+let pkixErrCode (e: PkixError) : int =
+    match e with
+    | PkixPolicyRejected ErrBlockedByProfile -> 101
+    | PkixPolicyRejected _ -> 100
+    | PkixLegacyClassicalKeyRetired -> 2
+    | PkixUnsupportedAlgorithm -> 3
+    | PkixMalformedCertificate -> 4
+    | PkixMalformedAlgorithmParameters -> 5
+    | PkixAlgorithmMismatch -> 6
+    | PkixMalformedPublicKey -> 7
+    | PkixMalformedValidity -> 8
+    | PkixMalformedExtension -> 9
+    | PkixDuplicateExtension -> 10
+    | PkixUnknownCriticalExtension -> 11
+    | PkixChainDepthExceeded -> 12
+    | PkixSignatureInvalid -> 13
+    | PkixCapacityExceeded -> 14
+    | PkixAsn1Error _ -> 15
+    | PkixCertificateExpired -> 16
+    | PkixCertificateNotYetValid -> 17
+    | PkixHostnameMismatch -> 18
+    | PkixNameConstraintViolation -> 19
+    | PkixPathLenExceeded -> 20
+    | PkixPurposeViolation -> 21
+    | PkixUntrustedRoot -> 22
+    | PkixCycleDetected -> 23
+    | PkixCertificateRevoked -> 24
+    | PkixMalformedCrl -> 25
+    | PkixCrlExpired -> 26
+    | PkixMalformedOcsp -> 27
+    | PkixOcspExpired -> 28
+    | PkixOcspStatusUnknown -> 29
+    | PkixMtcVerificationFailed -> 30
+
+let isPkixErr (expected: PkixError) (r: Result<'T, PkixError>) : bool =
+    match r with
+    | Ok _ -> false
+    | Error e -> pkixErrCode e = pkixErrCode expected
+
+let hexNibble (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 97 && c <= 102 then c - 87
+    elif c >= 65 && c <= 70 then c - 55
+    else -1
+
+let hexToBytesChecked (s: string) : Option<int array> =
+    let raw = String.toBytes s
+    if raw.Length = 0 || (raw.Length % 2) <> 0 then None
+    else
+        let n = raw.Length / 2
+        let out : int array = Array.zeroCreate n
+        let mutable ok = true
+        let mutable i = 0
+        while i < n && ok do
+            let hi = hexNibble raw.[i * 2]
+            let lo = hexNibble raw.[i * 2 + 1]
+            if hi < 0 || lo < 0 then ok <- false
+            else out.[i] <- (hi <<< 4) ||| lo
+            i <- i + 1
+        if ok then Some out else None
+
+let mustHex (s: string) : int array =
+    match hexToBytesChecked s with
+    | Some b -> b
+    | None -> Array.zeroCreate 0
+
+let makeSeed (tag: int) (len: int) : int array =
+    let out : int array = Array.zeroCreate len
+    let mutable i = 0
+    while i < len do
+        out.[i] <- (tag * 37 + i * 19 + 11) &&& 255
+        i <- i + 1
+    out
+
+let concatTwo (a: int array) (b: int array) : int array =
+    let out : int array = Array.zeroCreate (a.Length + b.Length)
+    let mutable i = 0
+    while i < a.Length do
+        out.[i] <- a.[i]
+        i <- i + 1
+    let mutable j = 0
+    while j < b.Length do
+        out.[a.Length + j] <- b.[j]
+        j <- j + 1
+    out
+
+let rawDerTlv (tag: int) (body: int array) : int array =
+    let n = body.Length
+    let hdr : int array =
+        if n < 128 then [ tag; n ]
+        elif n < 256 then [ tag; 0x81; n ]
+        elif n < 65536 then [ tag; 0x82; (n >>> 8) &&& 0xFF; n &&& 0xFF ]
+        else [ tag; 0x83; (n >>> 16) &&& 0xFF; (n >>> 8) &&& 0xFF; n &&& 0xFF ]
+    concatTwo hdr body
+
+let derSeq (body: int array) : int array =
+    match DerCodec.initWriter (body.Length + 16) with
+    | Error _ -> Array.zeroCreate 0
+    | Ok w ->
+        let _ = DerCodec.writeSequence w (toRoView body)
+        let o : int array = Array.zeroCreate (DerCodec.writerLength w)
+        let _ = DerCodec.copyWriterInto w (View.ofArray o)
+        o
+
+let derOctet (body: int array) : int array =
+    match DerCodec.initWriter (body.Length + 16) with
+    | Error _ -> Array.zeroCreate 0
+    | Ok w ->
+        let _ = DerCodec.writeOctetString w (toRoView body)
+        let o : int array = Array.zeroCreate (DerCodec.writerLength w)
+        let _ = DerCodec.copyWriterInto w (View.ofArray o)
+        o
+
+let derBitString0 (body: int array) : int array =
+    match DerCodec.initWriter (body.Length + 16) with
+    | Error _ -> Array.zeroCreate 0
+    | Ok w ->
+        let _ = DerCodec.writeBitString w 0 (toRoView body)
+        let o : int array = Array.zeroCreate (DerCodec.writerLength w)
+        let _ = DerCodec.copyWriterInto w (View.ofArray o)
+        o
+
+let derCtxExp (tagNum: int) (body: int array) : int array =
+    match DerCodec.initWriter (body.Length + 16) with
+    | Error _ -> Array.zeroCreate 0
+    | Ok w ->
+        let _ = DerCodec.writeContextExplicit w tagNum (toRoView body)
+        let o : int array = Array.zeroCreate (DerCodec.writerLength w)
+        let _ = DerCodec.copyWriterInto w (View.ofArray o)
+        o
+
+let derOid (oidBytes: int array) : int array =
+    match DerCodec.initWriter 32 with
+    | Error _ -> Array.zeroCreate 0
+    | Ok w ->
+        let _ = DerCodec.writeOidBytes w (toRoView oidBytes)
+        let o : int array = Array.zeroCreate (DerCodec.writerLength w)
+        let _ = DerCodec.copyWriterInto w (View.ofArray o)
+        o
+
+let derAlgId (oidBytes: int array) : int array =
+    derSeq (derOid oidBytes)
+
+let buildRdnAtv (attrOid: int array) (valTag: int) (valBytes: int array) : int array =
+    let atv = rawDerTlv 0x30 (concatTwo (derOid attrOid) (rawDerTlv valTag valBytes))
+    rawDerTlv 0x31 atv
+
+let buildCnName (cnAscii: string) : int array =
+    rawDerTlv 0x30 (buildRdnAtv [ 0x55; 0x04; 0x03 ] 0x0C (String.toBytes cnAscii))
+
+let buildOrgCnName (orgAscii: string) (orgTag: int) (cnAscii: string) : int array =
+    let rdnO = buildRdnAtv [ 0x55; 0x04; 0x0A ] orgTag (String.toBytes orgAscii)
+    let rdnCn = buildRdnAtv [ 0x55; 0x04; 0x03 ] 0x0C (String.toBytes cnAscii)
+    rawDerTlv 0x30 (concatTwo rdnO rdnCn)
+
+let buildCnEmailName (cnAscii: string) (emailAscii: string) : int array =
+    let rdnCn = buildRdnAtv [ 0x55; 0x04; 0x03 ] 0x0C (String.toBytes cnAscii)
+    let rdnEmail = buildRdnAtv [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x09; 0x01 ] 0x16 (String.toBytes emailAscii)
+    rawDerTlv 0x30 (concatTwo rdnCn rdnEmail)
+
+let buildExt (extOid: int array) (critical: bool) (valDer: int array) : int array =
+    let critBytes = if critical then [ 0x01; 0x01; 0xFF ] else Array.zeroCreate 0
+    rawDerTlv 0x30 (concatTwo (concatTwo (derOid extOid) critBytes) (derOctet valDer))
+
+let buildUtcTimeDer (t: DerTime) : int array =
+    match DerCodec.initWriter 32 with
+    | Error _ -> Array.zeroCreate 0
+    | Ok w ->
+        let _ = DerCodec.writeUtcTime w t
+        let o : int array = Array.zeroCreate (DerCodec.writerLength w)
+        let _ = DerCodec.copyWriterInto w (View.ofArray o)
+        o
+
+let buildGenTimeDer (t: DerTime) : int array =
+    match DerCodec.initWriter 32 with
+    | Error _ -> Array.zeroCreate 0
+    | Ok w ->
+        let _ = DerCodec.writeGeneralizedTime w t
+        let o : int array = Array.zeroCreate (DerCodec.writerLength w)
+        let _ = DerCodec.copyWriterInto w (View.ofArray o)
+        o
+
+let oidMlDsa87 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03; 19 ]
+let oidMlDsa65 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03; 18 ]
+let oidMlDsa44 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03; 17 ]
+
+let signCertMlDsaRawNames
+    (signerParam: MlDsaParameterSet)
+    (signerOid: int array)
+    (signerSk: int array)
+    (serialByte: int)
+    (issDer: int array)
+    (subDer: int array)
+    (nb: DerTime)
+    (na: DerTime)
+    (spkiOid: int array)
+    (subjPk: int array)
+    (extsConcat: int array) : int array =
+    let verSer : int array = [ 0xA0; 0x03; 0x02; 0x01; 0x02; 0x02; 0x01; serialByte ]
+    let algDer = derAlgId signerOid
+    let valDer = derSeq (concatTwo (buildUtcTimeDer nb) (buildUtcTimeDer na))
+    let spkiDer = derSeq (concatTwo (derAlgId spkiOid) (derBitString0 subjPk))
+    let extWrap = if extsConcat.Length = 0 then Array.zeroCreate 0 else rawDerTlv 0xA3 (rawDerTlv 0x30 extsConcat)
+    let p1 = concatTwo (concatTwo verSer algDer) (concatTwo issDer valDer)
+    let p2 = concatTwo (concatTwo subDer spkiDer) extWrap
+    let tbsDer = rawDerTlv 0x30 (concatTwo p1 p2)
+    let p = mlDsaParamsOf signerParam
+    let sigOut : int array = Array.zeroCreate p.SignatureBytes
+    let emptyCtx : int array = Array.zeroCreate 0
+    let rnd = makeSeed serialByte 32
+    let _ = MlDsa.signPureInternal signerParam (toRoView signerSk) (toRoView tbsDer) (toRoView emptyCtx) (toRoView rnd) (View.ofArray sigOut)
+    rawDerTlv 0x30 (concatTwo (concatTwo tbsDer algDer) (derBitString0 sigOut))
+
+let signCertMlDsa
+    (signerParam: MlDsaParameterSet)
+    (signerOid: int array)
+    (signerSk: int array)
+    (serialByte: int)
+    (issuerCn: string)
+    (subjCn: string)
+    (nb: DerTime)
+    (na: DerTime)
+    (spkiOid: int array)
+    (subjPk: int array)
+    (extsConcat: int array) : int array =
+    signCertMlDsaRawNames signerParam signerOid signerSk serialByte (buildCnName issuerCn) (buildCnName subjCn) nb na spkiOid subjPk extsConcat
+
+let parseMustOk (der: int array) : Option<ParsedCertificate> =
+    match X509Parser.parseCertificate (toRoView der) with
+    | Ok c -> Some c
+    | Error _ -> None
+
+let buildCrlMlDsa87Custom
+    (issuerSk: int array)
+    (issuerCn: string)
+    (thisUpd: DerTime)
+    (nextUpd: DerTime)
+    (revEntriesDer: int array)
+    (crlExtsConcat: int array) : int array =
+    let ver : int array = [ 0x02; 0x01; 0x01 ]
+    let algDer = derAlgId oidMlDsa87
+    let issDer = buildCnName issuerCn
+    let t1 = buildUtcTimeDer thisUpd
+    let t2 = buildUtcTimeDer nextUpd
+    let revPart = if revEntriesDer.Length = 0 then Array.zeroCreate 0 else rawDerTlv 0x30 revEntriesDer
+    let extPart = if crlExtsConcat.Length = 0 then Array.zeroCreate 0 else rawDerTlv 0xA0 (rawDerTlv 0x30 crlExtsConcat)
+    let tbsBody = concatTwo (concatTwo (concatTwo ver algDer) (concatTwo issDer (concatTwo t1 t2))) (concatTwo revPart extPart)
+    let tbsCrl = rawDerTlv 0x30 tbsBody
+    let p87 = mlDsaParamsOf MlDsa87Param
+    let sigOut : int array = Array.zeroCreate p87.SignatureBytes
+    let emptyCtx : int array = Array.zeroCreate 0
+    let rnd = makeSeed 91 32
+    let _ = MlDsa.signPureInternal MlDsa87Param (toRoView issuerSk) (toRoView tbsCrl) (toRoView emptyCtx) (toRoView rnd) (View.ofArray sigOut)
+    rawDerTlv 0x30 (concatTwo (concatTwo tbsCrl algDer) (derBitString0 sigOut))
+
+let buildCrlMlDsa87
+    (issuerSk: int array)
+    (issuerCn: string)
+    (thisUpd: DerTime)
+    (nextUpd: DerTime)
+    (revokedSerialOpt: Option<int>)
+    (unknownCritExt: bool) : int array =
+    let revEntries =
+        match revokedSerialOpt with
+        | None -> Array.zeroCreate 0
+        | Some sByte -> rawDerTlv 0x30 (concatTwo [ 0x02; 0x01; sByte ] (buildUtcTimeDer thisUpd))
+    let crlExts =
+        if not unknownCritExt then Array.zeroCreate 0
+        else buildExt [ 0x2B; 0x06; 0x01; 0x04; 0x01; 0x7F; 0x02 ] true [ 0x05; 0x00 ]
+    buildCrlMlDsa87Custom issuerSk issuerCn thisUpd nextUpd revEntries crlExts
+
+// Build flexible OCSP SingleResponse for SHA-256/384/512, SHA-1 (20B), or MD5 (16B) CertIDs
+let buildSingleRespDer
+    (issuer: ParsedCertificate)
+    (targetSerialByte: int)
+    (hashMode: int) // 256, 384, 512, 1=SHA1(20B), 5=MD5(16B)
+    (corruptNameHash: bool)
+    (statusKind: int) // 0=good, 1=revoked, 2=unknown
+    (thisUpd: DerTime)
+    (nextUpd: DerTime) : int array =
+    let iSubjLen = X509Parser.subjectLength issuer
+    let iSubjBuf : int array = Array.zeroCreate iSubjLen
+    let _ = X509Parser.copySubjectDerInto issuer (View.ofArray iSubjBuf)
+    let iPkLen = X509Parser.publicKeyLength issuer
+    let iPkBuf : int array = Array.zeroCreate iPkLen
+    let _ = X509Parser.copyPublicKeyInto issuer (View.ofArray iPkBuf)
+    let (hashOid, hSubj, hPk) : int array * int array * int array =
+        if hashMode = 256 then
+            let a : int array = Array.zeroCreate 32
+            let b : int array = Array.zeroCreate 32
+            let _ = Sha256.hashInto iSubjBuf a
+            let _ = Sha256.hashInto iPkBuf b
+            ([ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x02; 0x01 ], a, b)
+        elif hashMode = 384 then
+            let a : int array = Array.zeroCreate 48
+            let b : int array = Array.zeroCreate 48
+            let _ = Sha384.sha384Into (toRoView iSubjBuf) (View.ofArray a)
+            let _ = Sha384.sha384Into (toRoView iPkBuf) (View.ofArray b)
+            ([ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x02; 0x02 ], a, b)
+        elif hashMode = 512 then
+            let a : int array = Array.zeroCreate 64
+            let b : int array = Array.zeroCreate 64
+            let _ = Sha512.sha512Into (toRoView iSubjBuf) (View.ofArray a)
+            let _ = Sha512.sha512Into (toRoView iPkBuf) (View.ofArray b)
+            ([ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x02; 0x03 ], a, b)
+        elif hashMode = 1 then
+            ([ 0x2B; 0x0E; 0x03; 0x02; 0x1A ], makeSeed 11 20, makeSeed 12 20)
+        else
+            ([ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x02; 0x05 ], makeSeed 13 16, makeSeed 14 16)
+    if corruptNameHash then hSubj.[0] <- hSubj.[0] ^^^ 1
+    let hashAlg = rawDerTlv 0x30 (concatTwo (derOid hashOid) [ 0x05; 0x00 ])
+    let certId = rawDerTlv 0x30 (concatTwo (concatTwo hashAlg (derOctet hSubj)) (concatTwo (derOctet hPk) [ 0x02; 0x01; targetSerialByte ]))
+    let t1 = buildGenTimeDer thisUpd
+    let t2 = buildGenTimeDer nextUpd
+    let statusDer : int array =
+        if statusKind = 0 then [ 0x80; 0x00 ]
+        elif statusKind = 1 then concatTwo [ 0xA1; t1.Length ] t1
+        else [ 0x82; 0x00 ]
+    rawDerTlv 0x30 (concatTwo (concatTwo certId statusDer) (concatTwo t1 (derCtxExp 0 t2)))
+
+let buildOcspStapleWithRespExts
+    (signerSk: int array)
+    (responderIdDer: int array)
+    (producedAt: DerTime)
+    (singleRespsConcat: int array)
+    (respExtsConcat: int array)
+    (certsConcatOpt: Option<int array>) : int array =
+    let respsSeq = rawDerTlv 0x30 singleRespsConcat
+    let rePart = if respExtsConcat.Length = 0 then Array.zeroCreate 0 else rawDerTlv 0xA1 (rawDerTlv 0x30 respExtsConcat)
+    let tbsRespData = rawDerTlv 0x30 (concatTwo (concatTwo (concatTwo responderIdDer (buildGenTimeDer producedAt)) respsSeq) rePart)
+    let algDer = derAlgId oidMlDsa87
+    let p87 = mlDsaParamsOf MlDsa87Param
+    let sigOut : int array = Array.zeroCreate p87.SignatureBytes
+    let emptyCtx : int array = Array.zeroCreate 0
+    let _ = MlDsa.signPureInternal MlDsa87Param (toRoView signerSk) (toRoView tbsRespData) (toRoView emptyCtx) (toRoView (makeSeed 95 32)) (View.ofArray sigOut)
+    let certsOptPart =
+        match certsConcatOpt with
+        | None -> Array.zeroCreate 0
+        | Some cDer -> rawDerTlv 0xA0 (rawDerTlv 0x30 cDer)
+    let basicResp = rawDerTlv 0x30 (concatTwo (concatTwo (concatTwo tbsRespData algDer) (derBitString0 sigOut)) certsOptPart)
+    let oidBasic : int array = [ 0x2B; 0x06; 0x01; 0x05; 0x05; 0x07; 0x30; 0x01; 0x01 ]
+    let respBytes = rawDerTlv 0x30 (concatTwo (derOid oidBasic) (derOctet basicResp))
+    rawDerTlv 0x30 (concatTwo [ 0x0A; 0x01; 0x00 ] (derCtxExp 0 respBytes))
+
+let buildOcspStapleCustom
+    (signerSk: int array)
+    (responderIdDer: int array)
+    (producedAt: DerTime)
+    (singleRespsConcat: int array)
+    (certsConcatOpt: Option<int array>) : int array =
+    buildOcspStapleWithRespExts signerSk responderIdDer producedAt singleRespsConcat (Array.zeroCreate 0) certsConcatOpt
+
+let byKeySha256Rid (signerPk: int array) : int array =
+    let h : int array = Array.zeroCreate 32
+    let _ = Sha256.hashInto signerPk h
+    derCtxExp 2 (derOctet h)
+
+let runSelfContainedSuite () : int =
+    let mutable passed = 0
+    let mutable failed = 0
+    let checkTest (name: string) (cond: bool) : unit =
+        if cond then passed <- passed + 1
+        else
+            failed <- failed + 1
+            Console.writeln $"FAIL: {name}"
+
+    let tStart = { Year = 2026; Month = 1; Day = 1; Hour = 0; Minute = 0; Second = 0; Nanoseconds = 0 }
+    let tNow   = { Year = 2026; Month = 6; Day = 15; Hour = 12; Minute = 0; Second = 0; Nanoseconds = 0 }
+    let tEnd   = { Year = 2027; Month = 12; Day = 31; Hour = 23; Minute = 59; Second = 59; Nanoseconds = 0 }
+    let tPast  = { Year = 2025; Month = 1; Day = 1; Hour = 0; Minute = 0; Second = 0; Nanoseconds = 0 }
+    let tFut   = { Year = 2028; Month = 6; Day = 1; Hour = 0; Minute = 0; Second = 0; Nanoseconds = 0 }
+    let tExp   = { Year = 2026; Month = 2; Day = 1; Hour = 0; Minute = 0; Second = 0; Nanoseconds = 0 }
+
+    let p87 = mlDsaParamsOf MlDsa87Param
+    let rootPk : int array = Array.zeroCreate p87.PublicKeyBytes
+    let rootSk : int array = Array.zeroCreate p87.SecretKeyBytes
+    let interPk : int array = Array.zeroCreate p87.PublicKeyBytes
+    let interSk : int array = Array.zeroCreate p87.SecretKeyBytes
+    let leafPk : int array = Array.zeroCreate p87.PublicKeyBytes
+    let leafSk : int array = Array.zeroCreate p87.SecretKeyBytes
+    let ocspPk : int array = Array.zeroCreate p87.PublicKeyBytes
+    let ocspSk : int array = Array.zeroCreate p87.SecretKeyBytes
+    let roguePk : int array = Array.zeroCreate p87.PublicKeyBytes
+    let rogueSk : int array = Array.zeroCreate p87.SecretKeyBytes
+    let _ = MlDsa.keygenInternal MlDsa87Param (toRoView (makeSeed 1 32)) (View.ofArray rootPk) (View.ofArray rootSk)
+    let _ = MlDsa.keygenInternal MlDsa87Param (toRoView (makeSeed 2 32)) (View.ofArray interPk) (View.ofArray interSk)
+    let _ = MlDsa.keygenInternal MlDsa87Param (toRoView (makeSeed 3 32)) (View.ofArray leafPk) (View.ofArray leafSk)
+    let _ = MlDsa.keygenInternal MlDsa87Param (toRoView (makeSeed 4 32)) (View.ofArray ocspPk) (View.ofArray ocspSk)
+    let _ = MlDsa.keygenInternal MlDsa87Param (toRoView (makeSeed 6 32)) (View.ofArray roguePk) (View.ofArray rogueSk)
+
+    let p44 = mlDsaParamsOf MlDsa44Param
+    let leaf44Pk : int array = Array.zeroCreate p44.PublicKeyBytes
+    let leaf44Sk : int array = Array.zeroCreate p44.SecretKeyBytes
+    let _ = MlDsa.keygenInternal MlDsa44Param (toRoView (makeSeed 5 32)) (View.ofArray leaf44Pk) (View.ofArray leaf44Sk)
+
+    let extBcRoot = buildExt [ 0x55; 0x1D; 0x13 ] true [ 0x30; 0x06; 0x01; 0x01; 0xFF; 0x02; 0x01; 0x01 ]
+    let extBcInter0 = buildExt [ 0x55; 0x1D; 0x13 ] true [ 0x30; 0x06; 0x01; 0x01; 0xFF; 0x02; 0x01; 0x00 ]
+    let extBcLeaf = buildExt [ 0x55; 0x1D; 0x13 ] false [ 0x30; 0x00 ]
+    let extKuCa = buildExt [ 0x55; 0x1D; 0x0F ] true [ 0x03; 0x02; 0x01; 0x06 ]
+    let extKuCaNoCrl = buildExt [ 0x55; 0x1D; 0x0F ] true [ 0x03; 0x02; 0x02; 0x04 ]
+    let extKuLeaf = buildExt [ 0x55; 0x1D; 0x0F ] true [ 0x03; 0x02; 0x07; 0x80 ]
+    let extEkuSrv = buildExt [ 0x55; 0x1D; 0x25 ] false [ 0x30; 0x0A; 0x06; 0x08; 0x2B; 0x06; 0x01; 0x05; 0x05; 0x07; 0x03; 0x01 ]
+    let extEkuCli = buildExt [ 0x55; 0x1D; 0x25 ] false [ 0x30; 0x0A; 0x06; 0x08; 0x2B; 0x06; 0x01; 0x05; 0x05; 0x07; 0x03; 0x02 ]
+    let extEkuOcsp = buildExt [ 0x55; 0x1D; 0x25 ] false [ 0x30; 0x0A; 0x06; 0x08; 0x2B; 0x06; 0x01; 0x05; 0x05; 0x07; 0x03; 0x09 ]
+
+    // NameConstraints on Intermediate CA:
+    //   permitted: DNS ".safessl.dev", IP 10.0.0.0/8
+    //   excluded:  DNS "bad.safessl.dev", IP 10.99.0.0/16, URI "evil.safessl.dev",
+    //              rfc822 "bad.safessl.dev", registeredID 1.2.3.4 (2A 03 04),
+    //              directoryName O="Evil Corp" (PrintableString 0x13)
+    let permDnsSub = rawDerTlv 0x30 (concatTwo [ 0x82; 12 ] (String.toBytes ".safessl.dev"))
+    let permIpSub = rawDerTlv 0x30 [ 0x87; 8; 10; 0; 0; 0; 255; 0; 0; 0 ]
+    let permTag = rawDerTlv 0xA0 (concatTwo permDnsSub permIpSub)
+    let exclDnsSub = rawDerTlv 0x30 (concatTwo [ 0x82; 15 ] (String.toBytes "bad.safessl.dev"))
+    let exclIpSub = rawDerTlv 0x30 [ 0x87; 8; 10; 99; 0; 0; 255; 255; 0; 0 ]
+    let exclUriSub = rawDerTlv 0x30 (concatTwo [ 0x86; 16 ] (String.toBytes "evil.safessl.dev"))
+    let exclMailSub = rawDerTlv 0x30 (concatTwo [ 0x81; 15 ] (String.toBytes "bad.safessl.dev"))
+    let exclRegIdSub = rawDerTlv 0x30 [ 0x88; 3; 0x2A; 0x03; 0x04 ]
+    let exclDirNameDer = rawDerTlv 0x30 (buildRdnAtv [ 0x55; 0x04; 0x0A ] 0x13 (String.toBytes "Evil Corp"))
+    let exclDirSub = rawDerTlv 0x30 (rawDerTlv 0xA4 exclDirNameDer)
+    let exclConcat = concatTwo (concatTwo (concatTwo exclDnsSub exclIpSub) (concatTwo exclUriSub exclMailSub)) (concatTwo exclRegIdSub exclDirSub)
+    let exclTag = rawDerTlv 0xA1 exclConcat
+    let extNcInter = buildExt [ 0x55; 0x1D; 0x1E ] true (rawDerTlv 0x30 (concatTwo permTag exclTag))
+
+    // Valid Leaf SAN: DNS "api.safessl.dev", DNS "*.svc.safessl.dev", IP 10.1.2.3, URI "https://api.safessl.dev/v1", registeredID 1.2.3.5
+    let sanLeafOk =
+        let e1 = concatTwo [ 0x82; 15 ] (String.toBytes "api.safessl.dev")
+        let e2 = concatTwo [ 0x82; 17 ] (String.toBytes "*.svc.safessl.dev")
+        let e3 : int array = [ 0x87; 4; 10; 1; 2; 3 ]
+        let e4 = concatTwo [ 0x86; 26 ] (String.toBytes "https://api.safessl.dev/v1")
+        let e5 : int array = [ 0x88; 3; 0x2A; 0x03; 0x05 ]
+        buildExt [ 0x55; 0x1D; 0x11 ] false (rawDerTlv 0x30 (concatTwo (concatTwo (concatTwo e1 e2) (concatTwo e3 e4)) e5))
+
+    let rootDer = signCertMlDsa MlDsa87Param oidMlDsa87 rootSk 1 "SafeSSL PQ Root" "SafeSSL PQ Root" tStart tEnd oidMlDsa87 rootPk (concatTwo extBcRoot extKuCa)
+    let interDer = signCertMlDsa MlDsa87Param oidMlDsa87 rootSk 2 "SafeSSL PQ Root" "SafeSSL PQ Inter" tStart tEnd oidMlDsa87 interPk (concatTwo (concatTwo extBcInter0 extKuCa) extNcInter)
+    let leafDer = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 3 "SafeSSL PQ Inter" "api.safessl.dev" tStart tEnd oidMlDsa87 leafPk (concatTwo (concatTwo extBcLeaf extKuLeaf) (concatTwo extEkuSrv sanLeafOk))
+
+    match parseMustOk rootDer, parseMustOk interDer, parseMustOk leafDer with
+    | Some rootCert, Some interCert, Some leafCert ->
+        let anchors = [ rootCert ]
+        let inters = [ interCert ]
+        let emptyInters : ParsedCertificate array = []
+
+        // 1. Positive PKIX Chain Validation (DNS, CI, wildcard, IP, URI, dup anchor dedup)
+        checkTest "chain_3tier_default_dns_exact" (match ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert inters anchors tNow PurposeServerAuth (TargetDns (toRoView (String.toBytes "api.safessl.dev"))) with | Ok vc -> vc.ChainLength = 3 && vc.AnchorIndex = 0 | Error _ -> false)
+        checkTest "chain_3tier_cnsa20_dns_ci" (match ChainValidator.verifyCertificateChain Policy.cnsa20Options leafCert inters anchors tNow PurposeServerAuth (TargetDns (toRoView (String.toBytes "API.SAFESSL.DEV"))) with | Ok vc -> vc.ChainLength = 3 | Error _ -> false)
+        checkTest "chain_3tier_dns_wildcard_match" (match ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert inters anchors tNow PurposeServerAuth (TargetDns (toRoView (String.toBytes "web.svc.safessl.dev"))) with | Ok _ -> true | Error _ -> false)
+        checkTest "chain_3tier_ip_match" (match ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert inters anchors tNow PurposeServerAuth (TargetIp (toRoView [ 10; 1; 2; 3 ])) with | Ok _ -> true | Error _ -> false)
+        checkTest "chain_3tier_uri_match" (match ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert inters anchors tNow PurposeServerAuth (TargetUri (toRoView (String.toBytes "https://api.safessl.dev/v1"))) with | Ok _ -> true | Error _ -> false)
+        checkTest "chain_3tier_uri_id_scheme_host_ci" (match ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert inters anchors tNow PurposeServerAuth (TargetUri (toRoView (String.toBytes "HTTPS://API.SAFESSL.DEV/v1"))) with | Ok _ -> true | Error _ -> false)
+        checkTest "chain_dup_anchor_in_inters_no_double_count" (match ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert [ interCert; rootCert ] anchors tNow PurposeServerAuth TargetNone with | Ok vc -> vc.ChainLength = 3 && vc.AnchorIndex = 0 | Error _ -> false)
+
+        // 2. Hostname / Wildcard / IP / URI Negative Controls
+        checkTest "neg_dns_wildcard_bare_apex" (isPkixErr PkixHostnameMismatch (ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert inters anchors tNow PurposeServerAuth (TargetDns (toRoView (String.toBytes "svc.safessl.dev")))))
+        checkTest "neg_dns_wildcard_multilevel" (isPkixErr PkixHostnameMismatch (ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert inters anchors tNow PurposeServerAuth (TargetDns (toRoView (String.toBytes "a.b.svc.safessl.dev")))))
+        checkTest "neg_dns_wildcard_target_rejected" (isPkixErr PkixHostnameMismatch (ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert inters anchors tNow PurposeServerAuth (TargetDns (toRoView (String.toBytes "*.svc.safessl.dev")))))
+        // RFC 9525 DNS-ID vs IP-ID separation (Codex B5!): IPv4 literal MUST NOT authenticate via TargetDns even if placed in dNSName SAN!
+        let leafDnsIpv4Der = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 56 "SafeSSL PQ Inter" "ip-in-dns" tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf (concatTwo extKuLeaf (buildExt [ 0x55; 0x1D; 0x11 ] false (rawDerTlv 0x30 (concatTwo [ 0x82; 8 ] (String.toBytes "10.1.2.3"))))))
+        match parseMustOk leafDnsIpv4Der with
+        | Some cIpDns -> checkTest "neg_dns_target_rejects_ipv4_literal" (isPkixErr PkixHostnameMismatch (ChainValidator.verifyCertificateChain Policy.defaultOptions cIpDns [ ] [ interCert ] tNow PurposeServerAuth (TargetDns (toRoView (String.toBytes "10.1.2.3")))))
+        | None -> checkTest "neg_dns_target_rejects_ipv4_literal" false
+        // RFC 5280 §7.1 normalized DN issuer chaining (Codex B6!) + CRL & RFC 6960 §4.1.1 OCSP target-issuer hashing (Codex B3!)
+        let interPrintSubj = rawDerTlv 0x30 (buildRdnAtv [ 0x55; 0x04; 0x03 ] 0x13 (String.toBytes "SafeSSL PQ Inter"))
+        let leafNormIss = rawDerTlv 0x30 (buildRdnAtv [ 0x55; 0x04; 0x03 ] 0x0C (String.toBytes "  safessl  pq  inter "))
+        let interPrintDer = signCertMlDsaRawNames MlDsa87Param oidMlDsa87 rootSk 57 (buildCnName "SafeSSL PQ Root") interPrintSubj tStart tEnd oidMlDsa87 interPk (concatTwo extBcInter0 extKuCa)
+        let leafNormIssDer = signCertMlDsaRawNames MlDsa87Param oidMlDsa87 interSk 58 leafNormIss (buildCnName "norm.safessl.dev") tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf (concatTwo extKuLeaf sanLeafOk))
+        match parseMustOk interPrintDer, parseMustOk leafNormIssDer with
+        | Some iPr, Some lNorm ->
+            checkTest "chain_normalized_dn_issuer_chaining" (match ChainValidator.verifyCertificateChain Policy.defaultOptions lNorm [ iPr ] anchors tNow PurposeServerAuth TargetNone with | Ok vc -> vc.ChainLength = 3 | Error _ -> false)
+            // CRL signed by iPr with UTF8String/normalized issuer DN must verify lNorm!
+            let crlNormDer = buildCrlMlDsa87Custom interSk "  safessl  pq  inter " tStart tEnd (Array.zeroCreate 0) (Array.zeroCreate 0)
+            checkTest "crl_normalized_dn_issuer_chaining" (match Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView crlNormDer) iPr lNorm tNow with | Ok () -> true | Error _ -> false)
+            // OCSP CertID MUST hash lNorm's original issuer DER (RFC 6960 §4.1.1), NOT iPr's PrintableString Subject DER!
+            let hNormIss : int array = Array.zeroCreate 32
+            let hInterPk : int array = Array.zeroCreate 32
+            let _ = Sha256.hashInto leafNormIss hNormIss
+            let _ = Sha256.hashInto interPk hInterPk
+            let hAlg256 = rawDerTlv 0x30 (concatTwo (derOid [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x02; 0x01 ]) [ 0x05; 0x00 ])
+            let cidNormTarget = rawDerTlv 0x30 (concatTwo (concatTwo hAlg256 (derOctet hNormIss)) (concatTwo (derOctet hInterPk) [ 0x02; 0x01; 58 ]))
+            let srNormTarget = rawDerTlv 0x30 (concatTwo (concatTwo cidNormTarget [ 0x80; 0x00 ]) (concatTwo (buildGenTimeDer tStart) (derCtxExp 0 (buildGenTimeDer tEnd))))
+            let ocspNormTarget = buildOcspStapleCustom interSk (derCtxExp 1 interPrintSubj) tStart srNormTarget None
+            checkTest "ocsp_normalized_dn_target_issuer_hash" (match Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspNormTarget) iPr lNorm tNow with | Ok () -> true | Error _ -> false)
+            let srWrongSubjHash = buildSingleRespDer iPr 58 256 false 0 tStart tEnd
+            let ocspWrongSubjHash = buildOcspStapleCustom interSk (derCtxExp 1 interPrintSubj) tStart srWrongSubjHash None
+            checkTest "neg_ocsp_normalized_dn_issuer_subject_hash_rejected" (isPkixErr PkixMalformedOcsp (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspWrongSubjHash) iPr lNorm tNow))
+        | _ -> checkTest "chain_normalized_dn_issuer_chaining" false
+        checkTest "neg_dns_wrong_host" (isPkixErr PkixHostnameMismatch (ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert inters anchors tNow PurposeServerAuth (TargetDns (toRoView (String.toBytes "other.safessl.dev")))))
+        checkTest "neg_ip_mismatch" (isPkixErr PkixHostnameMismatch (ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert inters anchors tNow PurposeServerAuth (TargetIp (toRoView [ 10; 1; 2; 4 ]))))
+        checkTest "neg_uri_wrong_scheme" (isPkixErr PkixHostnameMismatch (ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert inters anchors tNow PurposeServerAuth (TargetUri (toRoView (String.toBytes "http://api.safessl.dev/v1")))))
+        checkTest "neg_uri_mismatch" (isPkixErr PkixHostnameMismatch (ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert inters anchors tNow PurposeServerAuth (TargetUri (toRoView (String.toBytes "https://api.safessl.dev/v2")))))
+
+        let cnOnlyLeafDer = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 10 "SafeSSL PQ Inter" "api.safessl.dev" tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf extKuLeaf)
+        match parseMustOk cnOnlyLeafDer with
+        | Some cnOnly -> checkTest "neg_cn_only_no_san_rejected" (isPkixErr PkixHostnameMismatch (ChainValidator.verifyCertificateChain Policy.defaultOptions cnOnly inters anchors tNow PurposeServerAuth (TargetDns (toRoView (String.toBytes "api.safessl.dev")))))
+        | None -> checkTest "neg_cn_only_no_san_rejected" false
+
+        // 3. Cross-Signed Backtracking Order-Permutation Control (Codex B5!)
+        // badCrossInter has same Subject & PK as interCert, signed by rootSk, BUT excludes "api.safessl.dev"!
+        let exclApiSub = rawDerTlv 0x30 (concatTwo [ 0x82; 15 ] (String.toBytes "api.safessl.dev"))
+        let extNcBlockApi = buildExt [ 0x55; 0x1D; 0x1E ] true (rawDerTlv 0x30 (rawDerTlv 0xA1 exclApiSub))
+        let badCrossDer = signCertMlDsa MlDsa87Param oidMlDsa87 rootSk 18 "SafeSSL PQ Root" "SafeSSL PQ Inter" tStart tEnd oidMlDsa87 interPk (concatTwo (concatTwo extBcInter0 extKuCa) extNcBlockApi)
+        match parseMustOk badCrossDer with
+        | Some badCrossCert ->
+            checkTest "chain_backtrack_bad_first_succeeds" (match ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert [ badCrossCert; interCert ] anchors tNow PurposeServerAuth (TargetDns (toRoView (String.toBytes "api.safessl.dev"))) with | Ok vc -> vc.ChainLength = 3 | Error _ -> false)
+            checkTest "chain_backtrack_good_first_succeeds" (match ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert [ interCert; badCrossCert ] anchors tNow PurposeServerAuth (TargetDns (toRoView (String.toBytes "api.safessl.dev"))) with | Ok vc -> vc.ChainLength = 3 | Error _ -> false)
+            checkTest "neg_backtrack_only_bad_fails_nc" (isPkixErr PkixNameConstraintViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert [ badCrossCert ] anchors tNow PurposeServerAuth (TargetDns (toRoView (String.toBytes "api.safessl.dev")))))
+        | None -> checkTest "chain_backtrack_bad_first_succeeds" false
+
+        // 4. Validity, CA BasicConstraints/KeyUsage, EKU, Untrusted Root, Cross-Issuer CNSA-2.0, PathLen, Cycles
+        checkTest "neg_leaf_expired" (isPkixErr PkixCertificateExpired (ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert inters anchors tFut PurposeServerAuth TargetNone))
+        checkTest "neg_leaf_not_yet_valid" (isPkixErr PkixCertificateNotYetValid (ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert inters anchors tPast PurposeServerAuth TargetNone))
+        checkTest "neg_eku_purpose_mismatch" (isPkixErr PkixPurposeViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert inters anchors tNow PurposeClientAuth TargetNone))
+        checkTest "neg_untrusted_root" (isPkixErr PkixUntrustedRoot (ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert emptyInters [ leafCert ] tNow PurposeServerAuth TargetNone))
+
+        // Intermediate CA violations: cA=FALSE, missing BasicConstraints, CRL-only CA missing keyCertSign, expired intermediate, expired anchor (Claude M2!)
+        let extBcCaOnly = buildExt [ 0x55; 0x1D; 0x13 ] true [ 0x30; 0x03; 0x01; 0x01; 0xFF ] // CA=TRUE, no pathLen
+        let extKuCrlOnly = buildExt [ 0x55; 0x1D; 0x0F ] true [ 0x03; 0x02; 0x01; 0x02 ] // cRLSign ONLY (no keyCertSign)
+        let interNotCaDer = signCertMlDsa MlDsa87Param oidMlDsa87 rootSk 50 "SafeSSL PQ Root" "SafeSSL PQ Inter" tStart tEnd oidMlDsa87 interPk (concatTwo extBcLeaf extKuLeaf)
+        let interNoBcDer = signCertMlDsa MlDsa87Param oidMlDsa87 rootSk 54 "SafeSSL PQ Root" "SafeSSL PQ Inter" tStart tEnd oidMlDsa87 interPk extKuLeaf
+        let interCrlOnlyDer = signCertMlDsa MlDsa87Param oidMlDsa87 rootSk 51 "SafeSSL PQ Root" "SafeSSL PQ Inter" tStart tEnd oidMlDsa87 interPk (concatTwo extBcCaOnly extKuCrlOnly)
+        let interExpDer = signCertMlDsa MlDsa87Param oidMlDsa87 rootSk 52 "SafeSSL PQ Root" "SafeSSL PQ Inter" tStart tExp oidMlDsa87 interPk (concatTwo extBcInter0 extKuCa)
+        let rootExpDer = signCertMlDsa MlDsa87Param oidMlDsa87 rootSk 53 "SafeSSL PQ Root" "SafeSSL PQ Root" tStart tExp oidMlDsa87 rootPk (concatTwo extBcRoot extKuCa)
+        match parseMustOk interNotCaDer with
+        | Some iNoCa -> checkTest "neg_inter_not_ca" (isPkixErr PkixPurposeViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert [ iNoCa ] anchors tNow PurposeServerAuth TargetNone))
+        | None -> checkTest "neg_inter_not_ca" false
+        match parseMustOk interNoBcDer with
+        | Some iNoBc -> checkTest "neg_inter_no_basic_constraints" (isPkixErr PkixPurposeViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert [ iNoBc ] anchors tNow PurposeServerAuth TargetNone))
+        | None -> checkTest "neg_inter_no_basic_constraints" false
+        match parseMustOk interCrlOnlyDer with
+        | Some iNoKcs -> checkTest "neg_inter_no_keycertsign" (isPkixErr PkixPurposeViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert [ iNoKcs ] anchors tNow PurposeServerAuth TargetNone))
+        | None -> checkTest "neg_inter_no_keycertsign" false
+        match parseMustOk interExpDer with
+        | Some iExp -> checkTest "neg_inter_expired" (isPkixErr PkixCertificateExpired (ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert [ iExp ] anchors tNow PurposeServerAuth TargetNone))
+        | None -> checkTest "neg_inter_expired" false
+        match parseMustOk rootExpDer with
+        | Some rExp -> checkTest "neg_anchor_expired" (isPkixErr PkixCertificateExpired (ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert inters [ rExp ] tNow PurposeServerAuth TargetNone))
+        | None -> checkTest "neg_anchor_expired" false
+
+        // CA-level EKU intersection control (Claude B2!): Intermediate restricts EKU to clientAuth ONLY, leaf has serverAuth!
+        let interCliEkuDer = signCertMlDsa MlDsa87Param oidMlDsa87 rootSk 55 "SafeSSL PQ Root" "SafeSSL PQ Inter" tStart tEnd oidMlDsa87 interPk (concatTwo (concatTwo extBcInter0 extKuCa) extEkuCli)
+        match parseMustOk interCliEkuDer with
+        | Some iCliEku ->
+            checkTest "neg_ca_eku_intersection_mismatch" (isPkixErr PkixPurposeViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert [ iCliEku ] anchors tNow PurposeServerAuth TargetNone))
+        | None -> checkTest "neg_ca_eku_intersection_mismatch" false
+
+        let leaf44Der = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 11 "SafeSSL PQ Inter" "mldsa44.safessl.dev" tStart tEnd oidMlDsa44 leaf44Pk (concatTwo extBcLeaf (concatTwo extKuLeaf sanLeafOk))
+        match parseMustOk leaf44Der with
+        | Some leaf44Cert ->
+            checkTest "cross_issuer_mldsa44_ok_default" (match ChainValidator.verifyCertificateChain Policy.defaultOptions leaf44Cert inters anchors tNow PurposeServerAuth TargetNone with | Ok _ -> true | Error _ -> false)
+            checkTest "neg_cross_issuer_mldsa44_blocked_cnsa20" (isPkixErr (PkixPolicyRejected ErrBlockedByProfile) (ChainValidator.verifyCertificateChain Policy.cnsa20Options leaf44Cert inters anchors tNow PurposeServerAuth TargetNone))
+        | None -> checkTest "cross_issuer_mldsa44_ok_default" false
+
+        let subCaDer = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 12 "SafeSSL PQ Inter" "SafeSSL SubCA" tStart tEnd oidMlDsa87 ocspPk (concatTwo extBcInter0 extKuCa)
+        let leafUnderSubDer = signCertMlDsa MlDsa87Param oidMlDsa87 ocspSk 13 "SafeSSL SubCA" "sub.safessl.dev" tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf (concatTwo extKuLeaf sanLeafOk))
+        match parseMustOk subCaDer, parseMustOk leafUnderSubDer with
+        | Some subCaCert, Some leafUnderSub ->
+            checkTest "neg_pathlen_exceeded" (isPkixErr PkixPathLenExceeded (ChainValidator.verifyCertificateChain Policy.defaultOptions leafUnderSub [ subCaCert; interCert ] anchors tNow PurposeServerAuth TargetNone))
+        | _ -> checkTest "neg_pathlen_exceeded" false
+
+        // Self-issued intermediate (normalized UTF8String case/whitespace DN) does NOT count against interCert's pathLenConstraint=0 (RFC 5280 §6.1.4(l))!
+        let selfIssInterDer = signCertMlDsaRawNames MlDsa87Param oidMlDsa87 interSk 61 (buildCnName "SafeSSL PQ Inter") leafNormIss tStart tEnd oidMlDsa87 ocspPk (concatTwo extBcInter0 extKuCa)
+        let leafUnderSelfIssDer = signCertMlDsaRawNames MlDsa87Param oidMlDsa87 ocspSk 62 leafNormIss (buildCnName "si.safessl.dev") tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf (concatTwo extKuLeaf sanLeafOk))
+        match parseMustOk selfIssInterDer, parseMustOk leafUnderSelfIssDer with
+        | Some siInter, Some leafSi ->
+            checkTest "chain_self_issued_inter_pathlen_exempt" (match ChainValidator.verifyCertificateChain Policy.defaultOptions leafSi [ siInter; interCert ] anchors tNow PurposeServerAuth TargetNone with | Ok vc -> vc.ChainLength = 4 | Error _ -> false)
+        | _ -> checkTest "chain_self_issued_inter_pathlen_exempt" false
+
+        let cycADer = signCertMlDsa MlDsa87Param oidMlDsa87 ocspSk 14 "CycleB" "CycleA" tStart tEnd oidMlDsa87 interPk (concatTwo extBcRoot extKuCa)
+        let cycBDer = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 15 "CycleA" "CycleB" tStart tEnd oidMlDsa87 ocspPk (concatTwo extBcRoot extKuCa)
+        let cycLeafDer = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 16 "CycleA" "cyc.safessl.dev" tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf extKuLeaf)
+        match parseMustOk cycADer, parseMustOk cycBDer, parseMustOk cycLeafDer with
+        | Some cA, Some cB, Some cLeaf ->
+            checkTest "neg_chain_cycle_detected" (isPkixErr PkixCycleDetected (ChainValidator.verifyCertificateChain Policy.defaultOptions cLeaf [ cA; cB ] anchors tNow PurposeServerAuth TargetNone))
+            // Duplicate DER in distinct array slots [cA; cB; cA; cB; cA; cB; cA; cB] MUST fail immediately with PkixCycleDetected (never depth/capacity exhaustion!) (Codex B2)!
+            checkTest "neg_chain_dup_slot_cycle_detected" (isPkixErr PkixCycleDetected (ChainValidator.verifyCertificateChain Policy.defaultOptions cLeaf [ cA; cB; cA; cB; cA; cB; cA; cB ] anchors tNow PurposeServerAuth TargetNone))
+        | _ -> checkTest "neg_chain_cycle_detected" false
+
+        // Trust-anchor termination MUST also enforce full active-path DER identity uniqueness (Codex B2)!
+        checkTest "neg_chain_ta_duplicate_on_path_cycle" (isPkixErr PkixCycleDetected (ChainValidator.verifyCertificateChain Policy.defaultOptions rootCert [ ] [ rootCert ] tNow PurposeAny TargetNone))
+
+        // Declared static bounds controls: maxIntermediates (16), maxTrustAnchors (64), maxChainDepth (8)
+        let tooManyInters = Array.create 17 interCert
+        let tooManyAnchors = Array.create 65 rootCert
+        checkTest "neg_bound_max_intermediates_exceeded" (isPkixErr PkixCapacityExceeded (ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert tooManyInters anchors tNow PurposeServerAuth TargetNone))
+        checkTest "neg_bound_max_trust_anchors_exceeded" (isPkixErr PkixCapacityExceeded (ChainValidator.verifyCertificateChain Policy.defaultOptions leafCert inters tooManyAnchors tNow PurposeServerAuth TargetNone))
+        // Chain of 8 distinct CA hops below rootCert -> leaf + 7 intermediates + root = 9 > maxChainDepth(8)!
+        let dCa1 = signCertMlDsa MlDsa87Param oidMlDsa87 rootSk 70 "SafeSSL PQ Root" "DepthCA1" tStart tEnd oidMlDsa87 interPk (concatTwo extBcCaOnly extKuCa)
+        let dCa2 = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 71 "DepthCA1" "DepthCA2" tStart tEnd oidMlDsa87 interPk (concatTwo extBcCaOnly extKuCa)
+        let dCa3 = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 72 "DepthCA2" "DepthCA3" tStart tEnd oidMlDsa87 interPk (concatTwo extBcCaOnly extKuCa)
+        let dCa4 = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 73 "DepthCA3" "DepthCA4" tStart tEnd oidMlDsa87 interPk (concatTwo extBcCaOnly extKuCa)
+        let dCa5 = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 74 "DepthCA4" "DepthCA5" tStart tEnd oidMlDsa87 interPk (concatTwo extBcCaOnly extKuCa)
+        let dCa6 = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 75 "DepthCA5" "DepthCA6" tStart tEnd oidMlDsa87 interPk (concatTwo extBcCaOnly extKuCa)
+        let dCa7 = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 76 "DepthCA6" "DepthCA7" tStart tEnd oidMlDsa87 interPk (concatTwo extBcCaOnly extKuCa)
+        let dLeaf = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 77 "DepthCA7" "deep.safessl.dev" tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf extKuLeaf)
+        match parseMustOk dCa1, parseMustOk dCa2, parseMustOk dCa3, parseMustOk dCa4, parseMustOk dCa5, parseMustOk dCa6, parseMustOk dCa7, parseMustOk dLeaf with
+        | Some c1, Some c2, Some c3, Some c4, Some c5, Some c6, Some c7, Some dl ->
+            checkTest "neg_bound_max_chain_depth_exceeded" (isPkixErr PkixChainDepthExceeded (ChainValidator.verifyCertificateChain Policy.defaultOptions dl [ c7; c6; c5; c4; c3; c2; c1 ] anchors tNow PurposeAny TargetNone))
+        | _ -> checkTest "neg_bound_max_chain_depth_exceeded" false
+
+        // 5. Complete RFC 5280 NameConstraints Controls (DNS, Wildcard, IP, IPv4-mapped IPv6, URI, urn/IPv6-URI, registeredID, DirectoryName, Subject emailAddress)
+        let leafBadDnsDer = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 20 "SafeSSL PQ Inter" "bad.safessl.dev" tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf (concatTwo extKuLeaf (buildExt [ 0x55; 0x1D; 0x11 ] false (rawDerTlv 0x30 (concatTwo [ 0x82; 15 ] (String.toBytes "bad.safessl.dev"))))))
+        let leafWildOverlapDer = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 21 "SafeSSL PQ Inter" "wild.safessl.dev" tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf (concatTwo extKuLeaf (buildExt [ 0x55; 0x1D; 0x11 ] false (rawDerTlv 0x30 (concatTwo [ 0x82; 13 ] (String.toBytes "*.safessl.dev"))))))
+        let leafOutPermDnsDer = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 22 "SafeSSL PQ Inter" "evil.org" tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf (concatTwo extKuLeaf (buildExt [ 0x55; 0x1D; 0x11 ] false (rawDerTlv 0x30 (concatTwo [ 0x82; 8 ] (String.toBytes "evil.org"))))))
+        let leafExclIpDer = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 23 "SafeSSL PQ Inter" "ip.safessl.dev" tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf (concatTwo extKuLeaf (buildExt [ 0x55; 0x1D; 0x11 ] false (rawDerTlv 0x30 [ 0x87; 4; 10; 99; 1; 1 ]))))
+        let leafOutIpDer = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 24 "SafeSSL PQ Inter" "ip2.safessl.dev" tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf (concatTwo extKuLeaf (buildExt [ 0x55; 0x1D; 0x11 ] false (rawDerTlv 0x30 [ 0x87; 4; 192; 168; 1; 1 ]))))
+        let leafV4MappedV6Der = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 25 "SafeSSL PQ Inter" "ip6.safessl.dev" tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf (concatTwo extKuLeaf (buildExt [ 0x55; 0x1D; 0x11 ] false (rawDerTlv 0x30 [ 0x87; 16; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 255; 255; 10; 99; 1; 1 ]))))
+        let leafExclUriDer = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 26 "SafeSSL PQ Inter" "u.safessl.dev" tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf (concatTwo extKuLeaf (buildExt [ 0x55; 0x1D; 0x11 ] false (rawDerTlv 0x30 (concatTwo [ 0x86; 25 ] (String.toBytes "https://evil.safessl.dev/"))))))
+        let leafUrnUriDer = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 27 "SafeSSL PQ Inter" "urn.safessl.dev" tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf (concatTwo extKuLeaf (buildExt [ 0x55; 0x1D; 0x11 ] false (rawDerTlv 0x30 (concatTwo [ 0x86; 11 ] (String.toBytes "urn:safessl"))))))
+        let leafIpLitUriDer = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 28 "SafeSSL PQ Inter" "iplit.safessl.dev" tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf (concatTwo extKuLeaf (buildExt [ 0x55; 0x1D; 0x11 ] false (rawDerTlv 0x30 (concatTwo [ 0x86; 21 ] (String.toBytes "https://[2001:db8::1]"))))))
+        let leafExclRegIdDer = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 29 "SafeSSL PQ Inter" "rid.safessl.dev" tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf (concatTwo extKuLeaf (buildExt [ 0x55; 0x1D; 0x11 ] false (rawDerTlv 0x30 [ 0x88; 3; 0x2A; 0x03; 0x04 ]))))
+        // DirectoryName normalization bypass attempt: CA excluded PrintableString "Evil Corp", leaf has UTF8String "  evil   corp "
+        let leafExclDirDer = signCertMlDsaRawNames MlDsa87Param oidMlDsa87 interSk 31 (buildCnName "SafeSSL PQ Inter") (buildOrgCnName "  evil   corp " 0x0C "dir.safessl.dev") tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf extKuLeaf)
+        // Non-ASCII UTF-8 DirectoryName under excluded DN constraint fails closed (Codex B1 / Claude M1): O = "\xC3\x89vil Corp"
+        let nonAsciiOrgRdn = buildRdnAtv [ 0x55; 0x04; 0x0A ] 0x0C [ 0xC3; 0x89; 118; 105; 108; 32; 67; 111; 114; 112 ]
+        let nonAsciiSubj = rawDerTlv 0x30 (concatTwo nonAsciiOrgRdn (buildRdnAtv [ 0x55; 0x04; 0x03 ] 0x0C (String.toBytes "utf8.safessl.dev")))
+        let leafNonAsciiDirDer = signCertMlDsaRawNames MlDsa87Param oidMlDsa87 interSk 34 (buildCnName "SafeSSL PQ Inter") nonAsciiSubj tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf extKuLeaf)
+        // Subject emailAddress bypass attempts (Claude B1!):
+        //   - valid excluded email: bob@bad.safessl.dev
+        //   - quoted local-part with '@': "bob@x"@bad.safessl.dev
+        //   - trailing dot domain: bob@bad.safessl.dev.
+        //   - bare host with no '@': bad.safessl.dev
+        let leafExclSubjEmailDer = signCertMlDsaRawNames MlDsa87Param oidMlDsa87 interSk 32 (buildCnName "SafeSSL PQ Inter") (buildCnEmailName "mail.safessl.dev" "bob@bad.safessl.dev") tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf extKuLeaf)
+        let leafQuotedEmailDer = signCertMlDsaRawNames MlDsa87Param oidMlDsa87 interSk 35 (buildCnName "SafeSSL PQ Inter") (buildCnEmailName "mail2.safessl.dev" "\"bob@x\"@bad.safessl.dev") tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf extKuLeaf)
+        let leafTrailDotEmailDer = signCertMlDsaRawNames MlDsa87Param oidMlDsa87 interSk 36 (buildCnName "SafeSSL PQ Inter") (buildCnEmailName "mail3.safessl.dev" "bob@bad.safessl.dev.") tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf extKuLeaf)
+        let leafNoAtEmailDer = signCertMlDsaRawNames MlDsa87Param oidMlDsa87 interSk 37 (buildCnName "SafeSSL PQ Inter") (buildCnEmailName "mail4.safessl.dev" "bad.safessl.dev") tStart tEnd oidMlDsa87 leafPk (concatTwo extBcLeaf extKuLeaf)
+        match parseMustOk leafBadDnsDer, parseMustOk leafWildOverlapDer, parseMustOk leafOutPermDnsDer, parseMustOk leafExclIpDer, parseMustOk leafOutIpDer, parseMustOk leafV4MappedV6Der with
+        | Some c1, Some c2, Some c3, Some c4, Some c5, Some c6 ->
+            checkTest "neg_nc_excluded_dns" (isPkixErr PkixNameConstraintViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions c1 inters anchors tNow PurposeServerAuth TargetNone))
+            checkTest "neg_nc_wildcard_overlaps_excluded_dns" (isPkixErr PkixNameConstraintViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions c2 inters anchors tNow PurposeServerAuth TargetNone))
+            checkTest "neg_nc_outside_permitted_dns" (isPkixErr PkixNameConstraintViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions c3 inters anchors tNow PurposeServerAuth TargetNone))
+            checkTest "neg_nc_excluded_ip_cidr" (isPkixErr PkixNameConstraintViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions c4 inters anchors tNow PurposeServerAuth TargetNone))
+            checkTest "neg_nc_outside_permitted_ip_cidr" (isPkixErr PkixNameConstraintViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions c5 inters anchors tNow PurposeServerAuth TargetNone))
+            checkTest "neg_nc_ipv4_mapped_ipv6_excluded" (isPkixErr PkixNameConstraintViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions c6 inters anchors tNow PurposeServerAuth TargetNone))
+        | _ -> checkTest "neg_nc_excluded_dns" false
+        match parseMustOk leafExclUriDer, parseMustOk leafUrnUriDer, parseMustOk leafIpLitUriDer, parseMustOk leafExclRegIdDer, parseMustOk leafExclDirDer, parseMustOk leafExclSubjEmailDer with
+        | Some u1, Some u2, Some u3, Some r1, Some d1, Some e1 ->
+            checkTest "neg_nc_excluded_uri_host" (isPkixErr PkixNameConstraintViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions u1 inters anchors tNow PurposeServerAuth TargetNone))
+            checkTest "neg_nc_unconstrainable_urn_uri" (isPkixErr PkixNameConstraintViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions u2 inters anchors tNow PurposeServerAuth TargetNone))
+            checkTest "neg_nc_unconstrainable_ipv6_uri" (isPkixErr PkixNameConstraintViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions u3 inters anchors tNow PurposeServerAuth TargetNone))
+            checkTest "neg_nc_excluded_registered_id" (isPkixErr PkixNameConstraintViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions r1 inters anchors tNow PurposeServerAuth TargetNone))
+            checkTest "neg_nc_excluded_dir_normalized_utf8_case_space" (isPkixErr PkixNameConstraintViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions d1 inters anchors tNow PurposeServerAuth TargetNone))
+            checkTest "neg_nc_excluded_subject_email_rfc822" (isPkixErr PkixNameConstraintViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions e1 inters anchors tNow PurposeServerAuth TargetNone))
+        | _ -> checkTest "neg_nc_excluded_uri_host" false
+        match parseMustOk leafNonAsciiDirDer, parseMustOk leafQuotedEmailDer, parseMustOk leafTrailDotEmailDer, parseMustOk leafNoAtEmailDer with
+        | Some dNa, Some eQ, Some eTd, Some eNoAt ->
+            checkTest "neg_nc_non_ascii_dir_fail_closed" (isPkixErr PkixNameConstraintViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions dNa inters anchors tNow PurposeServerAuth TargetNone))
+            checkTest "neg_nc_quoted_subject_email_fail_closed" (isPkixErr PkixNameConstraintViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions eQ inters anchors tNow PurposeServerAuth TargetNone))
+            checkTest "neg_nc_trailing_dot_email_fail_closed" (isPkixErr PkixNameConstraintViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions eTd inters anchors tNow PurposeServerAuth TargetNone))
+            checkTest "neg_nc_no_at_subject_email_fail_closed" (isPkixErr PkixNameConstraintViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions eNoAt inters anchors tNow PurposeServerAuth TargetNone))
+        | _ -> checkTest "neg_nc_non_ascii_dir_fail_closed" false
+
+        // Exact 1-label wildcard-vs-deeper-exclusion (Codex M1) + excluded-only IPv4 CIDR vs IPv4-mapped IPv6 (Claude m6)!
+        let exclDeepSub = rawDerTlv 0x30 (concatTwo [ 0x82; 15 ] (String.toBytes "a.b.safessl.dev"))
+        let extNcDeep = buildExt [ 0x55; 0x1D; 0x1E ] true (rawDerTlv 0x30 (rawDerTlv 0xA1 (concatTwo exclDeepSub exclIpSub)))
+        let interDeepDer = signCertMlDsa MlDsa87Param oidMlDsa87 rootSk 33 "SafeSSL PQ Root" "SafeSSL PQ Inter" tStart tEnd oidMlDsa87 interPk (concatTwo (concatTwo extBcInter0 extKuCa) extNcDeep)
+        match parseMustOk interDeepDer, parseMustOk leafWildOverlapDer, parseMustOk leafV4MappedV6Der with
+        | Some iDeep, Some wildLeaf, Some v4MapLeaf ->
+            checkTest "nc_wildcard_allows_deeper_2label_exclusion" (match ChainValidator.verifyCertificateChain Policy.defaultOptions wildLeaf [ iDeep ] anchors tNow PurposeServerAuth TargetNone with | Ok _ -> true | Error _ -> false)
+            checkTest "neg_nc_excl_only_ipv4_blocks_v4mapped_v6" (isPkixErr PkixNameConstraintViolation (ChainValidator.verifyCertificateChain Policy.defaultOptions v4MapLeaf [ iDeep ] anchors tNow PurposeServerAuth TargetNone))
+        | _ -> checkTest "nc_wildcard_allows_deeper_2label_exclusion" false
+
+        // 6. CRL v2 Controls (Good, Inclusive Boundary, Expired, Revoked, Tampered, Extensions, Missing cRLSign, Rogue Same-DN Issuer)
+        let crlGood = buildCrlMlDsa87 interSk "SafeSSL PQ Inter" tStart tEnd (Some 99) false
+        let crlRevoked = buildCrlMlDsa87 interSk "SafeSSL PQ Inter" tStart tEnd (Some 3) false
+        let crlExpired = buildCrlMlDsa87 interSk "SafeSSL PQ Inter" tStart tExp None false
+        let crlUnkCrit = buildCrlMlDsa87 interSk "SafeSSL PQ Inter" tStart tEnd None true
+        let crlTamper : int array = Array.zeroCreate crlGood.Length
+        let mutable ti = 0
+        while ti < crlGood.Length do
+            crlTamper.[ti] <- crlGood.[ti]
+            ti <- ti + 1
+        crlTamper.[crlTamper.Length - 5] <- crlTamper.[crlTamper.Length - 5] ^^^ 1
+        checkTest "crl_valid_not_revoked" (match Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView crlGood) interCert leafCert tNow with | Ok () -> true | Error _ -> false)
+        checkTest "crl_valid_inclusive_nextupdate_boundary" (match Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView crlGood) interCert leafCert tEnd with | Ok () -> true | Error _ -> false)
+        checkTest "crl_valid_cnsa20" (match Revocation.verifyCrlAndCheckCert Policy.cnsa20Options (toRoView crlGood) interCert leafCert tNow with | Ok () -> true | Error _ -> false)
+        checkTest "neg_crl_revoked_serial" (isPkixErr PkixCertificateRevoked (Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView crlRevoked) interCert leafCert tNow))
+        checkTest "neg_crl_expired" (isPkixErr PkixCrlExpired (Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView crlExpired) interCert leafCert tNow))
+        checkTest "neg_crl_tampered_sig" (isPkixErr PkixSignatureInvalid (Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView crlTamper) interCert leafCert tNow))
+        checkTest "neg_crl_unknown_critical_ext" (isPkixErr PkixUnknownCriticalExtension (Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView crlUnkCrit) interCert leafCert tNow))
+
+        // Critical MUST-be-non-critical CRL extensions, malformed non-critical CRLNumber, and malformed non-critical AKI (Codex B3/B6!)
+        let extAkiCrit = buildExt [ 0x55; 0x1D; 0x23 ] true [ 0x30; 0x04; 0x80; 0x02; 0xAA; 0xBB ]
+        let extAkiBadVal = buildExt [ 0x55; 0x1D; 0x23 ] false [ 0x30; 0x02; 0x05; 0x00 ] // SEQUENCE { NULL } invalid AKI!
+        let extCrlNumCrit = buildExt [ 0x55; 0x1D; 0x14 ] true [ 0x02; 0x01; 0x01 ]
+        let extCrlNumBadVal = buildExt [ 0x55; 0x1D; 0x14 ] false [ 0x05; 0x00 ] // NULL instead of INTEGER!
+        let extCrlNumOk = buildExt [ 0x55; 0x1D; 0x14 ] false [ 0x02; 0x01; 0x07 ]
+        let extReasonCrit = buildExt [ 0x55; 0x1D; 0x15 ] true [ 0x0A; 0x01; 0x01 ]
+        let extReasonOk = buildExt [ 0x55; 0x1D; 0x15 ] false [ 0x0A; 0x01; 0x01 ]
+        let entCritReason = rawDerTlv 0x30 (concatTwo (concatTwo [ 0x02; 0x01; 99 ] (buildUtcTimeDer tStart)) (rawDerTlv 0x30 extReasonCrit))
+        let entOkReason = rawDerTlv 0x30 (concatTwo (concatTwo [ 0x02; 0x01; 99 ] (buildUtcTimeDer tStart)) (rawDerTlv 0x30 extReasonOk))
+        checkTest "crl_valid_noncrit_crlnum_and_reason" (match Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView (buildCrlMlDsa87Custom interSk "SafeSSL PQ Inter" tStart tEnd entOkReason extCrlNumOk)) interCert leafCert tNow with | Ok () -> true | Error _ -> false)
+        checkTest "neg_crl_critical_aki_rejected" (isPkixErr PkixMalformedCrl (Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView (buildCrlMlDsa87Custom interSk "SafeSSL PQ Inter" tStart tEnd (Array.zeroCreate 0) extAkiCrit)) interCert leafCert tNow))
+        checkTest "neg_crl_malformed_aki_rejected" (isPkixErr PkixMalformedCrl (Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView (buildCrlMlDsa87Custom interSk "SafeSSL PQ Inter" tStart tEnd (Array.zeroCreate 0) extAkiBadVal)) interCert leafCert tNow))
+        // CRL AKI keyIdentifier mismatch against issuer SKI + non-canonical AKI serial (Codex B2!)
+        let extSkiInter = buildExt [ 0x55; 0x1D; 0x0E ] false [ 0x04; 0x04; 0x11; 0x22; 0x33; 0x44 ]
+        let interWithSkiDer = signCertMlDsa MlDsa87Param oidMlDsa87 rootSk 59 "SafeSSL PQ Root" "SafeSSL PQ Inter" tStart tEnd oidMlDsa87 interPk (concatTwo (concatTwo extBcInter0 extKuCa) extSkiInter)
+        let extAkiMatchSki = buildExt [ 0x55; 0x1D; 0x23 ] false [ 0x30; 0x06; 0x80; 0x04; 0x11; 0x22; 0x33; 0x44 ]
+        let extAkiWrongSki = buildExt [ 0x55; 0x1D; 0x23 ] false [ 0x30; 0x06; 0x80; 0x04; 0x99; 0x88; 0x77; 0x66 ]
+        let extAkiBadSer = buildExt [ 0x55; 0x1D; 0x23 ] false [ 0x30; 0x0C; 0xA1; 0x06; 0x82; 0x04; 116; 101; 115; 116; 0x82; 0x02; 0x00; 0x01 ]
+        // Malformed CRL AKI GeneralNames: invalid 3-byte iPAddress [7] and unsupported otherName [0] (Codex B1!)
+        let extAkiBadGnIp3 = buildExt [ 0x55; 0x1D; 0x23 ] false [ 0x30; 0x0A; 0xA1; 0x05; 0x87; 0x03; 10; 1; 2; 0x82; 0x01; 0x01 ]
+        let extAkiBadGnOther = buildExt [ 0x55; 0x1D; 0x23 ] false [ 0x30; 0x09; 0xA1; 0x04; 0xA0; 0x02; 0x05; 0x00; 0x82; 0x01; 0x01 ]
+        match parseMustOk interWithSkiDer with
+        | Some iSki ->
+            checkTest "crl_valid_aki_matching_issuer_ski" (match Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView (buildCrlMlDsa87Custom interSk "SafeSSL PQ Inter" tStart tEnd (Array.zeroCreate 0) extAkiMatchSki)) iSki leafCert tNow with | Ok () -> true | Error _ -> false)
+            checkTest "neg_crl_aki_mismatched_issuer_ski" (isPkixErr PkixMalformedCrl (Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView (buildCrlMlDsa87Custom interSk "SafeSSL PQ Inter" tStart tEnd (Array.zeroCreate 0) extAkiWrongSki)) iSki leafCert tNow))
+            checkTest "neg_crl_aki_non_canonical_serial" (isPkixErr PkixMalformedCrl (Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView (buildCrlMlDsa87Custom interSk "SafeSSL PQ Inter" tStart tEnd (Array.zeroCreate 0) extAkiBadSer)) iSki leafCert tNow))
+            checkTest "neg_crl_aki_malformed_generalname_ip3" (isPkixErr PkixMalformedCrl (Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView (buildCrlMlDsa87Custom interSk "SafeSSL PQ Inter" tStart tEnd (Array.zeroCreate 0) extAkiBadGnIp3)) iSki leafCert tNow))
+            checkTest "neg_crl_aki_malformed_generalname_othername" (isPkixErr PkixMalformedCrl (Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView (buildCrlMlDsa87Custom interSk "SafeSSL PQ Inter" tStart tEnd (Array.zeroCreate 0) extAkiBadGnOther)) iSki leafCert tNow))
+        | None -> checkTest "crl_valid_aki_matching_issuer_ski" false
+        // Misplaced non-critical extensions across CRL / CRL-entry contexts MUST fail closed (Codex B4!)
+        let extMisplacedNonce = buildExt [ 0x2B; 0x06; 0x01; 0x05; 0x05; 0x07; 0x30; 0x01; 0x02 ] false (derOctet [ 1; 2; 3; 4 ])
+        let entMisplacedCrlNum = rawDerTlv 0x30 (concatTwo (concatTwo [ 0x02; 0x01; 99 ] (buildUtcTimeDer tStart)) (rawDerTlv 0x30 extCrlNumOk))
+        checkTest "neg_crl_misplaced_noncrit_ocsp_nonce" (isPkixErr PkixMalformedCrl (Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView (buildCrlMlDsa87Custom interSk "SafeSSL PQ Inter" tStart tEnd (Array.zeroCreate 0) extMisplacedNonce)) interCert leafCert tNow))
+        checkTest "neg_crl_entry_misplaced_noncrit_crlnum" (isPkixErr PkixMalformedCrl (Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView (buildCrlMlDsa87Custom interSk "SafeSSL PQ Inter" tStart tEnd entMisplacedCrlNum (Array.zeroCreate 0))) interCert leafCert tNow))
+        // CRL issuer Name with trailing garbage inside ATV SEQUENCE MUST fail closed even if OID+value match normalized DN (Codex B3!)
+        let crlBadAtvIss =
+            let badAtv = rawDerTlv 0x30 (concatTwo (concatTwo (derOid [ 0x55; 0x04; 0x03 ]) (rawDerTlv 0x0C (String.toBytes "  safessl  pq  inter "))) [ 0x05; 0x00 ])
+            let badName = rawDerTlv 0x30 (rawDerTlv 0x31 badAtv)
+            let tbsBody = concatTwo (concatTwo [ 0x02; 0x01; 0x01 ] (derAlgId oidMlDsa87)) (concatTwo badName (concatTwo (buildUtcTimeDer tStart) (buildUtcTimeDer tEnd)))
+            let tbsCrl = rawDerTlv 0x30 tbsBody
+            let sOut : int array = Array.zeroCreate p87.SignatureBytes
+            let eCtx : int array = Array.zeroCreate 0
+            let _ = MlDsa.signPureInternal MlDsa87Param (toRoView interSk) (toRoView tbsCrl) (toRoView eCtx) (toRoView (makeSeed 93 32)) (View.ofArray sOut)
+            rawDerTlv 0x30 (concatTwo (concatTwo tbsCrl (derAlgId oidMlDsa87)) (derBitString0 sOut))
+        checkTest "neg_crl_issuer_trailing_atv_garbage_rejected" (isPkixErr PkixMalformedCrl (Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView crlBadAtvIss) interCert leafCert tNow))
+        checkTest "neg_crl_critical_crlnum_rejected" (isPkixErr PkixMalformedCrl (Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView (buildCrlMlDsa87Custom interSk "SafeSSL PQ Inter" tStart tEnd (Array.zeroCreate 0) extCrlNumCrit)) interCert leafCert tNow))
+        checkTest "neg_crl_malformed_crlnum_rejected" (isPkixErr PkixMalformedCrl (Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView (buildCrlMlDsa87Custom interSk "SafeSSL PQ Inter" tStart tEnd (Array.zeroCreate 0) extCrlNumBadVal)) interCert leafCert tNow))
+        checkTest "neg_crl_entry_critical_reason_rejected" (isPkixErr PkixMalformedCrl (Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView (buildCrlMlDsa87Custom interSk "SafeSSL PQ Inter" tStart tEnd entCritReason (Array.zeroCreate 0))) interCert leafCert tNow))
+
+        let interNoCrlDer = signCertMlDsa MlDsa87Param oidMlDsa87 rootSk 30 "SafeSSL PQ Root" "SafeSSL PQ Inter" tStart tEnd oidMlDsa87 interPk (concatTwo extBcInter0 extKuCaNoCrl)
+        match parseMustOk interNoCrlDer with
+        | Some interNoCrl -> checkTest "neg_crl_issuer_no_crlsign" (isPkixErr PkixPurposeViolation (Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView crlGood) interNoCrl leafCert tNow))
+        | None -> checkTest "neg_crl_issuer_no_crlsign" false
+
+        // Rogue same-DN issuer key spoofing CRL & OCSP (Codex B3!)
+        let rogueInterDer = signCertMlDsa MlDsa87Param oidMlDsa87 rogueSk 60 "SafeSSL PQ Root" "SafeSSL PQ Inter" tStart tEnd oidMlDsa87 roguePk (concatTwo extBcInter0 extKuCa)
+        match parseMustOk rogueInterDer with
+        | Some rogueInter ->
+            let rogueCrl = buildCrlMlDsa87 rogueSk "SafeSSL PQ Inter" tStart tEnd None false
+            checkTest "neg_crl_rogue_same_dn_issuer_rejected" (isPkixErr PkixSignatureInvalid (Revocation.verifyCrlAndCheckCert Policy.defaultOptions (toRoView rogueCrl) rogueInter leafCert tNow))
+            let rogueOcsp = buildOcspStapleCustom rogueSk (derCtxExp 1 (buildCnName "SafeSSL PQ Inter")) tStart (buildSingleRespDer rogueInter 3 256 false 0 tStart tEnd) None
+            checkTest "neg_ocsp_rogue_same_dn_issuer_rejected" (isPkixErr PkixSignatureInvalid (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView rogueOcsp) rogueInter leafCert tNow))
+        | None -> checkTest "neg_crl_rogue_same_dn_issuer_rejected" false
+
+        // 7. OCSP Stapling Controls (Standard RFC 6960 byName[1], unconditional byKey[2] SHA-1 retirement, responder KU, all-entry duplicate CertIDs, singleExtensions Nonce ban)
+        let ridInterName = derCtxExp 1 (buildCnName "SafeSSL PQ Inter")
+        let ridOcspName = derCtxExp 1 (buildCnName "OCSP Responder")
+        let ridImpostorName = derCtxExp 1 (buildCnName "Impostor Responder")
+        let ridSha1Key20 = derCtxExp 2 (derOctet (makeSeed 88 20))
+        let ridKey32 = byKeySha256Rid interPk
+
+        let srGood256 = buildSingleRespDer interCert 3 256 false 0 tStart tEnd
+        let srGood384 = buildSingleRespDer interCert 3 384 false 0 tStart tEnd
+        let srGood512 = buildSingleRespDer interCert 3 512 false 0 tStart tEnd
+        let srRev256  = buildSingleRespDer interCert 3 256 false 1 tStart tEnd
+        let srUnk256  = buildSingleRespDer interCert 3 256 false 2 tStart tEnd
+        let srExp256  = buildSingleRespDer interCert 3 256 false 0 tStart tExp
+        let srSha1    = buildSingleRespDer interCert 3 1 false 0 tStart tEnd
+        let srMd5     = buildSingleRespDer interCert 3 5 false 0 tStart tEnd
+        let srWrongSer = buildSingleRespDer interCert 99 256 false 0 tStart tEnd
+        let srBadNameH = buildSingleRespDer interCert 3 256 true 0 tStart tEnd
+
+        let ocspGood = buildOcspStapleCustom interSk ridInterName tStart srGood256 None
+        let ocspGood384 = buildOcspStapleCustom interSk ridInterName tStart srGood384 None
+        let ocspGood512 = buildOcspStapleCustom interSk ridInterName tStart srGood512 None
+        let ocspRev = buildOcspStapleCustom interSk ridInterName tStart srRev256 None
+        let ocspUnk = buildOcspStapleCustom interSk ridInterName tStart srUnk256 None
+        let ocspExp = buildOcspStapleCustom interSk ridInterName tStart srExp256 None
+        let ocspSha1 = buildOcspStapleCustom interSk ridInterName tStart srSha1 None
+        let ocspMd5 = buildOcspStapleCustom interSk ridInterName tStart srMd5 None
+        let ocspWrongSer = buildOcspStapleCustom interSk ridInterName tStart srWrongSer None
+        let ocspBadNameH = buildOcspStapleCustom interSk ridInterName tStart srBadNameH None
+        let ocspFutureProd = buildOcspStapleCustom interSk ridInterName tFut srGood256 None
+        let ocspByNameBad = buildOcspStapleCustom interSk ridImpostorName tStart srGood256 None
+        let ocspByKeySha1 = buildOcspStapleCustom interSk ridSha1Key20 tStart srGood256 None
+        let ocspByKey32Retired = buildOcspStapleCustom interSk ridKey32 tStart srGood256 None
+        let ocspDupRevGood = buildOcspStapleCustom interSk ridInterName tStart (concatTwo srRev256 srGood256) None
+        let ocspDupGoodRev = buildOcspStapleCustom interSk ridInterName tStart (concatTwo srGood256 srRev256) None
+        let ocspDupNonTarget = buildOcspStapleCustom interSk ridInterName tStart (concatTwo (concatTwo srWrongSer srWrongSer) srGood256) None
+
+        // SingleResponse with OCSP Nonce illegally placed in singleExtensions [1] (Codex B3 / Claude m5!)
+        let srWithIllegalNonce =
+            let iSubjLen = X509Parser.subjectLength interCert
+            let iSubjBuf : int array = Array.zeroCreate iSubjLen
+            let _ = X509Parser.copySubjectDerInto interCert (View.ofArray iSubjBuf)
+            let iPkLen = X509Parser.publicKeyLength interCert
+            let iPkBuf : int array = Array.zeroCreate iPkLen
+            let _ = X509Parser.copyPublicKeyInto interCert (View.ofArray iPkBuf)
+            let hS : int array = Array.zeroCreate 32
+            let hP : int array = Array.zeroCreate 32
+            let _ = Sha256.hashInto iSubjBuf hS
+            let _ = Sha256.hashInto iPkBuf hP
+            let hAlg = rawDerTlv 0x30 (concatTwo (derOid [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x02; 0x01 ]) [ 0x05; 0x00 ])
+            let cid = rawDerTlv 0x30 (concatTwo (concatTwo hAlg (derOctet hS)) (concatTwo (derOctet hP) [ 0x02; 0x01; 3 ]))
+            let nonceExt = buildExt [ 0x2B; 0x06; 0x01; 0x05; 0x05; 0x07; 0x30; 0x01; 0x02 ] false (derOctet [ 1; 2; 3; 4 ])
+            let sExts = rawDerTlv 0xA1 (rawDerTlv 0x30 nonceExt)
+            rawDerTlv 0x30 (concatTwo (concatTwo cid [ 0x80; 0x00 ]) (concatTwo (concatTwo (buildGenTimeDer tStart) (derCtxExp 0 (buildGenTimeDer tEnd))) sExts))
+        let ocspIllegalSingleNonce = buildOcspStapleCustom interSk ridInterName tStart srWithIllegalNonce None
+
+        let ocspTamper : int array = Array.zeroCreate ocspGood.Length
+        ti <- 0
+        while ti < ocspGood.Length do
+            ocspTamper.[ti] <- ocspGood.[ti]
+            ti <- ti + 1
+        ocspTamper.[ocspTamper.Length - 5] <- ocspTamper.[ocspTamper.Length - 5] ^^^ 1
+
+        let delRespOkDer = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 40 "SafeSSL PQ Inter" "OCSP Responder" tStart tEnd oidMlDsa87 ocspPk (concatTwo extBcLeaf (concatTwo extKuLeaf extEkuOcsp))
+        let delRespBadEkuDer = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 41 "SafeSSL PQ Inter" "OCSP Responder" tStart tEnd oidMlDsa87 ocspPk (concatTwo extBcLeaf (concatTwo extKuLeaf extEkuCli))
+        let delRespBadKuDer = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 42 "SafeSSL PQ Inter" "OCSP Responder" tStart tEnd oidMlDsa87 ocspPk (concatTwo extBcCaOnly (concatTwo extKuCrlOnly extEkuOcsp))
+        let delRespNoKuDer = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 43 "SafeSSL PQ Inter" "OCSP Responder" tStart tEnd oidMlDsa87 ocspPk (concatTwo extBcLeaf extEkuOcsp)
+        // Delegated OCSP responder whose SAN violates issuer's NameConstraints MUST be rejected with PkixNameConstraintViolation (Codex B4!)
+        let delRespBadNcDer = signCertMlDsa MlDsa87Param oidMlDsa87 interSk 44 "SafeSSL PQ Inter" "OCSP Responder" tStart tEnd oidMlDsa87 ocspPk (concatTwo (concatTwo extBcLeaf extKuLeaf) (concatTwo extEkuOcsp (buildExt [ 0x55; 0x1D; 0x11 ] false (rawDerTlv 0x30 (concatTwo [ 0x82; 15 ] (String.toBytes "bad.safessl.dev"))))))
+        let ocspDelegOk = buildOcspStapleCustom ocspSk ridOcspName tStart srGood256 (Some delRespOkDer)
+        let ocspDelegMultiOk = buildOcspStapleCustom ocspSk ridOcspName tStart srGood256 (Some (concatTwo delRespOkDer interDer))
+        let ocspDelegBadName = buildOcspStapleCustom ocspSk ridInterName tStart srGood256 (Some delRespOkDer)
+        let ocspDelegBadEku = buildOcspStapleCustom ocspSk ridOcspName tStart srGood256 (Some delRespBadEkuDer)
+        let ocspDelegBadKu = buildOcspStapleCustom ocspSk ridOcspName tStart srGood256 (Some delRespBadKuDer)
+        let ocspDelegNoKu = buildOcspStapleCustom ocspSk ridOcspName tStart srGood256 (Some delRespNoKuDer)
+        let ocspDelegBadNc = buildOcspStapleCustom ocspSk ridOcspName tStart srGood256 (Some delRespBadNcDer)
+
+        // Normalized duplicate CertID across NULL vs absent SHA-256 params (Codex B3!), explicit default v1, bad reasonCode=7, bad non-target digest len (Codex B4!)
+        let srWrongSerNoNull =
+            let iSubjLen = X509Parser.subjectLength interCert
+            let iSubjBuf : int array = Array.zeroCreate iSubjLen
+            let _ = X509Parser.copySubjectDerInto interCert (View.ofArray iSubjBuf)
+            let iPkLen = X509Parser.publicKeyLength interCert
+            let iPkBuf : int array = Array.zeroCreate iPkLen
+            let _ = X509Parser.copyPublicKeyInto interCert (View.ofArray iPkBuf)
+            let hS : int array = Array.zeroCreate 32
+            let hP : int array = Array.zeroCreate 32
+            let _ = Sha256.hashInto iSubjBuf hS
+            let _ = Sha256.hashInto iPkBuf hP
+            let hAlgNoNull = rawDerTlv 0x30 (derOid [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x02; 0x01 ])
+            let cid = rawDerTlv 0x30 (concatTwo (concatTwo hAlgNoNull (derOctet hS)) (concatTwo (derOctet hP) [ 0x02; 0x01; 99 ]))
+            rawDerTlv 0x30 (concatTwo (concatTwo cid [ 0x80; 0x00 ]) (concatTwo (buildGenTimeDer tStart) (derCtxExp 0 (buildGenTimeDer tEnd))))
+        let ocspDupNullVsAbsent = buildOcspStapleCustom interSk ridInterName tStart (concatTwo (concatTwo srWrongSer srWrongSerNoNull) srGood256) None
+
+        let srBadDigestLen =
+            let hAlg = rawDerTlv 0x30 (concatTwo (derOid [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x02; 0x01 ]) [ 0x05; 0x00 ])
+            let cid = rawDerTlv 0x30 (concatTwo (concatTwo hAlg (derOctet (makeSeed 17 31))) (concatTwo (derOctet (makeSeed 18 32)) [ 0x02; 0x01; 88 ]))
+            rawDerTlv 0x30 (concatTwo (concatTwo cid [ 0x80; 0x00 ]) (concatTwo (buildGenTimeDer tStart) (derCtxExp 0 (buildGenTimeDer tEnd))))
+        let ocspBadNonTargetDigestLen = buildOcspStapleCustom interSk ridInterName tStart (concatTwo srBadDigestLen srGood256) None
+
+        let srBadRevReason7 =
+            let iSubjLen = X509Parser.subjectLength interCert
+            let iSubjBuf : int array = Array.zeroCreate iSubjLen
+            let _ = X509Parser.copySubjectDerInto interCert (View.ofArray iSubjBuf)
+            let iPkLen = X509Parser.publicKeyLength interCert
+            let iPkBuf : int array = Array.zeroCreate iPkLen
+            let _ = X509Parser.copyPublicKeyInto interCert (View.ofArray iPkBuf)
+            let hS : int array = Array.zeroCreate 32
+            let hP : int array = Array.zeroCreate 32
+            let _ = Sha256.hashInto iSubjBuf hS
+            let _ = Sha256.hashInto iPkBuf hP
+            let hAlg = rawDerTlv 0x30 (concatTwo (derOid [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x02; 0x01 ]) [ 0x05; 0x00 ])
+            let cid = rawDerTlv 0x30 (concatTwo (concatTwo hAlg (derOctet hS)) (concatTwo (derOctet hP) [ 0x02; 0x01; 3 ]))
+            let revBody = concatTwo (buildGenTimeDer tStart) (rawDerTlv 0xA0 [ 0x0A; 0x01; 0x07 ])
+            let revSt = rawDerTlv 0xA1 revBody
+            rawDerTlv 0x30 (concatTwo (concatTwo cid revSt) (concatTwo (buildGenTimeDer tStart) (derCtxExp 0 (buildGenTimeDer tEnd))))
+        let ocspBadRevReason7 = buildOcspStapleCustom interSk ridInterName tStart srBadRevReason7 None
+
+        let ocspExplicitDefaultV1 =
+            let tbsExplicitV1 = rawDerTlv 0x30 (concatTwo (concatTwo [ 0xA0; 0x03; 0x02; 0x01; 0x00 ] ridInterName) (concatTwo (buildGenTimeDer tStart) (rawDerTlv 0x30 srGood256)))
+            let algD = derAlgId oidMlDsa87
+            let sOut : int array = Array.zeroCreate p87.SignatureBytes
+            let eCtx : int array = Array.zeroCreate 0
+            let _ = MlDsa.signPureInternal MlDsa87Param (toRoView interSk) (toRoView tbsExplicitV1) (toRoView eCtx) (toRoView (makeSeed 97 32)) (View.ofArray sOut)
+            let br = rawDerTlv 0x30 (concatTwo (concatTwo tbsExplicitV1 algD) (derBitString0 sOut))
+            let rb = rawDerTlv 0x30 (concatTwo (derOid [ 0x2B; 0x06; 0x01; 0x05; 0x05; 0x07; 0x30; 0x01; 0x01 ]) (derOctet br))
+            rawDerTlv 0x30 (concatTwo [ 0x0A; 0x01; 0x00 ] (derCtxExp 0 rb))
+
+        checkTest "ocsp_direct_ca_good_sha256" (match Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspGood) interCert leafCert tNow with | Ok () -> true | Error _ -> false)
+        checkTest "ocsp_direct_ca_good_sha384_cnsa20" (match Revocation.verifyOcspStaple Policy.cnsa20Options (toRoView ocspGood384) interCert leafCert tNow with | Ok () -> true | Error _ -> false)
+        checkTest "ocsp_direct_ca_good_sha512_cnsa20" (match Revocation.verifyOcspStaple Policy.cnsa20Options (toRoView ocspGood512) interCert leafCert tNow with | Ok () -> true | Error _ -> false)
+        checkTest "neg_ocsp_sha256_blocked_cnsa20" (isPkixErr (PkixPolicyRejected ErrBlockedByProfile) (Revocation.verifyOcspStaple Policy.cnsa20Options (toRoView ocspGood) interCert leafCert tNow))
+        checkTest "ocsp_delegated_responder_good" (match Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspDelegOk) interCert leafCert tNow with | Ok () -> true | Error _ -> false)
+        checkTest "ocsp_multi_cert_delegated_good" (match Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspDelegMultiOk) interCert leafCert tNow with | Ok () -> true | Error _ -> false)
+        checkTest "neg_ocsp_delegated_mismatched_byname" (isPkixErr PkixMalformedOcsp (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspDelegBadName) interCert leafCert tNow))
+        checkTest "neg_ocsp_delegated_missing_eku" (isPkixErr PkixPurposeViolation (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspDelegBadEku) interCert leafCert tNow))
+        checkTest "neg_ocsp_delegated_missing_signing_ku" (isPkixErr PkixPurposeViolation (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspDelegBadKu) interCert leafCert tNow))
+        checkTest "neg_ocsp_delegated_absent_ku" (isPkixErr PkixPurposeViolation (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspDelegNoKu) interCert leafCert tNow))
+        checkTest "neg_ocsp_delegated_violates_issuer_nc" (isPkixErr PkixNameConstraintViolation (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspDelegBadNc) interCert leafCert tNow))
+        checkTest "neg_ocsp_dup_certid_null_vs_absent_params" (isPkixErr PkixMalformedOcsp (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspDupNullVsAbsent) interCert leafCert tNow))
+        checkTest "neg_ocsp_non_target_bad_digest_len" (isPkixErr PkixMalformedOcsp (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspBadNonTargetDigestLen) interCert leafCert tNow))
+        checkTest "neg_ocsp_revoked_invalid_reason_7" (isPkixErr PkixMalformedOcsp (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspBadRevReason7) interCert leafCert tNow))
+        checkTest "neg_ocsp_explicit_default_v1_rejected" (isPkixErr PkixMalformedOcsp (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspExplicitDefaultV1) interCert leafCert tNow))
+        checkTest "neg_ocsp_revoked" (isPkixErr PkixCertificateRevoked (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspRev) interCert leafCert tNow))
+        checkTest "neg_ocsp_unknown" (isPkixErr PkixOcspStatusUnknown (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspUnk) interCert leafCert tNow))
+        checkTest "neg_ocsp_expired" (isPkixErr PkixOcspExpired (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspExp) interCert leafCert tNow))
+        checkTest "neg_ocsp_future_produced_at" (isPkixErr PkixOcspExpired (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspFutureProd) interCert leafCert tNow))
+        checkTest "neg_ocsp_tampered_sig" (isPkixErr PkixSignatureInvalid (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspTamper) interCert leafCert tNow))
+        checkTest "neg_ocsp_sha1_certid_retired" (isPkixErr PkixLegacyClassicalKeyRetired (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspSha1) interCert leafCert tNow))
+        checkTest "neg_ocsp_md5_certid_retired" (isPkixErr PkixLegacyClassicalKeyRetired (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspMd5) interCert leafCert tNow))
+        checkTest "neg_ocsp_bykey_sha1_20b_retired" (isPkixErr PkixLegacyClassicalKeyRetired (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspByKeySha1) interCert leafCert tNow))
+        checkTest "neg_ocsp_bykey_unconditionally_retired" (isPkixErr PkixLegacyClassicalKeyRetired (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspByKey32Retired) interCert leafCert tNow))
+        checkTest "neg_ocsp_direct_byname_mismatch" (isPkixErr PkixMalformedOcsp (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspByNameBad) interCert leafCert tNow))
+        checkTest "neg_ocsp_dup_certid_revoked_then_good" (isPkixErr PkixMalformedOcsp (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspDupRevGood) interCert leafCert tNow))
+        checkTest "neg_ocsp_dup_certid_good_then_revoked" (isPkixErr PkixMalformedOcsp (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspDupGoodRev) interCert leafCert tNow))
+        checkTest "neg_ocsp_dup_non_target_certid" (isPkixErr PkixMalformedOcsp (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspDupNonTarget) interCert leafCert tNow))
+        // OCSP responseExtensions controls: valid 16B RFC 8954 Nonce, misplaced non-critical CRLNumber (Codex B4!), oversized 33B Nonce & non-OCTET-STRING Nonce!
+        let extRespNonceOk = buildExt [ 0x2B; 0x06; 0x01; 0x05; 0x05; 0x07; 0x30; 0x01; 0x02 ] false (derOctet (makeSeed 71 16))
+        let extRespNonce33 = buildExt [ 0x2B; 0x06; 0x01; 0x05; 0x05; 0x07; 0x30; 0x01; 0x02 ] false (derOctet (makeSeed 72 33))
+        let extRespNonceBadTag = buildExt [ 0x2B; 0x06; 0x01; 0x05; 0x05; 0x07; 0x30; 0x01; 0x02 ] false [ 0x02; 0x01; 0x05 ]
+        let ocspRespNonceOk = buildOcspStapleWithRespExts interSk ridInterName tStart srGood256 extRespNonceOk None
+        let ocspRespMisplacedCrlNum = buildOcspStapleWithRespExts interSk ridInterName tStart srGood256 extCrlNumOk None
+        let ocspRespNonce33 = buildOcspStapleWithRespExts interSk ridInterName tStart srGood256 extRespNonce33 None
+        let ocspRespNonceBadTag = buildOcspStapleWithRespExts interSk ridInterName tStart srGood256 extRespNonceBadTag None
+        checkTest "ocsp_valid_response_nonce_16b" (match Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspRespNonceOk) interCert leafCert tNow with | Ok () -> true | Error _ -> false)
+        checkTest "neg_ocsp_resp_misplaced_noncrit_crlnum" (isPkixErr PkixMalformedOcsp (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspRespMisplacedCrlNum) interCert leafCert tNow))
+        checkTest "neg_ocsp_resp_malformed_nonce_too_long" (isPkixErr PkixMalformedOcsp (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspRespNonce33) interCert leafCert tNow))
+        checkTest "neg_ocsp_resp_malformed_nonce_bad_tag" (isPkixErr PkixMalformedOcsp (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspRespNonceBadTag) interCert leafCert tNow))
+        checkTest "neg_ocsp_nonce_in_single_extensions_rejected" (isPkixErr PkixMalformedOcsp (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspIllegalSingleNonce) interCert leafCert tNow))
+        checkTest "neg_ocsp_wrong_serial" (isPkixErr PkixMalformedOcsp (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspWrongSer) interCert leafCert tNow))
+        checkTest "neg_ocsp_wrong_issuer_name_hash" (isPkixErr PkixMalformedOcsp (Revocation.verifyOcspStaple Policy.defaultOptions (toRoView ocspBadNameH) interCert leafCert tNow))
+    | _ ->
+        checkTest "setup_3tier_chain_parse" false
+
+    // =========================================================================
+    // 8. IETF PLANTS Merkle Tree Certificates: Independent OpenSSL-Computed Reference Vectors
+    //    (RFC 9162 §2.1 SHA-256 4-leaf tree independently computed via `openssl dgst -sha256`)
+    // =========================================================================
+    let p65 = mlDsaParamsOf MlDsa65Param
+    let cosigPk : int array = Array.zeroCreate p65.PublicKeyBytes
+    let cosigSk : int array = Array.zeroCreate p65.SecretKeyBytes
+    let _ = MlDsa.keygenInternal MlDsa65Param (toRoView (makeSeed 65 32)) (View.ofArray cosigPk) (View.ofArray cosigSk)
+    let budget = MerkleTree.defaultProofBudget ()
+    let refLeaf0 = String.toBytes "plants-ref-leaf-0"
+    let refLeaf3 = String.toBytes "plants-ref-leaf-3"
+    let refAbsent = String.toBytes "plants-absent-leaf"
+    // Independent OpenSSL 4.1.1 SHA-256 digests (zero circularity with Fidelity.Cryptography.Merkle!)
+    let refL1 = mustHex "ba31bcd06ca3942eaa11436b667e1b371105067cb1fc6663aebecf7106dcf4aa"
+    let refL2 = mustHex "a9e0044474c69172f2274bf76bcbed81728c2d752e0c985ed0bcc52a9e0a7b88"
+    let refN01 = mustHex "b983bd4fe0001fec19c51d2f518c021163cd77ce0b973c28f19c876719500266"
+    let refN23 = mustHex "f6db8d5da21bc1d5871c11ecef31b3dd2fc67e5c67c03e1de5a4cc6063f3199d"
+    let refRoot4 = mustHex "5acb645da9263928641d8f55c74b04b1e16eb0654b7b1a58faa77cb9b57d8295"
+    let proofLeaf0 = concatTwo refL1 refN23
+    let proofLeaf3 = concatTwo refL2 refN01
+
+    let cosigName = String.toBytes "safessl-witness-1"
+    let logOrigin = String.toBytes "mtc.safessl.dev/v1"
+    match MerkleTree.plantsCosignedMessageLength cosigName.Length logOrigin.Length with
+    | Ok msgLen ->
+        let cosigMsg : int array = Array.zeroCreate msgLen
+        let _ = MerkleTree.encodePlantsCosignedMessageInto (toRoView cosigName) 0 (toRoView logOrigin) 0 4 (toRoView refRoot4) (View.ofArray cosigMsg)
+        let cosigSig : int array = Array.zeroCreate p65.SignatureBytes
+        let emptyCtx : int array = Array.zeroCreate 0
+        let _ = MlDsa.signPureInternal MlDsa65Param (toRoView cosigSk) (toRoView cosigMsg) (toRoView emptyCtx) (toRoView (makeSeed 66 32)) (View.ofArray cosigSig)
+
+        checkTest "mtc_ref_4leaf_inclusion_idx0" (match PlantsMtc.verifyStandaloneMtc Policy.defaultOptions MerkleSha256 budget (toRoView cosigName) (toRoView logOrigin) AnchorMlDsa65 (toRoView cosigPk) 0 4 0 (toRoView refLeaf0) (toRoView proofLeaf0) (toRoView cosigMsg) (toRoView cosigSig) with | Ok () -> true | Error _ -> false)
+        checkTest "mtc_ref_4leaf_inclusion_idx3" (match PlantsMtc.verifyStandaloneMtc Policy.defaultOptions MerkleSha256 budget (toRoView cosigName) (toRoView logOrigin) AnchorMlDsa65 (toRoView cosigPk) 0 4 3 (toRoView refLeaf3) (toRoView proofLeaf3) (toRoView cosigMsg) (toRoView cosigSig) with | Ok () -> true | Error _ -> false)
+        // Exclusion / non-membership controls: absent leaf, wrong index, out-of-range index, forged proof, non-zero timestamp, CNSA-2.0
+        checkTest "neg_mtc_ref_exclusion_absent_leaf" (isPkixErr PkixMtcVerificationFailed (PlantsMtc.verifyStandaloneMtc Policy.defaultOptions MerkleSha256 budget (toRoView cosigName) (toRoView logOrigin) AnchorMlDsa65 (toRoView cosigPk) 0 4 0 (toRoView refAbsent) (toRoView proofLeaf0) (toRoView cosigMsg) (toRoView cosigSig)))
+        checkTest "neg_mtc_ref_exclusion_wrong_index" (isPkixErr PkixMtcVerificationFailed (PlantsMtc.verifyStandaloneMtc Policy.defaultOptions MerkleSha256 budget (toRoView cosigName) (toRoView logOrigin) AnchorMlDsa65 (toRoView cosigPk) 0 4 1 (toRoView refLeaf0) (toRoView proofLeaf0) (toRoView cosigMsg) (toRoView cosigSig)))
+        checkTest "neg_mtc_ref_exclusion_oob_index" (isPkixErr PkixMtcVerificationFailed (PlantsMtc.verifyStandaloneMtc Policy.defaultOptions MerkleSha256 budget (toRoView cosigName) (toRoView logOrigin) AnchorMlDsa65 (toRoView cosigPk) 0 4 4 (toRoView refLeaf0) (toRoView proofLeaf0) (toRoView cosigMsg) (toRoView cosigSig)))
+        checkTest "neg_mtc_standalone_cnsa20_blocked" (isPkixErr (PkixPolicyRejected ErrBlockedByProfile) (PlantsMtc.verifyStandaloneMtc Policy.cnsa20Options MerkleSha256 budget (toRoView cosigName) (toRoView logOrigin) AnchorMlDsa65 (toRoView cosigPk) 0 4 0 (toRoView refLeaf0) (toRoView proofLeaf0) (toRoView cosigMsg) (toRoView cosigSig)))
+
+        let nzMsg : int array = Array.zeroCreate msgLen
+        let _ = MerkleTree.encodePlantsCosignedMessageInto (toRoView cosigName) 1797292800 (toRoView logOrigin) 0 4 (toRoView refRoot4) (View.ofArray nzMsg)
+        let nzSig : int array = Array.zeroCreate p65.SignatureBytes
+        let _ = MlDsa.signPureInternal MlDsa65Param (toRoView cosigSk) (toRoView nzMsg) (toRoView emptyCtx) (toRoView (makeSeed 67 32)) (View.ofArray nzSig)
+        checkTest "neg_mtc_standalone_nonzero_timestamp" (isPkixErr PkixMtcVerificationFailed (PlantsMtc.verifyStandaloneMtc Policy.defaultOptions MerkleSha256 budget (toRoView cosigName) (toRoView logOrigin) AnchorMlDsa65 (toRoView cosigPk) 0 4 0 (toRoView refLeaf0) (toRoView proofLeaf0) (toRoView nzMsg) (toRoView nzSig)))
+
+        let badProof : int array = Array.zeroCreate proofLeaf0.Length
+        let mutable bi = 0
+        while bi < proofLeaf0.Length do
+            badProof.[bi] <- proofLeaf0.[bi]
+            bi <- bi + 1
+        badProof.[0] <- badProof.[0] ^^^ 1
+        checkTest "neg_mtc_forged_audit_path" (isPkixErr PkixMtcVerificationFailed (PlantsMtc.verifyStandaloneMtc Policy.defaultOptions MerkleSha256 budget (toRoView cosigName) (toRoView logOrigin) AnchorMlDsa65 (toRoView cosigPk) 0 4 0 (toRoView refLeaf0) (toRoView badProof) (toRoView cosigMsg) (toRoView cosigSig)))
+
+        let badSig : int array = Array.zeroCreate cosigSig.Length
+        bi <- 0
+        while bi < cosigSig.Length do
+            badSig.[bi] <- cosigSig.[bi]
+            bi <- bi + 1
+        badSig.[10] <- badSig.[10] ^^^ 1
+        checkTest "neg_mtc_tampered_cosigner_sig" (isPkixErr PkixMtcVerificationFailed (PlantsMtc.verifyStandaloneMtc Policy.defaultOptions MerkleSha256 budget (toRoView cosigName) (toRoView logOrigin) AnchorMlDsa65 (toRoView cosigPk) 0 4 0 (toRoView refLeaf0) (toRoView proofLeaf0) (toRoView cosigMsg) (toRoView badSig)))
+        checkTest "neg_mtc_wrong_log_origin" (isPkixErr PkixMtcVerificationFailed (PlantsMtc.verifyStandaloneMtc Policy.defaultOptions MerkleSha256 budget (toRoView cosigName) (toRoView (String.toBytes "evil.log/v1")) AnchorMlDsa65 (toRoView cosigPk) 0 4 0 (toRoView refLeaf0) (toRoView proofLeaf0) (toRoView cosigMsg) (toRoView cosigSig)))
+    | Error _ ->
+        checkTest "mtc_ref_4leaf_inclusion_idx0" false
+
+    // 9. Landmark-Relative PLANTS MTC with Bound SafeMtcTrustState + REAL SLH-DSA-SHA2-128f Cosigner (Codex M2/M4, Claude M1!)
+    let slhP = slhDsaParamsOf SlhDsaSha2_128f
+    let slhPk : int array = Array.zeroCreate slhP.PublicKeyBytes
+    let slhSk : int array = Array.zeroCreate slhP.SecretKeyBytes
+    let _ = SlhDsa.keygenInternal SlhDsaSha2_128f (toRoView (makeSeed 70 slhP.N)) (toRoView (makeSeed 71 slhP.N)) (toRoView (makeSeed 72 slhP.N)) (View.ofArray slhPk) (View.ofArray slhSk)
+    let logId32 = makeSeed 77 32
+    let leaf0 = String.toBytes "leaf-cert-0.safessl.dev"
+    let leaf1 = String.toBytes "leaf-cert-1.safessl.dev"
+    let dh0 : int array = Array.zeroCreate 32
+    let dh1 : int array = Array.zeroCreate 32
+    let dRoot32 : int array = Array.zeroCreate 32
+    let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleShake256 (toRoView logId32) budget (toRoView leaf0) (View.ofArray dh0)
+    let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleShake256 (toRoView logId32) budget (toRoView leaf1) (View.ofArray dh1)
+    let _ = MerkleTree.hashDomainNodeInto PlantsMtcLandmarkRelative MerkleShake256 (toRoView logId32) (toRoView dh0) (toRoView dh1) (View.ofArray dRoot32)
+    let emptyProof : int array = Array.zeroCreate 0
+
+    // CNSA-2.0 blocks createTrustState with ML-DSA-65 anchor!
+    checkTest "neg_mtc_create_state_cnsa20_blocked" (isPkixErr (PkixPolicyRejected ErrBlockedByProfile) (PlantsMtc.createTrustState Policy.cnsa20Options PlantsMtcLandmarkRelative MerkleShake256 (toRoView logId32) budget AnchorMlDsa65 (toRoView cosigPk) (Some (SlhDsaSha2_128f, toRoView slhPk)) 1 2 (toRoView dRoot32) 1 1 0 2 (toRoView dRoot32) (toRoView emptyProof)))
+
+    match PlantsMtc.createTrustState Policy.defaultOptions PlantsMtcLandmarkRelative MerkleShake256 (toRoView logId32) budget AnchorMlDsa65 (toRoView cosigPk) (Some (SlhDsaSha2_128f, toRoView slhPk)) 1 2 (toRoView dRoot32) 1 1 0 2 (toRoView dRoot32) (toRoView emptyProof) with
+    | Ok wState ->
+        checkTest "mtc_landmark_shake256_valid" (match PlantsMtc.verifyLandmarkMtc Policy.defaultOptions wState budget MerkleShake256 (toRoView logId32) 1 1 (toRoView leaf1) (toRoView dh0) with | Ok () -> true | Error _ -> false)
+        checkTest "neg_mtc_landmark_cnsa20_blocked" (isPkixErr (PkixPolicyRejected ErrBlockedByProfile) (PlantsMtc.verifyLandmarkMtc Policy.cnsa20Options wState budget MerkleShake256 (toRoView logId32) 1 1 (toRoView leaf1) (toRoView dh0)))
+        checkTest "neg_mtc_landmark_wrong_id" (isPkixErr PkixMtcVerificationFailed (PlantsMtc.verifyLandmarkMtc Policy.defaultOptions wState budget MerkleShake256 (toRoView logId32) 99 1 (toRoView leaf1) (toRoView dh0)))
+        checkTest "neg_mtc_landmark_forged_proof" (isPkixErr PkixMtcVerificationFailed (PlantsMtc.verifyLandmarkMtc Policy.defaultOptions wState budget MerkleShake256 (toRoView logId32) 1 1 (toRoView leaf1) (toRoView dh1)))
+
+        // Monotonic cosigned trust update (ML-DSA-65 primary + REAL SLH-DSA-SHA2-128f cosigner!)
+        let leaf2 = String.toBytes "leaf-cert-2.safessl.dev"
+        let leaf3 = String.toBytes "leaf-cert-3.safessl.dev"
+        let dh2 : int array = Array.zeroCreate 32
+        let dh3 : int array = Array.zeroCreate 32
+        let sub24 : int array = Array.zeroCreate 32
+        let newRoot4 : int array = Array.zeroCreate 32
+        let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleShake256 (toRoView logId32) budget (toRoView leaf2) (View.ofArray dh2)
+        let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleShake256 (toRoView logId32) budget (toRoView leaf3) (View.ofArray dh3)
+        let _ = MerkleTree.hashDomainNodeInto PlantsMtcLandmarkRelative MerkleShake256 (toRoView logId32) (toRoView dh2) (toRoView dh3) (View.ofArray sub24)
+        let _ = MerkleTree.hashDomainNodeInto PlantsMtcLandmarkRelative MerkleShake256 (toRoView logId32) (toRoView dRoot32) (toRoView sub24) (View.ofArray newRoot4)
+        let tr154 : int array = Array.zeroCreate 154
+        let _ = MerkleTree.encodeCheckpointTranscriptInto PlantsMtcLandmarkRelative MerkleShake256 (toRoView logId32) 2 4 2 2 2 4 (toRoView newRoot4) (toRoView sub24) (View.ofArray tr154)
+        let tuCtx = String.toBytes "fidelity.merkle.trust-update.v1"
+        let updSig : int array = Array.zeroCreate p65.SignatureBytes
+        let _ = MlDsa.signPureInternal MlDsa65Param (toRoView cosigSk) (toRoView tr154) (toRoView tuCtx) (toRoView (makeSeed 78 32)) (View.ofArray updSig)
+        let slhSig : int array = Array.zeroCreate slhP.SignatureBytes
+        let _ = SlhDsa.signPureInternal SlhDsaSha2_128f (toRoView slhSk) (toRoView tr154) (toRoView tuCtx) (Some (toRoView (makeSeed 79 slhP.N))) (View.ofArray slhSig)
+
+        checkTest "neg_mtc_trust_update_cnsa20_blocked" (isPkixErr (PkixPolicyRejected ErrBlockedByProfile) (PlantsMtc.applyCosignedTrustUpdate Policy.cnsa20Options wState budget 2 4 (toRoView newRoot4) 2 2 2 4 (toRoView sub24) (toRoView sub24) (toRoView dRoot32) (toRoView updSig) (Some (toRoView slhSig))))
+        checkTest "neg_mtc_trust_update_missing_cosigner_sig" (isPkixErr PkixMtcVerificationFailed (PlantsMtc.applyCosignedTrustUpdate Policy.defaultOptions wState budget 2 4 (toRoView newRoot4) 2 2 2 4 (toRoView sub24) (toRoView sub24) (toRoView dRoot32) (toRoView updSig) None))
+        let badSlhSig : int array = Array.zeroCreate slhSig.Length
+        let mutable si = 0
+        while si < slhSig.Length do
+            badSlhSig.[si] <- slhSig.[si]
+            si <- si + 1
+        badSlhSig.[0] <- badSlhSig.[0] ^^^ 1
+        checkTest "neg_mtc_trust_update_bad_cosigner_sig" (isPkixErr PkixMtcVerificationFailed (PlantsMtc.applyCosignedTrustUpdate Policy.defaultOptions wState budget 2 4 (toRoView newRoot4) 2 2 2 4 (toRoView sub24) (toRoView sub24) (toRoView dRoot32) (toRoView updSig) (Some (toRoView badSlhSig))))
+        checkTest "neg_mtc_trust_update_forged_consistency" (isPkixErr PkixMtcVerificationFailed (PlantsMtc.applyCosignedTrustUpdate Policy.defaultOptions wState budget 2 4 (toRoView newRoot4) 2 2 2 4 (toRoView sub24) (toRoView dRoot32) (toRoView dRoot32) (toRoView updSig) (Some (toRoView slhSig))))
+        checkTest "mtc_cosigned_trust_update_valid" (match PlantsMtc.applyCosignedTrustUpdate Policy.defaultOptions wState budget 2 4 (toRoView newRoot4) 2 2 2 4 (toRoView sub24) (toRoView sub24) (toRoView dRoot32) (toRoView updSig) (Some (toRoView slhSig)) with | Ok () -> true | Error _ -> false)
+        checkTest "mtc_landmark2_leaf3_after_update" (match PlantsMtc.verifyLandmarkMtc Policy.defaultOptions wState budget MerkleShake256 (toRoView logId32) 2 3 (toRoView leaf3) (toRoView dh2) with | Ok () -> true | Error _ -> false)
+        checkTest "neg_mtc_old_landmark1_retired_after_update" (isPkixErr PkixMtcVerificationFailed (PlantsMtc.verifyLandmarkMtc Policy.defaultOptions wState budget MerkleShake256 (toRoView logId32) 1 1 (toRoView leaf1) (toRoView dh0)))
+    | Error _ ->
+        checkTest "mtc_landmark_shake256_valid" false
+
+    let expectedPassed = 142
+    Console.writeln $"SafeSSL.PkixChainTests: passed={passed} failed={failed} expected={expectedPassed}"
+    if failed = 0 && passed = expectedPassed then 0 else 1
+
+let parseProfile (s: string) : Option<PolicyOptions> =
+    if s = "default" then Some Policy.defaultOptions
+    elif s = "cnsa20" then Some Policy.cnsa20Options
+    else None
+
+let parsePurpose (s: string) : Option<ChainPurpose> =
+    if s = "server" then Some PurposeServerAuth
+    elif s = "client" then Some PurposeClientAuth
+    elif s = "any" then Some PurposeAny
+    else None
+
+let parse2Digits (b: int array) (off: int) : int =
+    let d0 = b.[off] - 48
+    let d1 = b.[off + 1] - 48
+    if d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9 then -1 else d0 * 10 + d1
+
+let isLeapYearCli (y: int) : bool =
+    (y % 4 = 0 && y % 100 <> 0) || (y % 400 = 0)
+
+let daysInMonthCli (y: int) (m: int) : int =
+    if m = 2 then (if isLeapYearCli y then 29 else 28)
+    elif m = 4 || m = 6 || m = 9 || m = 11 then 30
+    elif m >= 1 && m <= 12 then 31
+    else 0
+
+let parseUtcTimestamp (s: string) : Option<DerTime> =
+    // YYYYMMDDHHMMSS (14 ASCII digits, strict Gregorian calendar bounds!)
+    let b = String.toBytes s
+    if b.Length <> 14 then None
+    else
+        let cc = parse2Digits b 0
+        let yy = parse2Digits b 2
+        let mo = parse2Digits b 4
+        let da = parse2Digits b 6
+        let hh = parse2Digits b 8
+        let mi = parse2Digits b 10
+        let sc = parse2Digits b 12
+        let yr = cc * 100 + yy
+        let maxD = daysInMonthCli yr mo
+        if cc < 0 || yy < 0 || mo < 1 || mo > 12 || da < 1 || da > maxD || hh < 0 || hh > 23 || mi < 0 || mi > 59 || sc < 0 || sc > 59 then None
+        else Some { Year = yr; Month = mo; Day = da; Hour = hh; Minute = mi; Second = sc; Nanoseconds = 0 }
+
+let parseCliTarget (s: string) : Option<ChainTarget> =
+    if s = "none" then Some TargetNone
+    else
+        let b = String.toBytes s
+        if b.Length >= 4 && b.[0] = 105 && b.[1] = 112 && b.[2] = 58 then
+            // "ip:<8-or-32-hex-chars>"
+            let hexLen = b.Length - 3
+            if hexLen <> 8 && hexLen <> 32 then None
+            else
+                let n = hexLen / 2
+                let out : int array = Array.zeroCreate n
+                let mutable ok = true
+                let mutable i = 0
+                while i < n && ok do
+                    let hi = hexNibble b.[3 + i * 2]
+                    let lo = hexNibble b.[3 + i * 2 + 1]
+                    if hi < 0 || lo < 0 then ok <- false
+                    else out.[i] <- (hi <<< 4) ||| lo
+                    i <- i + 1
+                if ok then Some (TargetIp (toRoView out)) else None
+        else
+            Some (TargetDns (toRoView b))
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length = 0 then
+        runSelfContainedSuite ()
+    elif (argv.[0] = "--verify-chain" && argv.Length = 8) || (argv.[0] = "--verify-chain-dup-root" && argv.Length = 8) then
+        // --verify-chain[-dup-root] <default|cnsa20> <server|client|any> <none|host|ip:hex> <leafHex> <interHexOrNone> <rootHex> <YYYYMMDDHHMMSS>
+        let dupRoot = argv.[0] = "--verify-chain-dup-root"
+        match parseProfile argv.[1], parsePurpose argv.[2], parseCliTarget argv.[3], hexToBytesChecked argv.[4], hexToBytesChecked argv.[6], parseUtcTimestamp argv.[7] with
+        | Some opts, Some purp, Some tgt, Some leafBytes, Some rootBytes, Some nowT ->
+            match X509Parser.parseCertificate (toRoView leafBytes) with
+            | Error e ->
+                let ec = pkixErrCode e
+                Console.writeln $"PARSE_ERR code={ec}"
+                1
+            | Ok leafCert ->
+                match X509Parser.parseCertificate (toRoView rootBytes) with
+                | Error e ->
+                    let ec = pkixErrCode e
+                    Console.writeln $"PARSE_ERR code={ec}"
+                    1
+                | Ok rootCert ->
+                    let interRes : Option<ParsedCertificate array> =
+                        if argv.[5] = "none" then Some []
+                        else
+                            match hexToBytesChecked argv.[5] with
+                            | None -> None
+                            | Some ib ->
+                                match X509Parser.parseCertificate (toRoView ib) with
+                                | Ok ic -> Some [ ic ]
+                                | Error _ -> None
+                    match interRes with
+                    | None ->
+                        Console.writeln "INTER_ERR"
+                        1
+                    | Some inters ->
+                        let anchors = if dupRoot then [ rootCert; rootCert ] else [ rootCert ]
+                        match ChainValidator.verifyCertificateChain opts leafCert inters anchors nowT purp tgt with
+                        | Ok vc ->
+                            Console.writeln $"CHAIN_OK len={vc.ChainLength} anchor={vc.AnchorIndex}"
+                            0
+                        | Error e ->
+                            let ec = pkixErrCode e
+                            Console.writeln $"CHAIN_ERR code={ec}"
+                            1
+        | _ ->
+            Console.writeln "INVALID_ARGS"
+            2
+    elif argv.[0] = "--verify-crl" && argv.Length = 6 then
+        // --verify-crl <default|cnsa20> <crlHex> <issuerHex> <targetHex> <YYYYMMDDHHMMSS>
+        match parseProfile argv.[1], hexToBytesChecked argv.[2], hexToBytesChecked argv.[3], hexToBytesChecked argv.[4], parseUtcTimestamp argv.[5] with
+        | Some opts, Some crlBytes, Some issBytes, Some tgtBytes, Some nowT ->
+            match X509Parser.parseCertificate (toRoView issBytes), X509Parser.parseCertificate (toRoView tgtBytes) with
+            | Ok issCert, Ok tgtCert ->
+                match Revocation.verifyCrlAndCheckCert opts (toRoView crlBytes) issCert tgtCert nowT with
+                | Ok () ->
+                    Console.writeln "CRL_OK"
+                    0
+                | Error e ->
+                    let ec = pkixErrCode e
+                    Console.writeln $"CRL_ERR code={ec}"
+                    1
+            | _ ->
+                Console.writeln "PARSE_ERR"
+                1
+        | _ ->
+            Console.writeln "INVALID_ARGS"
+            2
+    elif argv.[0] = "--verify-ocsp" && argv.Length = 6 then
+        // --verify-ocsp <default|cnsa20> <ocspHex> <issuerHex> <targetHex> <YYYYMMDDHHMMSS>
+        match parseProfile argv.[1], hexToBytesChecked argv.[2], hexToBytesChecked argv.[3], hexToBytesChecked argv.[4], parseUtcTimestamp argv.[5] with
+        | Some opts, Some ocspBytes, Some issBytes, Some tgtBytes, Some nowT ->
+            match X509Parser.parseCertificate (toRoView issBytes), X509Parser.parseCertificate (toRoView tgtBytes) with
+            | Ok issCert, Ok tgtCert ->
+                match Revocation.verifyOcspStaple opts (toRoView ocspBytes) issCert tgtCert nowT with
+                | Ok () ->
+                    Console.writeln "OCSP_OK"
+                    0
+                | Error e ->
+                    let ec = pkixErrCode e
+                    Console.writeln $"OCSP_ERR code={ec}"
+                    1
+            | _ ->
+                Console.writeln "PARSE_ERR"
+                1
+        | _ ->
+            Console.writeln "INVALID_ARGS"
+            2
+    else
+        Console.writeln "INVALID_ARGS"
+        2

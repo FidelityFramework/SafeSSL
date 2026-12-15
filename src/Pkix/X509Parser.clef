@@ -70,6 +70,7 @@ signature
     val subjectLength (cert: ParsedCertificate) : int
     val issuerEqualsSubject (cert: ParsedCertificate) : bool
     val copyTbsInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError>
+    val copySerialInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError>
     val copyPublicKeyInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError>
     val copySignatureInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError>
     val copyIssuerDerInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError>
@@ -77,7 +78,17 @@ signature
     val copySkiInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError>
     val copyAkiKeyIdInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError>
     val sanEntryKind (cert: ParsedCertificate) (idx: int) : Result<SanKind, PkixError>
+    val sanEntryLength (cert: ParsedCertificate) (idx: int) : Result<int, PkixError>
     val copySanEntryInto (cert: ParsedCertificate) (idx: int) (dst: View<int>) : Result<int, PkixError>
+    val permittedSubtreeKind (cert: ParsedCertificate) (idx: int) : Result<SanKind, PkixError>
+    val permittedSubtreeLength (cert: ParsedCertificate) (idx: int) : Result<int, PkixError>
+    val copyPermittedSubtreeInto (cert: ParsedCertificate) (idx: int) (dst: View<int>) : Result<int, PkixError>
+    val excludedSubtreeKind (cert: ParsedCertificate) (idx: int) : Result<SanKind, PkixError>
+    val excludedSubtreeLength (cert: ParsedCertificate) (idx: int) : Result<int, PkixError>
+    val copyExcludedSubtreeInto (cert: ParsedCertificate) (idx: int) (dst: View<int>) : Result<int, PkixError>
+    val issuerMatchesCertSubject (child: ParsedCertificate) (issuer: ParsedCertificate) : bool
+    val rawDerEquals (a: ParsedCertificate) (b: ParsedCertificate) : bool
+    val validateGeneralNames (rawBase: int array) (baseOffset: int) (gnDec: FlatDecoder) : bool
 end
 module X509Parser : gradeZero =
     let maxCertificateBytes : int = 262144
@@ -109,11 +120,17 @@ module X509Parser : gradeZero =
         SanKinds: int array
         SanStarts: int array
         SanLens: int array
+        PermKinds: int array
+        PermStarts: int array
+        PermLens: int array
+        ExclKinds: int array
+        ExclStarts: int array
+        ExclLens: int array
         ExtSummary: CertExtensionsSummary
     }
 
     type ExtAccum = {
-        // Flags array (20 ints):
+        // Flags array (24 ints):
         // 0=hasBc 1=bcCrit 2=isCa 3=hasPathLen 4=pathLen 5=hasKu 6=kuCrit 7=kuMask
         // 8=hasEku 9=ekuCrit 10=ekuMask 11=hasSan 12=sanCrit 13=sanCount
         // 14=hasSki 15=skiStart 16=skiLen 17=hasAki 18=akiStart 19=akiLen
@@ -122,6 +139,12 @@ module X509Parser : gradeZero =
         SanKinds: int array
         SanStarts: int array
         SanLens: int array
+        PermKinds: int array
+        PermStarts: int array
+        PermLens: int array
+        ExclKinds: int array
+        ExclStarts: int array
+        ExclLens: int array
     }
 
     let compareDerTime (a: DerTime) (b: DerTime) : int =
@@ -896,7 +919,7 @@ module X509Parser : gradeZero =
                 i <- i + 1
             ok
 
-    let parseSubtrees (rawBase: int array) (baseOffset: int) (subDec: FlatDecoder) : Result<int, PkixError> =
+    let parseSubtrees (rawBase: int array) (baseOffset: int) (subDec: FlatDecoder) (kindsOut: int array) (startsOut: int array) (lensOut: int array) : Result<int, PkixError> =
         let mutable count = 0
         let mutable loopOk = true
         let mutable errOpt : Option<PkixError> = None
@@ -908,8 +931,7 @@ module X509Parser : gradeZero =
             | Ok 0 ->
                 loopOk <- false
             | Ok _ ->
-                count <- count + 1
-                if count > 32 then
+                if count >= 32 then
                     Asn1.retireDecoder subDec
                     errOpt <- Some PkixCapacityExceeded
                     loopOk <- false
@@ -932,6 +954,11 @@ module X509Parser : gradeZero =
                                 Asn1.retireDecoder subDec
                                 errOpt <- Some PkixMalformedExtension
                                 loopOk <- false
+                            else
+                                kindsOut.[count] <- gnKind
+                                startsOut.[count] <- gnStart
+                                lensOut.[count] <- gnLen
+                                count <- count + 1
         match errOpt with
         | Some e -> Error e
         | None ->
@@ -1145,6 +1172,36 @@ module X509Parser : gradeZero =
                         acc.Flags.[16] <- skSp.ValueLength
                         Ok ()
 
+    let validateGeneralNames (rawBase: int array) (baseOffset: int) (gnDec: FlatDecoder) : bool =
+        let mutable gCount = 0
+        let mutable ok = true
+        let mutable inGn = true
+        while inGn && ok do
+            match Asn1.remaining gnDec with
+            | Ok 0 -> inGn <- false
+            | Ok _ ->
+                if gCount >= 16 then
+                    Asn1.retireDecoder gnDec
+                    ok <- false
+                else
+                    match parseGeneralName rawBase baseOffset false false gnDec with
+                    | Ok (gk, _, gl) ->
+                        if gk = 7 && gl <> 4 && gl <> 16 then
+                            Asn1.retireDecoder gnDec
+                            ok <- false
+                        else
+                            gCount <- gCount + 1
+                    | Error _ ->
+                        Asn1.retireDecoder gnDec
+                        ok <- false
+            | Error _ ->
+                Asn1.retireDecoder gnDec
+                ok <- false
+        if ok && gCount > 0 then true
+        else
+            Asn1.retireDecoder gnDec
+            false
+
     let parseAkiExt (rawCopy: int array) (evStart: int) (evView: ReadOnlyView<int>) (isCrit: bool) (acc: ExtAccum) : Result<unit, PkixError> =
         if isCrit then
             Error PkixMalformedExtension
@@ -1180,22 +1237,11 @@ module X509Parser : gradeZero =
                                 match DerCodec.enterContextImplicitConstructed akiDec 1 with
                                 | Error _ -> ok <- false
                                 | Ok gnDec ->
-                                    let mutable gCount = 0
-                                    let mutable inGn = true
-                                    while inGn && ok do
-                                        match Asn1.remaining gnDec with
-                                        | Ok 0 -> inGn <- false
-                                        | Ok _ ->
-                                            match parseGeneralName rawCopy evStart false false gnDec with
-                                            | Ok (gk, _, gl) ->
-                                                if gk = 7 && gl <> 4 && gl <> 16 then ok <- false
-                                                else gCount <- gCount + 1
-                                            | Error _ -> ok <- false
-                                        | Error _ -> ok <- false
-                                    if gCount = 0 then ok <- false
-                                    else
+                                    if validateGeneralNames rawCopy evStart gnDec then
                                         hasIssuer <- true
                                         akiFields <- akiFields + 1
+                                    else
+                                        ok <- false
                             | Ok _ -> ()
                             | Error _ -> ok <- false
                         if ok then
@@ -1241,7 +1287,7 @@ module X509Parser : gradeZero =
                                 errOpt <- Some PkixMalformedExtension
                                 hasErr <- true
                             | Ok pDec ->
-                                match parseSubtrees rawCopy evStart pDec with
+                                match parseSubtrees rawCopy evStart pDec acc.PermKinds acc.PermStarts acc.PermLens with
                                 | Ok c -> pCnt <- c
                                 | Error pe ->
                                     errOpt <- Some pe
@@ -1258,7 +1304,7 @@ module X509Parser : gradeZero =
                                     errOpt <- Some PkixMalformedExtension
                                     hasErr <- true
                                 | Ok eDec ->
-                                    match parseSubtrees rawCopy evStart eDec with
+                                    match parseSubtrees rawCopy evStart eDec acc.ExclKinds acc.ExclStarts acc.ExclLens with
                                     | Ok c -> eCnt <- c
                                     | Error pe ->
                                         errOpt <- Some pe
@@ -1544,6 +1590,12 @@ module X509Parser : gradeZero =
                                         SanKinds = Array.zeroCreate maxSanEntries
                                         SanStarts = Array.zeroCreate maxSanEntries
                                         SanLens = Array.zeroCreate maxSanEntries
+                                        PermKinds = Array.zeroCreate 32
+                                        PermStarts = Array.zeroCreate 32
+                                        PermLens = Array.zeroCreate 32
+                                        ExclKinds = Array.zeroCreate 32
+                                        ExclStarts = Array.zeroCreate 32
+                                        ExclLens = Array.zeroCreate 32
                                     }
                                     match parseExtensionsBlock rawCopy rawRo tbsDec acc with
                                     | Error pe -> Error pe
@@ -1714,6 +1766,12 @@ module X509Parser : gradeZero =
                                                             SanKinds = acc.SanKinds
                                                             SanStarts = acc.SanStarts
                                                             SanLens = acc.SanLens
+                                                            PermKinds = acc.PermKinds
+                                                            PermStarts = acc.PermStarts
+                                                            PermLens = acc.PermLens
+                                                            ExclKinds = acc.ExclKinds
+                                                            ExclStarts = acc.ExclStarts
+                                                            ExclLens = acc.ExclLens
                                                             ExtSummary = summary
                                                         }
 
@@ -1746,6 +1804,9 @@ module X509Parser : gradeZero =
     let copyTbsInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError> =
         copyRange cert.RawDer cert.TbsStart cert.TbsLen dst
 
+    let copySerialInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError> =
+        copyRange cert.RawDer cert.SerialStart cert.SerialLen dst
+
     let copyPublicKeyInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError> =
         copyRange cert.RawDer cert.PkStart cert.PkLen dst
 
@@ -1772,18 +1833,22 @@ module X509Parser : gradeZero =
         else
             copyRange cert.RawDer cert.AkiKeyIdStart cert.AkiKeyIdLen dst
 
+    let kindCodeToSanKind (k: int) : Result<SanKind, PkixError> =
+        if k = 0 then Ok SanOther
+        elif k = 1 then Ok SanRfc822Name
+        elif k = 2 then Ok SanDnsName
+        elif k = 4 then Ok SanDirectoryName
+        elif k = 6 then Ok SanUri
+        elif k = 7 then Ok SanIpAddress
+        else Error PkixMalformedExtension
+
     let sanEntryKind (cert: ParsedCertificate) (idx: int) : Result<SanKind, PkixError> =
-        if idx < 0 || idx >= cert.ExtSummary.SanCount then
-            Error PkixCapacityExceeded
-        else
-            let k = cert.SanKinds.[idx]
-            if k = 0 then Ok SanOther
-            elif k = 1 then Ok SanRfc822Name
-            elif k = 2 then Ok SanDnsName
-            elif k = 4 then Ok SanDirectoryName
-            elif k = 6 then Ok SanUri
-            elif k = 7 then Ok SanIpAddress
-            else Error PkixMalformedExtension
+        if idx < 0 || idx >= cert.ExtSummary.SanCount then Error PkixCapacityExceeded
+        else kindCodeToSanKind cert.SanKinds.[idx]
+
+    let sanEntryLength (cert: ParsedCertificate) (idx: int) : Result<int, PkixError> =
+        if idx < 0 || idx >= cert.ExtSummary.SanCount then Error PkixCapacityExceeded
+        else Ok cert.SanLens.[idx]
 
     let copySanEntryInto (cert: ParsedCertificate) (idx: int) (dst: View<int>) : Result<int, PkixError> =
         if idx < 0 || idx >= cert.ExtSummary.SanCount then
@@ -1791,3 +1856,49 @@ module X509Parser : gradeZero =
             Error PkixCapacityExceeded
         else
             copyRange cert.RawDer cert.SanStarts.[idx] cert.SanLens.[idx] dst
+
+    let permittedSubtreeKind (cert: ParsedCertificate) (idx: int) : Result<SanKind, PkixError> =
+        if idx < 0 || idx >= cert.ExtSummary.PermittedSubtreeCount then Error PkixCapacityExceeded
+        else kindCodeToSanKind cert.PermKinds.[idx]
+
+    let permittedSubtreeLength (cert: ParsedCertificate) (idx: int) : Result<int, PkixError> =
+        if idx < 0 || idx >= cert.ExtSummary.PermittedSubtreeCount then Error PkixCapacityExceeded
+        else Ok cert.PermLens.[idx]
+
+    let copyPermittedSubtreeInto (cert: ParsedCertificate) (idx: int) (dst: View<int>) : Result<int, PkixError> =
+        if idx < 0 || idx >= cert.ExtSummary.PermittedSubtreeCount then
+            Octets.zeroize dst
+            Error PkixCapacityExceeded
+        else
+            copyRange cert.RawDer cert.PermStarts.[idx] cert.PermLens.[idx] dst
+
+    let excludedSubtreeKind (cert: ParsedCertificate) (idx: int) : Result<SanKind, PkixError> =
+        if idx < 0 || idx >= cert.ExtSummary.ExcludedSubtreeCount then Error PkixCapacityExceeded
+        else kindCodeToSanKind cert.ExclKinds.[idx]
+
+    let excludedSubtreeLength (cert: ParsedCertificate) (idx: int) : Result<int, PkixError> =
+        if idx < 0 || idx >= cert.ExtSummary.ExcludedSubtreeCount then Error PkixCapacityExceeded
+        else Ok cert.ExclLens.[idx]
+
+    let copyExcludedSubtreeInto (cert: ParsedCertificate) (idx: int) (dst: View<int>) : Result<int, PkixError> =
+        if idx < 0 || idx >= cert.ExtSummary.ExcludedSubtreeCount then
+            Octets.zeroize dst
+            Error PkixCapacityExceeded
+        else
+            copyRange cert.RawDer cert.ExclStarts.[idx] cert.ExclLens.[idx] dst
+
+    let arraysRangeEqual (a: int array) (aStart: int) (aLen: int) (b: int array) (bStart: int) (bLen: int) : bool =
+        if aLen <> bLen then false
+        else
+            let mutable eq = true
+            let mutable i = 0
+            while i < aLen && eq do
+                if a.[aStart + i] <> b.[bStart + i] then eq <- false
+                i <- i + 1
+            eq
+
+    let issuerMatchesCertSubject (child: ParsedCertificate) (issuer: ParsedCertificate) : bool =
+        arraysRangeEqual child.RawDer child.IssuerStart child.IssuerLen issuer.RawDer issuer.SubjectStart issuer.SubjectLen
+
+    let rawDerEquals (a: ParsedCertificate) (b: ParsedCertificate) : bool =
+        arraysRangeEqual a.RawDer 0 a.RawDer.Length b.RawDer 0 b.RawDer.Length
