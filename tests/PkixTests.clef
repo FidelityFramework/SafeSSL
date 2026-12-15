@@ -1,0 +1,1182 @@
+///{ SafeSSL.PkixTests (SafeSSL#4):
+     1. Self-contained end-to-end PQ X.509v3 signing + parsing + cryptographic verification across:
+        - ML-DSA-44, ML-DSA-65, ML-DSA-87 (RFC 9881, directly via Fidelity.Cryptography.Signature)
+        - SLH-DSA-SHA2-128f (RFC 9909, directly via Fidelity.Cryptography.Signature)
+        - Post-2050 GeneralizedTime validity (2051..2060) + UTCTime (2026..2027)
+        - All 7 standard RFC 5280 extensions (BasicConstraints, KeyUsage, EKU, SAN DNS+IPv4, SKI, AKI, NameConstraints)
+        - CNSA-2.0 profile lock (ML-DSA-87 admitted, ML-DSA-44/65 rejected with ErrBlockedByProfile)
+        - FN-DSA-512 & FN-DSA-1024 collision-free OQS padded OIDs (1.3.9999.3.16 / .19) parse + dispatch
+     2. Exhaustive exact-reason negative controls:
+        - Tampered 1-bit TBSCertificate -> PkixSignatureInvalid
+        - Tampered 1-bit signatureValue -> PkixSignatureInvalid
+        - All-zero ML-DSA public key -> PkixMalformedPublicKey (parse AND verify)
+        - Malformed PQ AlgorithmIdentifier with NULL (05 00) parameter -> PkixMalformedAlgorithmParameters
+        - Inner/outer AlgorithmIdentifier mismatch -> PkixAlgorithmMismatch
+        - NIST pre-hash leaves 32 (HashML-DSA-44) & 35 (HashSLH-DSA) -> PkixUnsupportedAlgorithm
+        - Classical P-256 / RSA / SHA-1 / MD5 / Ed25519 OIDs -> PkixLegacyClassicalKeyRetired
+        - Duplicate extension OID -> PkixDuplicateExtension; duplicate EKU OID -> PkixMalformedExtension
+        - Unknown CRITICAL extension -> PkixUnknownCriticalExtension
+        - Explicit critical FALSE, BasicConstraints explicit cA=FALSE / pathLen without CA,
+          non-canonical KeyUsage trailing zero bit, PQ encipherment KeyUsage forbidden (RFC 9881 §5 / 9909 §6),
+          keyCertSign without cA=TRUE, NameConstraints without cA=TRUE, critical SKI/AKI, non-critical NC,
+          AKI unpaired issuer/serial, AKI non-canonical serial, AKI 8-byte IP, empty otherName,
+          unterminated registeredID -> PkixMalformedExtension
+        - Invalid validity (notBefore > notAfter, GeneralizedTime < 2050, fractional GeneralizedTime,
+          invalid UTCTime month) -> PkixMalformedValidity
+        - Post-parse buffer mutation isolation (mutating caller certDer cannot corrupt ParsedCertificate)
+     3. Strict CLI oracle modes (rejecting unknown flags/profiles):
+        - --verify-hex <default|cnsa20> <certHex> (RFC 9881/9909 + OpenSSL 4.1.1 ML-DSA & SLH-DSA certs)
+        - --verify-chain-hex <default|cnsa20> <leafHex> <issuerHex> (OpenSSL 4.1.1 ML-DSA-44 chain)
+        - --parse-err-hex <certHex> (upstream RSA-signed PQ-key & classical retirement controls)
+        - --fndsa512-e2e <fHex> <gHex> <bigFHex> <bigGHex> (Pornin FIPS 206 IPD FN-DSA-512 E2E)
+        - --fndsa1024-e2e <fHex> <gHex> <bigFHex> <bigGHex> (Pornin FIPS 206 IPD FN-DSA-1024 E2E)
+        - --pem-decode-hex <label> <pemHex> (upstream OpenSSL 4.1.1 04-test_pem_reading_data oracle)
+}///
+module SafeSSL.PkixTests
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Random.Drbg
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.SignContracts
+open Fidelity.Cryptography.Signature.MlDsa
+open Fidelity.Cryptography.Signature.SlhDsa
+open Fidelity.Cryptography.Signature.FnDsaFixedPoint
+open SafeSSL.Policy.Policy
+open SafeSSL.Asn1.Asn1
+open SafeSSL.Asn1.DerCodec
+open SafeSSL.Asn1.PemCodec
+open SafeSSL.Pkix.Pkix
+open SafeSSL.Pkix.PkixOids
+open SafeSSL.Pkix.X509Parser
+open SafeSSL.Pkix.X509Verify
+
+let toRoView (arr: int array) : ReadOnlyView<int> =
+    View.asReadOnly (View.ofArray arr)
+
+let sliceRo (arr: int array) (len: int) : ReadOnlyView<int> =
+    if len <= 0 then View.asReadOnly (View.ofArray (Array.zeroCreate 0))
+    else View.slice 0 (len - 1) (toRoView arr)
+
+let pkixErrCode (e: PkixError) : int =
+    match e with
+    | PkixPolicyRejected pe ->
+        match pe with
+        | ErrBlockedByProfile -> 101
+        | ErrLegacyClassicalKeyRetired -> 102
+        | _ -> 100
+    | PkixLegacyClassicalKeyRetired -> 2
+    | PkixUnsupportedAlgorithm -> 3
+    | PkixMalformedCertificate -> 4
+    | PkixMalformedAlgorithmParameters -> 5
+    | PkixAlgorithmMismatch -> 6
+    | PkixMalformedPublicKey -> 7
+    | PkixMalformedValidity -> 8
+    | PkixMalformedExtension -> 9
+    | PkixDuplicateExtension -> 10
+    | PkixUnknownCriticalExtension -> 11
+    | PkixChainDepthExceeded -> 12
+    | PkixSignatureInvalid -> 13
+    | PkixCapacityExceeded -> 14
+    | PkixAsn1Error _ -> 15
+
+let isPkixErr (expected: PkixError) (r: Result<'T, PkixError>) : bool =
+    match r with
+    | Ok _ -> false
+    | Error e -> pkixErrCode e = pkixErrCode expected
+
+let hexNibble (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 97 && c <= 102 then c - 87
+    elif c >= 65 && c <= 70 then c - 55
+    else -1
+
+let hexToBytesChecked (s: string) : Option<int array> =
+    let raw = String.toBytes s
+    if raw.Length = 0 || (raw.Length % 2) <> 0 then None
+    else
+        let n = raw.Length / 2
+        let out : int array = Array.zeroCreate n
+        let mutable ok = true
+        let mutable i = 0
+        while i < n && ok do
+            let hi = hexNibble raw.[i * 2]
+            let lo = hexNibble raw.[i * 2 + 1]
+            if hi < 0 || lo < 0 then ok <- false
+            else out.[i] <- (hi <<< 4) ||| lo
+            i <- i + 1
+        if ok then Some out else None
+
+let makeSeed (tag: int) (len: int) : int array =
+    let out : int array = Array.zeroCreate len
+    let mutable i = 0
+    while i < len do
+        out.[i] <- (tag * 31 + i * 17 + 7) &&& 255
+        i <- i + 1
+    out
+
+let oidBytesForLeaf (leaf: int) : int array =
+    [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03; leaf ]
+
+let writeAlgId (oidBytes: int array) (addNullParam: bool) : int array =
+    match DerCodec.initWriter 64 with
+    | Error _ -> Array.zeroCreate 0
+    | Ok bodyW ->
+        let _ = DerCodec.writeOidBytes bodyW (toRoView oidBytes)
+        if addNullParam then
+            let _ = DerCodec.writeNull bodyW
+            ()
+        let bodyLen = DerCodec.writerLength bodyW
+        let bodyBuf : int array = Array.zeroCreate bodyLen
+        let _ = DerCodec.copyWriterInto bodyW (View.ofArray bodyBuf)
+        match DerCodec.initWriter 64 with
+        | Error _ -> Array.zeroCreate 0
+        | Ok seqW ->
+            let _ = DerCodec.writeSequence seqW (toRoView bodyBuf)
+            let outLen = DerCodec.writerLength seqW
+            let outBuf : int array = Array.zeroCreate outLen
+            let _ = DerCodec.copyWriterInto seqW (View.ofArray outBuf)
+            outBuf
+
+let buildSimpleName (cnBytes: int array) : int array =
+    // SEQUENCE { SET { SEQUENCE { OID 2.5.4.3 (commonName), UTF8String cnBytes } } }
+    let oidCn : int array = [ 0x55; 0x04; 0x03 ]
+    match DerCodec.initWriter 128 with
+    | Error _ -> Array.zeroCreate 0
+    | Ok atvBodyW ->
+        let _ = DerCodec.writeOidBytes atvBodyW (toRoView oidCn)
+        let _ = DerCodec.writeUtf8String atvBodyW (toRoView cnBytes)
+        let atvBody : int array = Array.zeroCreate (DerCodec.writerLength atvBodyW)
+        let _ = DerCodec.copyWriterInto atvBodyW (View.ofArray atvBody)
+        match DerCodec.initWriter 128 with
+        | Error _ -> Array.zeroCreate 0
+        | Ok atvSeqW ->
+            let _ = DerCodec.writeSequence atvSeqW (toRoView atvBody)
+            let atvSeq : int array = Array.zeroCreate (DerCodec.writerLength atvSeqW)
+            let _ = DerCodec.copyWriterInto atvSeqW (View.ofArray atvSeq)
+            match DerCodec.initWriter 128 with
+            | Error _ -> Array.zeroCreate 0
+            | Ok rdnW ->
+                let _ = DerCodec.writeSetOf rdnW (toRoView atvSeq)
+                let rdn : int array = Array.zeroCreate (DerCodec.writerLength rdnW)
+                let _ = DerCodec.copyWriterInto rdnW (View.ofArray rdn)
+                match DerCodec.initWriter 128 with
+                | Error _ -> Array.zeroCreate 0
+                | Ok nameW ->
+                    let _ = DerCodec.writeSequence nameW (toRoView rdn)
+                    let outBuf : int array = Array.zeroCreate (DerCodec.writerLength nameW)
+                    let _ = DerCodec.copyWriterInto nameW (View.ofArray outBuf)
+                    outBuf
+
+let buildExtension (extOid: int array) (critical: bool) (explicitFalseCrit: bool) (extnValDer: int array) : int array =
+    match DerCodec.initWriter 256 with
+    | Error _ -> Array.zeroCreate 0
+    | Ok bw ->
+        let _ = DerCodec.writeOidBytes bw (toRoView extOid)
+        if critical then
+            let _ = DerCodec.writeBoolean bw true
+            ()
+        elif explicitFalseCrit then
+            let _ = DerCodec.writeBoolean bw false
+            ()
+        let _ = DerCodec.writeOctetString bw (toRoView extnValDer)
+        let body : int array = Array.zeroCreate (DerCodec.writerLength bw)
+        let _ = DerCodec.copyWriterInto bw (View.ofArray body)
+        match DerCodec.initWriter 256 with
+        | Error _ -> Array.zeroCreate 0
+        | Ok sw ->
+            let _ = DerCodec.writeSequence sw (toRoView body)
+            let outBuf : int array = Array.zeroCreate (DerCodec.writerLength sw)
+            let _ = DerCodec.copyWriterInto sw (View.ofArray outBuf)
+            outBuf
+
+let concatTwo (a: int array) (b: int array) : int array =
+    let out : int array = Array.zeroCreate (a.Length + b.Length)
+    let mutable i = 0
+    while i < a.Length do
+        out.[i] <- a.[i]
+        i <- i + 1
+    let mutable j = 0
+    while j < b.Length do
+        out.[a.Length + j] <- b.[j]
+        j <- j + 1
+    out
+
+let buildFullExtensions (includeAll7: bool) : int array =
+    if not includeAll7 then
+        // Minimal valid CA BasicConstraints (critical, CA=TRUE, no pathLen so valid without KeyUsage): 30 03 01 01 FF
+        let bcSimple : int array = [ 0x30; 0x03; 0x01; 0x01; 0xFF ]
+        buildExtension [ 0x55; 0x1D; 0x13 ] true false bcSimple
+    else
+        // 1. BasicConstraints (critical, CA=TRUE, pathLen=1): 30 06 01 01 FF 02 01 01 (paired with KeyUsage keyCertSign below!)
+        let bcVal : int array = [ 0x30; 0x06; 0x01; 0x01; 0xFF; 0x02; 0x01; 0x01 ]
+        let extBc = buildExtension [ 0x55; 0x1D; 0x13 ] true false bcVal
+        // 2. KeyUsage (critical, digitalSignature + keyCertSign + cRLSign = 0x86, unused=1): 03 02 01 86
+        let kuVal : int array = [ 0x03; 0x02; 0x01; 0x86 ]
+        let extKu = buildExtension [ 0x55; 0x1D; 0x0F ] true false kuVal
+        // 3. EKU (serverAuth 1.3.6.1.5.5.7.3.1 + clientAuth .2)
+        let ekuVal : int array =
+            [ 0x30; 0x14; 0x06; 0x08; 0x2B; 0x06; 0x01; 0x05; 0x05; 0x07; 0x03; 0x01
+              0x06; 0x08; 0x2B; 0x06; 0x01; 0x05; 0x05; 0x07; 0x03; 0x02 ]
+        let extEku = buildExtension [ 0x55; 0x1D; 0x25 ] false false ekuVal
+        // 4. SAN (DNS "pq.safessl.dev" + IPv4 127.0.0.1)
+        let sanVal : int array =
+            [ 0x30; 0x16; 0x82; 0x0E; 0x70; 0x71; 0x2E; 0x73; 0x61; 0x66; 0x65; 0x73; 0x73; 0x6C; 0x2E; 0x64; 0x65; 0x76
+              0x87; 0x04; 0x7F; 0x00; 0x00; 0x01 ]
+        let extSan = buildExtension [ 0x55; 0x1D; 0x11 ] false false sanVal
+        // 5. SKI (non-critical, 20-byte OCTET STRING)
+        let skiVal : int array =
+            [ 0x04; 0x14; 1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 13; 14; 15; 16; 17; 18; 19; 20 ]
+        let extSki = buildExtension [ 0x55; 0x1D; 0x0E ] false false skiVal
+        // 6. AKI (non-critical, [0] keyIdentifier matching SKI)
+        let akiVal : int array =
+            [ 0x30; 0x16; 0x80; 0x14; 1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 13; 14; 15; 16; 17; 18; 19; 20 ]
+        let extAki = buildExtension [ 0x55; 0x1D; 0x23 ] false false akiVal
+        // 7. NameConstraints (critical, permitted DNS ".safessl.dev")
+        let ncVal : int array =
+            [ 0x30; 0x12; 0xA0; 0x10; 0x30; 0x0E; 0x82; 0x0C; 0x2E; 0x73; 0x61; 0x66; 0x65; 0x73; 0x73; 0x6C; 0x2E; 0x64; 0x65; 0x76 ]
+        let extNc = buildExtension [ 0x55; 0x1D; 0x1E ] true false ncVal
+        concatTwo (concatTwo (concatTwo extBc extKu) (concatTwo extEku extSan)) (concatTwo (concatTwo extSki extAki) extNc)
+
+let buildTbsDer
+    (sigAlgOid: int array)
+    (sigNullParam: bool)
+    (spkiAlgOid: int array)
+    (pkBytes: int array)
+    (usePost2050: bool)
+    (swapValidity: bool)
+    (extsBodyConcat: int array) : int array =
+    let algIdTbs = writeAlgId sigAlgOid sigNullParam
+    let algIdSpki = writeAlgId spkiAlgOid false
+    let nameDer = buildSimpleName [ 0x70; 0x71; 0x2E; 0x73; 0x61; 0x66; 0x65; 0x73; 0x73; 0x6C; 0x2E; 0x64; 0x65; 0x76 ]
+    // Validity
+    let valDer =
+        match DerCodec.initWriter 64 with
+        | Error _ -> Array.zeroCreate 0
+        | Ok vw ->
+            if usePost2050 then
+                let t1 = { Year = 2051; Month = 1; Day = 1; Hour = 0; Minute = 0; Second = 0; Nanoseconds = 0 }
+                let t2 = { Year = 2060; Month = 12; Day = 31; Hour = 23; Minute = 59; Second = 59; Nanoseconds = 0 }
+                if swapValidity then
+                    let _ = DerCodec.writeGeneralizedTime vw t2
+                    let _ = DerCodec.writeGeneralizedTime vw t1
+                    ()
+                else
+                    let _ = DerCodec.writeGeneralizedTime vw t1
+                    let _ = DerCodec.writeGeneralizedTime vw t2
+                    ()
+            else
+                let t1 = { Year = 2026; Month = 12; Day = 15; Hour = 0; Minute = 0; Second = 0; Nanoseconds = 0 }
+                let t2 = { Year = 2027; Month = 12; Day = 15; Hour = 0; Minute = 0; Second = 0; Nanoseconds = 0 }
+                if swapValidity then
+                    let _ = DerCodec.writeUtcTime vw t2
+                    let _ = DerCodec.writeUtcTime vw t1
+                    ()
+                else
+                    let _ = DerCodec.writeUtcTime vw t1
+                    let _ = DerCodec.writeUtcTime vw t2
+                    ()
+            let vb : int array = Array.zeroCreate (DerCodec.writerLength vw)
+            let _ = DerCodec.copyWriterInto vw (View.ofArray vb)
+            match DerCodec.initWriter 64 with
+            | Error _ -> Array.zeroCreate 0
+            | Ok vsw ->
+                let _ = DerCodec.writeSequence vsw (toRoView vb)
+                let out : int array = Array.zeroCreate (DerCodec.writerLength vsw)
+                let _ = DerCodec.copyWriterInto vsw (View.ofArray out)
+                out
+    // SPKI
+    let spkiDer =
+        match DerCodec.initWriter (pkBytes.Length + 64) with
+        | Error _ -> Array.zeroCreate 0
+        | Ok sw ->
+            let _ = DerCodec.writeBitString sw 0 (toRoView pkBytes)
+            let pkBsDer : int array = Array.zeroCreate (DerCodec.writerLength sw)
+            let _ = DerCodec.copyWriterInto sw (View.ofArray pkBsDer)
+            let spkiBody = concatTwo algIdSpki pkBsDer
+            match DerCodec.initWriter (spkiBody.Length + 16) with
+            | Error _ -> Array.zeroCreate 0
+            | Ok ssw ->
+                let _ = DerCodec.writeSequence ssw (toRoView spkiBody)
+                let out : int array = Array.zeroCreate (DerCodec.writerLength ssw)
+                let _ = DerCodec.copyWriterInto ssw (View.ofArray out)
+                out
+    // [3] EXPLICIT SEQUENCE OF Extension
+    let extWrapDer =
+        if extsBodyConcat.Length = 0 then
+            Array.zeroCreate 0
+        else
+            match DerCodec.initWriter (extsBodyConcat.Length + 32) with
+            | Error _ -> Array.zeroCreate 0
+            | Ok esw ->
+                let _ = DerCodec.writeSequence esw (toRoView extsBodyConcat)
+                let extSeq : int array = Array.zeroCreate (DerCodec.writerLength esw)
+                let _ = DerCodec.copyWriterInto esw (View.ofArray extSeq)
+                match DerCodec.initWriter (extSeq.Length + 16) with
+                | Error _ -> Array.zeroCreate 0
+                | Ok exw ->
+                    let _ = DerCodec.writeContextExplicit exw 3 (toRoView extSeq)
+                    let out : int array = Array.zeroCreate (DerCodec.writerLength exw)
+                    let _ = DerCodec.copyWriterInto exw (View.ofArray out)
+                    out
+    // Version [0] EXPLICIT INTEGER 2 = A0 03 02 01 02, Serial = 02 01 42
+    let verAndSer : int array = [ 0xA0; 0x03; 0x02; 0x01; 0x02; 0x02; 0x01; 0x42 ]
+    let part1 = concatTwo (concatTwo verAndSer algIdTbs) (concatTwo nameDer valDer)
+    let part2 = concatTwo (concatTwo nameDer spkiDer) extWrapDer
+    let tbsBody = concatTwo part1 part2
+    match DerCodec.initWriter (tbsBody.Length + 16) with
+    | Error _ -> Array.zeroCreate 0
+    | Ok tw ->
+        let _ = DerCodec.writeSequence tw (toRoView tbsBody)
+        let out : int array = Array.zeroCreate (DerCodec.writerLength tw)
+        let _ = DerCodec.copyWriterInto tw (View.ofArray out)
+        out
+
+let wrapCertDer (tbsDer: int array) (outerAlgOid: int array) (sigBytes: int array) : int array =
+    let outerAlgDer = writeAlgId outerAlgOid false
+    let sigBsDer =
+        match DerCodec.initWriter (sigBytes.Length + 16) with
+        | Error _ -> Array.zeroCreate 0
+        | Ok sw ->
+            let _ = DerCodec.writeBitString sw 0 (toRoView sigBytes)
+            let out : int array = Array.zeroCreate (DerCodec.writerLength sw)
+            let _ = DerCodec.copyWriterInto sw (View.ofArray out)
+            out
+    let certBody = concatTwo (concatTwo tbsDer outerAlgDer) sigBsDer
+    match DerCodec.initWriter (certBody.Length + 16) with
+    | Error _ -> Array.zeroCreate 0
+    | Ok cw ->
+        let _ = DerCodec.writeSequence cw (toRoView certBody)
+        let out : int array = Array.zeroCreate (DerCodec.writerLength cw)
+        let _ = DerCodec.copyWriterInto cw (View.ofArray out)
+        out
+
+let runSelfContainedSuite () : int =
+    let mutable passed = 0
+    let mutable failed = 0
+    let checkTest (name: string) (cond: bool) : unit =
+        if cond then
+            passed <- passed + 1
+        else
+            failed <- failed + 1
+            Console.writeln $"FAIL: {name}"
+
+    let emptyCtx : int array = Array.zeroCreate 0
+    let rnd32 = makeSeed 9 32
+
+    // =========================================================================
+    // 1. Live-Signed ML-DSA-44 X.509v3 Cert with ALL 7 Extensions + Post-2050 GeneralizedTime
+    // =========================================================================
+    let p44 = mlDsaParamsOf MlDsa44Param
+    let pk44 : int array = Array.zeroCreate p44.PublicKeyBytes
+    let sk44 : int array = Array.zeroCreate p44.SecretKeyBytes
+    let sig44 : int array = Array.zeroCreate p44.SignatureBytes
+    let seed44 = makeSeed 44 32
+    checkTest "mldsa44_keygen" (match MlDsa.keygenInternal MlDsa44Param (toRoView seed44) (View.ofArray pk44) (View.ofArray sk44) with | Ok () -> true | Error _ -> false)
+
+    let oid44 = oidBytesForLeaf 17
+    let all7Exts = buildFullExtensions true
+    let tbs44 = buildTbsDer oid44 false oid44 pk44 true false all7Exts
+    checkTest "mldsa44_sign_tbs" (match MlDsa.signPureInternal MlDsa44Param (toRoView sk44) (toRoView tbs44) (toRoView emptyCtx) (toRoView rnd32) (View.ofArray sig44) with | Ok () -> true | Error _ -> false)
+    let cert44 = wrapCertDer tbs44 oid44 sig44
+
+    match X509Verify.verifySelfSignedCertificate Policy.defaultOptions (toRoView cert44) with
+    | Error _ -> checkTest "mldsa44_verify_selfsigned" false
+    | Ok parsed44 ->
+        checkTest "mldsa44_verify_selfsigned" true
+        checkTest "mldsa44_alg_eq" (PkixOids.pqAlgCode (X509Parser.signatureAlgorithm parsed44) = 17)
+        checkTest "mldsa44_spki_eq" (PkixOids.pqAlgCode (X509Parser.publicKeyAlgorithm parsed44) = 17)
+        checkTest "mldsa44_post2050_nb" ((X509Parser.notBefore parsed44).Year = 2051)
+        checkTest "mldsa44_post2050_na" ((X509Parser.notAfter parsed44).Year = 2060)
+        checkTest "mldsa44_valid_in_2055" (X509Parser.isValidAt parsed44 { Year = 2055; Month = 6; Day = 1; Hour = 0; Minute = 0; Second = 0; Nanoseconds = 0 })
+        checkTest "mldsa44_invalid_in_2026" (not (X509Parser.isValidAt parsed44 { Year = 2026; Month = 12; Day = 15; Hour = 0; Minute = 0; Second = 0; Nanoseconds = 0 }))
+        let ex = X509Parser.extensions parsed44
+        checkTest "mldsa44_ext_bc" (ex.HasBasicConstraints && ex.BasicConstraintsCritical && ex.IsCa && ex.HasPathLen && ex.PathLen = 1)
+        checkTest "mldsa44_ext_ku" (ex.HasKeyUsage && ex.KeyUsageCritical && ex.KeyUsageMask = (PkixOids.kuDigitalSignature ||| PkixOids.kuKeyCertSign ||| PkixOids.kuCrlSign))
+        checkTest "mldsa44_ext_eku" (ex.HasEku && ex.EkuMask = (PkixOids.ekuServerAuth ||| PkixOids.ekuClientAuth))
+        checkTest "mldsa44_ext_san" (ex.HasSan && ex.SanCount = 2)
+        checkTest "mldsa44_ext_san0_dns" (match X509Parser.sanEntryKind parsed44 0 with | Ok SanDnsName -> true | _ -> false)
+        checkTest "mldsa44_ext_san1_ip" (match X509Parser.sanEntryKind parsed44 1 with | Ok SanIpAddress -> true | _ -> false)
+        checkTest "mldsa44_ext_ski" (ex.HasSki && ex.SkiLength = 20)
+        checkTest "mldsa44_ext_aki" (ex.HasAki && ex.AkiKeyIdLength = 20)
+        checkTest "mldsa44_ext_nc" (ex.HasNameConstraints && ex.PermittedSubtreeCount = 1 && ex.ExcludedSubtreeCount = 0)
+        // CNSA-2.0 profile rejects ML-DSA-44 with ErrBlockedByProfile
+        checkTest "mldsa44_cnsa20_blocked" (isPkixErr (PkixPolicyRejected ErrBlockedByProfile) (X509Verify.verifySelfSignedCertificate Policy.cnsa20Options (toRoView cert44)))
+        // Post-parse buffer mutation isolation!
+        let mutCert44 : int array = Array.zeroCreate cert44.Length
+        let mutable mi = 0
+        while mi < cert44.Length do
+            mutCert44.[mi] <- cert44.[mi]
+            mi <- mi + 1
+        match X509Parser.parseCertificate (toRoView mutCert44) with
+        | Ok isoParsed ->
+            mutCert44.[20] <- mutCert44.[20] ^^^ 0xFF // corrupt original caller buffer after parse!
+            checkTest "mldsa44_post_parse_mutation_isolated" (match X509Verify.verifyCertificateSignature Policy.defaultOptions isoParsed AlgMlDsa44 (toRoView pk44) with | Ok () -> true | Error _ -> false)
+        | Error _ -> checkTest "mldsa44_post_parse_mutation_isolated" false
+
+    // =========================================================================
+    // 2. Live-Signed ML-DSA-87 Cert Admitted Under BOTH DefaultPq AND CNSA-2.0!
+    // =========================================================================
+    let p87 = mlDsaParamsOf MlDsa87Param
+    let pk87 : int array = Array.zeroCreate p87.PublicKeyBytes
+    let sk87 : int array = Array.zeroCreate p87.SecretKeyBytes
+    let sig87 : int array = Array.zeroCreate p87.SignatureBytes
+    let seed87 = makeSeed 87 32
+    checkTest "mldsa87_keygen" (match MlDsa.keygenInternal MlDsa87Param (toRoView seed87) (View.ofArray pk87) (View.ofArray sk87) with | Ok () -> true | Error _ -> false)
+    let oid87 = oidBytesForLeaf 19
+    let tbs87 = buildTbsDer oid87 false oid87 pk87 false false (buildFullExtensions false)
+    checkTest "mldsa87_sign_tbs" (match MlDsa.signPureInternal MlDsa87Param (toRoView sk87) (toRoView tbs87) (toRoView emptyCtx) (toRoView rnd32) (View.ofArray sig87) with | Ok () -> true | Error _ -> false)
+    let cert87 = wrapCertDer tbs87 oid87 sig87
+    checkTest "mldsa87_verify_default" (match X509Verify.verifySelfSignedCertificate Policy.defaultOptions (toRoView cert87) with | Ok _ -> true | Error _ -> false)
+    checkTest "mldsa87_verify_cnsa20" (match X509Verify.verifySelfSignedCertificate Policy.cnsa20Options (toRoView cert87) with | Ok _ -> true | Error _ -> false)
+
+    // =========================================================================
+    // 3. Live-Signed SLH-DSA-SHA2-128f X.509v3 Cert (RFC 9909)
+    // =========================================================================
+    let pSlh = slhDsaParamsOf SlhDsaSha2_128f
+    let pkSlh : int array = Array.zeroCreate pSlh.PublicKeyBytes
+    let skSlh : int array = Array.zeroCreate pSlh.SecretKeyBytes
+    let sigSlh : int array = Array.zeroCreate pSlh.SignatureBytes
+    let skSeed = makeSeed 1 16
+    let skPrf = makeSeed 2 16
+    let pkSeed = makeSeed 3 16
+    checkTest "slh128f_keygen" (match SlhDsa.keygenInternal SlhDsaSha2_128f (toRoView skSeed) (toRoView skPrf) (toRoView pkSeed) (View.ofArray pkSlh) (View.ofArray skSlh) with | Ok () -> true | Error _ -> false)
+    let oidSlh = oidBytesForLeaf 21
+    let tbsSlh = buildTbsDer oidSlh false oidSlh pkSlh false false (buildFullExtensions false)
+    checkTest "slh128f_sign_tbs" (match SlhDsa.signPureInternal SlhDsaSha2_128f (toRoView skSlh) (toRoView tbsSlh) (toRoView emptyCtx) None (View.ofArray sigSlh) with | Ok () -> true | Error _ -> false)
+    let certSlh = wrapCertDer tbsSlh oidSlh sigSlh
+    checkTest "slh128f_verify_selfsigned" (match X509Verify.verifySelfSignedCertificate Policy.defaultOptions (toRoView certSlh) with | Ok _ -> true | Error _ -> false)
+
+    // =========================================================================
+    // 4. Exact-Reason Negative Controls (Tamper, All-Zero PK, Bad Params, Legacy OIDs, Extensions)
+    // =========================================================================
+    // 4a. Tampered TBSCertificate byte -> PkixSignatureInvalid
+    let tamperTbs : int array = Array.zeroCreate cert44.Length
+    let mutable ti = 0
+    while ti < cert44.Length do
+        tamperTbs.[ti] <- cert44.[ti]
+        ti <- ti + 1
+    // Flip a bit inside serial number (offset 15: 0x42 -> 0x43, valid DER serial!)
+    tamperTbs.[15] <- tamperTbs.[15] ^^^ 1
+    checkTest "neg_tampered_tbs_rejected" (isPkixErr PkixSignatureInvalid (X509Verify.verifySelfSignedCertificate Policy.defaultOptions (toRoView tamperTbs)))
+
+    // 4a2. Trailing TLV inside [0] version wrapper on FULL valid TBS -> PkixMalformedCertificate
+    let badVerTbsBody =
+        let algId = writeAlgId oid44 false
+        let nameDer = buildSimpleName [ 0x70; 0x71 ]
+        let valDer : int array =
+            [ 0x30; 0x1E
+              0x17; 0x0D; 0x32; 0x36; 0x31; 0x32; 0x31; 0x35; 0x30; 0x30; 0x30; 0x30; 0x30; 0x30; 0x5A
+              0x17; 0x0D; 0x32; 0x37; 0x31; 0x32; 0x31; 0x35; 0x30; 0x30; 0x30; 0x30; 0x30; 0x30; 0x5A ]
+        let spkiDer =
+            match DerCodec.initWriter (pk44.Length + 64) with
+            | Error _ -> Array.zeroCreate 0
+            | Ok sw ->
+                let _ = DerCodec.writeBitString sw 0 (toRoView pk44)
+                let pkBs : int array = Array.zeroCreate (DerCodec.writerLength sw)
+                let _ = DerCodec.copyWriterInto sw (View.ofArray pkBs)
+                let body = concatTwo algId pkBs
+                match DerCodec.initWriter (body.Length + 16) with
+                | Error _ -> Array.zeroCreate 0
+                | Ok ssw ->
+                    let _ = DerCodec.writeSequence ssw (toRoView body)
+                    let o : int array = Array.zeroCreate (DerCodec.writerLength ssw)
+                    let _ = DerCodec.copyWriterInto ssw (View.ofArray o)
+                    o
+        // ONLY difference from a valid TBS: [0] EXPLICIT contains version=2 PLUS trailing NULL (05 00)
+        let badVerSer : int array = [ 0xA0; 0x05; 0x02; 0x01; 0x02; 0x05; 0x00; 0x02; 0x01; 0x42 ]
+        concatTwo (concatTwo (concatTwo badVerSer algId) (concatTwo nameDer valDer)) (concatTwo nameDer spkiDer)
+    let badVerTbs =
+        match DerCodec.initWriter (badVerTbsBody.Length + 16) with
+        | Error _ -> Array.zeroCreate 0
+        | Ok tw ->
+            let _ = DerCodec.writeSequence tw (toRoView badVerTbsBody)
+            let o : int array = Array.zeroCreate (DerCodec.writerLength tw)
+            let _ = DerCodec.copyWriterInto tw (View.ofArray o)
+            o
+    checkTest "neg_version_trailing_tlv" (isPkixErr PkixMalformedCertificate (X509Parser.parseCertificate (toRoView (wrapCertDer badVerTbs oid44 sig44))))
+
+    // 4b. Tampered signatureValue byte -> PkixSignatureInvalid
+    let tamperSig : int array = Array.zeroCreate cert44.Length
+    ti <- 0
+    while ti < cert44.Length do
+        tamperSig.[ti] <- cert44.[ti]
+        ti <- ti + 1
+    tamperSig.[tamperSig.Length - 10] <- tamperSig.[tamperSig.Length - 10] ^^^ 1
+    checkTest "neg_tampered_sig_rejected" (isPkixErr PkixSignatureInvalid (X509Verify.verifySelfSignedCertificate Policy.defaultOptions (toRoView tamperSig)))
+
+    // 4c. All-zero ML-DSA-44 public key -> PkixMalformedPublicKey (parse AND direct verify!)
+    let zeroPk44 : int array = Array.zeroCreate p44.PublicKeyBytes
+    let tbsZeroPk = buildTbsDer oid44 false oid44 zeroPk44 false false (buildFullExtensions false)
+    let certZeroPk = wrapCertDer tbsZeroPk oid44 sig44
+    checkTest "neg_allzero_mldsa_pk_parse" (isPkixErr PkixMalformedPublicKey (X509Parser.parseCertificate (toRoView certZeroPk)))
+    match X509Parser.parseCertificate (toRoView cert44) with
+    | Ok p44Ok ->
+        checkTest "neg_allzero_mldsa_pk_verify" (isPkixErr PkixMalformedPublicKey (X509Verify.verifyCertificateSignature Policy.defaultOptions p44Ok AlgMlDsa44 (toRoView zeroPk44)))
+        checkTest "neg_issuer_alg_mismatch_verify" (isPkixErr PkixAlgorithmMismatch (X509Verify.verifyCertificateSignature Policy.defaultOptions p44Ok AlgMlDsa87 (toRoView pk87)))
+    | Error _ -> checkTest "neg_allzero_mldsa_pk_verify" false
+
+    // 4d. Malformed PQ AlgorithmIdentifier with NULL (05 00) parameter -> PkixMalformedAlgorithmParameters
+    // Put NULL on BOTH inner & outer AlgorithmIdentifier (matching byte-for-byte!) to isolate ONLY parameter check;
+    // ALSO test NULL on SPKI AlgorithmIdentifier alone!
+    let tbsNullParam = buildTbsDer oid44 true oid44 pk44 false false (buildFullExtensions false)
+    let outerNullAlg = writeAlgId oid44 true
+    let sigBs44 =
+        match DerCodec.initWriter (sig44.Length + 16) with
+        | Error _ -> Array.zeroCreate 0
+        | Ok sw ->
+            let _ = DerCodec.writeBitString sw 0 (toRoView sig44)
+            let o : int array = Array.zeroCreate (DerCodec.writerLength sw)
+            let _ = DerCodec.copyWriterInto sw (View.ofArray o)
+            o
+    let certBothNullParam =
+        let body = concatTwo (concatTwo tbsNullParam outerNullAlg) sigBs44
+        match DerCodec.initWriter (body.Length + 16) with
+        | Error _ -> Array.zeroCreate 0
+        | Ok cw ->
+            let _ = DerCodec.writeSequence cw (toRoView body)
+            let o : int array = Array.zeroCreate (DerCodec.writerLength cw)
+            let _ = DerCodec.copyWriterInto cw (View.ofArray o)
+            o
+    checkTest "neg_pq_null_param_rejected" (isPkixErr PkixMalformedAlgorithmParameters (X509Parser.parseCertificate (toRoView certBothNullParam)))
+    // Also isolate SPKI NULL parameter with valid outer/inner signature AlgorithmIdentifier
+    let tbsSpkiNullParam =
+        let algIdOk = writeAlgId oid44 false
+        let algIdSpkiNull = writeAlgId oid44 true
+        let nameDer = buildSimpleName [ 0x70; 0x71 ]
+        let valDer : int array =
+            [ 0x30; 0x1E
+              0x17; 0x0D; 0x32; 0x36; 0x31; 0x32; 0x31; 0x35; 0x30; 0x30; 0x30; 0x30; 0x30; 0x30; 0x5A
+              0x17; 0x0D; 0x32; 0x37; 0x31; 0x32; 0x31; 0x35; 0x30; 0x30; 0x30; 0x30; 0x30; 0x30; 0x5A ]
+        let spkiNull =
+            match DerCodec.initWriter (pk44.Length + 64) with
+            | Error _ -> Array.zeroCreate 0
+            | Ok sw ->
+                let _ = DerCodec.writeBitString sw 0 (toRoView pk44)
+                let pkBs : int array = Array.zeroCreate (DerCodec.writerLength sw)
+                let _ = DerCodec.copyWriterInto sw (View.ofArray pkBs)
+                let body = concatTwo algIdSpkiNull pkBs
+                match DerCodec.initWriter (body.Length + 16) with
+                | Error _ -> Array.zeroCreate 0
+                | Ok ssw ->
+                    let _ = DerCodec.writeSequence ssw (toRoView body)
+                    let o : int array = Array.zeroCreate (DerCodec.writerLength ssw)
+                    let _ = DerCodec.copyWriterInto ssw (View.ofArray o)
+                    o
+        let verSer : int array = [ 0xA0; 0x03; 0x02; 0x01; 0x02; 0x02; 0x01; 0x42 ]
+        let tbsBody = concatTwo (concatTwo (concatTwo verSer algIdOk) (concatTwo nameDer valDer)) (concatTwo nameDer spkiNull)
+        match DerCodec.initWriter (tbsBody.Length + 16) with
+        | Error _ -> Array.zeroCreate 0
+        | Ok tw ->
+            let _ = DerCodec.writeSequence tw (toRoView tbsBody)
+            let o : int array = Array.zeroCreate (DerCodec.writerLength tw)
+            let _ = DerCodec.copyWriterInto tw (View.ofArray o)
+            o
+    checkTest "neg_spki_pq_null_param_rejected" (isPkixErr PkixMalformedAlgorithmParameters (X509Parser.parseCertificate (toRoView (wrapCertDer tbsSpkiNullParam oid44 sig44))))
+
+    // 4e. Inner TBS signature OID != outer signatureAlgorithm OID -> PkixAlgorithmMismatch
+    let certAlgMismatch = wrapCertDer tbs44 oid87 sig87
+    checkTest "neg_inner_outer_alg_mismatch" (isPkixErr PkixAlgorithmMismatch (X509Parser.parseCertificate (toRoView certAlgMismatch)))
+
+    // 4f. Retired classical / weak-hash OIDs -> UNCONDITIONAL PkixLegacyClassicalKeyRetired
+    let oidEcdsa256 : int array = [ 0x2A; 0x86; 0x48; 0xCE; 0x3D; 0x04; 0x03; 0x02 ]
+    let oidRsa256 : int array = [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x01; 0x0B ]
+    let oidSha1Rsa : int array = [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x01; 0x05 ]
+    let oidMd5Rsa : int array = [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x01; 0x04 ]
+    let oidEd25519 : int array = [ 0x2B; 0x65; 0x70 ]
+    let oidNistDsa256 : int array = oidBytesForLeaf 2
+    let oidRfc8692EcdsaShake256 : int array = [ 0x2B; 0x06; 0x01; 0x05; 0x05; 0x07; 0x06; 0x21 ]
+    checkTest "neg_legacy_p256_retired" (isPkixErr PkixLegacyClassicalKeyRetired (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oidEcdsa256 false oid44 pk44 false false (buildFullExtensions false)) oidEcdsa256 sig44))))
+    checkTest "neg_legacy_rsa_sha256_retired" (isPkixErr PkixLegacyClassicalKeyRetired (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oidRsa256 true oid44 pk44 false false (buildFullExtensions false)) oidRsa256 sig44))))
+    checkTest "neg_legacy_sha1_rsa_retired" (isPkixErr PkixLegacyClassicalKeyRetired (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oidSha1Rsa true oid44 pk44 false false (buildFullExtensions false)) oidSha1Rsa sig44))))
+    checkTest "neg_legacy_md5_rsa_retired" (isPkixErr PkixLegacyClassicalKeyRetired (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oidMd5Rsa true oid44 pk44 false false (buildFullExtensions false)) oidMd5Rsa sig44))))
+    checkTest "neg_legacy_ed25519_retired" (isPkixErr PkixLegacyClassicalKeyRetired (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oidEd25519 false oid44 pk44 false false (buildFullExtensions false)) oidEd25519 sig44))))
+    checkTest "neg_legacy_nist_dsa_sha256_retired" (isPkixErr PkixLegacyClassicalKeyRetired (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oidNistDsa256 false oid44 pk44 false false (buildFullExtensions false)) oidNistDsa256 sig44))))
+    checkTest "neg_legacy_rfc8692_ecdsa_shake256_retired" (isPkixErr PkixLegacyClassicalKeyRetired (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oidRfc8692EcdsaShake256 false oid44 pk44 false false (buildFullExtensions false)) oidRfc8692EcdsaShake256 sig44))))
+    // Classical SPKI key inside PQ-signed cert (actual id-ecPublicKey + secp256r1 named curve parameter!) also rejected!
+    let tbsP256Spki =
+        let algIdOk = writeAlgId oid44 false
+        // SEQUENCE { OID 1.2.840.10045.2.1 (ecPublicKey), OID 1.2.840.10045.3.1.7 (prime256v1) }
+        let algP256 : int array =
+            [ 0x30; 0x13; 0x06; 0x07; 0x2A; 0x86; 0x48; 0xCE; 0x3D; 0x02; 0x01
+              0x06; 0x08; 0x2A; 0x86; 0x48; 0xCE; 0x3D; 0x03; 0x01; 0x07 ]
+        let p256KeyBs : int array =
+            [ 0x03; 0x42; 0x00; 0x04
+              1;2;3;4;5;6;7;8;9;10;11;12;13;14;15;16;17;18;19;20;21;22;23;24;25;26;27;28;29;30;31;32
+              1;2;3;4;5;6;7;8;9;10;11;12;13;14;15;16;17;18;19;20;21;22;23;24;25;26;27;28;29;30;31;32 ]
+        let spkiP256Body = concatTwo algP256 p256KeyBs
+        let spkiP256 =
+            match DerCodec.initWriter (spkiP256Body.Length + 16) with
+            | Error _ -> Array.zeroCreate 0
+            | Ok ssw ->
+                let _ = DerCodec.writeSequence ssw (toRoView spkiP256Body)
+                let o : int array = Array.zeroCreate (DerCodec.writerLength ssw)
+                let _ = DerCodec.copyWriterInto ssw (View.ofArray o)
+                o
+        let nameDer = buildSimpleName [ 0x70; 0x71 ]
+        let valDer : int array =
+            [ 0x30; 0x1E
+              0x17; 0x0D; 0x32; 0x36; 0x31; 0x32; 0x31; 0x35; 0x30; 0x30; 0x30; 0x30; 0x30; 0x30; 0x5A
+              0x17; 0x0D; 0x32; 0x37; 0x31; 0x32; 0x31; 0x35; 0x30; 0x30; 0x30; 0x30; 0x30; 0x30; 0x5A ]
+        let verSer : int array = [ 0xA0; 0x03; 0x02; 0x01; 0x02; 0x02; 0x01; 0x42 ]
+        let tbsBody = concatTwo (concatTwo (concatTwo verSer algIdOk) (concatTwo nameDer valDer)) (concatTwo nameDer spkiP256)
+        match DerCodec.initWriter (tbsBody.Length + 16) with
+        | Error _ -> Array.zeroCreate 0
+        | Ok tw ->
+            let _ = DerCodec.writeSequence tw (toRoView tbsBody)
+            let o : int array = Array.zeroCreate (DerCodec.writerLength tw)
+            let _ = DerCodec.copyWriterInto tw (View.ofArray o)
+            o
+    checkTest "neg_legacy_spki_ec_retired" (isPkixErr PkixLegacyClassicalKeyRetired (X509Parser.parseCertificate (toRoView (wrapCertDer tbsP256Spki oid44 sig44))))
+
+    // 4g. Duplicate extension OID -> PkixDuplicateExtension
+    let dupExt = concatTwo (buildFullExtensions false) (buildFullExtensions false)
+    checkTest "neg_duplicate_ext_rejected" (isPkixErr PkixDuplicateExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false dupExt) oid44 sig44))))
+
+    // 4h. Unknown CRITICAL extension -> PkixUnknownCriticalExtension
+    let unkCritExt = buildExtension [ 0x2B; 0x06; 0x01; 0x04; 0x01; 0x7F; 0x01 ] true false [ 0x05; 0x00 ]
+    checkTest "neg_unknown_critical_ext" (isPkixErr PkixUnknownCriticalExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false unkCritExt) oid44 sig44))))
+
+    // 4i. Explicit critical FALSE -> PkixMalformedExtension
+    let explicitFalseExt = buildExtension [ 0x55; 0x1D; 0x13 ] false true [ 0x30; 0x00 ]
+    checkTest "neg_explicit_critical_false" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false explicitFalseExt) oid44 sig44))))
+
+    // 4j. BasicConstraints explicit cA=FALSE & pathLen without CA -> PkixMalformedExtension
+    let bcExplicitFalse = buildExtension [ 0x55; 0x1D; 0x13 ] true false [ 0x30; 0x03; 0x01; 0x01; 0x00 ]
+    let bcPathNoCa = buildExtension [ 0x55; 0x1D; 0x13 ] true false [ 0x30; 0x03; 0x02; 0x01; 0x00 ]
+    checkTest "neg_bc_explicit_false" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false bcExplicitFalse) oid44 sig44))))
+    checkTest "neg_bc_pathlen_without_ca" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false bcPathNoCa) oid44 sig44))))
+
+    // 4k. KeyUsage non-canonical trailing zero bit (03 02 00 80) -> PkixMalformedExtension
+    let badKu = buildExtension [ 0x55; 0x1D; 0x0F ] true false [ 0x03; 0x02; 0x00; 0x80 ]
+    checkTest "neg_ku_noncanon_trailing_zero" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false badKu) oid44 sig44))))
+
+    // 4l. Critical SKI / AKI & non-critical NameConstraints (on valid CA!) -> PkixMalformedExtension
+    let critSki = buildExtension [ 0x55; 0x1D; 0x0E ] true false [ 0x04; 0x04; 1; 2; 3; 4 ]
+    let critAki = buildExtension [ 0x55; 0x1D; 0x23 ] true false [ 0x30; 0x06; 0x80; 0x04; 1; 2; 3; 4 ]
+    let nonCritNcOnCa = concatTwo (buildFullExtensions false) (buildExtension [ 0x55; 0x1D; 0x1E ] false false [ 0x30; 0x08; 0xA0; 0x06; 0x30; 0x04; 0x82; 0x02; 0x61; 0x62 ])
+    checkTest "neg_ski_critical" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false critSki) oid44 sig44))))
+    checkTest "neg_aki_critical" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false critAki) oid44 sig44))))
+    checkTest "neg_nc_non_critical" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false nonCritNcOnCa) oid44 sig44))))
+
+    // 4m. Invalid validity: notBefore > notAfter -> PkixMalformedValidity
+    let badValTbs = buildTbsDer oid44 false oid44 pk44 true true (buildFullExtensions false)
+    checkTest "neg_validity_reversed" (isPkixErr PkixMalformedValidity (X509Parser.parseCertificate (toRoView (wrapCertDer badValTbs oid44 sig44))))
+
+    // 4m2. Duplicate EKU OID (RFC 5280 §4.2.1.12) -> PkixMalformedExtension
+    let dupEkuVal : int array =
+        [ 0x30; 0x14; 0x06; 0x08; 0x2B; 0x06; 0x01; 0x05; 0x05; 0x07; 0x03; 0x01
+          0x06; 0x08; 0x2B; 0x06; 0x01; 0x05; 0x05; 0x07; 0x03; 0x01 ]
+    let dupEkuExt = buildExtension [ 0x55; 0x1D; 0x25 ] false false dupEkuVal
+    checkTest "neg_eku_duplicate_oid" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false dupEkuExt) oid44 sig44))))
+
+    // 4m3. NIST CSOR pre-hash OIDs (.32 HashML-DSA-44, .35 HashSLH-DSA) -> PkixUnsupportedAlgorithm (NOT FN-DSA!)
+    let oidHashMlDsa44 = oidBytesForLeaf 32
+    let oidHashSlhDsa = oidBytesForLeaf 35
+    checkTest "neg_hash_mldsa44_unsupported" (isPkixErr PkixUnsupportedAlgorithm (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oidHashMlDsa44 false oidHashMlDsa44 pk44 false false (buildFullExtensions false)) oidHashMlDsa44 sig44))))
+    checkTest "neg_hash_slhdsa_unsupported" (isPkixErr PkixUnsupportedAlgorithm (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oidHashSlhDsa false oidHashSlhDsa pk44 false false (buildFullExtensions false)) oidHashSlhDsa sig44))))
+
+    // 4m4. Strict AKI checks: unpaired issuer/serial, non-canonical serial, 8-byte IP in authorityCertIssuer -> PkixMalformedExtension
+    let akiIssuerOnly = buildExtension [ 0x55; 0x1D; 0x23 ] false false [ 0x30; 0x08; 0xA1; 0x06; 0x87; 0x04; 0x7F; 0x00; 0x00; 0x01 ]
+    let akiSerialOnly = buildExtension [ 0x55; 0x1D; 0x23 ] false false [ 0x30; 0x03; 0x82; 0x01; 0x01 ]
+    let akiNonCanonSer = buildExtension [ 0x55; 0x1D; 0x23 ] false false [ 0x30; 0x0C; 0xA1; 0x06; 0x87; 0x04; 0x7F; 0x00; 0x00; 0x01; 0x82; 0x02; 0x00; 0x01 ]
+    let akiBadIp8 = buildExtension [ 0x55; 0x1D; 0x23 ] false false [ 0x30; 0x0F; 0xA1; 0x0A; 0x87; 0x08; 127; 0; 0; 1; 255; 255; 255; 255; 0x82; 0x01; 0x01 ]
+    // AKI authorityCertIssuer dNSName "*.a.b" paired with canonical serial 01 -> MUST REJECT (wildcards only in SAN!)
+    let akiWildDns = buildExtension [ 0x55; 0x1D; 0x23 ] false false [ 0x30; 0x0C; 0xA1; 0x07; 0x82; 0x05; 0x2A; 0x2E; 0x61; 0x2E; 0x62; 0x82; 0x01; 0x01 ]
+    checkTest "neg_aki_issuer_without_serial" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false akiIssuerOnly) oid44 sig44))))
+    checkTest "neg_aki_serial_without_issuer" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false akiSerialOnly) oid44 sig44))))
+    checkTest "neg_aki_noncanonical_serial" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false akiNonCanonSer) oid44 sig44))))
+    checkTest "neg_aki_8byte_ip" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false akiBadIp8) oid44 sig44))))
+    checkTest "neg_aki_wildcard_dns" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false akiWildDns) oid44 sig44))))
+
+    // 4m5. Strict GeneralName checks (NUL injection, relative URI, bad %XX URI, bad rfc822, double-dot rfc822, fail-closed otherName/x400/ediParty, empty dir, unterminated regID)
+    let sanEmptyOther = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x02; 0xA0; 0x00 ]
+    let sanX400 = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x06; 0xA3; 0x04; 0x30; 0x02; 0x02; 0x00 ]
+    let sanBadRegId = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x04; 0x88; 0x02; 0x2A; 0x86 ]
+    let sanDnsNul = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x05; 0x82; 0x03; 0x61; 0x00; 0x62 ]
+    let sanRelUri = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x06; 0x86; 0x04; 0x2F; 0x66; 0x6F; 0x6F ]
+    // "https://a.b/%ZZ" (invalid percent escape)
+    let sanBadPctUri = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x11; 0x86; 0x0F; 0x68; 0x74; 0x74; 0x70; 0x73; 0x3A; 0x2F; 0x2F; 0x61; 0x2E; 0x62; 0x2F; 0x25; 0x5A; 0x5A ]
+    let sanBadEmail = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x06; 0x81; 0x04; 0x74; 0x65; 0x73; 0x74 ]
+    // "a..b@a.b" (consecutive dot in local-part)
+    let sanDotDotEmail = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x0A; 0x81; 0x08; 0x61; 0x2E; 0x2E; 0x62; 0x40; 0x61; 0x2E; 0x62 ]
+    let sanEdiNull = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x04; 0xA5; 0x02; 0x05; 0x00 ]
+    let sanEmptyDir = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x04; 0xA4; 0x02; 0x30; 0x00 ]
+    checkTest "neg_gn_empty_othername" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanEmptyOther) oid44 sig44))))
+    checkTest "neg_gn_x400_fail_closed" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanX400) oid44 sig44))))
+    checkTest "neg_gn_unterminated_regid" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanBadRegId) oid44 sig44))))
+    checkTest "neg_san_dns_embedded_nul" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanDnsNul) oid44 sig44))))
+    checkTest "neg_san_uri_relative" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanRelUri) oid44 sig44))))
+    // "https://a.b:abc/" (non-numeric port), "https://*.a.b/" (wildcard domain host),
+    // "https://[1:2]/" (short IPv6), "https://[1::2::3]/" (double ::), "https://[u@a.b/" (userinfo bracket),
+    // "https://a.b/#a#b" (double fragment), plus POSITIVE "https://[2001:db8::1]:443/p#f"
+    let sanBadPortUri = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x12; 0x86; 0x10; 0x68; 0x74; 0x74; 0x70; 0x73; 0x3A; 0x2F; 0x2F; 0x61; 0x2E; 0x62; 0x3A; 0x61; 0x62; 0x63; 0x2F ]
+    let sanWildUri = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x10; 0x86; 0x0E; 0x68; 0x74; 0x74; 0x70; 0x73; 0x3A; 0x2F; 0x2F; 0x2A; 0x2E; 0x61; 0x2E; 0x62; 0x2F ]
+    let sanIpv6Short = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x10; 0x86; 0x0E; 0x68; 0x74; 0x74; 0x70; 0x73; 0x3A; 0x2F; 0x2F; 0x5B; 0x31; 0x3A; 0x32; 0x5D; 0x2F ]
+    let sanIpv6Dbl = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x14; 0x86; 0x12; 0x68; 0x74; 0x74; 0x70; 0x73; 0x3A; 0x2F; 0x2F; 0x5B; 0x31; 0x3A; 0x3A; 0x32; 0x3A; 0x3A; 0x33; 0x5D; 0x2F ]
+    let sanUserBrack = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x11; 0x86; 0x0F; 0x68; 0x74; 0x74; 0x70; 0x73; 0x3A; 0x2F; 0x2F; 0x5B; 0x75; 0x40; 0x61; 0x2E; 0x62; 0x2F ]
+    // "https://a.b:/" (13 bytes) & "https://[::1]:/" (15 bytes): explicit ':' with empty port -> MUST REJECT!
+    let sanEmptyPort = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x0F; 0x86; 0x0D; 0x68; 0x74; 0x74; 0x70; 0x73; 0x3A; 0x2F; 0x2F; 0x61; 0x2E; 0x62; 0x3A; 0x2F ]
+    let sanIpv6EmptyPort = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x11; 0x86; 0x0F; 0x68; 0x74; 0x74; 0x70; 0x73; 0x3A; 0x2F; 0x2F; 0x5B; 0x3A; 0x3A; 0x31; 0x5D; 0x3A; 0x2F ]
+    // Wildcard dNSName positive & negatives: "*.a.b" (OK), "a.*.b" (ERR), "f*.a.b" (ERR)
+    let sanDnsWildOk = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x07; 0x82; 0x05; 0x2A; 0x2E; 0x61; 0x2E; 0x62 ]
+    let sanDnsWildInner = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x07; 0x82; 0x05; 0x61; 0x2E; 0x2A; 0x2E; 0x62 ]
+    let sanDnsWildPartial = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x08; 0x82; 0x06; 0x66; 0x2A; 0x2E; 0x61; 0x2E; 0x62 ]
+    let sanDblFrag = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x12; 0x86; 0x10; 0x68; 0x74; 0x74; 0x70; 0x73; 0x3A; 0x2F; 0x2F; 0x61; 0x2E; 0x62; 0x2F; 0x23; 0x61; 0x23; 0x62 ]
+    let sanGoodIpv6Uri = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x1F; 0x86; 0x1D; 0x68; 0x74; 0x74; 0x70; 0x73; 0x3A; 0x2F; 0x2F; 0x5B; 0x32; 0x30; 0x30; 0x31; 0x3A; 0x64; 0x62; 0x38; 0x3A; 0x3A; 0x31; 0x5D; 0x3A; 0x34; 0x34; 0x33; 0x2F; 0x70; 0x23; 0x66 ]
+    // "a@*.a.b" (wildcard domain in mailbox)
+    let sanWildEmail = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x09; 0x81; 0x07; 0x61; 0x40; 0x2A; 0x2E; 0x61; 0x2E; 0x62 ]
+    checkTest "pos_san_uri_ipv6_valid" (match X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanGoodIpv6Uri) oid44 sig44)) with | Ok _ -> true | Error _ -> false)
+    checkTest "pos_san_dns_leftmost_wildcard" (match X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanDnsWildOk) oid44 sig44)) with | Ok _ -> true | Error _ -> false)
+    checkTest "neg_san_dns_inner_wildcard" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanDnsWildInner) oid44 sig44))))
+    checkTest "neg_san_dns_partial_wildcard" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanDnsWildPartial) oid44 sig44))))
+    checkTest "neg_san_uri_bad_percent" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanBadPctUri) oid44 sig44))))
+    checkTest "neg_san_uri_nonnumeric_port" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanBadPortUri) oid44 sig44))))
+    checkTest "neg_san_uri_empty_port" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanEmptyPort) oid44 sig44))))
+    checkTest "neg_san_uri_ipv6_empty_port" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanIpv6EmptyPort) oid44 sig44))))
+    checkTest "neg_san_uri_wildcard_host" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanWildUri) oid44 sig44))))
+    checkTest "neg_san_uri_ipv6_short" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanIpv6Short) oid44 sig44))))
+    checkTest "neg_san_uri_ipv6_double_compress" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanIpv6Dbl) oid44 sig44))))
+    checkTest "neg_san_uri_userinfo_bracket" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanUserBrack) oid44 sig44))))
+    checkTest "neg_san_uri_double_fragment" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanDblFrag) oid44 sig44))))
+    checkTest "neg_san_rfc822_no_at" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanBadEmail) oid44 sig44))))
+    checkTest "neg_san_rfc822_double_dot" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanDotDotEmail) oid44 sig44))))
+    checkTest "neg_san_rfc822_wildcard_domain" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanWildEmail) oid44 sig44))))
+    checkTest "neg_san_ediparty_null" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanEdiNull) oid44 sig44))))
+    checkTest "neg_san_empty_dirname" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanEmptyDir) oid44 sig44))))
+
+    // 4m6. Certificate-local RFC 5280 + RFC 9881 §5 / RFC 9909 §6 extension consistency:
+    let kuDigSigOnly = buildExtension [ 0x55; 0x1D; 0x0F ] true false [ 0x03; 0x02; 0x07; 0x80 ]
+    let kuCrlSignOnly = buildExtension [ 0x55; 0x1D; 0x0F ] true false [ 0x03; 0x02; 0x01; 0x02 ]
+    let kuDigAndCrl = buildExtension [ 0x55; 0x1D; 0x0F ] true false [ 0x03; 0x02; 0x01; 0x82 ]
+    let bcEeFalse = buildExtension [ 0x55; 0x1D; 0x13 ] false false [ 0x30; 0x00 ]
+    let bcCaWithPathLen = buildExtension [ 0x55; 0x1D; 0x13 ] true false [ 0x30; 0x06; 0x01; 0x01; 0xFF; 0x02; 0x01; 0x01 ]
+    let bcNonCritCa = buildExtension [ 0x55; 0x1D; 0x13 ] false false [ 0x30; 0x03; 0x01; 0x01; 0xFF ]
+    let kuMixedEnciph = buildExtension [ 0x55; 0x1D; 0x0F ] true false [ 0x03; 0x02; 0x05; 0xA0 ]
+    let kuCertSignOnly = buildExtension [ 0x55; 0x1D; 0x0F ] true false [ 0x03; 0x02; 0x02; 0x04 ]
+    // digitalSignature + keyCertSign (0x84, unused=2) isolates the keyCertSign-without-CA rule past the EE digitalSignature check!
+    let kuDigAndCertSign = buildExtension [ 0x55; 0x1D; 0x0F ] true false [ 0x03; 0x02; 0x02; 0x84 ]
+    let ncNoCa = buildExtension [ 0x55; 0x1D; 0x1E ] true false [ 0x30; 0x08; 0xA0; 0x06; 0x30; 0x04; 0x82; 0x02; 0x61; 0x62 ]
+    // Positive control: end-entity cert with BasicConstraints CA:FALSE + KeyUsage digitalSignature
+    checkTest "pos_ee_digsig_ku" (match X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false (concatTwo bcEeFalse kuDigSigOnly)) oid44 sig44)) with | Ok _ -> true | Error _ -> false)
+    checkTest "neg_ku_pq_key_encipherment_forbidden" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false kuMixedEnciph) oid44 sig44))))
+    checkTest "neg_ee_crlsign_only_ku" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false kuCrlSignOnly) oid44 sig44))))
+    checkTest "neg_ca_noncrit_bc_no_ku" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false bcNonCritCa) oid44 sig44))))
+    checkTest "neg_ku_keycertsign_without_ca" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false kuDigAndCertSign) oid44 sig44))))
+    checkTest "neg_ca_keycertsign_noncrit_bc" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false (concatTwo bcNonCritCa kuCertSignOnly)) oid44 sig44))))
+    checkTest "neg_ca_pathlen_no_ku" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false bcCaWithPathLen) oid44 sig44))))
+    checkTest "neg_ca_pathlen_without_keycertsign" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false (concatTwo bcCaWithPathLen kuDigSigOnly)) oid44 sig44))))
+    checkTest "neg_nc_without_ca" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false ncNoCa) oid44 sig44))))
+    // Non-contiguous IPv4 CIDR mask 10.0.0.0 / 255.0.255.0 on a valid CA -> MUST REJECT!
+    let ncBadMaskOnCa = concatTwo (buildFullExtensions false) (buildExtension [ 0x55; 0x1D; 0x1E ] true false [ 0x30; 0x0E; 0xA0; 0x0C; 0x30; 0x0A; 0x87; 0x08; 10; 0; 0; 0; 255; 0; 255; 0 ])
+    // Wildcard dNSName "*.a.b" in NameConstraints on a valid CA -> MUST REJECT!
+    let ncWildDnsOnCa = concatTwo (buildFullExtensions false) (buildExtension [ 0x55; 0x1D; 0x1E ] true false [ 0x30; 0x0B; 0xA0; 0x09; 0x30; 0x07; 0x82; 0x05; 0x2A; 0x2E; 0x61; 0x2E; 0x62 ])
+    checkTest "neg_nc_noncontiguous_ip_mask" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false ncBadMaskOnCa) oid44 sig44))))
+    checkTest "neg_nc_dns_wildcard" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false ncWildDnsOnCa) oid44 sig44))))
+
+    // 4m6b. DN rules (CN=NULL, CN > 64 bytes, dnQualifier UTF8String) & Empty-Subject CA / CRL-issuer -> PkixMalformedCertificate
+    let buildCertWithCustomNames (issuerRaw: int array) (subjRaw: int array) (extsRaw: int array) : int array =
+        let algId = writeAlgId oid44 false
+        let valDer : int array =
+            [ 0x30; 0x1E
+              0x17; 0x0D; 0x32; 0x36; 0x31; 0x32; 0x31; 0x35; 0x30; 0x30; 0x30; 0x30; 0x30; 0x30; 0x5A
+              0x17; 0x0D; 0x32; 0x37; 0x31; 0x32; 0x31; 0x35; 0x30; 0x30; 0x30; 0x30; 0x30; 0x30; 0x5A ]
+        let spkiDer =
+            match DerCodec.initWriter (pk44.Length + 64) with
+            | Error _ -> Array.zeroCreate 0
+            | Ok sw ->
+                let _ = DerCodec.writeBitString sw 0 (toRoView pk44)
+                let pkBs : int array = Array.zeroCreate (DerCodec.writerLength sw)
+                let _ = DerCodec.copyWriterInto sw (View.ofArray pkBs)
+                let body = concatTwo algId pkBs
+                match DerCodec.initWriter (body.Length + 16) with
+                | Error _ -> Array.zeroCreate 0
+                | Ok ssw ->
+                    let _ = DerCodec.writeSequence ssw (toRoView body)
+                    let o : int array = Array.zeroCreate (DerCodec.writerLength ssw)
+                    let _ = DerCodec.copyWriterInto ssw (View.ofArray o)
+                    o
+        let extWrap =
+            if extsRaw.Length = 0 then Array.zeroCreate 0
+            else
+                match DerCodec.initWriter (extsRaw.Length + 32) with
+                | Error _ -> Array.zeroCreate 0
+                | Ok esw ->
+                    let _ = DerCodec.writeSequence esw (toRoView extsRaw)
+                    let es : int array = Array.zeroCreate (DerCodec.writerLength esw)
+                    let _ = DerCodec.copyWriterInto esw (View.ofArray es)
+                    match DerCodec.initWriter (es.Length + 16) with
+                    | Error _ -> Array.zeroCreate 0
+                    | Ok exw ->
+                        let _ = DerCodec.writeContextExplicit exw 3 (toRoView es)
+                        let o : int array = Array.zeroCreate (DerCodec.writerLength exw)
+                        let _ = DerCodec.copyWriterInto exw (View.ofArray o)
+                        o
+        let verSer : int array = [ 0xA0; 0x03; 0x02; 0x01; 0x02; 0x02; 0x01; 0x42 ]
+        let tbsBody = concatTwo (concatTwo (concatTwo verSer algId) (concatTwo issuerRaw valDer)) (concatTwo (concatTwo subjRaw spkiDer) extWrap)
+        let tbsDer =
+            match DerCodec.initWriter (tbsBody.Length + 16) with
+            | Error _ -> Array.zeroCreate 0
+            | Ok tw ->
+                let _ = DerCodec.writeSequence tw (toRoView tbsBody)
+                let o : int array = Array.zeroCreate (DerCodec.writerLength tw)
+                let _ = DerCodec.copyWriterInto tw (View.ofArray o)
+                o
+        wrapCertDer tbsDer oid44 sig44
+    let goodName = buildSimpleName [ 0x70; 0x71 ]
+    let cnNullName : int array = [ 0x30; 0x0B; 0x31; 0x09; 0x30; 0x07; 0x06; 0x03; 0x55; 0x04; 0x03; 0x05; 0x00 ]
+    let cn65Bytes : int array = Array.zeroCreate 65
+    let mutable cni = 0
+    while cni < 65 do
+        cn65Bytes.[cni] <- 0x61
+        cni <- cni + 1
+    let cn65Name = buildSimpleName cn65Bytes
+    // dnQualifier (2.5.4.46 = 55 04 2E) with UTF8String (0C) instead of PrintableString (13)
+    let dnQualUtf8Name : int array = [ 0x30; 0x0C; 0x31; 0x0A; 0x30; 0x08; 0x06; 0x03; 0x55; 0x04; 0x2E; 0x0C; 0x01; 0x41 ]
+    // 33 UTF-8 'é' characters = 66 bytes, 33 code points <= 64 (MUST PASS!)
+    let cn33Utf8 : int array = Array.zeroCreate 66
+    let mutable u8i = 0
+    while u8i < 33 do
+        cn33Utf8.[u8i * 2] <- 0xC3
+        cn33Utf8.[u8i * 2 + 1] <- 0xA9
+        u8i <- u8i + 1
+    let cn33Name = buildSimpleName cn33Utf8
+    // X.520 name (2.5.4.41 = 55 04 29) with IA5String (16) -> MUST FAIL (DirectoryString only!)
+    let x520NameIa5 : int array = [ 0x30; 0x0C; 0x31; 0x0A; 0x30; 0x08; 0x06; 0x03; 0x55; 0x04; 0x29; 0x16; 0x01; 0x41 ]
+    let emptyName : int array = [ 0x30; 0x00 ]
+    let critSanDns = buildExtension [ 0x55; 0x1D; 0x11 ] true false [ 0x30; 0x0D; 0x82; 0x0B; 0x73; 0x61; 0x66; 0x65; 0x73; 0x73; 0x6C; 0x2E; 0x64; 0x65; 0x76 ]
+    // 257-char X.520 surname (2.5.4.4, ub-name=32768) -> MUST PASS!
+    let sn257 : int array = Array.zeroCreate 257
+    let mutable sni = 0
+    while sni < 257 do
+        sn257.[sni] <- 0x41
+        sni <- sni + 1
+    let sn257Name =
+        match DerCodec.initWriter 320 with
+        | Error _ -> Array.zeroCreate 0
+        | Ok atvW ->
+            let _ = DerCodec.writeOidBytes atvW (toRoView [ 0x55; 0x04; 0x04 ])
+            let _ = DerCodec.writeUtf8String atvW (toRoView sn257)
+            let b : int array = Array.zeroCreate (DerCodec.writerLength atvW)
+            let _ = DerCodec.copyWriterInto atvW (View.ofArray b)
+            match DerCodec.initWriter 340 with
+            | Error _ -> Array.zeroCreate 0
+            | Ok sqW ->
+                let _ = DerCodec.writeSequence sqW (toRoView b)
+                let sq : int array = Array.zeroCreate (DerCodec.writerLength sqW)
+                let _ = DerCodec.copyWriterInto sqW (View.ofArray sq)
+                match DerCodec.initWriter 360 with
+                | Error _ -> Array.zeroCreate 0
+                | Ok rdW ->
+                    let _ = DerCodec.writeSetOf rdW (toRoView sq)
+                    let rd : int array = Array.zeroCreate (DerCodec.writerLength rdW)
+                    let _ = DerCodec.copyWriterInto rdW (View.ofArray rd)
+                    match DerCodec.initWriter 380 with
+                    | Error _ -> Array.zeroCreate 0
+                    | Ok nmW ->
+                        let _ = DerCodec.writeSequence nmW (toRoView rd)
+                        let nm : int array = Array.zeroCreate (DerCodec.writerLength nmW)
+                        let _ = DerCodec.copyWriterInto nmW (View.ofArray nm)
+                        nm
+    checkTest "pos_dn_utf8_33_accented_cn" (match X509Parser.parseCertificate (toRoView (buildCertWithCustomNames goodName cn33Name (buildFullExtensions false))) with | Ok _ -> true | Error _ -> false)
+    checkTest "pos_dn_surname_257_chars" (match X509Parser.parseCertificate (toRoView (buildCertWithCustomNames goodName sn257Name (buildFullExtensions false))) with | Ok _ -> true | Error _ -> false)
+    checkTest "neg_dn_cn_null" (isPkixErr PkixMalformedCertificate (X509Parser.parseCertificate (toRoView (buildCertWithCustomNames cnNullName goodName (buildFullExtensions false)))))
+    checkTest "neg_dn_cn_over_64" (isPkixErr PkixMalformedCertificate (X509Parser.parseCertificate (toRoView (buildCertWithCustomNames cn65Name goodName (buildFullExtensions false)))))
+    checkTest "neg_dn_dnqualifier_utf8" (isPkixErr PkixMalformedCertificate (X509Parser.parseCertificate (toRoView (buildCertWithCustomNames dnQualUtf8Name goodName (buildFullExtensions false)))))
+    // Unrecognized DN OID 1.2.3.4 (2A 03 04) with IA5String (16) -> MUST REJECT!
+    let unkOidIa5Name : int array = [ 0x30; 0x0C; 0x31; 0x0A; 0x30; 0x08; 0x06; 0x03; 0x2A; 0x03; 0x04; 0x16; 0x01; 0x41 ]
+    checkTest "neg_dn_x520name_ia5_rejected" (isPkixErr PkixMalformedCertificate (X509Parser.parseCertificate (toRoView (buildCertWithCustomNames x520NameIa5 goodName (buildFullExtensions false)))))
+    checkTest "neg_dn_unknown_oid_ia5_rejected" (isPkixErr PkixMalformedCertificate (X509Parser.parseCertificate (toRoView (buildCertWithCustomNames unkOidIa5Name goodName (buildFullExtensions false)))))
+    checkTest "neg_ca_empty_subject_with_crit_san" (isPkixErr PkixMalformedCertificate (X509Parser.parseCertificate (toRoView (buildCertWithCustomNames goodName emptyName (concatTwo (buildFullExtensions false) critSanDns)))))
+    checkTest "neg_crl_issuer_empty_subject" (isPkixErr PkixMalformedCertificate (X509Parser.parseCertificate (toRoView (buildCertWithCustomNames goodName emptyName (concatTwo kuDigAndCrl critSanDns)))))
+
+    // 4m7. RFC 5280 §4.1.2.5 strict Validity time checks (GeneralizedTime < 2050, fractional GeneralizedTime, invalid UTCTime month)
+    let buildCertWithRawValidity (rawValBody: int array) : int array =
+        let algId = writeAlgId oid44 false
+        let nameDer = buildSimpleName [ 0x70; 0x71 ]
+        let valSeq =
+            match DerCodec.initWriter 64 with
+            | Error _ -> Array.zeroCreate 0
+            | Ok vw ->
+                let _ = DerCodec.writeSequence vw (toRoView rawValBody)
+                let b : int array = Array.zeroCreate (DerCodec.writerLength vw)
+                let _ = DerCodec.copyWriterInto vw (View.ofArray b)
+                b
+        let spkiDer =
+            match DerCodec.initWriter (pk44.Length + 64) with
+            | Error _ -> Array.zeroCreate 0
+            | Ok sw ->
+                let _ = DerCodec.writeBitString sw 0 (toRoView pk44)
+                let pkBs : int array = Array.zeroCreate (DerCodec.writerLength sw)
+                let _ = DerCodec.copyWriterInto sw (View.ofArray pkBs)
+                let body = concatTwo algId pkBs
+                match DerCodec.initWriter (body.Length + 16) with
+                | Error _ -> Array.zeroCreate 0
+                | Ok ssw ->
+                    let _ = DerCodec.writeSequence ssw (toRoView body)
+                    let o : int array = Array.zeroCreate (DerCodec.writerLength ssw)
+                    let _ = DerCodec.copyWriterInto ssw (View.ofArray o)
+                    o
+        let verSer : int array = [ 0xA0; 0x03; 0x02; 0x01; 0x02; 0x02; 0x01; 0x42 ]
+        let tbsBody = concatTwo (concatTwo (concatTwo verSer algId) (concatTwo nameDer valSeq)) (concatTwo nameDer spkiDer)
+        let tbsDer =
+            match DerCodec.initWriter (tbsBody.Length + 16) with
+            | Error _ -> Array.zeroCreate 0
+            | Ok tw ->
+                let _ = DerCodec.writeSequence tw (toRoView tbsBody)
+                let o : int array = Array.zeroCreate (DerCodec.writerLength tw)
+                let _ = DerCodec.copyWriterInto tw (View.ofArray o)
+                o
+        wrapCertDer tbsDer oid44 sig44
+    // GeneralizedTime 20491231235959Z (< 2050) + 20510101000000Z
+    let gtPre2050 : int array =
+        [ 0x18; 0x0F; 0x32; 0x30; 0x34; 0x39; 0x31; 0x32; 0x33; 0x31; 0x32; 0x33; 0x35; 0x39; 0x35; 0x39; 0x5A
+          0x18; 0x0F; 0x32; 0x30; 0x35; 0x31; 0x30; 0x31; 0x30; 0x31; 0x30; 0x30; 0x30; 0x30; 0x30; 0x30; 0x5A ]
+    // Fractional GeneralizedTime 20510101000000.5Z + 20600101000000Z
+    let gtFrac : int array =
+        [ 0x18; 0x11; 0x32; 0x30; 0x35; 0x31; 0x30; 0x31; 0x30; 0x31; 0x30; 0x30; 0x30; 0x30; 0x30; 0x30; 0x2E; 0x35; 0x5A
+          0x18; 0x0F; 0x32; 0x30; 0x36; 0x30; 0x30; 0x31; 0x30; 0x31; 0x30; 0x30; 0x30; 0x30; 0x30; 0x30; 0x5A ]
+    // Invalid UTCTime month 261301000000Z + 271215000000Z
+    let utcBadMonth : int array =
+        [ 0x17; 0x0D; 0x32; 0x36; 0x31; 0x33; 0x30; 0x31; 0x30; 0x30; 0x30; 0x30; 0x30; 0x30; 0x5A
+          0x17; 0x0D; 0x32; 0x37; 0x31; 0x32; 0x31; 0x35; 0x30; 0x30; 0x30; 0x30; 0x30; 0x30; 0x5A ]
+    checkTest "neg_generalized_time_pre2050" (isPkixErr PkixMalformedValidity (X509Parser.parseCertificate (toRoView (buildCertWithRawValidity gtPre2050))))
+    checkTest "neg_generalized_time_fractional" (isPkixErr PkixMalformedValidity (X509Parser.parseCertificate (toRoView (buildCertWithRawValidity gtFrac))))
+    checkTest "neg_utctime_invalid_month" (isPkixErr PkixMalformedValidity (X509Parser.parseCertificate (toRoView (buildCertWithRawValidity utcBadMonth))))
+
+    // 4n. FN-DSA-512 (1.3.9999.3.16) & FN-DSA-1024 (1.3.9999.3.19) parse cleanly & dispatch to FnDsaVerify.verifyIpd
+    let pFn = fnDsaParamsOf FnDsa512Param
+    let fakeFnPk : int array = Array.zeroCreate pFn.PublicKeyBytes
+    fakeFnPk.[0] <- 0x09 // FN-DSA-512 IPD header byte
+    fakeFnPk.[1] <- 0x01
+    let fakeFnSig : int array = Array.zeroCreate pFn.SignatureBytes
+    fakeFnSig.[0] <- 0x39
+    let oidFn512 : int array = [ 0x2B; 0xCE; 0x0F; 0x03; 0x10 ]
+    let tbsFn = buildTbsDer oidFn512 false oidFn512 fakeFnPk false false (buildFullExtensions false)
+    let certFn = wrapCertDer tbsFn oidFn512 fakeFnSig
+    match X509Parser.parseCertificate (toRoView certFn) with
+    | Ok pFnCert ->
+        checkTest "fndsa512_parse_ok" (PkixOids.pqAlgCode (X509Parser.signatureAlgorithm pFnCert) = 512)
+        checkTest "fndsa512_invalid_sig_rejected" (isPkixErr PkixSignatureInvalid (X509Verify.verifySelfSignedCertificate Policy.defaultOptions (toRoView certFn)))
+    | Error _ -> checkTest "fndsa512_parse_ok" false
+
+    let pFn1024 = fnDsaParamsOf FnDsa1024Param
+    let fakeFnPk1024 : int array = Array.zeroCreate pFn1024.PublicKeyBytes
+    fakeFnPk1024.[0] <- 0x0A // FN-DSA-1024 IPD header byte
+    fakeFnPk1024.[1] <- 0x01
+    let fakeFnSig1024 : int array = Array.zeroCreate pFn1024.SignatureBytes
+    fakeFnSig1024.[0] <- 0x3A
+    let oidFn1024 : int array = [ 0x2B; 0xCE; 0x0F; 0x03; 0x13 ]
+    let tbsFn1024 = buildTbsDer oidFn1024 false oidFn1024 fakeFnPk1024 false false (buildFullExtensions false)
+    let certFn1024 = wrapCertDer tbsFn1024 oidFn1024 fakeFnSig1024
+    match X509Parser.parseCertificate (toRoView certFn1024) with
+    | Ok pFnCert1024 ->
+        checkTest "fndsa1024_parse_ok" (PkixOids.pqAlgCode (X509Parser.signatureAlgorithm pFnCert1024) = 1024)
+        checkTest "fndsa1024_invalid_sig_rejected" (isPkixErr PkixSignatureInvalid (X509Verify.verifySelfSignedCertificate Policy.defaultOptions (toRoView certFn1024)))
+    | Error _ -> checkTest "fndsa1024_parse_ok" false
+
+    Console.writeln $"SafeSSL.PkixTests: passed={passed} failed={failed}"
+    if failed = 0 then 0 else 1
+
+let resolveProfile (profile: string) : Option<PolicyOptions> =
+    if profile = "default" then Some Policy.defaultOptions
+    elif profile = "cnsa20" then Some Policy.cnsa20Options
+    else None
+
+let runFnDsaE2E (is1024: bool) (fHex: string) (gHex: string) (bigFHex: string) (bigGHex: string) : int =
+    let hexToSigned8 (s: string) : Option<int array> =
+        match hexToBytesChecked s with
+        | None -> None
+        | Some raw ->
+            let out : int array = Array.zeroCreate raw.Length
+            let mutable i = 0
+            while i < raw.Length do
+                let b = raw.[i]
+                out.[i] <- if b >= 128 then b - 256 else b
+                i <- i + 1
+            Some out
+    match hexToSigned8 fHex, hexToSigned8 gHex, hexToSigned8 bigFHex, hexToSigned8 bigGHex with
+    | Some fP, Some gP, Some bigFP, Some bigGP ->
+        let param = if is1024 then FnDsa1024Param else FnDsa512Param
+        let expectedCode = if is1024 then 1024 else 512
+        let oidFn : int array = if is1024 then [ 0x2B; 0xCE; 0x0F; 0x03; 0x13 ] else [ 0x2B; 0xCE; 0x0F; 0x03; 0x10 ]
+        let tag = if is1024 then "FNDSA1024_E2E" else "FNDSA512_E2E"
+        let ekRes =
+            if is1024 then
+                FnDsaFixedPoint.expandKatSecretKeyUnfiltered param (toRoView fP) (toRoView gP) (toRoView bigFP) (toRoView bigGP)
+            else
+                FnDsaFixedPoint.expandAdmittedSecretKey param (toRoView fP) (toRoView gP) (toRoView bigFP) (toRoView bigGP)
+        match ekRes with
+        | Error _ ->
+            Console.writeln $"{tag}_EXPAND_ERR"
+            1
+        | Ok ek ->
+            let pFn = fnDsaParamsOf param
+            let pkFn : int array = Array.zeroCreate pFn.PublicKeyBytes
+            let sigFn : int array = Array.zeroCreate pFn.SignatureBytes
+            match FnDsaFixedPoint.exportPublicKeyInto ek FnDsaIpdV1 (View.ofArray pkFn) with
+            | Error _ ->
+                FnDsaFixedPoint.zeroizeExpandedKey ek
+                Console.writeln $"{tag}_PK_ERR"
+                1
+            | Ok () ->
+                let tbsFn = buildTbsDer oidFn false oidFn pkFn false false (buildFullExtensions true)
+                let sc = FnDsaFixedPoint.createSignScratch param
+                let emptyCtx : int array = Array.zeroCreate 0
+                let signOk =
+                    if is1024 then
+                        let n40 = makeSeed 71 40
+                        let s56 = makeSeed 72 56
+                        let outS2 : int array = Array.zeroCreate 1024
+                        match FnDsaFixedPoint.signDeterministicKatInto ek FnDsaIpdV1 (toRoView tbsFn) (toRoView emptyCtx) (toRoView n40) (toRoView s56) sc (View.ofArray outS2) (View.ofArray sigFn) with
+                        | Ok () -> true
+                        | Error _ -> false
+                    else
+                        let ent48 = makeSeed 51 48
+                        let nonce16 = makeSeed 52 16
+                        let emptyPers : int array = Array.zeroCreate 0
+                        match Drbg.ctrDrbgInstantiate true (toRoView ent48) (toRoView nonce16) (toRoView emptyPers) 1024 4096 with
+                        | Error _ -> false
+                        | Ok drbg ->
+                            let r =
+                                match FnDsaFixedPoint.signWithDrbgInto ek FnDsaIpdV1 drbg (toRoView tbsFn) (toRoView emptyCtx) sc (View.ofArray sigFn) with
+                                | Ok () -> true
+                                | Error _ -> false
+                            Drbg.ctrDrbgZeroize drbg
+                            r
+                FnDsaFixedPoint.zeroizeSignScratch sc
+                FnDsaFixedPoint.zeroizeExpandedKey ek
+                if not signOk then
+                    Console.writeln $"{tag}_SIGN_ERR"
+                    1
+                else
+                    let certFn = wrapCertDer tbsFn oidFn sigFn
+                    let okDefault =
+                        match X509Verify.verifySelfSignedCertificate Policy.defaultOptions (toRoView certFn) with
+                        | Ok parsed -> PkixOids.pqAlgCode (X509Parser.signatureAlgorithm parsed) = expectedCode
+                        | Error _ -> false
+                    let cnsaBlocked = isPkixErr (PkixPolicyRejected ErrBlockedByProfile) (X509Verify.verifySelfSignedCertificate Policy.cnsa20Options (toRoView certFn))
+                    let tamperFn : int array = Array.zeroCreate certFn.Length
+                    let mutable ti = 0
+                    while ti < certFn.Length do
+                        tamperFn.[ti] <- certFn.[ti]
+                        ti <- ti + 1
+                    tamperFn.[15] <- tamperFn.[15] ^^^ 1
+                    let tamperRej = isPkixErr PkixSignatureInvalid (X509Verify.verifySelfSignedCertificate Policy.defaultOptions (toRoView tamperFn))
+                    Console.writeln $"{tag} okDefault={okDefault} cnsaBlocked={cnsaBlocked} tamperRej={tamperRej} certBytes={certFn.Length}"
+                    if okDefault && cnsaBlocked && tamperRej then 0 else 1
+    | _ ->
+        Console.writeln "INVALID_HEX"
+        2
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length = 0 then
+        runSelfContainedSuite ()
+    elif argv.[0] = "--verify-hex" && argv.Length = 3 then
+        match resolveProfile argv.[1], hexToBytesChecked argv.[2] with
+        | None, _ ->
+            Console.writeln "INVALID_PROFILE"
+            2
+        | _, None ->
+            Console.writeln "INVALID_HEX"
+            2
+        | Some opts, Some certBytes ->
+            match X509Verify.verifySelfSignedCertificate opts (toRoView certBytes) with
+            | Ok parsed ->
+                let code = PkixOids.pqAlgCode (X509Parser.signatureAlgorithm parsed)
+                let ex = X509Parser.extensions parsed
+                Console.writeln $"VERIFY_OK alg={code} isCa={ex.IsCa} ku={ex.KeyUsageMask} eku={ex.EkuMask} san={ex.SanCount} ski={ex.SkiLength} aki={ex.AkiKeyIdLength} ncPerm={ex.PermittedSubtreeCount}"
+                0
+            | Error e ->
+                let ec = pkixErrCode e
+                Console.writeln $"VERIFY_ERR code={ec}"
+                1
+    elif argv.[0] = "--verify-chain-hex" && argv.Length = 4 then
+        match resolveProfile argv.[1], hexToBytesChecked argv.[2], hexToBytesChecked argv.[3] with
+        | None, _, _ ->
+            Console.writeln "INVALID_PROFILE"
+            2
+        | _, None, _ ->
+            Console.writeln "INVALID_HEX"
+            2
+        | _, _, None ->
+            Console.writeln "INVALID_HEX"
+            2
+        | Some opts, Some leafBytes, Some issuerBytes ->
+            match X509Parser.parseCertificate (toRoView issuerBytes) with
+            | Error e ->
+                let ec = pkixErrCode e
+                Console.writeln $"ISSUER_PARSE_ERR code={ec}"
+                1
+            | Ok issuerCert ->
+                match X509Parser.parseCertificate (toRoView leafBytes) with
+                | Error e ->
+                    let ec = pkixErrCode e
+                    Console.writeln $"LEAF_PARSE_ERR code={ec}"
+                    1
+                | Ok leafCert ->
+                    let pkLen = X509Parser.publicKeyLength issuerCert
+                    let pkBuf : int array = Array.zeroCreate pkLen
+                    match X509Parser.copyPublicKeyInto issuerCert (View.ofArray pkBuf) with
+                    | Error e ->
+                        let ec = pkixErrCode e
+                        Console.writeln $"ISSUER_PK_ERR code={ec}"
+                        1
+                    | Ok _ ->
+                        let issuerAlg = X509Parser.publicKeyAlgorithm issuerCert
+                        match X509Verify.verifyCertificateSignature opts leafCert issuerAlg (toRoView pkBuf) with
+                        | Ok () ->
+                            let code = PkixOids.pqAlgCode (X509Parser.signatureAlgorithm leafCert)
+                            let ex = X509Parser.extensions leafCert
+                            Console.writeln $"CHAIN_VERIFY_OK alg={code} isCa={ex.IsCa} eku={ex.EkuMask} ski={ex.SkiLength} aki={ex.AkiKeyIdLength}"
+                            0
+                        | Error e ->
+                            let ec = pkixErrCode e
+                            Console.writeln $"CHAIN_VERIFY_ERR code={ec}"
+                            1
+    elif argv.[0] = "--pem-decode-hex" && argv.Length = 3 then
+        match hexToBytesChecked argv.[2] with
+        | None ->
+            Console.writeln "INVALID_HEX"
+            2
+        | Some pemBytes ->
+            let expectedLabel = argv.[1]
+            let dst : int array = Array.zeroCreate 65536
+            match PemCodec.pemDecodeInto (toRoView pemBytes) (toRoView (String.toBytes expectedLabel)) (View.ofArray dst) with
+            | Ok n ->
+                Console.writeln $"PEM_OK bytes={n}"
+                0
+            | Error e ->
+                let eName =
+                    match e with
+                    | Asn1MalformedPem -> "Asn1MalformedPem"
+                    | Asn1PemLabelMismatch -> "Asn1PemLabelMismatch"
+                    | Asn1InvalidBase64 -> "Asn1InvalidBase64"
+                    | Asn1PemLineTooLong -> "Asn1PemLineTooLong"
+                    | Asn1TrailingGarbage -> "Asn1TrailingGarbage"
+                    | Asn1CapacityExceeded -> "Asn1CapacityExceeded"
+                    | Asn1InvalidOctet -> "Asn1InvalidOctet"
+                    | _ -> "Asn1Other"
+                Console.writeln $"PEM_ERR {eName}"
+                1
+    elif argv.[0] = "--fndsa512-e2e" && argv.Length = 5 then
+        runFnDsaE2E false argv.[1] argv.[2] argv.[3] argv.[4]
+    elif argv.[0] = "--fndsa1024-e2e" && argv.Length = 5 then
+        runFnDsaE2E true argv.[1] argv.[2] argv.[3] argv.[4]
+    elif argv.[0] = "--parse-err-hex" && argv.Length = 2 then
+        match hexToBytesChecked argv.[1] with
+        | None ->
+            Console.writeln "INVALID_HEX"
+            2
+        | Some certBytes ->
+            match X509Parser.parseCertificate (toRoView certBytes) with
+            | Ok _ ->
+                Console.writeln "UNEXPECTED_OK"
+                1
+            | Error e ->
+                let ec = pkixErrCode e
+                Console.writeln $"PARSE_ERR code={ec}"
+                0
+    else
+        Console.writeln "INVALID_ARGS"
+        2

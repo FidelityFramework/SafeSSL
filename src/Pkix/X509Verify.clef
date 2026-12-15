@@ -1,0 +1,135 @@
+///{ SafeSSL.Pkix.X509Verify: cryptographic X.509v3 signature verification directly leveraging
+     Fidelity.Cryptography.Signature.Verify (MlDsaVerify, SlhDsaVerify, FnDsaVerify; SAFESSL-ADL-06).
+     - Enforces SafeSSL.Policy admission (DefaultPq, PurePq, PqStrict, Cnsa20) before verification.
+     - Enforces exact issuer algorithm match, octet validity, exact key length, and explicit
+       all-zero ML-DSA public key rejection.
+     - Verifies strictly over ParsedCertificate's own immutable TBSCertificate and signatureValue
+       snapshots (zero buffer-substitution or post-parse TOCTOU mutation).
+     Signature-sealed, gradeZero.
+}///
+module SafeSSL.Pkix.X509Verify
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.MlDsaVerify
+open Fidelity.Cryptography.Signature.SlhDsaVerify
+open Fidelity.Cryptography.Signature.FnDsaVerify
+open SafeSSL.Policy.Policy
+open SafeSSL.Pkix.Pkix
+open SafeSSL.Pkix.PkixOids
+open SafeSSL.Pkix.X509Parser
+
+signature
+    val verifyCertificateSignature (opts: PolicyOptions) (cert: ParsedCertificate) (issuerAlg: PqSignatureAlg) (issuerPk: ReadOnlyView<int>) : Result<unit, PkixError>
+    val verifySelfSignedCertificate (opts: PolicyOptions) (certDer: ReadOnlyView<int>) : Result<ParsedCertificate, PkixError>
+end
+module X509Verify : gradeZero =
+    let emptyCtx : int array = Array.zeroCreate 0
+
+    let isAllZeroView (v: ReadOnlyView<int>) : bool =
+        let n = View.length v
+        let mutable allZ = true
+        let mutable i = 0
+        while i < n && allZ do
+            if v.[i] <> 0 then allZ <- false
+            i <- i + 1
+        allZ
+
+    let mapVerifyOutcome (outcome: VerifyOutcome) : Result<unit, PkixError> =
+        match outcome with
+        | SignatureValid -> Ok ()
+        | MalformedPublicKey -> Error PkixMalformedPublicKey
+        | _ -> Error PkixSignatureInvalid
+
+    let verifyPqRaw
+        (alg: PqSignatureAlg)
+        (pk: ReadOnlyView<int>)
+        (tbs: ReadOnlyView<int>)
+        (sigBytes: ReadOnlyView<int>) : Result<unit, PkixError> =
+        let ctxV = View.asReadOnly (View.ofArray emptyCtx)
+        match alg with
+        | AlgMlDsa44 -> mapVerifyOutcome (MlDsaVerify.verifyPure MlDsa44Param pk tbs ctxV sigBytes)
+        | AlgMlDsa65 -> mapVerifyOutcome (MlDsaVerify.verifyPure MlDsa65Param pk tbs ctxV sigBytes)
+        | AlgMlDsa87 -> mapVerifyOutcome (MlDsaVerify.verifyPure MlDsa87Param pk tbs ctxV sigBytes)
+        | AlgSlhDsaSha2_128s -> mapVerifyOutcome (SlhDsaVerify.verifyPure SlhDsaSha2_128s pk tbs ctxV sigBytes)
+        | AlgSlhDsaSha2_128f -> mapVerifyOutcome (SlhDsaVerify.verifyPure SlhDsaSha2_128f pk tbs ctxV sigBytes)
+        | AlgSlhDsaSha2_192s -> mapVerifyOutcome (SlhDsaVerify.verifyPure SlhDsaSha2_192s pk tbs ctxV sigBytes)
+        | AlgSlhDsaSha2_192f -> mapVerifyOutcome (SlhDsaVerify.verifyPure SlhDsaSha2_192f pk tbs ctxV sigBytes)
+        | AlgSlhDsaSha2_256s -> mapVerifyOutcome (SlhDsaVerify.verifyPure SlhDsaSha2_256s pk tbs ctxV sigBytes)
+        | AlgSlhDsaSha2_256f -> mapVerifyOutcome (SlhDsaVerify.verifyPure SlhDsaSha2_256f pk tbs ctxV sigBytes)
+        | AlgSlhDsaShake_128s -> mapVerifyOutcome (SlhDsaVerify.verifyPure SlhDsaShake_128s pk tbs ctxV sigBytes)
+        | AlgSlhDsaShake_128f -> mapVerifyOutcome (SlhDsaVerify.verifyPure SlhDsaShake_128f pk tbs ctxV sigBytes)
+        | AlgSlhDsaShake_192s -> mapVerifyOutcome (SlhDsaVerify.verifyPure SlhDsaShake_192s pk tbs ctxV sigBytes)
+        | AlgSlhDsaShake_192f -> mapVerifyOutcome (SlhDsaVerify.verifyPure SlhDsaShake_192f pk tbs ctxV sigBytes)
+        | AlgSlhDsaShake_256s -> mapVerifyOutcome (SlhDsaVerify.verifyPure SlhDsaShake_256s pk tbs ctxV sigBytes)
+        | AlgSlhDsaShake_256f -> mapVerifyOutcome (SlhDsaVerify.verifyPure SlhDsaShake_256f pk tbs ctxV sigBytes)
+        | AlgFnDsa512 -> mapVerifyOutcome (FnDsaVerify.verifyIpd FnDsa512Param pk tbs ctxV sigBytes)
+        | AlgFnDsa1024 -> mapVerifyOutcome (FnDsaVerify.verifyIpd FnDsa1024Param pk tbs ctxV sigBytes)
+
+    let verifyCertificateSignature
+        (opts: PolicyOptions)
+        (cert: ParsedCertificate)
+        (issuerAlg: PqSignatureAlg)
+        (issuerPk: ReadOnlyView<int>) : Result<unit, PkixError> =
+        let sigAlg = X509Parser.signatureAlgorithm cert
+        // 1. Policy admission check on certificate signature algorithm (DefaultPq / PurePq / PqStrict / Cnsa20)
+        match Pkix.checkCertificateAlgorithm opts (PkixOids.corePrimitiveOf sigAlg) with
+        | Error pe -> Error pe
+        | Ok _ ->
+            // 2. Issuer key algorithm MUST match certificate signatureAlgorithm
+            if PkixOids.pqAlgCode sigAlg <> PkixOids.pqAlgCode issuerAlg then
+                Error PkixAlgorithmMismatch
+            // 3. Validate issuer public key octets, exact length, and explicit all-zero ML-DSA rejection
+            elif not (Octets.allOctetsValid issuerPk)
+                 || View.length issuerPk <> PkixOids.expectedPublicKeyBytes issuerAlg then
+                Error PkixMalformedPublicKey
+            elif PkixOids.isMlDsa issuerAlg && isAllZeroView issuerPk then
+                Error PkixMalformedPublicKey
+            else
+                let tbsLen = X509Parser.tbsLength cert
+                let sigLen = X509Parser.signatureLength cert
+                if tbsLen <= 0 || sigLen <= 0 || sigLen <> PkixOids.expectedSignatureBytes sigAlg then
+                    Error PkixSignatureInvalid
+                else
+                    let tbsBuf : int array = Array.zeroCreate tbsLen
+                    let sigBuf : int array = Array.zeroCreate sigLen
+                    match X509Parser.copyTbsInto cert (View.ofArray tbsBuf) with
+                    | Error pe ->
+                        Octets.zeroize (View.ofArray tbsBuf)
+                        Error pe
+                    | Ok _ ->
+                        match X509Parser.copySignatureInto cert (View.ofArray sigBuf) with
+                        | Error pe ->
+                            Octets.zeroize (View.ofArray tbsBuf)
+                            Octets.zeroize (View.ofArray sigBuf)
+                            Error pe
+                        | Ok _ ->
+                            let res = verifyPqRaw sigAlg issuerPk (View.asReadOnly (View.ofArray tbsBuf)) (View.asReadOnly (View.ofArray sigBuf))
+                            Octets.zeroize (View.ofArray tbsBuf)
+                            Octets.zeroize (View.ofArray sigBuf)
+                            res
+
+    let verifySelfSignedCertificate (opts: PolicyOptions) (certDer: ReadOnlyView<int>) : Result<ParsedCertificate, PkixError> =
+        match X509Parser.parseCertificate certDer with
+        | Error pe -> Error pe
+        | Ok cert ->
+            let spkiAlg = X509Parser.publicKeyAlgorithm cert
+            // Check subject SPKI algorithm against policy as well (prevents signing a disallowed SPKI under CNSA-2.0)
+            match Pkix.checkCertificateAlgorithm opts (PkixOids.corePrimitiveOf spkiAlg) with
+            | Error pe -> Error pe
+            | Ok _ ->
+                if not (X509Parser.issuerEqualsSubject cert) then
+                    Error PkixMalformedCertificate
+                else
+                    let pkLen = X509Parser.publicKeyLength cert
+                    let pkBuf : int array = Array.zeroCreate pkLen
+                    match X509Parser.copyPublicKeyInto cert (View.ofArray pkBuf) with
+                    | Error pe ->
+                        Octets.zeroize (View.ofArray pkBuf)
+                        Error pe
+                    | Ok _ ->
+                        let vRes = verifyCertificateSignature opts cert spkiAlg (View.asReadOnly (View.ofArray pkBuf))
+                        Octets.zeroize (View.ofArray pkBuf)
+                        match vRes with
+                        | Error pe -> Error pe
+                        | Ok () -> Ok cert

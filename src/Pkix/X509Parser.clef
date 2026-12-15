@@ -1,0 +1,1793 @@
+///{ SafeSSL.Pkix.X509Parser: strict RFC 5280 + LAMPS RFC 9881/9909 + FIPS 206 X.509v3 parser.
+     - Signature-sealed opaque ParsedCertificate holding its own immutable octet-validated RawDer
+       snapshot (zero certificate-buffer substitution or post-parse TOCTOU mutation).
+     - Enforces strict canonical DER via SafeSSL.Asn1, X.509v3 version=2, positive 1..20B serial,
+       inner/outer AlgorithmIdentifier match, ABSENT parameters for PQ OIDs, unconditional
+       PkixLegacyClassicalKeyRetired for classical/weak-hash OIDs, explicit all-zero ML-DSA PK
+       rejection, RFC 5280 UTCTime (1950-2049) / GeneralizedTime (>=2050, no fraction) rules,
+       duplicate extension rejection, unknown critical extension rejection, and all 7 standard
+       extensions (BasicConstraints, KeyUsage, EKU, SAN, SKI, AKI, NameConstraints).
+     Signature-sealed, gradeZero (SAFESSL-ADL-01, SAFESSL-ADL-07).
+}///
+module SafeSSL.Pkix.X509Parser
+
+open Fidelity.Cryptography.Core.Octets
+open SafeSSL.Asn1.Asn1
+open SafeSSL.Asn1.DerCodec
+open SafeSSL.Pkix.Pkix
+open SafeSSL.Pkix.PkixOids
+
+type SanKind =
+    | SanRfc822Name
+    | SanDnsName
+    | SanDirectoryName
+    | SanUri
+    | SanIpAddress
+    | SanOther
+
+type CertExtensionsSummary = {
+    HasBasicConstraints: bool
+    BasicConstraintsCritical: bool
+    IsCa: bool
+    HasPathLen: bool
+    PathLen: int
+    HasKeyUsage: bool
+    KeyUsageCritical: bool
+    KeyUsageMask: int
+    HasEku: bool
+    EkuCritical: bool
+    EkuMask: int
+    HasSan: bool
+    SanCritical: bool
+    SanCount: int
+    HasSki: bool
+    SkiLength: int
+    HasAki: bool
+    AkiKeyIdLength: int
+    HasNameConstraints: bool
+    PermittedSubtreeCount: int
+    ExcludedSubtreeCount: int
+}
+
+signature
+    type ParsedCertificate
+    val maxCertificateBytes : int
+    val maxExtensions : int
+    val maxSanEntries : int
+    val compareDerTime (a: DerTime) (b: DerTime) : int
+    val parseCertificate (certDer: ReadOnlyView<int>) : Result<ParsedCertificate, PkixError>
+    val signatureAlgorithm (cert: ParsedCertificate) : PqSignatureAlg
+    val publicKeyAlgorithm (cert: ParsedCertificate) : PqSignatureAlg
+    val notBefore (cert: ParsedCertificate) : DerTime
+    val notAfter (cert: ParsedCertificate) : DerTime
+    val isValidAt (cert: ParsedCertificate) (now: DerTime) : bool
+    val extensions (cert: ParsedCertificate) : CertExtensionsSummary
+    val serialLength (cert: ParsedCertificate) : int
+    val tbsLength (cert: ParsedCertificate) : int
+    val publicKeyLength (cert: ParsedCertificate) : int
+    val signatureLength (cert: ParsedCertificate) : int
+    val issuerLength (cert: ParsedCertificate) : int
+    val subjectLength (cert: ParsedCertificate) : int
+    val issuerEqualsSubject (cert: ParsedCertificate) : bool
+    val copyTbsInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError>
+    val copyPublicKeyInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError>
+    val copySignatureInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError>
+    val copyIssuerDerInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError>
+    val copySubjectDerInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError>
+    val copySkiInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError>
+    val copyAkiKeyIdInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError>
+    val sanEntryKind (cert: ParsedCertificate) (idx: int) : Result<SanKind, PkixError>
+    val copySanEntryInto (cert: ParsedCertificate) (idx: int) (dst: View<int>) : Result<int, PkixError>
+end
+module X509Parser : gradeZero =
+    let maxCertificateBytes : int = 262144
+    let maxExtensions : int = 32
+    let maxSanEntries : int = 64
+
+    type ParsedCertificate = {
+        RawDer: int array
+        TbsStart: int
+        TbsLen: int
+        SerialStart: int
+        SerialLen: int
+        SigAlg: PqSignatureAlg
+        SpkiAlg: PqSignatureAlg
+        IssuerStart: int
+        IssuerLen: int
+        SubjectStart: int
+        SubjectLen: int
+        NotBefore: DerTime
+        NotAfter: DerTime
+        PkStart: int
+        PkLen: int
+        SigStart: int
+        SigLen: int
+        SkiStart: int
+        SkiLen: int
+        AkiKeyIdStart: int
+        AkiKeyIdLen: int
+        SanKinds: int array
+        SanStarts: int array
+        SanLens: int array
+        ExtSummary: CertExtensionsSummary
+    }
+
+    type ExtAccum = {
+        // Flags array (20 ints):
+        // 0=hasBc 1=bcCrit 2=isCa 3=hasPathLen 4=pathLen 5=hasKu 6=kuCrit 7=kuMask
+        // 8=hasEku 9=ekuCrit 10=ekuMask 11=hasSan 12=sanCrit 13=sanCount
+        // 14=hasSki 15=skiStart 16=skiLen 17=hasAki 18=akiStart 19=akiLen
+        // 20=hasNc 21=permCount 22=exclCount
+        Flags: int array
+        SanKinds: int array
+        SanStarts: int array
+        SanLens: int array
+    }
+
+    let compareDerTime (a: DerTime) (b: DerTime) : int =
+        if a.Year <> b.Year then (if a.Year < b.Year then -1 else 1)
+        elif a.Month <> b.Month then (if a.Month < b.Month then -1 else 1)
+        elif a.Day <> b.Day then (if a.Day < b.Day then -1 else 1)
+        elif a.Hour <> b.Hour then (if a.Hour < b.Hour then -1 else 1)
+        elif a.Minute <> b.Minute then (if a.Minute < b.Minute then -1 else 1)
+        elif a.Second <> b.Second then (if a.Second < b.Second then -1 else 1)
+        elif a.Nanoseconds <> b.Nanoseconds then (if a.Nanoseconds < b.Nanoseconds then -1 else 1)
+        else 0
+
+    let isValidAt (cert: ParsedCertificate) (now: DerTime) : bool =
+        compareDerTime cert.NotBefore now <= 0 && compareDerTime now cert.NotAfter <= 0
+
+    let mapAsn1Err (e: Asn1Error) : PkixError =
+        PkixAsn1Error e
+
+    let isRangeAllZero (arr: int array) (startOff: int) (len: int) : bool =
+        let mutable allZ = true
+        let mutable i = 0
+        while i < len && allZ do
+            if arr.[startOff + i] <> 0 then allZ <- false
+            i <- i + 1
+        allZ
+
+    let rangesEqual (arr: int array) (aStart: int) (aLen: int) (bStart: int) (bLen: int) : bool =
+        if aLen <> bLen then false
+        else
+            let mutable eq = true
+            let mutable i = 0
+            while i < aLen && eq do
+                if arr.[aStart + i] <> arr.[bStart + i] then eq <- false
+                i <- i + 1
+            eq
+
+    let hasZeroByte (arr: int array) (startOff: int) (len: int) : bool =
+        let mutable found = false
+        let mutable i = 0
+        while i < len && not found do
+            if arr.[startOff + i] = 0 then found <- true
+            i <- i + 1
+        found
+
+    let isAsciiAlpha (b: int) : bool =
+        (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+
+    let isAsciiDigit (b: int) : bool =
+        b >= 48 && b <= 57
+
+    let isDnsLabelChar (b: int) : bool =
+        isAsciiAlpha b || isAsciiDigit b || b = 45
+
+    let utf8CodePointCount (arr: int array) (startOff: int) (len: int) : int =
+        // Input is already validated as canonical UTF-8 by DerCodec.readUtf8String:
+        // count non-continuation bytes ((b &&& 0xC0) <> 0x80).
+        let mutable cnt = 0
+        let mutable i = 0
+        while i < len do
+            if (arr.[startOff + i] &&& 0xC0) <> 0x80 then
+                cnt <- cnt + 1
+            i <- i + 1
+        cnt
+
+    let isValidDnsName (arr: int array) (startOff: int) (len: int) (isNameConstraint: bool) (allowWildcard: bool) : bool =
+        if len < 1 || len > 253 then false
+        else
+            let mutable pos = 0
+            if isNameConstraint && arr.[startOff] = 46 then
+                pos <- 1
+            if pos >= len then false
+            else
+                let mutable ok = true
+                let mutable labelIdx = 0
+                while pos < len && ok do
+                    let labelStart = pos
+                    while pos < len && arr.[startOff + pos] <> 46 do
+                        pos <- pos + 1
+                    let labelLen = pos - labelStart
+                    if labelLen < 1 || labelLen > 63 then
+                        ok <- false
+                    elif allowWildcard && not isNameConstraint && labelIdx = 0 && labelLen = 1 && arr.[startOff + labelStart] = 42 then
+                        // Leftmost wildcard label "*" allowed ONLY for SAN dNSName when followed by "." and at least one more label
+                        if pos >= len then ok <- false
+                    else
+                        if arr.[startOff + labelStart] = 45 || arr.[startOff + labelStart + labelLen - 1] = 45 then
+                            ok <- false
+                        let mutable k = 0
+                        while k < labelLen && ok do
+                            if not (isDnsLabelChar arr.[startOff + labelStart + k]) then ok <- false
+                            k <- k + 1
+                    if ok && pos < len then
+                        if pos = len - 1 then ok <- false
+                        pos <- pos + 1
+                    labelIdx <- labelIdx + 1
+                ok
+
+    let isHexDigit (b: int) : bool =
+        (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+
+    let isAtextChar (b: int) : bool =
+        isAsciiAlpha b || isAsciiDigit b
+        || b = 33 || b = 35 || b = 36 || b = 37 || b = 38 || b = 39 || b = 42 || b = 43
+        || b = 45 || b = 47 || b = 61 || b = 63 || b = 94 || b = 95 || b = 96
+        || b = 123 || b = 124 || b = 125 || b = 126
+
+    let isValidDotAtomLocal (arr: int array) (startOff: int) (len: int) : bool =
+        if len < 1 || len > 64 then false
+        elif arr.[startOff] = 46 || arr.[startOff + len - 1] = 46 then false
+        else
+            let mutable ok = true
+            let mutable prevDot = false
+            let mutable i = 0
+            while i < len && ok do
+                let b = arr.[startOff + i]
+                if b = 46 then
+                    if prevDot then ok <- false
+                    else prevDot <- true
+                elif isAtextChar b then
+                    prevDot <- false
+                else
+                    ok <- false
+                i <- i + 1
+            ok
+
+    let isValidRfc822Name (arr: int array) (startOff: int) (len: int) (isNameConstraint: bool) : bool =
+        if len < 1 || len > 254 then false
+        else
+            let mutable ok = true
+            let mutable atPos = -1
+            let mutable i = 0
+            while i < len && ok do
+                let b = arr.[startOff + i]
+                if b <= 32 || b >= 127 then
+                    ok <- false
+                elif b = 64 then
+                    if atPos >= 0 then ok <- false
+                    else atPos <- i
+                i <- i + 1
+            if not ok then false
+            elif atPos >= 0 then
+                // Strict RFC 5322 dot-atom local part + strictly non-wildcard LDH domain after '@'
+                isValidDotAtomLocal arr startOff atPos
+                && atPos < len - 1
+                && isValidDnsName arr (startOff + atPos + 1) (len - atPos - 1) false false
+            elif isNameConstraint then
+                // RFC 5280 §4.2.1.10: rfc822Name constraint may be host or ".domain" (no wildcard)
+                isValidDnsName arr startOff len true false
+            else
+                false
+
+    let isValidPortDigits (arr: int array) (startOff: int) (len: int) : bool =
+        if len < 1 || len > 5 then false
+        else
+            let mutable ok = true
+            let mutable v = 0
+            let mutable i = 0
+            while i < len && ok do
+                let b = arr.[startOff + i]
+                if not (isAsciiDigit b) then ok <- false
+                else v <- v * 10 + (b - 48)
+                i <- i + 1
+            ok && v <= 65535
+
+    let isValidIpv4Quad (arr: int array) (startOff: int) (len: int) : bool =
+        if len < 7 || len > 15 then false
+        else
+            let mutable ok = true
+            let mutable pos = 0
+            let mutable octets = 0
+            while pos < len && ok && octets < 5 do
+                let segStart = pos
+                while pos < len && arr.[startOff + pos] <> 46 do
+                    pos <- pos + 1
+                let segLen = pos - segStart
+                if segLen < 1 || segLen > 3 then ok <- false
+                elif segLen > 1 && arr.[startOff + segStart] = 48 then ok <- false
+                else
+                    let mutable v = 0
+                    let mutable k = 0
+                    while k < segLen && ok do
+                        let b = arr.[startOff + segStart + k]
+                        if not (isAsciiDigit b) then ok <- false
+                        else v <- v * 10 + (b - 48)
+                        k <- k + 1
+                    if v > 255 then ok <- false
+                octets <- octets + 1
+                if ok && pos < len then
+                    if pos = len - 1 then ok <- false
+                    pos <- pos + 1
+            ok && octets = 4
+
+    let isValidIpv6Literal (arr: int array) (startOff: int) (len: int) : bool =
+        // Strict RFC 3986 §3.2.2 IPv6address grammar:
+        // - At most one "::" compression
+        // - Each group is 1..4 hex digits, OR final group is IPv4 dotted quad (counts as 2 groups)
+        // - Total groups == 8 without "::", or < 8 with "::"
+        if len < 2 || len > 45 then false
+        elif arr.[startOff] = 58 && (len < 2 || arr.[startOff + 1] <> 58) then false
+        elif arr.[startOff + len - 1] = 58 && (len < 2 || arr.[startOff + len - 2] <> 58) then false
+        else
+            let mutable ok = true
+            let mutable hasDoubleColon = false
+            let mutable groups = 0
+            let mutable pos = 0
+            if arr.[startOff] = 58 && arr.[startOff + 1] = 58 then
+                hasDoubleColon <- true
+                pos <- 2
+            while pos < len && ok do
+                let segStart = pos
+                let mutable hasDot = false
+                while pos < len && arr.[startOff + pos] <> 58 do
+                    if arr.[startOff + pos] = 46 then hasDot <- true
+                    pos <- pos + 1
+                let segLen = pos - segStart
+                if segLen = 0 then
+                    ok <- false
+                elif hasDot then
+                    // Embedded IPv4 MUST be the final component of the IPv6 address and counts as 2 16-bit groups
+                    if pos < len || not (isValidIpv4Quad arr (startOff + segStart) segLen) then
+                        ok <- false
+                    else
+                        groups <- groups + 2
+                else
+                    if segLen > 4 then ok <- false
+                    else
+                        let mutable k = 0
+                        while k < segLen && ok do
+                            if not (isHexDigit arr.[startOff + segStart + k]) then ok <- false
+                            k <- k + 1
+                        if ok then groups <- groups + 1
+                if ok && pos < len then
+                    // We are at ':'
+                    if pos + 1 < len && arr.[startOff + pos + 1] = 58 then
+                        if hasDoubleColon then ok <- false
+                        else
+                            hasDoubleColon <- true
+                            pos <- pos + 2
+                            // Reject triple colon ":::"
+                            if pos < len && arr.[startOff + pos] = 58 then ok <- false
+                    else
+                        pos <- pos + 1
+                        if pos >= len then ok <- false
+            if not ok then false
+            elif hasDoubleColon then groups <= 7
+            else groups = 8
+
+    let isValidUserinfoChar (b: int) : bool =
+        // RFC 3986 §3.2.1 userinfo = *( unreserved / pct-encoded / sub-delims / ":" )
+        // Strictly excludes '[', ']', '@', '/', '?', '#'
+        isAsciiAlpha b || isAsciiDigit b
+        || b = 45 || b = 46 || b = 95 || b = 126
+        || b = 33 || b = 36 || b = 38 || b = 39 || b = 40 || b = 41 || b = 42 || b = 43 || b = 44 || b = 59 || b = 61
+        || b = 58 || b = 37
+
+    let isValidUriAuthority (arr: int array) (startOff: int) (len: int) : bool =
+        if len <= 0 then false
+        else
+            let mutable atPos = -1
+            let mutable ok = true
+            let mutable i = 0
+            while i < len && ok do
+                if arr.[startOff + i] = 64 then
+                    if atPos >= 0 then ok <- false
+                    else atPos <- i
+                i <- i + 1
+            if not ok then false
+            else
+                if atPos >= 0 then
+                    let mutable ui = 0
+                    while ui < atPos && ok do
+                        if not (isValidUserinfoChar arr.[startOff + ui]) then ok <- false
+                        ui <- ui + 1
+                if not ok then false
+                else
+                    let hostStart = if atPos >= 0 then atPos + 1 else 0
+                    let remLen = len - hostStart
+                    if remLen <= 0 then false
+                    elif arr.[startOff + hostStart] = 91 then
+                        // IP-literal: '[' IPv6address ']' [':' port]
+                        let mutable closePos = -1
+                        let mutable j = hostStart + 1
+                        while j < len && closePos < 0 do
+                            if arr.[startOff + j] = 93 then closePos <- j
+                            j <- j + 1
+                        if closePos < 0 then false
+                        elif not (isValidIpv6Literal arr (startOff + hostStart + 1) (closePos - hostStart - 1)) then false
+                        elif closePos = len - 1 then true
+                        elif arr.[startOff + closePos + 1] = 58 then
+                            isValidPortDigits arr (startOff + closePos + 2) (len - closePos - 2)
+                        else false
+                    else
+                        // reg-name (strict non-wildcard LDH host) [':' port], no '[' or ']'
+                        let mutable colonPos = -1
+                        let mutable j = hostStart
+                        while j < len && ok do
+                            let b = arr.[startOff + j]
+                            if b = 91 || b = 93 then ok <- false
+                            elif b = 58 then
+                                if colonPos >= 0 then ok <- false
+                                else colonPos <- j
+                            j <- j + 1
+                        if not ok then false
+                        elif colonPos < 0 then
+                            isValidDnsName arr (startOff + hostStart) remLen false false
+                        else
+                            let hostLen = colonPos - hostStart
+                            hostLen > 0
+                            && isValidDnsName arr (startOff + hostStart) hostLen false false
+                            && isValidPortDigits arr (startOff + colonPos + 1) (len - colonPos - 1)
+
+    let isUriAllowedChar (b: int) : bool =
+        isAsciiAlpha b || isAsciiDigit b
+        || b = 45 || b = 46 || b = 95 || b = 126 // - . _ ~
+        || b = 58 || b = 47 || b = 63 || b = 35 || b = 91 || b = 93 || b = 64 // : / ? # [ ] @
+        || b = 33 || b = 36 || b = 38 || b = 39 || b = 40 || b = 41 || b = 42 || b = 43 || b = 44 || b = 59 || b = 61 // sub-delims
+        || b = 37 // %
+
+    let isValidUri (arr: int array) (startOff: int) (len: int) (isNameConstraint: bool) : bool =
+        if len < 1 || len > 1024 then false
+        else
+            let mutable ok = true
+            let mutable hashCount = 0
+            let mutable i = 0
+            while i < len && ok do
+                let b = arr.[startOff + i]
+                if not (isUriAllowedChar b) then
+                    ok <- false
+                elif b = 35 then
+                    hashCount <- hashCount + 1
+                    if hashCount > 1 then ok <- false
+                elif b = 37 then
+                    // Percent-encoding MUST be followed by exactly 2 ASCII hex digits
+                    if i + 2 >= len || not (isHexDigit arr.[startOff + i + 1]) || not (isHexDigit arr.[startOff + i + 2]) then
+                        ok <- false
+                i <- i + 1
+            if not ok then false
+            elif isNameConstraint then
+                // RFC 5280 §4.2.1.10: uniformResourceIdentifier NameConstraint is host or ".domain" (no scheme, no wildcard)
+                isValidDnsName arr startOff len true false
+            else
+                // RFC 3986 scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"
+                if not (isAsciiAlpha arr.[startOff]) then false
+                else
+                    let mutable colonPos = -1
+                    let mutable j = 1
+                    while j < len && colonPos < 0 && ok do
+                        let c = arr.[startOff + j]
+                        if c = 58 then
+                            colonPos <- j
+                        elif not (isAsciiAlpha c || isAsciiDigit c || c = 43 || c = 45 || c = 46) then
+                            ok <- false
+                        j <- j + 1
+                    if not ok || colonPos <= 0 || colonPos >= len - 1 then false
+                    else
+                        let afterScheme = colonPos + 1
+                        if afterScheme + 1 < len && arr.[startOff + afterScheme] = 47 && arr.[startOff + afterScheme + 1] = 47 then
+                            // Authority starts at afterScheme + 2, ends at '/', '?', '#', or len
+                            let authStart = afterScheme + 2
+                            let mutable authEnd = authStart
+                            while authEnd < len
+                                  && arr.[startOff + authEnd] <> 47
+                                  && arr.[startOff + authEnd] <> 63
+                                  && arr.[startOff + authEnd] <> 35 do
+                                authEnd <- authEnd + 1
+                            // Forbid stray '[' or ']' in path/query/fragment after authority
+                            let mutable k = authEnd
+                            while k < len && ok do
+                                let b = arr.[startOff + k]
+                                if b = 91 || b = 93 then ok <- false
+                                k <- k + 1
+                            ok && isValidUriAuthority arr (startOff + authStart) (authEnd - authStart)
+                        else
+                            // Non-authority URI (e.g., urn:...): forbid stray '[' or ']'
+                            let mutable k = afterScheme
+                            while k < len && ok do
+                                let b = arr.[startOff + k]
+                                if b = 91 || b = 93 then ok <- false
+                                k <- k + 1
+                            ok
+
+    let expectEndOk (dec: FlatDecoder) : bool =
+        match Asn1.expectEnd dec with
+        | Ok () -> true
+        | Error _ -> false
+
+    // Parse PQ AlgorithmIdentifier:
+    // - Classical/weak-hash OID -> PkixLegacyClassicalKeyRetired (even if parameters present)
+    // - Unknown OID -> PkixUnsupportedAlgorithm
+    // - PQ OID -> MUST have ABSENT parameters (RFC 9881 §2 / RFC 9909 §2)
+    let parsePqAlgorithmId (dec: FlatDecoder) : Result<PqSignatureAlg * int * int, PkixError> =
+        match Asn1.offset dec with
+        | Error e -> Error (mapAsn1Err e)
+        | Ok algStart ->
+            match DerCodec.enterSequence dec with
+            | Error e -> Error (mapAsn1Err e)
+            | Ok algDec ->
+                match Asn1.offset dec with
+                | Error e -> Error (mapAsn1Err e)
+                | Ok algEnd ->
+                    match DerCodec.readOid algDec with
+                    | Error e -> Error (mapAsn1Err e)
+                    | Ok oidTok ->
+                        match PkixOids.classifyAlgorithmOid algDec oidTok with
+                        | Error e -> Error (mapAsn1Err e)
+                        | Ok OidLegacyClassicalRetired ->
+                            Asn1.retireDecoder dec
+                            Error PkixLegacyClassicalKeyRetired
+                        | Ok OidUnknownAlgorithm ->
+                            Asn1.retireDecoder dec
+                            Error PkixUnsupportedAlgorithm
+                        | Ok (OidPqSignature alg) ->
+                            match Asn1.remaining algDec with
+                            | Error e -> Error (mapAsn1Err e)
+                            | Ok 0 -> Ok (alg, algStart, algEnd - algStart)
+                            | Ok _ ->
+                                Asn1.retireDecoder dec
+                                Error PkixMalformedAlgorithmParameters
+
+    let oidAttrEq (arr: int array) (startOff: int) (len: int) (pat: int array) : bool =
+        if len <> pat.Length then false
+        else
+            let mutable eq = true
+            let mutable i = 0
+            while i < len && eq do
+                if arr.[startOff + i] <> pat.[i] then eq <- false
+                i <- i + 1
+            eq
+
+    let parseDirectoryStringValue (rawBase: int array) (baseOffset: int) (dec: FlatDecoder) (minLen: int) (maxLen: int) (printableOnly: bool) : Result<unit, PkixError> =
+        // Strict modern RFC 5280 §4.1.2.4: PrintableString and UTF8String only (fail closed on legacy Teletex/BMP/UniversalString).
+        match DerCodec.peekTag dec with
+        | Error e -> Error (mapAsn1Err e)
+        | Ok None ->
+            Asn1.retireDecoder dec
+            Error PkixMalformedCertificate
+        | Ok (Some valTag) ->
+            if valTag.TagClass <> DerCodec.classUniversal || valTag.Constructed then
+                Asn1.retireDecoder dec
+                Error PkixMalformedCertificate
+            elif valTag.TagNumber = DerCodec.tagNumPrintableString then
+                match DerCodec.readPrintableString dec with
+                | Error e -> Error (mapAsn1Err e)
+                | Ok sp ->
+                    if sp.ValueLength < minLen || sp.ValueLength > maxLen || hasZeroByte rawBase (baseOffset + sp.ValueStart) sp.ValueLength then
+                        Asn1.retireDecoder dec
+                        Error PkixMalformedCertificate
+                    else Ok ()
+            elif not printableOnly && valTag.TagNumber = DerCodec.tagNumUtf8String then
+                match DerCodec.readUtf8String dec with
+                | Error e -> Error (mapAsn1Err e)
+                | Ok sp ->
+                    let cpLen = utf8CodePointCount rawBase (baseOffset + sp.ValueStart) sp.ValueLength
+                    if cpLen < minLen || cpLen > maxLen || hasZeroByte rawBase (baseOffset + sp.ValueStart) sp.ValueLength then
+                        Asn1.retireDecoder dec
+                        Error PkixMalformedCertificate
+                    else Ok ()
+            else
+                Asn1.retireDecoder dec
+                Error PkixMalformedCertificate
+
+    let parseAtv (rawBase: int array) (baseOffset: int) (atvDec: FlatDecoder) : Result<unit, PkixError> =
+        match DerCodec.readOid atvDec with
+        | Error e -> Error (mapAsn1Err e)
+        | Ok oidTok ->
+            let oSp = DerCodec.oidSpan oidTok
+            let oStart = baseOffset + oSp.ValueStart
+            let oLen = oSp.ValueLength
+            // X.520 standard DN attributes under 2.5.4.* (prefix 0x55 0x04)
+            let isX520 = oLen = 3 && rawBase.[oStart] = 0x55 && rawBase.[oStart + 1] = 0x04
+            let x520Leaf = if isX520 then rawBase.[oStart + 2] else -1
+            let isEmail = oidAttrEq rawBase oStart oLen [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x09; 0x01 ]
+            let isDc = oidAttrEq rawBase oStart oLen [ 0x09; 0x92; 0x26; 0x89; 0x93; 0xF2; 0x2C; 0x64; 0x01; 0x19 ]
+            let valRes : Result<unit, PkixError> =
+                if x520Leaf = 6 then
+                    // countryName (2.5.4.6): RFC 5280 Appendix A PrintableString (SIZE 2)
+                    parseDirectoryStringValue rawBase baseOffset atvDec 2 2 true
+                elif x520Leaf = 5 then
+                    // serialNumber (2.5.4.5): RFC 5280 Appendix A PrintableString (ub-serial-number = 64)
+                    parseDirectoryStringValue rawBase baseOffset atvDec 1 64 true
+                elif x520Leaf = 46 then
+                    // dnQualifier (2.5.4.46): RFC 5280 Appendix A PrintableString (unbounded; capped at 32768)
+                    parseDirectoryStringValue rawBase baseOffset atvDec 1 32768 true
+                elif x520Leaf = 3 || x520Leaf = 10 || x520Leaf = 11 || x520Leaf = 12 then
+                    // commonName (ub=64), organizationName (ub=64), organizationalUnitName (ub=64), title (ub=64)
+                    parseDirectoryStringValue rawBase baseOffset atvDec 1 64 false
+                elif x520Leaf = 7 || x520Leaf = 8 || x520Leaf = 9 || x520Leaf = 65 then
+                    // localityName (ub=128), stateOrProvinceName (ub=128), streetAddress (ub=128), pseudonym (ub=128)
+                    parseDirectoryStringValue rawBase baseOffset atvDec 1 128 false
+                elif x520Leaf = 4 || x520Leaf = 41 || x520Leaf = 42 || x520Leaf = 43 || x520Leaf = 44 then
+                    // RFC 5280 Appendix A X520name (ub-name = 32768): surname (4), name (41), givenName (42), initials (43), generationQualifier (44)
+                    parseDirectoryStringValue rawBase baseOffset atvDec 1 32768 false
+                elif isEmail || isDc then
+                    match DerCodec.readIa5String atvDec with
+                    | Error e -> Error (mapAsn1Err e)
+                    | Ok sp ->
+                        if sp.ValueLength < 1 || sp.ValueLength > 255 || hasZeroByte rawBase (baseOffset + sp.ValueStart) sp.ValueLength then
+                            Asn1.retireDecoder atvDec
+                            Error PkixMalformedCertificate
+                        else Ok ()
+                else
+                    // Unrecognized DN attribute OID: fail closed on anything outside validated UTF8String/PrintableString (1..256 code points, zero NULs)
+                    match DerCodec.peekTag atvDec with
+                    | Error e -> Error (mapAsn1Err e)
+                    | Ok None ->
+                        Asn1.retireDecoder atvDec
+                        Error PkixMalformedCertificate
+                    | Ok (Some valTag) ->
+                        if valTag.TagClass = DerCodec.classUniversal && not valTag.Constructed && valTag.TagNumber = DerCodec.tagNumUtf8String then
+                            match DerCodec.readUtf8String atvDec with
+                            | Ok sp when utf8CodePointCount rawBase (baseOffset + sp.ValueStart) sp.ValueLength >= 1 && utf8CodePointCount rawBase (baseOffset + sp.ValueStart) sp.ValueLength <= 256 && not (hasZeroByte rawBase (baseOffset + sp.ValueStart) sp.ValueLength) -> Ok ()
+                            | Ok _ ->
+                                Asn1.retireDecoder atvDec
+                                Error PkixMalformedCertificate
+                            | Error e -> Error (mapAsn1Err e)
+                        elif valTag.TagClass = DerCodec.classUniversal && not valTag.Constructed && valTag.TagNumber = DerCodec.tagNumPrintableString then
+                            match DerCodec.readPrintableString atvDec with
+                            | Ok sp when sp.ValueLength >= 1 && sp.ValueLength <= 256 && not (hasZeroByte rawBase (baseOffset + sp.ValueStart) sp.ValueLength) -> Ok ()
+                            | Ok _ ->
+                                Asn1.retireDecoder atvDec
+                                Error PkixMalformedCertificate
+                            | Error e -> Error (mapAsn1Err e)
+                        else
+                            Asn1.retireDecoder atvDec
+                            Error PkixMalformedCertificate
+            match valRes with
+            | Error pe -> Error pe
+            | Ok () ->
+                match Asn1.expectEnd atvDec with
+                | Error e -> Error (mapAsn1Err e)
+                | Ok () -> Ok ()
+
+    let parseRdn (rawBase: int array) (baseOffset: int) (rdnDec: FlatDecoder) : Result<unit, PkixError> =
+        let mutable atvCount = 0
+        let mutable inRdn = true
+        let mutable errOpt : Option<PkixError> = None
+        while inRdn do
+            match Asn1.remaining rdnDec with
+            | Error e ->
+                errOpt <- Some (mapAsn1Err e)
+                inRdn <- false
+            | Ok 0 ->
+                inRdn <- false
+            | Ok _ ->
+                atvCount <- atvCount + 1
+                if atvCount > 16 then
+                    Asn1.retireDecoder rdnDec
+                    errOpt <- Some PkixCapacityExceeded
+                    inRdn <- false
+                else
+                    match DerCodec.enterSequence rdnDec with
+                    | Error e ->
+                        errOpt <- Some (mapAsn1Err e)
+                        inRdn <- false
+                    | Ok atvDec ->
+                        match parseAtv rawBase baseOffset atvDec with
+                        | Ok () -> ()
+                        | Error pe ->
+                            errOpt <- Some pe
+                            inRdn <- false
+        match errOpt with
+        | Some pe -> Error pe
+        | None ->
+            if atvCount = 0 then
+                Asn1.retireDecoder rdnDec
+                Error PkixMalformedCertificate
+            else
+                Ok ()
+
+    // Validate RFC 5280 Name ::= SEQUENCE OF RelativeDistinguishedName.
+    let parseName (rawBase: int array) (baseOffset: int) (dec: FlatDecoder) : Result<int * int * int, PkixError> =
+        match Asn1.offset dec with
+        | Error e -> Error (mapAsn1Err e)
+        | Ok nameStart ->
+            match DerCodec.enterSequence dec with
+            | Error e -> Error (mapAsn1Err e)
+            | Ok nameDec ->
+                match Asn1.offset dec with
+                | Error e -> Error (mapAsn1Err e)
+                | Ok nameEnd ->
+                    let mutable rdnCount = 0
+                    let mutable loopOk = true
+                    let mutable errOpt : Option<PkixError> = None
+                    while loopOk do
+                        match Asn1.remaining nameDec with
+                        | Error e ->
+                            errOpt <- Some (mapAsn1Err e)
+                            loopOk <- false
+                        | Ok 0 ->
+                            loopOk <- false
+                        | Ok _ ->
+                            rdnCount <- rdnCount + 1
+                            if rdnCount > 32 then
+                                Asn1.retireDecoder dec
+                                errOpt <- Some PkixCapacityExceeded
+                                loopOk <- false
+                            else
+                                match DerCodec.enterCanonicalSetOf nameDec with
+                                | Error e ->
+                                    errOpt <- Some (mapAsn1Err e)
+                                    loopOk <- false
+                                | Ok rdnDec ->
+                                    match parseRdn rawBase baseOffset rdnDec with
+                                    | Ok () -> ()
+                                    | Error pe ->
+                                        errOpt <- Some pe
+                                        loopOk <- false
+                    match errOpt with
+                    | Some e -> Error e
+                    | None -> Ok (nameStart, nameEnd - nameStart, rdnCount)
+
+    // RFC 5280 §4.1.2.5: UTCTime strictly 1950..2049, GeneralizedTime strictly >= 2050 (no fraction).
+    let parseRfc5280Time (dec: FlatDecoder) : Result<DerTime, PkixError> =
+        match DerCodec.peekTag dec with
+        | Error e -> Error (mapAsn1Err e)
+        | Ok None ->
+            Asn1.retireDecoder dec
+            Error PkixMalformedValidity
+        | Ok (Some t) ->
+            if t.TagClass = DerCodec.classUniversal && not t.Constructed && t.TagNumber = DerCodec.tagNumUtcTime then
+                match DerCodec.readUtcTime dec with
+                | Error _ -> Error PkixMalformedValidity
+                | Ok dt ->
+                    if dt.Year < 1950 || dt.Year > 2049 then
+                        Asn1.retireDecoder dec
+                        Error PkixMalformedValidity
+                    else
+                        Ok dt
+            elif t.TagClass = DerCodec.classUniversal && not t.Constructed && t.TagNumber = DerCodec.tagNumGeneralizedTime then
+                match DerCodec.readGeneralizedTimeRfc5280 dec with
+                | Error _ -> Error PkixMalformedValidity
+                | Ok dt ->
+                    if dt.Year < 2050 then
+                        Asn1.retireDecoder dec
+                        Error PkixMalformedValidity
+                    else
+                        Ok dt
+            else
+                Asn1.retireDecoder dec
+                Error PkixMalformedValidity
+
+    let isCanonicalOidBytes (arr: int array) (startOff: int) (len: int) : bool =
+        if len <= 0 || len > 128 then false
+        elif (arr.[startOff + len - 1] &&& 0x80) <> 0 then false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            let mutable atSubStart = true
+            while i < len && ok do
+                let b = arr.[startOff + i]
+                if atSubStart && b = 0x80 then
+                    ok <- false
+                atSubStart <- (b &&& 0x80) = 0
+                i <- i + 1
+            ok && atSubStart
+
+    let isCanonicalPositiveSerial (arr: int array) (startOff: int) (len: int) : bool =
+        if len < 1 || len > 20 then false
+        else
+            let b0 = arr.[startOff]
+            if (b0 &&& 0x80) <> 0 then false
+            elif len > 1 && b0 = 0x00 && (arr.[startOff + 1] &&& 0x80) = 0 then false
+            elif isRangeAllZero arr startOff len then false
+            else true
+
+    // Strict modern PKIX GeneralName parser (RFC 5280 §4.2.1.6):
+    // Admits well-typed rfc822Name [1], dNSName [2], directoryName [4], URI [6], iPAddress [7], registeredID [8].
+    // Fails closed on legacy/untyped otherName [0], x400Address [3], ediPartyName [5].
+    let parseGeneralName (rawBase: int array) (baseOffset: int) (isNameConstraint: bool) (allowDnsWildcard: bool) (dec: FlatDecoder) : Result<int * int * int, PkixError> =
+        match DerCodec.peekTag dec with
+        | Error e -> Error (mapAsn1Err e)
+        | Ok None ->
+            Asn1.retireDecoder dec
+            Error PkixMalformedExtension
+        | Ok (Some t) ->
+            if t.TagClass <> DerCodec.classContext then
+                Asn1.retireDecoder dec
+                Error PkixMalformedExtension
+            elif t.TagNumber = 1 || t.TagNumber = 2 || t.TagNumber = 6 then
+                if t.Constructed then
+                    Asn1.retireDecoder dec
+                    Error PkixMalformedExtension
+                else
+                    match DerCodec.readContextImplicitPrimitive dec t.TagNumber with
+                    | Error e -> Error (mapAsn1Err e)
+                    | Ok sp ->
+                        let absStart = baseOffset + sp.ValueStart
+                        let syntaxOk =
+                            if t.TagNumber = 1 then isValidRfc822Name rawBase absStart sp.ValueLength isNameConstraint
+                            elif t.TagNumber = 2 then isValidDnsName rawBase absStart sp.ValueLength isNameConstraint allowDnsWildcard
+                            else isValidUri rawBase absStart sp.ValueLength isNameConstraint
+                        if not syntaxOk then
+                            Asn1.retireDecoder dec
+                            Error PkixMalformedExtension
+                        else
+                            Ok (t.TagNumber, absStart, sp.ValueLength)
+            elif t.TagNumber = 7 then
+                if t.Constructed then
+                    Asn1.retireDecoder dec
+                    Error PkixMalformedExtension
+                else
+                    match DerCodec.readContextImplicitPrimitive dec 7 with
+                    | Error e -> Error (mapAsn1Err e)
+                    | Ok sp ->
+                        let absStart = baseOffset + sp.ValueStart
+                        if sp.ValueLength <> 4 && sp.ValueLength <> 16 && sp.ValueLength <> 8 && sp.ValueLength <> 32 then
+                            Asn1.retireDecoder dec
+                            Error PkixMalformedExtension
+                        else
+                            Ok (7, absStart, sp.ValueLength)
+            elif t.TagNumber = 4 then
+                if not t.Constructed then
+                    Asn1.retireDecoder dec
+                    Error PkixMalformedExtension
+                else
+                    match DerCodec.enterContextExplicit dec 4 with
+                    | Error e -> Error (mapAsn1Err e)
+                    | Ok dnWrap ->
+                        match parseName rawBase baseOffset dnWrap with
+                        | Error _ ->
+                            Asn1.retireDecoder dec
+                            Error PkixMalformedExtension
+                        | Ok (nStart, nLen, rdnCnt) ->
+                            if rdnCnt <= 0 || not (expectEndOk dnWrap) then
+                                Asn1.retireDecoder dec
+                                Error PkixMalformedExtension
+                            else
+                                Ok (4, baseOffset + nStart, nLen)
+            elif t.TagNumber = 8 then
+                // registeredID [8] IMPLICIT OBJECT IDENTIFIER: validate strict canonical DER OID encoding
+                if t.Constructed then
+                    Asn1.retireDecoder dec
+                    Error PkixMalformedExtension
+                else
+                    match DerCodec.readContextImplicitPrimitive dec 8 with
+                    | Error e -> Error (mapAsn1Err e)
+                    | Ok sp ->
+                        let absStart = baseOffset + sp.ValueStart
+                        if not (isCanonicalOidBytes rawBase absStart sp.ValueLength) then
+                            Asn1.retireDecoder dec
+                            Error PkixMalformedExtension
+                        else
+                            Ok (0, absStart, sp.ValueLength)
+            else
+                // Fail closed on untyped/legacy otherName [0], x400Address [3], ediPartyName [5] and unknown tags
+                Asn1.retireDecoder dec
+                Error PkixMalformedExtension
+
+    let isValidCidrIp (arr: int array) (startOff: int) (len: int) : bool =
+        if len <> 8 && len <> 32 then false
+        else
+            let half = len / 2
+            let mutable ok = true
+            let mutable seenZero = false
+            let mutable i = 0
+            while i < half && ok do
+                let addrB = arr.[startOff + i]
+                let maskB = arr.[startOff + half + i]
+                // Host bits outside mask MUST be zero
+                if (addrB &&& (255 ^^^ maskB)) <> 0 then
+                    ok <- false
+                else
+                    // Mask bits MUST be contiguous 1s followed by 0s (MSB -> LSB)
+                    let mutable bit = 7
+                    while bit >= 0 && ok do
+                        let isOne = ((maskB >>> bit) &&& 1) <> 0
+                        if isOne then
+                            if seenZero then ok <- false
+                        else
+                            seenZero <- true
+                        bit <- bit - 1
+                i <- i + 1
+            ok
+
+    let parseSubtrees (rawBase: int array) (baseOffset: int) (subDec: FlatDecoder) : Result<int, PkixError> =
+        let mutable count = 0
+        let mutable loopOk = true
+        let mutable errOpt : Option<PkixError> = None
+        while loopOk do
+            match Asn1.remaining subDec with
+            | Error e ->
+                errOpt <- Some (mapAsn1Err e)
+                loopOk <- false
+            | Ok 0 ->
+                loopOk <- false
+            | Ok _ ->
+                count <- count + 1
+                if count > 32 then
+                    Asn1.retireDecoder subDec
+                    errOpt <- Some PkixCapacityExceeded
+                    loopOk <- false
+                else
+                    match DerCodec.enterSequence subDec with
+                    | Error e ->
+                        errOpt <- Some (mapAsn1Err e)
+                        loopOk <- false
+                    | Ok gsDec ->
+                        match parseGeneralName rawBase baseOffset true false gsDec with
+                        | Error pe ->
+                            errOpt <- Some pe
+                            loopOk <- false
+                        | Ok (gnKind, gnStart, gnLen) ->
+                            if gnKind = 7 && not (isValidCidrIp rawBase gnStart gnLen) then
+                                Asn1.retireDecoder subDec
+                                errOpt <- Some PkixMalformedExtension
+                                loopOk <- false
+                            elif not (expectEndOk gsDec) then
+                                Asn1.retireDecoder subDec
+                                errOpt <- Some PkixMalformedExtension
+                                loopOk <- false
+        match errOpt with
+        | Some e -> Error e
+        | None ->
+            if count = 0 then Error PkixMalformedExtension
+            else Ok count
+
+    // === Modular Per-Extension Parsers ===
+
+    let parseBasicConstraintsExt (evView: ReadOnlyView<int>) (isCrit: bool) (acc: ExtAccum) : Result<unit, PkixError> =
+        match Asn1.initDecoderForSlice evView with
+        | Error _ -> Error PkixMalformedExtension
+        | Ok bcRoot ->
+            match DerCodec.enterSequence bcRoot with
+            | Error _ -> Error PkixMalformedExtension
+            | Ok bcDec ->
+                if not (expectEndOk bcRoot) then
+                    Error PkixMalformedExtension
+                else
+                    let mutable bcCa = false
+                    let mutable bcHasPl = false
+                    let mutable bcPl = 0
+                    let mutable ok = true
+                    match DerCodec.peekTag bcDec with
+                    | Ok (Some ct) when ct.TagClass = DerCodec.classUniversal && not ct.Constructed && ct.TagNumber = DerCodec.tagNumBoolean ->
+                        match DerCodec.readBoolean bcDec with
+                        | Ok true -> bcCa <- true
+                        | _ -> ok <- false
+                    | Ok _ -> ()
+                    | Error _ -> ok <- false
+                    if ok then
+                        match DerCodec.peekTag bcDec with
+                        | Ok None -> ()
+                        | Ok (Some pt) when pt.TagClass = DerCodec.classUniversal && not pt.Constructed && pt.TagNumber = DerCodec.tagNumInteger ->
+                            if not bcCa then ok <- false
+                            else
+                                match DerCodec.readNonNegativeSmallInt bcDec with
+                                | Ok v ->
+                                    bcHasPl <- true
+                                    bcPl <- v
+                                | Error _ -> ok <- false
+                        | _ -> ok <- false
+                    if not ok || not (expectEndOk bcDec) then
+                        Error PkixMalformedExtension
+                    else
+                        acc.Flags.[0] <- 1
+                        acc.Flags.[1] <- if isCrit then 1 else 0
+                        acc.Flags.[2] <- if bcCa then 1 else 0
+                        acc.Flags.[3] <- if bcHasPl then 1 else 0
+                        acc.Flags.[4] <- bcPl
+                        Ok ()
+
+    let parseKeyUsageExt (rawCopy: int array) (evStart: int) (evView: ReadOnlyView<int>) (isCrit: bool) (acc: ExtAccum) : Result<unit, PkixError> =
+        match Asn1.initDecoderForSlice evView with
+        | Error _ -> Error PkixMalformedExtension
+        | Ok kuRoot ->
+            match DerCodec.readBitString kuRoot with
+            | Error _ -> Error PkixMalformedExtension
+            | Ok kuBs ->
+                if not (expectEndOk kuRoot) || kuBs.BytesLength < 1 || kuBs.BytesLength > 2 then
+                    Error PkixMalformedExtension
+                else
+                    let b0 = rawCopy.[evStart + kuBs.BytesStart]
+                    let lastB = rawCopy.[evStart + kuBs.BytesStart + kuBs.BytesLength - 1]
+                    if (lastB &&& (1 <<< kuBs.UnusedBits)) = 0 then
+                        Error PkixMalformedExtension
+                    elif kuBs.BytesLength = 2 && (kuBs.UnusedBits <> 7 || lastB <> 0x80) then
+                        Error PkixMalformedExtension
+                    else
+                        let mutable m = 0
+                        if (b0 &&& 0x80) <> 0 then m <- m ||| PkixOids.kuDigitalSignature
+                        if (b0 &&& 0x40) <> 0 then m <- m ||| PkixOids.kuContentCommitment
+                        if (b0 &&& 0x20) <> 0 then m <- m ||| PkixOids.kuKeyEncipherment
+                        if (b0 &&& 0x10) <> 0 then m <- m ||| PkixOids.kuDataEncipherment
+                        if (b0 &&& 0x08) <> 0 then m <- m ||| PkixOids.kuKeyAgreement
+                        if (b0 &&& 0x04) <> 0 then m <- m ||| PkixOids.kuKeyCertSign
+                        if (b0 &&& 0x02) <> 0 then m <- m ||| PkixOids.kuCrlSign
+                        if (b0 &&& 0x01) <> 0 then m <- m ||| PkixOids.kuEncipherOnly
+                        if kuBs.BytesLength = 2 && (lastB &&& 0x80) <> 0 then m <- m ||| PkixOids.kuDecipherOnly
+                        if m = 0 then
+                            Error PkixMalformedExtension
+                        else
+                            acc.Flags.[5] <- 1
+                            acc.Flags.[6] <- if isCrit then 1 else 0
+                            acc.Flags.[7] <- m
+                            Ok ()
+
+    let parseEkuExt (rawCopy: int array) (evStart: int) (evView: ReadOnlyView<int>) (isCrit: bool) (acc: ExtAccum) : Result<unit, PkixError> =
+        match Asn1.initDecoderForSlice evView with
+        | Error _ -> Error PkixMalformedExtension
+        | Ok ekuRoot ->
+            match DerCodec.enterSequence ekuRoot with
+            | Error _ -> Error PkixMalformedExtension
+            | Ok ekuDec ->
+                if not (expectEndOk ekuRoot) then
+                    Error PkixMalformedExtension
+                else
+                    let seenStarts : int array = Array.zeroCreate 16
+                    let seenLens : int array = Array.zeroCreate 16
+                    let mutable ec = 0
+                    let mutable em = 0
+                    let mutable inEku = true
+                    let mutable errOpt : Option<PkixError> = None
+                    while inEku do
+                        match Asn1.remaining ekuDec with
+                        | Ok 0 -> inEku <- false
+                        | Error _ ->
+                            errOpt <- Some PkixMalformedExtension
+                            inEku <- false
+                        | Ok _ ->
+                            if ec >= 16 then
+                                errOpt <- Some PkixCapacityExceeded
+                                inEku <- false
+                            else
+                                match DerCodec.readOid ekuDec with
+                                | Error _ ->
+                                    errOpt <- Some PkixMalformedExtension
+                                    inEku <- false
+                                | Ok eTok ->
+                                    let sp = DerCodec.oidSpan eTok
+                                    let absStart = evStart + sp.ValueStart
+                                    let mutable dup = false
+                                    let mutable si = 0
+                                    while si < ec && not dup do
+                                        if rangesEqual rawCopy seenStarts.[si] seenLens.[si] absStart sp.ValueLength then
+                                            dup <- true
+                                        si <- si + 1
+                                    if dup then
+                                        errOpt <- Some PkixMalformedExtension
+                                        inEku <- false
+                                    else
+                                        seenStarts.[ec] <- absStart
+                                        seenLens.[ec] <- sp.ValueLength
+                                        ec <- ec + 1
+                                        match PkixOids.classifyEkuOid ekuDec eTok with
+                                        | Ok bit -> em <- em ||| bit
+                                        | Error _ ->
+                                            errOpt <- Some PkixMalformedExtension
+                                            inEku <- false
+                    match errOpt with
+                    | Some pe -> Error pe
+                    | None ->
+                        if ec = 0 then Error PkixMalformedExtension
+                        else
+                            acc.Flags.[8] <- 1
+                            acc.Flags.[9] <- if isCrit then 1 else 0
+                            acc.Flags.[10] <- em
+                            Ok ()
+
+    let parseSanExt (rawCopy: int array) (evStart: int) (evView: ReadOnlyView<int>) (isCrit: bool) (acc: ExtAccum) : Result<unit, PkixError> =
+        match Asn1.initDecoderForSlice evView with
+        | Error _ -> Error PkixMalformedExtension
+        | Ok sanRoot ->
+            match DerCodec.enterSequence sanRoot with
+            | Error _ -> Error PkixMalformedExtension
+            | Ok sanDec ->
+                if not (expectEndOk sanRoot) then
+                    Error PkixMalformedExtension
+                else
+                    let mutable cnt = 0
+                    let mutable inSan = true
+                    let mutable errOpt : Option<PkixError> = None
+                    while inSan do
+                        match Asn1.remaining sanDec with
+                        | Ok 0 -> inSan <- false
+                        | Error _ ->
+                            errOpt <- Some PkixMalformedExtension
+                            inSan <- false
+                        | Ok _ ->
+                            if cnt >= maxSanEntries then
+                                errOpt <- Some PkixCapacityExceeded
+                                inSan <- false
+                            else
+                                match parseGeneralName rawCopy evStart false true sanDec with
+                                | Error pe ->
+                                    errOpt <- Some pe
+                                    inSan <- false
+                                | Ok (gk, gs, gl) ->
+                                    if gk = 7 && gl <> 4 && gl <> 16 then
+                                        errOpt <- Some PkixMalformedExtension
+                                        inSan <- false
+                                    else
+                                        acc.SanKinds.[cnt] <- gk
+                                        acc.SanStarts.[cnt] <- gs
+                                        acc.SanLens.[cnt] <- gl
+                                        cnt <- cnt + 1
+                    match errOpt with
+                    | Some pe -> Error pe
+                    | None ->
+                        if cnt = 0 then Error PkixMalformedExtension
+                        else
+                            acc.Flags.[11] <- 1
+                            acc.Flags.[12] <- if isCrit then 1 else 0
+                            acc.Flags.[13] <- cnt
+                            Ok ()
+
+    let parseSkiExt (evStart: int) (evView: ReadOnlyView<int>) (isCrit: bool) (acc: ExtAccum) : Result<unit, PkixError> =
+        if isCrit then
+            Error PkixMalformedExtension
+        else
+            match Asn1.initDecoderForSlice evView with
+            | Error _ -> Error PkixMalformedExtension
+            | Ok skiRoot ->
+                match DerCodec.readOctetString skiRoot with
+                | Error _ -> Error PkixMalformedExtension
+                | Ok skSp ->
+                    if not (expectEndOk skiRoot) || skSp.ValueLength < 1 || skSp.ValueLength > 64 then
+                        Error PkixMalformedExtension
+                    else
+                        acc.Flags.[14] <- 1
+                        acc.Flags.[15] <- evStart + skSp.ValueStart
+                        acc.Flags.[16] <- skSp.ValueLength
+                        Ok ()
+
+    let parseAkiExt (rawCopy: int array) (evStart: int) (evView: ReadOnlyView<int>) (isCrit: bool) (acc: ExtAccum) : Result<unit, PkixError> =
+        if isCrit then
+            Error PkixMalformedExtension
+        else
+            match Asn1.initDecoderForSlice evView with
+            | Error _ -> Error PkixMalformedExtension
+            | Ok akiRoot ->
+                match DerCodec.enterSequence akiRoot with
+                | Error _ -> Error PkixMalformedExtension
+                | Ok akiDec ->
+                    if not (expectEndOk akiRoot) then
+                        Error PkixMalformedExtension
+                    else
+                        let mutable akiFields = 0
+                        let mutable hasIssuer = false
+                        let mutable hasSerial = false
+                        let mutable ok = true
+                        let mutable keyStart = 0
+                        let mutable keyLen = 0
+                        match DerCodec.peekTag akiDec with
+                        | Ok (Some a0) when a0.TagClass = DerCodec.classContext && not a0.Constructed && a0.TagNumber = 0 ->
+                            match DerCodec.readContextImplicitPrimitive akiDec 0 with
+                            | Ok akSp when akSp.ValueLength >= 1 && akSp.ValueLength <= 64 ->
+                                keyStart <- evStart + akSp.ValueStart
+                                keyLen <- akSp.ValueLength
+                                akiFields <- akiFields + 1
+                            | _ -> ok <- false
+                        | Ok _ -> ()
+                        | Error _ -> ok <- false
+                        if ok then
+                            match DerCodec.peekTag akiDec with
+                            | Ok (Some a1) when a1.TagClass = DerCodec.classContext && a1.Constructed && a1.TagNumber = 1 ->
+                                match DerCodec.enterContextImplicitConstructed akiDec 1 with
+                                | Error _ -> ok <- false
+                                | Ok gnDec ->
+                                    let mutable gCount = 0
+                                    let mutable inGn = true
+                                    while inGn && ok do
+                                        match Asn1.remaining gnDec with
+                                        | Ok 0 -> inGn <- false
+                                        | Ok _ ->
+                                            match parseGeneralName rawCopy evStart false false gnDec with
+                                            | Ok (gk, _, gl) ->
+                                                if gk = 7 && gl <> 4 && gl <> 16 then ok <- false
+                                                else gCount <- gCount + 1
+                                            | Error _ -> ok <- false
+                                        | Error _ -> ok <- false
+                                    if gCount = 0 then ok <- false
+                                    else
+                                        hasIssuer <- true
+                                        akiFields <- akiFields + 1
+                            | Ok _ -> ()
+                            | Error _ -> ok <- false
+                        if ok then
+                            match DerCodec.peekTag akiDec with
+                            | Ok (Some a2) when a2.TagClass = DerCodec.classContext && not a2.Constructed && a2.TagNumber = 2 ->
+                                match DerCodec.readContextImplicitPrimitive akiDec 2 with
+                                | Ok sSp when isCanonicalPositiveSerial rawCopy (evStart + sSp.ValueStart) sSp.ValueLength ->
+                                    hasSerial <- true
+                                    akiFields <- akiFields + 1
+                                | _ -> ok <- false
+                            | Ok _ -> ()
+                            | Error _ -> ok <- false
+                        // RFC 5280 §4.2.1.1: authorityCertIssuer and authorityCertSerialNumber MUST be both present or both absent.
+                        if not ok || akiFields = 0 || (hasIssuer <> hasSerial) || not (expectEndOk akiDec) then
+                            Error PkixMalformedExtension
+                        else
+                            acc.Flags.[17] <- 1
+                            acc.Flags.[18] <- keyStart
+                            acc.Flags.[19] <- keyLen
+                            Ok ()
+
+    let parseNameConstraintsExt (rawCopy: int array) (evStart: int) (evView: ReadOnlyView<int>) (isCrit: bool) (acc: ExtAccum) : Result<unit, PkixError> =
+        if not isCrit then
+            Error PkixMalformedExtension
+        else
+            match Asn1.initDecoderForSlice evView with
+            | Error _ -> Error PkixMalformedExtension
+            | Ok ncRoot ->
+                match DerCodec.enterSequence ncRoot with
+                | Error _ -> Error PkixMalformedExtension
+                | Ok ncDec ->
+                    if not (expectEndOk ncRoot) then
+                        Error PkixMalformedExtension
+                    else
+                        let mutable pCnt = 0
+                        let mutable eCnt = 0
+                        let mutable errOpt : Option<PkixError> = None
+                        let mutable hasErr = false
+                        match DerCodec.peekTag ncDec with
+                        | Ok (Some n0) when n0.TagClass = DerCodec.classContext && n0.Constructed && n0.TagNumber = 0 ->
+                            match DerCodec.enterContextImplicitConstructed ncDec 0 with
+                            | Error _ ->
+                                errOpt <- Some PkixMalformedExtension
+                                hasErr <- true
+                            | Ok pDec ->
+                                match parseSubtrees rawCopy evStart pDec with
+                                | Ok c -> pCnt <- c
+                                | Error pe ->
+                                    errOpt <- Some pe
+                                    hasErr <- true
+                        | Ok _ -> ()
+                        | Error _ ->
+                            errOpt <- Some PkixMalformedExtension
+                            hasErr <- true
+                        if not hasErr then
+                            match DerCodec.peekTag ncDec with
+                            | Ok (Some n1) when n1.TagClass = DerCodec.classContext && n1.Constructed && n1.TagNumber = 1 ->
+                                match DerCodec.enterContextImplicitConstructed ncDec 1 with
+                                | Error _ ->
+                                    errOpt <- Some PkixMalformedExtension
+                                    hasErr <- true
+                                | Ok eDec ->
+                                    match parseSubtrees rawCopy evStart eDec with
+                                    | Ok c -> eCnt <- c
+                                    | Error pe ->
+                                        errOpt <- Some pe
+                                        hasErr <- true
+                            | Ok _ -> ()
+                            | Error _ ->
+                                errOpt <- Some PkixMalformedExtension
+                                hasErr <- true
+                        match errOpt with
+                        | Some pe -> Error pe
+                        | None ->
+                            if (pCnt = 0 && eCnt = 0) || not (expectEndOk ncDec) then
+                                Error PkixMalformedExtension
+                            else
+                                acc.Flags.[20] <- 1
+                                acc.Flags.[21] <- pCnt
+                                acc.Flags.[22] <- eCnt
+                                Ok ()
+
+    let parseOneExtension
+        (rawCopy: int array)
+        (rawRo: ReadOnlyView<int>)
+        (extDec: FlatDecoder)
+        (seenStarts: int array)
+        (seenLens: int array)
+        (extCount: int)
+        (acc: ExtAccum) : Result<unit, PkixError> =
+        match DerCodec.readOid extDec with
+        | Error e -> Error (mapAsn1Err e)
+        | Ok extOidTok ->
+            let extOidSp = DerCodec.oidSpan extOidTok
+            let mutable dupFound = false
+            let mutable si = 0
+            while si < extCount && not dupFound do
+                if rangesEqual rawCopy seenStarts.[si] seenLens.[si] extOidSp.ValueStart extOidSp.ValueLength then
+                    dupFound <- true
+                si <- si + 1
+            if dupFound then
+                Asn1.retireDecoder extDec
+                Error PkixDuplicateExtension
+            else
+                seenStarts.[extCount] <- extOidSp.ValueStart
+                seenLens.[extCount] <- extOidSp.ValueLength
+                match PkixOids.classifyExtensionOid extDec extOidTok with
+                | Error e -> Error (mapAsn1Err e)
+                | Ok extKind ->
+                    let mutable isCrit = false
+                    let mutable critErr : Option<PkixError> = None
+                    match DerCodec.peekTag extDec with
+                    | Error e -> critErr <- Some (mapAsn1Err e)
+                    | Ok (Some bt) when bt.TagClass = DerCodec.classUniversal && not bt.Constructed && bt.TagNumber = DerCodec.tagNumBoolean ->
+                        match DerCodec.readBoolean extDec with
+                        | Error e -> critErr <- Some (mapAsn1Err e)
+                        | Ok true -> isCrit <- true
+                        | Ok false ->
+                            Asn1.retireDecoder extDec
+                            critErr <- Some PkixMalformedExtension
+                    | _ -> ()
+                    match critErr with
+                    | Some pe -> Error pe
+                    | None ->
+                        match DerCodec.readOctetString extDec with
+                        | Error e -> Error (mapAsn1Err e)
+                        | Ok evSpan ->
+                            if not (expectEndOk extDec) then
+                                Error PkixMalformedExtension
+                            elif evSpan.ValueLength = 0 then
+                                Asn1.retireDecoder extDec
+                                Error PkixMalformedExtension
+                            else
+                                let evView = View.slice evSpan.ValueStart (evSpan.ValueStart + evSpan.ValueLength - 1) rawRo
+                                match extKind with
+                                | ExtUnknown ->
+                                    if isCrit then
+                                        Asn1.retireDecoder extDec
+                                        Error PkixUnknownCriticalExtension
+                                    else
+                                        Ok ()
+                                | ExtBasicConstraints -> parseBasicConstraintsExt evView isCrit acc
+                                | ExtKeyUsage -> parseKeyUsageExt rawCopy evSpan.ValueStart evView isCrit acc
+                                | ExtExtendedKeyUsage -> parseEkuExt rawCopy evSpan.ValueStart evView isCrit acc
+                                | ExtSubjectAltName -> parseSanExt rawCopy evSpan.ValueStart evView isCrit acc
+                                | ExtSubjectKeyIdentifier -> parseSkiExt evSpan.ValueStart evView isCrit acc
+                                | ExtAuthorityKeyIdentifier -> parseAkiExt rawCopy evSpan.ValueStart evView isCrit acc
+                                | ExtNameConstraints -> parseNameConstraintsExt rawCopy evSpan.ValueStart evView isCrit acc
+
+    let isCanonicalImplicitBitString (rawCopy: int array) (vStart: int) (vLen: int) : bool =
+        if vLen < 1 then false
+        else
+            let unused = rawCopy.[vStart]
+            if unused < 0 || unused > 7 then false
+            elif vLen = 1 then unused = 0
+            else
+                let lastB = rawCopy.[vStart + vLen - 1]
+                let mask = (1 <<< unused) - 1
+                (lastB &&& mask) = 0
+
+    let parseExtensionsBlock (rawCopy: int array) (rawRo: ReadOnlyView<int>) (tbsDec: FlatDecoder) (acc: ExtAccum) : Result<unit, PkixError> =
+        // Optional [1] issuerUniqueID & [2] subjectUniqueID before [3] extensions (RFC 5280 §4.1.2.8)
+        let mutable preErr : Option<PkixError> = None
+        match DerCodec.peekTag tbsDec with
+        | Error e -> preErr <- Some (mapAsn1Err e)
+        | Ok (Some t1) when t1.TagClass = DerCodec.classContext && not t1.Constructed && t1.TagNumber = 1 ->
+            match DerCodec.readContextImplicitPrimitive tbsDec 1 with
+            | Error e -> preErr <- Some (mapAsn1Err e)
+            | Ok uid1 ->
+                if not (isCanonicalImplicitBitString rawCopy uid1.ValueStart uid1.ValueLength) then
+                    Asn1.retireDecoder tbsDec
+                    preErr <- Some PkixMalformedCertificate
+        | _ -> ()
+        match preErr with
+        | Some pe -> Error pe
+        | None ->
+            match DerCodec.peekTag tbsDec with
+            | Error e -> preErr <- Some (mapAsn1Err e)
+            | Ok (Some t2) when t2.TagClass = DerCodec.classContext && not t2.Constructed && t2.TagNumber = 2 ->
+                match DerCodec.readContextImplicitPrimitive tbsDec 2 with
+                | Error e -> preErr <- Some (mapAsn1Err e)
+                | Ok uid2 ->
+                    if not (isCanonicalImplicitBitString rawCopy uid2.ValueStart uid2.ValueLength) then
+                        Asn1.retireDecoder tbsDec
+                        preErr <- Some PkixMalformedCertificate
+            | _ -> ()
+            match preErr with
+            | Some pe -> Error pe
+            | None ->
+                match DerCodec.peekTag tbsDec with
+                | Error e -> Error (mapAsn1Err e)
+                | Ok None -> Ok ()
+                | Ok (Some t3) when t3.TagClass = DerCodec.classContext && t3.Constructed && t3.TagNumber = 3 ->
+                    match DerCodec.enterContextExplicit tbsDec 3 with
+                    | Error e -> Error (mapAsn1Err e)
+                    | Ok extWrap ->
+                        match DerCodec.enterSequence extWrap with
+                        | Error e -> Error (mapAsn1Err e)
+                        | Ok extsDec ->
+                            let seenStarts : int array = Array.zeroCreate maxExtensions
+                            let seenLens : int array = Array.zeroCreate maxExtensions
+                            let mutable extCount = 0
+                            let mutable loopExt = true
+                            let mutable errOpt : Option<PkixError> = None
+                            while loopExt do
+                                match Asn1.remaining extsDec with
+                                | Error e ->
+                                    errOpt <- Some (mapAsn1Err e)
+                                    loopExt <- false
+                                | Ok 0 ->
+                                    loopExt <- false
+                                | Ok _ ->
+                                    if extCount >= maxExtensions then
+                                        Asn1.retireDecoder tbsDec
+                                        errOpt <- Some PkixCapacityExceeded
+                                        loopExt <- false
+                                    else
+                                        match DerCodec.enterSequence extsDec with
+                                        | Error e ->
+                                            errOpt <- Some (mapAsn1Err e)
+                                            loopExt <- false
+                                        | Ok extDec ->
+                                            match parseOneExtension rawCopy rawRo extDec seenStarts seenLens extCount acc with
+                                            | Ok () -> extCount <- extCount + 1
+                                            | Error pe ->
+                                                errOpt <- Some pe
+                                                loopExt <- false
+                            match errOpt with
+                            | Some pe -> Error pe
+                            | None ->
+                                if extCount = 0 then
+                                    Asn1.retireDecoder tbsDec
+                                    Error PkixMalformedExtension
+                                elif not (expectEndOk extWrap) then
+                                    Error PkixMalformedExtension
+                                else
+                                    Ok ()
+                | Ok (Some _) ->
+                    Asn1.retireDecoder tbsDec
+                    Error PkixMalformedCertificate
+
+    type ParsedTbs = {
+        SerialStart: int
+        SerialLen: int
+        TbsSigAlg: PqSignatureAlg
+        TbsAlgStart: int
+        TbsAlgLen: int
+        IssuerStart: int
+        IssuerLen: int
+        SubjectStart: int
+        SubjectLen: int
+        NotBefore: DerTime
+        NotAfter: DerTime
+        SpkiAlg: PqSignatureAlg
+        PkStart: int
+        PkLen: int
+        ExtAcc: ExtAccum
+    }
+
+    let parseVersionAndSerial (rawCopy: int array) (rootDec: FlatDecoder) (tbsDec: FlatDecoder) : Result<int * int, PkixError> =
+        match DerCodec.enterContextExplicit tbsDec 0 with
+        | Error _ ->
+            Asn1.retireDecoder rootDec
+            Error PkixMalformedCertificate
+        | Ok verDec ->
+            match DerCodec.readNonNegativeSmallInt verDec with
+            | Error _ ->
+                Asn1.retireDecoder rootDec
+                Error PkixMalformedCertificate
+            | Ok ver ->
+                if ver <> 2 || not (expectEndOk verDec) then
+                    Asn1.retireDecoder rootDec
+                    Error PkixMalformedCertificate
+                else
+                    match DerCodec.readInteger tbsDec with
+                    | Error e -> Error (mapAsn1Err e)
+                    | Ok serSpan ->
+                        let s0 = rawCopy.[serSpan.ValueStart]
+                        if serSpan.ValueLength < 1 || serSpan.ValueLength > 20 || (s0 &&& 0x80) <> 0 || isRangeAllZero rawCopy serSpan.ValueStart serSpan.ValueLength then
+                            Asn1.retireDecoder rootDec
+                            Error PkixMalformedCertificate
+                        else
+                            Ok (serSpan.ValueStart, serSpan.ValueLength)
+
+    let parseValidity (rootDec: FlatDecoder) (tbsDec: FlatDecoder) : Result<DerTime * DerTime, PkixError> =
+        match DerCodec.enterSequence tbsDec with
+        | Error e -> Error (mapAsn1Err e)
+        | Ok valDec ->
+            match parseRfc5280Time valDec with
+            | Error pe -> Error pe
+            | Ok nbTime ->
+                match parseRfc5280Time valDec with
+                | Error pe -> Error pe
+                | Ok naTime ->
+                    if not (expectEndOk valDec) || compareDerTime nbTime naTime > 0 then
+                        Asn1.retireDecoder rootDec
+                        Error PkixMalformedValidity
+                    else
+                        Ok (nbTime, naTime)
+
+    let parseSpki (rawCopy: int array) (rootDec: FlatDecoder) (tbsDec: FlatDecoder) : Result<PqSignatureAlg * int * int, PkixError> =
+        match DerCodec.enterSequence tbsDec with
+        | Error e -> Error (mapAsn1Err e)
+        | Ok spkiDec ->
+            match parsePqAlgorithmId spkiDec with
+            | Error pe -> Error pe
+            | Ok (spkiAlg, _, _) ->
+                match DerCodec.readBitString spkiDec with
+                | Error e -> Error (mapAsn1Err e)
+                | Ok pkBs ->
+                    let expectedPkLen = PkixOids.expectedPublicKeyBytes spkiAlg
+                    if not (expectEndOk spkiDec) || pkBs.UnusedBits <> 0 || pkBs.BytesLength <> expectedPkLen then
+                        Asn1.retireDecoder rootDec
+                        Error PkixMalformedPublicKey
+                    elif PkixOids.isMlDsa spkiAlg && isRangeAllZero rawCopy pkBs.BytesStart pkBs.BytesLength then
+                        Asn1.retireDecoder rootDec
+                        Error PkixMalformedPublicKey
+                    else
+                        Ok (spkiAlg, pkBs.BytesStart, pkBs.BytesLength)
+
+    let parseTbs (rawCopy: int array) (rawRo: ReadOnlyView<int>) (rootDec: FlatDecoder) (tbsDec: FlatDecoder) : Result<ParsedTbs, PkixError> =
+        match parseVersionAndSerial rawCopy rootDec tbsDec with
+        | Error pe -> Error pe
+        | Ok (serStart, serLen) ->
+            match parsePqAlgorithmId tbsDec with
+            | Error pe -> Error pe
+            | Ok (tbsSigAlg, tbsAlgStart, tbsAlgLen) ->
+                match parseName rawCopy 0 tbsDec with
+                | Error pe -> Error pe
+                | Ok (issuerStart, issuerLen, issuerRdns) ->
+                    if issuerRdns <= 0 then
+                        Asn1.retireDecoder rootDec
+                        Error PkixMalformedCertificate
+                    else
+                        match parseValidity rootDec tbsDec with
+                        | Error pe -> Error pe
+                        | Ok (nbTime, naTime) ->
+                            match parseName rawCopy 0 tbsDec with
+                            | Error pe -> Error pe
+                            | Ok (subjStart, subjLen, subjRdns) ->
+                                match parseSpki rawCopy rootDec tbsDec with
+                                | Error pe -> Error pe
+                                | Ok (spkiAlg, pkStart, pkLen) ->
+                                    let acc : ExtAccum = {
+                                        Flags = Array.zeroCreate 24
+                                        SanKinds = Array.zeroCreate maxSanEntries
+                                        SanStarts = Array.zeroCreate maxSanEntries
+                                        SanLens = Array.zeroCreate maxSanEntries
+                                    }
+                                    match parseExtensionsBlock rawCopy rawRo tbsDec acc with
+                                    | Error pe -> Error pe
+                                    | Ok () ->
+                                        let hasBcCa = acc.Flags.[0] <> 0 && acc.Flags.[2] <> 0
+                                        let bcCrit = acc.Flags.[1] <> 0
+                                        let hasPathLen = acc.Flags.[3] <> 0
+                                        let hasKu = acc.Flags.[5] <> 0
+                                        let kuMask = acc.Flags.[7]
+                                        let hasNc = acc.Flags.[20] <> 0
+                                        let pqSignKuAllowed =
+                                            PkixOids.kuDigitalSignature ||| PkixOids.kuContentCommitment
+                                            ||| PkixOids.kuKeyCertSign ||| PkixOids.kuCrlSign
+                                        let pqKuForbidden =
+                                            PkixOids.kuKeyEncipherment ||| PkixOids.kuDataEncipherment
+                                            ||| PkixOids.kuKeyAgreement ||| PkixOids.kuEncipherOnly
+                                            ||| PkixOids.kuDecipherOnly
+                                        let isCrlIssuer = hasKu && (kuMask &&& PkixOids.kuCrlSign) <> 0
+                                        if subjRdns = 0 && (hasBcCa || isCrlIssuer || acc.Flags.[11] = 0 || acc.Flags.[12] = 0) then
+                                            // RFC 5280 §4.1.2.6: CA and CRL issuer MUST have non-empty subject DN; EE with empty subject MUST have critical SAN.
+                                            Asn1.retireDecoder rootDec
+                                            Error PkixMalformedCertificate
+                                        elif hasKu && ((kuMask &&& pqKuForbidden) <> 0 || (kuMask &&& pqSignKuAllowed) = 0) then
+                                            // RFC 9881 §5 / RFC 9909 §6 / draft-ietf-lamps-fn-dsa-certificates §5:
+                                            // PQ signature keys MUST NOT assert encipherment/agreement KeyUsage bits.
+                                            Asn1.retireDecoder rootDec
+                                            Error PkixMalformedExtension
+                                        elif hasKu && not hasBcCa && (kuMask &&& (PkixOids.kuDigitalSignature ||| PkixOids.kuContentCommitment)) = 0 then
+                                            // RFC 9881 §5 / RFC 9909 §6 (end-entity): non-CA with KeyUsage MUST assert digitalSignature or contentCommitment.
+                                            Asn1.retireDecoder rootDec
+                                            Error PkixMalformedExtension
+                                        elif hasBcCa && not bcCrit && (not hasKu || (kuMask &&& PkixOids.kuKeyCertSign) <> 0) then
+                                            // RFC 5280 §4.2.1.9: CA certificate usable to verify cert signatures MUST mark BasicConstraints critical.
+                                            Asn1.retireDecoder rootDec
+                                            Error PkixMalformedExtension
+                                        elif hasKu && (kuMask &&& PkixOids.kuKeyCertSign) <> 0 && (not hasBcCa || not bcCrit) then
+                                            // RFC 5280 §4.2.1.3 / §4.2.1.9: keyCertSign requires CRITICAL BasicConstraints cA=TRUE.
+                                            Asn1.retireDecoder rootDec
+                                            Error PkixMalformedExtension
+                                        elif hasPathLen && (not hasKu || (kuMask &&& PkixOids.kuKeyCertSign) = 0) then
+                                            // RFC 5280 §4.2.1.9: pathLenConstraint MUST NOT appear unless keyCertSign is asserted.
+                                            Asn1.retireDecoder rootDec
+                                            Error PkixMalformedExtension
+                                        elif hasNc && not hasBcCa then
+                                            // RFC 5280 §4.2.1.10: NameConstraints MUST only appear in CA certificates.
+                                            Asn1.retireDecoder rootDec
+                                            Error PkixMalformedExtension
+                                        elif not (expectEndOk tbsDec) then
+                                            Error (PkixAsn1Error Asn1TrailingGarbage)
+                                        else
+                                            Ok {
+                                                SerialStart = serStart
+                                                SerialLen = serLen
+                                                TbsSigAlg = tbsSigAlg
+                                                TbsAlgStart = tbsAlgStart
+                                                TbsAlgLen = tbsAlgLen
+                                                IssuerStart = issuerStart
+                                                IssuerLen = issuerLen
+                                                SubjectStart = subjStart
+                                                SubjectLen = subjLen
+                                                NotBefore = nbTime
+                                                NotAfter = naTime
+                                                SpkiAlg = spkiAlg
+                                                PkStart = pkStart
+                                                PkLen = pkLen
+                                                ExtAcc = acc
+                                            }
+
+    let parseCertificate (certDer: ReadOnlyView<int>) : Result<ParsedCertificate, PkixError> =
+        let certLen = View.length certDer
+        if certLen < 16 || certLen > maxCertificateBytes then
+            Error PkixCapacityExceeded
+        elif not (Octets.allOctetsValid certDer) then
+            Error (PkixAsn1Error Asn1InvalidOctet)
+        else
+            let rawCopy : int array = Array.zeroCreate certLen
+            let mutable ci = 0
+            while ci < certLen do
+                rawCopy.[ci] <- certDer.[ci]
+                ci <- ci + 1
+            let rawRo = View.asReadOnly (View.ofArray rawCopy)
+            match Asn1.initDecoderForSlice rawRo with
+            | Error e -> Error (mapAsn1Err e)
+            | Ok rootDec ->
+                match DerCodec.enterSequence rootDec with
+                | Error e -> Error (mapAsn1Err e)
+                | Ok certDec ->
+                    if not (expectEndOk rootDec) then
+                        Error (PkixAsn1Error Asn1TrailingGarbage)
+                    else
+                        match Asn1.offset certDec with
+                        | Error e -> Error (mapAsn1Err e)
+                        | Ok tbsStart ->
+                            match DerCodec.enterSequence certDec with
+                            | Error e -> Error (mapAsn1Err e)
+                            | Ok tbsDec ->
+                                match Asn1.offset certDec with
+                                | Error e -> Error (mapAsn1Err e)
+                                | Ok tbsEnd ->
+                                    let tbsLen = tbsEnd - tbsStart
+                                    match parseTbs rawCopy rawRo rootDec tbsDec with
+                                    | Error pe -> Error pe
+                                    | Ok tbs ->
+                                        match parsePqAlgorithmId certDec with
+                                        | Error pe -> Error pe
+                                        | Ok (outerSigAlg, outerAlgStart, outerAlgLen) ->
+                                            if PkixOids.pqAlgCode outerSigAlg <> PkixOids.pqAlgCode tbs.TbsSigAlg
+                                               || not (rangesEqual rawCopy tbs.TbsAlgStart tbs.TbsAlgLen outerAlgStart outerAlgLen) then
+                                                Asn1.retireDecoder rootDec
+                                                Error PkixAlgorithmMismatch
+                                            else
+                                                match DerCodec.readBitString certDec with
+                                                | Error e -> Error (mapAsn1Err e)
+                                                | Ok sigBs ->
+                                                    let expectedSigLen = PkixOids.expectedSignatureBytes outerSigAlg
+                                                    if not (expectEndOk certDec) then
+                                                        Error (PkixAsn1Error Asn1TrailingGarbage)
+                                                    elif sigBs.UnusedBits <> 0 || sigBs.BytesLength <> expectedSigLen then
+                                                        Asn1.retireDecoder rootDec
+                                                        Error PkixSignatureInvalid
+                                                    else
+                                                        let acc = tbs.ExtAcc
+                                                        let summary : CertExtensionsSummary = {
+                                                            HasBasicConstraints = acc.Flags.[0] <> 0
+                                                            BasicConstraintsCritical = acc.Flags.[1] <> 0
+                                                            IsCa = acc.Flags.[2] <> 0
+                                                            HasPathLen = acc.Flags.[3] <> 0
+                                                            PathLen = acc.Flags.[4]
+                                                            HasKeyUsage = acc.Flags.[5] <> 0
+                                                            KeyUsageCritical = acc.Flags.[6] <> 0
+                                                            KeyUsageMask = acc.Flags.[7]
+                                                            HasEku = acc.Flags.[8] <> 0
+                                                            EkuCritical = acc.Flags.[9] <> 0
+                                                            EkuMask = acc.Flags.[10]
+                                                            HasSan = acc.Flags.[11] <> 0
+                                                            SanCritical = acc.Flags.[12] <> 0
+                                                            SanCount = acc.Flags.[13]
+                                                            HasSki = acc.Flags.[14] <> 0
+                                                            SkiLength = acc.Flags.[16]
+                                                            HasAki = acc.Flags.[17] <> 0
+                                                            AkiKeyIdLength = acc.Flags.[19]
+                                                            HasNameConstraints = acc.Flags.[20] <> 0
+                                                            PermittedSubtreeCount = acc.Flags.[21]
+                                                            ExcludedSubtreeCount = acc.Flags.[22]
+                                                        }
+                                                        Ok {
+                                                            RawDer = rawCopy
+                                                            TbsStart = tbsStart
+                                                            TbsLen = tbsLen
+                                                            SerialStart = tbs.SerialStart
+                                                            SerialLen = tbs.SerialLen
+                                                            SigAlg = outerSigAlg
+                                                            SpkiAlg = tbs.SpkiAlg
+                                                            IssuerStart = tbs.IssuerStart
+                                                            IssuerLen = tbs.IssuerLen
+                                                            SubjectStart = tbs.SubjectStart
+                                                            SubjectLen = tbs.SubjectLen
+                                                            NotBefore = tbs.NotBefore
+                                                            NotAfter = tbs.NotAfter
+                                                            PkStart = tbs.PkStart
+                                                            PkLen = tbs.PkLen
+                                                            SigStart = sigBs.BytesStart
+                                                            SigLen = sigBs.BytesLength
+                                                            SkiStart = acc.Flags.[15]
+                                                            SkiLen = acc.Flags.[16]
+                                                            AkiKeyIdStart = acc.Flags.[18]
+                                                            AkiKeyIdLen = acc.Flags.[19]
+                                                            SanKinds = acc.SanKinds
+                                                            SanStarts = acc.SanStarts
+                                                            SanLens = acc.SanLens
+                                                            ExtSummary = summary
+                                                        }
+
+    let signatureAlgorithm (cert: ParsedCertificate) : PqSignatureAlg = cert.SigAlg
+    let publicKeyAlgorithm (cert: ParsedCertificate) : PqSignatureAlg = cert.SpkiAlg
+    let notBefore (cert: ParsedCertificate) : DerTime = cert.NotBefore
+    let notAfter (cert: ParsedCertificate) : DerTime = cert.NotAfter
+    let extensions (cert: ParsedCertificate) : CertExtensionsSummary = cert.ExtSummary
+    let serialLength (cert: ParsedCertificate) : int = cert.SerialLen
+    let tbsLength (cert: ParsedCertificate) : int = cert.TbsLen
+    let publicKeyLength (cert: ParsedCertificate) : int = cert.PkLen
+    let signatureLength (cert: ParsedCertificate) : int = cert.SigLen
+    let issuerLength (cert: ParsedCertificate) : int = cert.IssuerLen
+    let subjectLength (cert: ParsedCertificate) : int = cert.SubjectLen
+
+    let issuerEqualsSubject (cert: ParsedCertificate) : bool =
+        rangesEqual cert.RawDer cert.IssuerStart cert.IssuerLen cert.SubjectStart cert.SubjectLen
+
+    let copyRange (src: int array) (startOff: int) (len: int) (dst: View<int>) : Result<int, PkixError> =
+        if len <= 0 || startOff < 0 || len > src.Length - startOff || View.length dst < len then
+            Octets.zeroize dst
+            Error PkixCapacityExceeded
+        else
+            let mutable i = 0
+            while i < len do
+                dst.[i] <- src.[startOff + i]
+                i <- i + 1
+            Ok len
+
+    let copyTbsInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError> =
+        copyRange cert.RawDer cert.TbsStart cert.TbsLen dst
+
+    let copyPublicKeyInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError> =
+        copyRange cert.RawDer cert.PkStart cert.PkLen dst
+
+    let copySignatureInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError> =
+        copyRange cert.RawDer cert.SigStart cert.SigLen dst
+
+    let copyIssuerDerInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError> =
+        copyRange cert.RawDer cert.IssuerStart cert.IssuerLen dst
+
+    let copySubjectDerInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError> =
+        copyRange cert.RawDer cert.SubjectStart cert.SubjectLen dst
+
+    let copySkiInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError> =
+        if not cert.ExtSummary.HasSki then
+            Octets.zeroize dst
+            Error PkixMalformedExtension
+        else
+            copyRange cert.RawDer cert.SkiStart cert.SkiLen dst
+
+    let copyAkiKeyIdInto (cert: ParsedCertificate) (dst: View<int>) : Result<int, PkixError> =
+        if not cert.ExtSummary.HasAki || cert.AkiKeyIdLen <= 0 then
+            Octets.zeroize dst
+            Error PkixMalformedExtension
+        else
+            copyRange cert.RawDer cert.AkiKeyIdStart cert.AkiKeyIdLen dst
+
+    let sanEntryKind (cert: ParsedCertificate) (idx: int) : Result<SanKind, PkixError> =
+        if idx < 0 || idx >= cert.ExtSummary.SanCount then
+            Error PkixCapacityExceeded
+        else
+            let k = cert.SanKinds.[idx]
+            if k = 0 then Ok SanOther
+            elif k = 1 then Ok SanRfc822Name
+            elif k = 2 then Ok SanDnsName
+            elif k = 4 then Ok SanDirectoryName
+            elif k = 6 then Ok SanUri
+            elif k = 7 then Ok SanIpAddress
+            else Error PkixMalformedExtension
+
+    let copySanEntryInto (cert: ParsedCertificate) (idx: int) (dst: View<int>) : Result<int, PkixError> =
+        if idx < 0 || idx >= cert.ExtSummary.SanCount then
+            Octets.zeroize dst
+            Error PkixCapacityExceeded
+        else
+            copyRange cert.RawDer cert.SanStarts.[idx] cert.SanLens.[idx] dst
