@@ -1,0 +1,957 @@
+///{ SafeSSL.Asn1CodecTests (SafeSSL#3):
+     Comprehensive M1 positive, exact-reason negative, and OpenSSL 4.1.1 / Wycheproof / RFC 7468
+     discriminating controls:
+     1. Live OpenSSL 4.1.1 canonical DER + PEM oracle byte-for-byte decode & canonical re-encode.
+     2. Shared-family irreversible error retirement across parent/child/sibling handles + MinDepth guard.
+     3. Bounded StreamingFramer invariant, incremental tag/length validation, and error retirement.
+     4. X.690 §10.3 SET vs §11.6 SET OF discrimination (reader + canonical writer).
+     5. Canonical low & high (>= 31) context tags, EXPLICIT single-TLV enforcement, and X.690 §11.7
+        fractional GeneralizedTime vs RFC 5280 §4.1.2.5.2 profile.
+     6. Bound-source isolation, UTF-8 continuation bounds, 64-bit integer overflow, and span bounds.
+     7. Strict RFC 7468 §3 PEM + OpenSSL 04-test_pem_reading edge cases + aliasing + zeroization.
+}///
+module SafeSSL.Asn1CodecTests
+
+open Fidelity.Cryptography.Core.Octets
+open SafeSSL.Asn1.Asn1
+open SafeSSL.Asn1.DerCodec
+open SafeSSL.Asn1.PemCodec
+
+let toRoView (arr: int array) : ReadOnlyView<int> =
+    View.asReadOnly (View.ofArray arr)
+
+let bytesEqual (a: ReadOnlyView<int>) (aOff: int) (b: ReadOnlyView<int>) (bOff: int) (len: int) : bool =
+    let mutable ok = true
+    let mutable i = 0
+    while i < len && ok do
+        if a.[aOff + i] <> b.[bOff + i] then ok <- false
+        i <- i + 1
+    ok
+
+let allZero (buf: int array) : bool =
+    let mutable ok = true
+    let mutable i = 0
+    while i < buf.Length && ok do
+        if buf.[i] <> 0 then ok <- false
+        i <- i + 1
+    ok
+
+let fillSentinel (buf: int array) (v: int) : unit =
+    let mutable i = 0
+    while i < buf.Length do
+        buf.[i] <- v
+        i <- i + 1
+
+let errCode (e: Asn1Error) : int =
+    match e with
+    | Asn1MalformedTag -> 1
+    | Asn1NonCanonicalLength -> 2
+    | Asn1IndefiniteLengthRejected -> 3
+    | Asn1NonCanonicalBoolean -> 4
+    | Asn1NonCanonicalInteger -> 5
+    | Asn1NonCanonicalBitString -> 6
+    | Asn1NonCanonicalOid -> 7
+    | Asn1NonCanonicalSetOrder -> 8
+    | Asn1UnexpectedTag -> 9
+    | Asn1TruncatedInput -> 10
+    | Asn1TrailingGarbage -> 11
+    | Asn1NestingLimitExceeded -> 12
+    | Asn1NestingUnderflow -> 13
+    | Asn1CapacityExceeded -> 14
+    | Asn1InvalidOctet -> 15
+    | Asn1InvalidString -> 16
+    | Asn1InvalidTime -> 17
+    | Asn1MalformedPem -> 18
+    | Asn1PemLabelMismatch -> 19
+    | Asn1InvalidBase64 -> 20
+    | Asn1PemLineTooLong -> 21
+    | Asn1DecoderRetired -> 22
+
+let isOkUnit (r: Result<unit, Asn1Error>) : bool =
+    match r with
+    | Ok () -> true
+    | Error _ -> false
+
+let isOkBool (expected: bool) (r: Result<bool, Asn1Error>) : bool =
+    match r with
+    | Ok v -> v = expected
+    | Error _ -> false
+
+let isOkInt (expected: int) (r: Result<int, Asn1Error>) : bool =
+    match r with
+    | Ok v -> v = expected
+    | Error _ -> false
+
+let isErr (expected: Asn1Error) (r: Result<'T, Asn1Error>) : bool =
+    match r with
+    | Ok _ -> false
+    | Error e -> errCode e = errCode expected
+
+let isFramerNeed (r: Result<FramerStatus, Asn1Error>) : bool =
+    match r with
+    | Ok FramerNeedInput -> true
+    | Ok (FramerComplete _) -> false
+    | Error _ -> false
+
+let isFramerComplete (expected: int) (r: Result<FramerStatus, Asn1Error>) : bool =
+    match r with
+    | Ok (FramerComplete n) -> n = expected
+    | Ok FramerNeedInput -> false
+    | Error _ -> false
+
+// Live OpenSSL 4.1.1 generated canonical DER (123 bytes) covering every M1 ASN.1 type.
+let opensslComboDer : int array =
+    [ 0x30; 0x79; 0x01; 0x01; 0xff; 0x02; 0x01; 0x7f; 0x02; 0x02; 0x00; 0x80
+      0x03; 0x02; 0x00; 0xa0; 0x04; 0x04; 0xde; 0xad; 0xbe; 0xef; 0x05; 0x00
+      0x06; 0x09; 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03; 0x12; 0x0c
+      0x07; 0x73; 0x61; 0x66; 0x65; 0x73; 0x73; 0x6c; 0x13; 0x0a; 0x53; 0x61
+      0x66; 0x65; 0x53; 0x53; 0x4c; 0x2d; 0x30; 0x31; 0x16; 0x07; 0x61; 0x40
+      0x62; 0x2e; 0x64; 0x65; 0x76; 0x17; 0x0d; 0x32; 0x36; 0x31; 0x32; 0x31
+      0x35; 0x30; 0x32; 0x33; 0x30; 0x33; 0x35; 0x5a; 0x18; 0x0f; 0x32; 0x30
+      0x35; 0x30; 0x30; 0x31; 0x30; 0x32; 0x30; 0x33; 0x30; 0x34; 0x30; 0x35
+      0x5a; 0x31; 0x06; 0x02; 0x01; 0x01; 0x02; 0x01; 0x02; 0xa0; 0x03; 0x02
+      0x01; 0x02; 0x82; 0x0b; 0x65; 0x78; 0x61; 0x6d; 0x70; 0x6c; 0x65; 0x2e
+      0x6f; 0x72; 0x67 ]
+
+// Live OpenSSL 4.1.1 generated PEM encoding of opensslComboDer (221 bytes).
+let opensslComboPem : int array =
+    [ 0x2d; 0x2d; 0x2d; 0x2d; 0x2d; 0x42; 0x45; 0x47; 0x49; 0x4e; 0x20; 0x43
+      0x45; 0x52; 0x54; 0x49; 0x46; 0x49; 0x43; 0x41; 0x54; 0x45; 0x2d; 0x2d
+      0x2d; 0x2d; 0x2d; 0x0a; 0x4d; 0x48; 0x6b; 0x42; 0x41; 0x66; 0x38; 0x43
+      0x41; 0x58; 0x38; 0x43; 0x41; 0x67; 0x43; 0x41; 0x41; 0x77; 0x49; 0x41
+      0x6f; 0x41; 0x51; 0x45; 0x33; 0x71; 0x32; 0x2b; 0x37; 0x77; 0x55; 0x41
+      0x42; 0x67; 0x6c; 0x67; 0x68; 0x6b; 0x67; 0x42; 0x5a; 0x51; 0x4d; 0x45
+      0x41; 0x78; 0x49; 0x4d; 0x42; 0x33; 0x4e; 0x68; 0x5a; 0x6d; 0x56; 0x7a
+      0x63; 0x32; 0x77; 0x54; 0x43; 0x6c; 0x4e; 0x68; 0x0a; 0x5a; 0x6d; 0x56
+      0x54; 0x55; 0x30; 0x77; 0x74; 0x4d; 0x44; 0x45; 0x57; 0x42; 0x32; 0x46
+      0x41; 0x59; 0x69; 0x35; 0x6b; 0x5a; 0x58; 0x59; 0x58; 0x44; 0x54; 0x49
+      0x32; 0x4d; 0x54; 0x49; 0x78; 0x4e; 0x54; 0x41; 0x79; 0x4d; 0x7a; 0x41
+      0x7a; 0x4e; 0x56; 0x6f; 0x59; 0x44; 0x7a; 0x49; 0x77; 0x4e; 0x54; 0x41
+      0x77; 0x4d; 0x54; 0x41; 0x79; 0x4d; 0x44; 0x4d; 0x77; 0x4e; 0x44; 0x41
+      0x31; 0x0a; 0x57; 0x6a; 0x45; 0x47; 0x41; 0x67; 0x45; 0x42; 0x41; 0x67
+      0x45; 0x43; 0x6f; 0x41; 0x4d; 0x43; 0x41; 0x51; 0x4b; 0x43; 0x43; 0x32
+      0x56; 0x34; 0x59; 0x57; 0x31; 0x77; 0x62; 0x47; 0x55; 0x75; 0x62; 0x33
+      0x4a; 0x6e; 0x0a; 0x2d; 0x2d; 0x2d; 0x2d; 0x2d; 0x45; 0x4e; 0x44; 0x20
+      0x43; 0x45; 0x52; 0x54; 0x49; 0x46; 0x49; 0x43; 0x41; 0x54; 0x45; 0x2d
+      0x2d; 0x2d; 0x2d; 0x2d; 0x0a ]
+
+let lblCertificate : int array = [ 67; 69; 82; 84; 73; 70; 73; 67; 65; 84; 69 ]
+let lblPublicKey : int array = [ 80; 85; 66; 76; 73; 67; 32; 75; 69; 89 ]
+let oidMlDsa65 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03; 0x12 ]
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let mutable passed = 0
+    let mutable failed = 0
+
+    let checkTest (name: string) (cond: bool) : unit =
+        if cond then
+            passed <- passed + 1
+        else
+            failed <- failed + 1
+            Console.writeln $"FAIL: {name}"
+
+    // =========================================================================
+    // 1. Live OpenSSL 4.1.1 PEM <-> DER Oracle & Full DER Decode
+    // =========================================================================
+    let pemV = toRoView opensslComboPem
+    let derV = toRoView opensslComboDer
+    let lblCertV = toRoView lblCertificate
+
+    let decodedDer : int array = Array.zeroCreate 256
+    match PemCodec.pemDecodeInto pemV lblCertV (View.ofArray decodedDer) with
+    | Ok n ->
+        checkTest "openssl_pem_decode_len_123" (n = 123)
+        checkTest "openssl_pem_decode_exact_der" (bytesEqual (toRoView decodedDer) 0 derV 0 123)
+    | Error _ ->
+        checkTest "openssl_pem_decode_ok" false
+
+    let reencodedPem : int array = Array.zeroCreate 256
+    match PemCodec.pemEncodeInto lblCertV derV (View.ofArray reencodedPem) with
+    | Ok n ->
+        checkTest "openssl_pem_encode_len_221" (n = 221)
+        checkTest "openssl_pem_encode_exact_openssl" (bytesEqual (toRoView reencodedPem) 0 pemV 0 221)
+    | Error _ ->
+        checkTest "openssl_pem_encode_ok" false
+
+    let exactPemBuf : int array = Array.zeroCreate 221
+    match PemCodec.pemEncodeInto lblCertV derV (View.ofArray exactPemBuf) with
+    | Ok n -> checkTest "pem_encode_exact_capacity" (n = 221 && bytesEqual (toRoView exactPemBuf) 0 pemV 0 221)
+    | Error _ -> checkTest "pem_encode_exact_capacity" false
+
+    // Consistent max DER/PEM round-trip limit check (B14)
+    checkTest "pem_max_roundtrip_capacity" (PemCodec.maxDerLength = 1048576 && PemCodec.maxPemLength >= 1441970)
+
+    // Walk every element of the live OpenSSL 4.1.1 combo.der using bound FlatDecoder
+    match Asn1.initDecoderForSlice derV with
+    | Error _ -> checkTest "combo_der_init" false
+    | Ok rootDec ->
+        match DerCodec.peekTag rootDec with
+        | Ok (Some t) -> checkTest "combo_peek_seq_tag" (t.TagClass = DerCodec.classUniversal && t.Constructed && t.TagNumber = DerCodec.tagNumSequence)
+        | _ -> checkTest "combo_peek_seq_tag" false
+        match DerCodec.enterSequence rootDec with
+        | Error _ -> checkTest "combo_enter_seq" false
+        | Ok seqDec ->
+            checkTest "combo_root_at_end" (isOkUnit (Asn1.expectEnd rootDec))
+            checkTest "combo_bool_true" (isOkBool true (DerCodec.readBoolean seqDec))
+            checkTest "combo_int_0x7f" (isOkInt 0x7F (DerCodec.readNonNegativeSmallInt seqDec))
+            checkTest "combo_int_0x80" (isOkInt 0x80 (DerCodec.readNonNegativeSmallInt seqDec))
+            match DerCodec.readBitString seqDec with
+            | Ok bs ->
+                checkTest "combo_bitstring" (bs.UnusedBits = 0 && bs.BytesLength = 1 && isOkInt 0xA0 (Asn1.byteAt seqDec bs.BytesStart))
+            | Error _ -> checkTest "combo_bitstring" false
+            match DerCodec.readOctetString seqDec with
+            | Ok os ->
+                let osOut : int array = Array.zeroCreate 4
+                checkTest "combo_octetstring" (os.ValueLength = 4 && isOkInt 4 (DerCodec.copySpanInto seqDec os (View.ofArray osOut)) && osOut.[0] = 0xDE && osOut.[3] = 0xEF)
+            | Error _ -> checkTest "combo_octetstring" false
+            checkTest "combo_null" (isOkUnit (DerCodec.readNull seqDec))
+            match DerCodec.readOid seqDec with
+            | Ok oidSpan ->
+                checkTest "combo_oid_mldsa65" (isOkBool true (DerCodec.oidMatches seqDec oidSpan (toRoView oidMlDsa65)))
+            | Error _ -> checkTest "combo_oid_mldsa65" false
+            match DerCodec.readUtf8String seqDec with
+            | Ok u8 -> checkTest "combo_utf8" (u8.ValueLength = 7 && isOkInt 0x73 (Asn1.byteAt seqDec u8.ValueStart))
+            | Error _ -> checkTest "combo_utf8" false
+            match DerCodec.readPrintableString seqDec with
+            | Ok pr -> checkTest "combo_printable" (pr.ValueLength = 10 && isOkInt 0x53 (Asn1.byteAt seqDec pr.ValueStart))
+            | Error _ -> checkTest "combo_printable" false
+            match DerCodec.readIa5String seqDec with
+            | Ok ia -> checkTest "combo_ia5" (ia.ValueLength = 7 && isOkInt 0x61 (Asn1.byteAt seqDec ia.ValueStart))
+            | Error _ -> checkTest "combo_ia5" false
+            match DerCodec.readUtcTime seqDec with
+            | Ok ut ->
+                checkTest "combo_utctime" (ut.Year = 2026 && ut.Month = 12 && ut.Day = 15 && ut.Hour = 2 && ut.Minute = 30 && ut.Second = 35 && ut.Nanoseconds = 0)
+            | Error _ -> checkTest "combo_utctime" false
+            match DerCodec.readGeneralizedTimeRfc5280 seqDec with
+            | Ok gt ->
+                checkTest "combo_gentime" (gt.Year = 2050 && gt.Month = 1 && gt.Day = 2 && gt.Hour = 3 && gt.Minute = 4 && gt.Second = 5 && gt.Nanoseconds = 0)
+            | Error _ -> checkTest "combo_gentime" false
+            match DerCodec.enterCanonicalSetOf seqDec with
+            | Error _ -> checkTest "combo_setof" false
+            | Ok setDec ->
+                checkTest "combo_setof_1" (isOkInt 1 (DerCodec.readNonNegativeSmallInt setDec))
+                checkTest "combo_setof_2" (isOkInt 2 (DerCodec.readNonNegativeSmallInt setDec))
+                checkTest "combo_setof_end" (isOkUnit (Asn1.expectEnd setDec))
+            match DerCodec.enterContextExplicit seqDec 0 with
+            | Error _ -> checkTest "combo_explicit_0" false
+            | Ok expDec ->
+                checkTest "combo_explicit_0_int" (isOkInt 2 (DerCodec.readNonNegativeSmallInt expDec))
+                checkTest "combo_explicit_0_end" (isOkUnit (Asn1.expectEnd expDec))
+            match DerCodec.readContextImplicitPrimitive seqDec 2 with
+            | Ok impSpan ->
+                checkTest "combo_implicit_2" (impSpan.ValueLength = 11 && isOkInt 0x65 (Asn1.byteAt seqDec impSpan.ValueStart))
+            | Error _ -> checkTest "combo_implicit_2" false
+            match DerCodec.peekTag seqDec with
+            | Ok None -> checkTest "combo_peek_none_at_end" true
+            | _ -> checkTest "combo_peek_none_at_end" false
+            checkTest "combo_seq_end" (isOkUnit (Asn1.expectEnd seqDec))
+
+    // =========================================================================
+    // 2. Canonical DerWriter Round-Trip Against Live OpenSSL 4.1.1 (Zero Unchecked Bypass)
+    // =========================================================================
+    match DerCodec.initWriter 256 with
+    | Error _ -> checkTest "writer_init" false
+    | Ok bodyW ->
+        checkTest "w_bool" (isOkUnit (DerCodec.writeBoolean bodyW true))
+        let b7f : int array = [ 0x7F ]
+        let b80 : int array = [ 0x00; 0x80 ]
+        let bA0 : int array = [ 0xA0 ]
+        let bDead : int array = [ 0xDE; 0xAD; 0xBE; 0xEF ]
+        let bUtf : int array = [ 0x73; 0x61; 0x66; 0x65; 0x73; 0x73; 0x6c ]
+        let bPr : int array = [ 0x53; 0x61; 0x66; 0x65; 0x53; 0x53; 0x4c; 0x2d; 0x30; 0x31 ]
+        let bIa5 : int array = [ 0x61; 0x40; 0x62; 0x2e; 0x64; 0x65; 0x76 ]
+        let bSetBody : int array = [ 0x02; 0x01; 0x01; 0x02; 0x01; 0x02 ]
+        let bExpBody : int array = [ 0x02; 0x01; 0x02 ]
+        let bImpBody : int array = [ 0x65; 0x78; 0x61; 0x6d; 0x70; 0x6c; 0x65; 0x2e; 0x6f; 0x72; 0x67 ]
+        checkTest "w_int_7f" (isOkUnit (DerCodec.writeIntegerBytes bodyW (toRoView b7f)))
+        checkTest "w_int_80" (isOkUnit (DerCodec.writeIntegerBytes bodyW (toRoView b80)))
+        checkTest "w_bitstr" (isOkUnit (DerCodec.writeBitString bodyW 0 (toRoView bA0)))
+        checkTest "w_octstr" (isOkUnit (DerCodec.writeOctetString bodyW (toRoView bDead)))
+        checkTest "w_null" (isOkUnit (DerCodec.writeNull bodyW))
+        checkTest "w_oid" (isOkUnit (DerCodec.writeOidBytes bodyW (toRoView oidMlDsa65)))
+        checkTest "w_utf8" (isOkUnit (DerCodec.writeUtf8String bodyW (toRoView bUtf)))
+        checkTest "w_printable" (isOkUnit (DerCodec.writePrintableString bodyW (toRoView bPr)))
+        checkTest "w_ia5" (isOkUnit (DerCodec.writeIa5String bodyW (toRoView bIa5)))
+        checkTest "w_utctime" (isOkUnit (DerCodec.writeUtcTime bodyW { Year = 2026; Month = 12; Day = 15; Hour = 2; Minute = 30; Second = 35; Nanoseconds = 0 }))
+        checkTest "w_gentime" (isOkUnit (DerCodec.writeGeneralizedTime bodyW { Year = 2050; Month = 1; Day = 2; Hour = 3; Minute = 4; Second = 5; Nanoseconds = 0 }))
+        checkTest "w_setof" (isOkUnit (DerCodec.writeSetOf bodyW (toRoView bSetBody)))
+        checkTest "w_exp0" (isOkUnit (DerCodec.writeContextExplicit bodyW 0 (toRoView bExpBody)))
+        checkTest "w_imp2" (isOkUnit (DerCodec.writeContextImplicitPrimitive bodyW 2 (toRoView bImpBody)))
+        let bodyOut : int array = Array.zeroCreate 121
+        match DerCodec.copyWriterInto bodyW (View.ofArray bodyOut) with
+        | Ok bodyLen ->
+            checkTest "w_body_len_121" (bodyLen = 121)
+            match DerCodec.initWriter 128 with
+            | Ok topW ->
+                checkTest "w_wrap_seq" (isOkUnit (DerCodec.writeSequence topW (toRoView bodyOut)))
+                let fullOut : int array = Array.zeroCreate 123
+                match DerCodec.copyWriterInto topW (View.ofArray fullOut) with
+                | Ok fullLen ->
+                    checkTest "w_matches_openssl_combo_der" (fullLen = 123 && bytesEqual (toRoView fullOut) 0 derV 0 123)
+                | Error _ -> checkTest "w_matches_openssl_combo_der" false
+                DerCodec.zeroizeWriter topW
+            | Error _ -> checkTest "w_wrap_seq" false
+        | Error _ -> checkTest "w_body_len_121" false
+        DerCodec.zeroizeWriter bodyW
+
+    // =========================================================================
+    // 3. Shared-Tree Irreversible Retirement & MinDepth Enforcement (B03/B1/B06)
+    // =========================================================================
+    // Counterexample 1: 30 05 30 03 01 01 01 -> child s2 fails -> s1 AND root permanently retired!
+    let nestedBad : int array = [ 0x30; 0x05; 0x30; 0x03; 0x01; 0x01; 0x01 ]
+    match Asn1.initDecoderForSlice (toRoView nestedBad) with
+    | Ok r0 ->
+        match DerCodec.enterSequence r0 with
+        | Ok s1 ->
+            match DerCodec.enterSequence s1 with
+            | Ok s2 ->
+                checkTest "tree_retire_child_fails_bool" (isErr Asn1NonCanonicalBoolean (DerCodec.readBoolean s2))
+                checkTest "tree_retire_child_retired" (isErr Asn1DecoderRetired (Asn1.remaining s2))
+                checkTest "tree_retire_parent_s1_retired" (isErr Asn1DecoderRetired (Asn1.expectEnd s1))
+                checkTest "tree_retire_root_r0_retired" (isErr Asn1DecoderRetired (Asn1.expectEnd r0))
+            | Error _ -> checkTest "tree_retire_enter_s2" false
+        | Error _ -> checkTest "tree_retire_enter_s1" false
+    | Error _ -> checkTest "tree_retire_init" false
+
+    // Counterexample 2: 30 03 01 01 01 05 00 -> child fails -> parent cannot read following NULL!
+    let seqThenNull : int array = [ 0x30; 0x03; 0x01; 0x01; 0x01; 0x05; 0x00 ]
+    match Asn1.initDecoderForSlice (toRoView seqThenNull) with
+    | Ok p0 ->
+        match DerCodec.enterSequence p0 with
+        | Ok c1 ->
+            checkTest "tree_retire2_child_fails" (isErr Asn1NonCanonicalBoolean (DerCodec.readBoolean c1))
+            checkTest "tree_retire2_parent_null_blocked" (isErr Asn1DecoderRetired (DerCodec.readNull p0))
+        | Error _ -> checkTest "tree_retire2_enter" false
+    | Error _ -> checkTest "tree_retire2_init" false
+
+    // Converse: retiring parent retires previously issued active child!
+    let validSeq : int array = [ 0x30; 0x02; 0x05; 0x00 ]
+    match Asn1.initDecoderForSlice (toRoView validSeq) with
+    | Ok pAct ->
+        match DerCodec.enterSequence pAct with
+        | Ok cAct ->
+            Asn1.retireDecoder pAct
+            checkTest "tree_retire_converse_child_retired" (isErr Asn1DecoderRetired (DerCodec.readNull cAct))
+        | Error _ -> checkTest "tree_retire_converse_enter" false
+    | Error _ -> checkTest "tree_retire_converse_init" false
+
+    // MinDepth guard (B06): leaveContainer on newly entered child fails NestingUnderflow & retires family!
+    match Asn1.initDecoderForSlice (toRoView validSeq) with
+    | Ok pDepth ->
+        match DerCodec.enterSequence pDepth with
+        | Ok cDepth ->
+            checkTest "mindepth_leave_blocked" (isErr Asn1NestingUnderflow (Asn1.leaveContainer cDepth))
+            checkTest "mindepth_child_retired" (isErr Asn1DecoderRetired (Asn1.remaining cDepth))
+            checkTest "mindepth_parent_retired" (isErr Asn1DecoderRetired (Asn1.remaining pDepth))
+        | Error _ -> checkTest "mindepth_enter" false
+    | Error _ -> checkTest "mindepth_init" false
+
+    // Post-init buffer mutation isolation (B10): mutating source array does not affect bound FlatDecoder
+    let mutSrc : int array = Array.zeroCreate 3
+    mutSrc.[0] <- 0x01
+    mutSrc.[1] <- 0x01
+    mutSrc.[2] <- 0xFF
+    match Asn1.initDecoderForSlice (toRoView mutSrc) with
+    | Ok isoDec ->
+        mutSrc.[2] <- 0x01 // corrupt original buffer after init
+        checkTest "bound_source_isolation" (isOkBool true (DerCodec.readBoolean isoDec))
+    | Error _ -> checkTest "bound_source_isolation" false
+
+    // Dataless initDecoder rejected by DerCodec & retired
+    match Asn1.initDecoder 4 with
+    | Ok noDataDec ->
+        checkTest "dataless_decoder_rejected" (isErr Asn1CapacityExceeded (DerCodec.readTlv noDataDec))
+        checkTest "dataless_decoder_retired" (isErr Asn1DecoderRetired (Asn1.remaining noDataDec))
+    | Error _ -> checkTest "dataless_decoder_init" false
+
+    // Cycle 4 B2: Cross-decoder embedded-OCTET-STRING OID spoofing counterexample!
+    // Decoder A: 05 00 06 01 2A (NULL then OID 2A at HeaderStart=2, ValueStart=4, Len=1).
+    // Decoder B: 04 03 06 01 2A (OCTET STRING whose payload contains 06 01 2A at offset 2!).
+    // Opaque OidToken binds CursorId so decB MUST reject tokA!
+    let decABytes : int array = [ 0x05; 0x00; 0x06; 0x01; 0x2A ]
+    let decBBytes : int array = [ 0x04; 0x03; 0x06; 0x01; 0x2A ]
+    let exp2a : int array = [ 0x2A ]
+    match Asn1.initDecoderForSlice (toRoView decABytes) with
+    | Ok decA ->
+        checkTest "b2_deca_null" (isOkUnit (DerCodec.readNull decA))
+        match DerCodec.readOid decA with
+        | Ok tokA ->
+            let spA = DerCodec.oidSpan tokA
+            checkTest "b2_toka_offsets" (spA.HeaderStart = 2 && spA.ValueStart = 4 && spA.ValueLength = 1)
+            checkTest "b2_toka_matches_deca" (isOkBool true (DerCodec.oidMatches decA tokA (toRoView exp2a)))
+            match Asn1.initDecoderForSlice (toRoView decBBytes) with
+            | Ok decB ->
+                checkTest "b2_toka_rejected_on_embedded_octet_decb" (isOkBool false (DerCodec.oidMatches decB tokA (toRoView exp2a)))
+                // Cycle 5 B1: raw Asn1.advance into OCTET STRING payload (offset 2 -> 06 01 2A) MUST be rejected by readOid & retire decB!
+                checkTest "b1_raw_advance_into_octet" (isOkUnit (Asn1.advance decB 2))
+                checkTest "b1_advance_mid_octet_readoid_blocked" (isErr Asn1MalformedTag (DerCodec.readOid decB))
+                checkTest "b1_advance_mid_octet_retired" (isErr Asn1DecoderRetired (Asn1.remaining decB))
+            | Error _ -> checkTest "b2_decb_init" false
+            // Cycle 6: direct child construction over primitive OCTET STRING (04 03 06 01 2A) is rejected & retires family!
+            match Asn1.initDecoderForSlice (toRoView decBBytes) with
+            | Ok decPrim ->
+                match Asn1.createSiblingScan decPrim with
+                | Ok decPrimSib ->
+                    checkTest "c6_enter_prim_octet_rejected" (isErr Asn1UnexpectedTag (Asn1.enterConstructedTlv decPrim DerCodec.classUniversal DerCodec.tagNumOctetString))
+                    checkTest "c6_enter_prim_octet_retires_parent" (isErr Asn1DecoderRetired (Asn1.remaining decPrim))
+                    checkTest "c6_enter_prim_octet_retires_sibling" (isErr Asn1DecoderRetired (Asn1.remaining decPrimSib))
+                | Error _ -> checkTest "c6_prim_sib_init" false
+            | Error _ -> checkTest "c6_prim_init" false
+            // Cycle 6: stepTlvForChild on primitive OCTET STRING emits None (cannot mint ConstructedChildToken!)
+            match Asn1.initDecoderForSlice (toRoView decBBytes) with
+            | Ok decStepPrim ->
+                match Asn1.stepTlvForChild decStepPrim with
+                | Ok (_, None) -> checkTest "c6_step_prim_emits_no_child_token" true
+                | _ -> checkTest "c6_step_prim_emits_no_child_token" false
+            | Error _ -> checkTest "c6_step_prim_init" false
+            // Cycle 6: raw advance also blocks enterConstructedTlv & parseBoundTagAt and retires cursor
+            match Asn1.initDecoderForSlice (toRoView decBBytes) with
+            | Ok decB2 ->
+                checkTest "b1_raw_advance_child_setup" (isOkUnit (Asn1.advance decB2 2))
+                checkTest "b1_raw_advance_enterconstructed_blocked" (isErr Asn1MalformedTag (Asn1.enterConstructedTlv decB2 DerCodec.classUniversal DerCodec.tagNumSequence))
+                checkTest "b1_raw_advance_enterconstructed_retired" (isErr Asn1DecoderRetired (Asn1.remaining decB2))
+            | Error _ -> checkTest "b1_decb2_init" false
+            match Asn1.initDecoderForSlice (toRoView decBBytes) with
+            | Ok decB3 ->
+                checkTest "c6_raw_advance_peek_setup" (isOkUnit (Asn1.advance decB3 2))
+                checkTest "c6_raw_advance_parsebound_blocked" (isErr Asn1MalformedTag (Asn1.parseBoundTagAt decB3 2 5))
+                checkTest "c6_raw_advance_parsebound_retired" (isErr Asn1DecoderRetired (Asn1.remaining decB3))
+            | Error _ -> checkTest "c6_decb3_init" false
+            // Cycle 6: cross-decoder ConstructedChildToken rejected & retires target decoder
+            let seqTwo : int array = [ 0x30; 0x02; 0x05; 0x00 ]
+            match Asn1.initDecoderForSlice (toRoView seqTwo) with
+            | Ok decS1 ->
+                match Asn1.stepTlvForChild decS1 with
+                | Ok (_, Some tokS1) ->
+                    match Asn1.initDecoderForSlice (toRoView seqTwo) with
+                    | Ok decS2 ->
+                        checkTest "c6_cross_decoder_child_token_rejected" (isErr Asn1MalformedTag (Asn1.enterConstructedChild decS2 tokS1))
+                        checkTest "c6_cross_decoder_child_token_retired" (isErr Asn1DecoderRetired (Asn1.remaining decS2))
+                    | Error _ -> checkTest "c6_decs2_init" false
+                | _ -> checkTest "c6_decs1_step" false
+            | Error _ -> checkTest "c6_decs1_init" false
+        | Error _ -> checkTest "b2_deca_readoid" false
+    | Error _ -> checkTest "b2_deca_init" false
+
+    // Cycle 3 B1: public parseBoundTagAt error permanently retires shared family (parent, child, sibling)
+    let b1Input : int array = [ 0x30; 0x01; 0x00; 0x05; 0x00 ]
+    match Asn1.initDecoderForSlice (toRoView b1Input) with
+    | Ok b1Parent ->
+        match DerCodec.enterSequence b1Parent with
+        | Ok b1Child ->
+            match Asn1.createSiblingScan b1Child with
+            | Ok b1Sib ->
+                checkTest "b1_parsebound_malformed" (isErr Asn1MalformedTag (Asn1.parseBoundTagAt b1Child 2 3))
+                checkTest "b1_child_retired" (isErr Asn1DecoderRetired (Asn1.remaining b1Child))
+                checkTest "b1_sibling_retired" (isErr Asn1DecoderRetired (Asn1.remaining b1Sib))
+                checkTest "b1_parent_retired" (isErr Asn1DecoderRetired (DerCodec.readNull b1Parent))
+            | Error _ -> checkTest "b1_sib_init" false
+        | Error _ -> checkTest "b1_child_init" false
+    | Error _ -> checkTest "b1_parent_init" false
+
+    // Cycle 3 B2: immutable WindowStart prevents child escaping window AND oidMatches revalidates provenance
+    let b2Input : int array = [ 0x30; 0x00; 0x06; 0x01; 0x2A ]
+    match Asn1.initDecoderForSlice (toRoView b2Input) with
+    | Ok b2Parent ->
+        match DerCodec.enterSequence b2Parent with
+        | Ok b2EmptyChild ->
+            checkTest "b2_child_byteat_outside_blocked" (isErr Asn1CapacityExceeded (Asn1.byteAt b2EmptyChild 4))
+            checkTest "b2_parent_retired_after_escape" (isErr Asn1DecoderRetired (Asn1.remaining b2Parent))
+        | Error _ -> checkTest "b2_enter_empty" false
+    | Error _ -> checkTest "b2_init" false
+
+    match Asn1.initDecoderForSlice (toRoView b2Input) with
+    | Ok b2Parent2 ->
+        match DerCodec.enterSequence b2Parent2 with
+        | Ok b2Child2 ->
+            let cpOut : int array = Array.zeroCreate 2
+            checkTest "b2_copyrange_below_window_blocked" (isErr Asn1CapacityExceeded (Asn1.copyBoundRangeInto b2Child2 0 2 (View.ofArray cpOut)))
+            checkTest "b2_copyrange_escape_retires_parent" (isErr Asn1DecoderRetired (Asn1.remaining b2Parent2))
+        | Error _ -> checkTest "b2_enter2" false
+    | Error _ -> checkTest "b2_init2" false
+
+    // Cross-decoder oidMatches spoofing: token from OID 06 01 2A must NOT match OCTET STRING 04 01 2A
+    let oid2a : int array = [ 0x06; 0x01; 0x2A ]
+    let oct2a : int array = [ 0x04; 0x01; 0x2A ]
+    match Asn1.initDecoderForSlice (toRoView oid2a) with
+    | Ok decOid ->
+        match DerCodec.readOid decOid with
+        | Ok tokFromOid ->
+            checkTest "b2_oid_matches_own" (isOkBool true (DerCodec.oidMatches decOid tokFromOid (toRoView exp2a)))
+            match Asn1.initDecoderForSlice (toRoView oct2a) with
+            | Ok decOct ->
+                checkTest "b2_oid_span_rejected_on_octetstring" (isOkBool false (DerCodec.oidMatches decOct tokFromOid (toRoView exp2a)))
+            | Error _ -> checkTest "b2_decOct_init" false
+        | Error _ -> checkTest "b2_readOid" false
+    | Error _ -> checkTest "b2_decOid_init" false
+
+    // =========================================================================
+    // 4. SET (X.690 §10.3) vs SET OF (X.690 §11.6) Discrimination (B07/B3)
+    // =========================================================================
+    // [0] EXPLICIT NULL (A0 02 05 00) followed by [1] IMPLICIT OCTET STRING (81 00)
+    // Canonical SET (§10.3): tag (Context, 0) < (Context, 1) ignoring constructed bit!
+    let setCanonical : int array = [ 0x31; 0x06; 0xA0; 0x02; 0x05; 0x00; 0x81; 0x00 ]
+    let setReversed : int array = [ 0x31; 0x06; 0x81; 0x00; 0xA0; 0x02; 0x05; 0x00 ]
+    let setDupTags : int array = [ 0x31; 0x06; 0x02; 0x01; 0x01; 0x02; 0x01; 0x02 ]
+    let setOfReversed : int array = [ 0x31; 0x06; 0x02; 0x01; 0x02; 0x02; 0x01; 0x01 ]
+
+    match Asn1.initDecoderForSlice (toRoView setCanonical) with
+    | Ok sd ->
+        match DerCodec.enterCanonicalSet sd with
+        | Ok sc ->
+            checkTest "set_10_3_accepts_a0_before_81" true
+            match DerCodec.enterContextExplicit sc 0 with
+            | Ok e0 -> checkTest "set_10_3_elem0_null" (isOkUnit (DerCodec.readNull e0))
+            | Error _ -> checkTest "set_10_3_elem0_null" false
+            match DerCodec.readContextImplicitPrimitive sc 1 with
+            | Ok imp1 -> checkTest "set_10_3_elem1_imp" (imp1.ValueLength = 0)
+            | Error _ -> checkTest "set_10_3_elem1_imp" false
+            checkTest "set_10_3_end" (isOkUnit (Asn1.expectEnd sc))
+        | Error _ -> checkTest "set_10_3_accepts_a0_before_81" false
+    | Error _ -> checkTest "set_10_3_init" false
+
+    // SET rejects reversed (81 before A0) AND rejects duplicate tag (two INTEGERs)
+    match Asn1.initDecoderForSlice (toRoView setReversed) with
+    | Ok sr -> checkTest "set_10_3_rejects_81_before_a0" (isErr Asn1NonCanonicalSetOrder (DerCodec.enterCanonicalSet sr) && isErr Asn1DecoderRetired (Asn1.remaining sr))
+    | Error _ -> checkTest "set_10_3_rejects_81_before_a0" false
+
+    match Asn1.initDecoderForSlice (toRoView setDupTags) with
+    | Ok sdup -> checkTest "set_10_3_rejects_dup_tag" (isErr Asn1NonCanonicalSetOrder (DerCodec.enterCanonicalSet sdup) && isErr Asn1DecoderRetired (Asn1.remaining sdup))
+    | Error _ -> checkTest "set_10_3_rejects_dup_tag" false
+
+    // SET OF accepts sorted duplicate tags (02 01 01, 02 01 02) and rejects reversed (02 01 02, 02 01 01)
+    match Asn1.initDecoderForSlice (toRoView setDupTags) with
+    | Ok soOk -> checkTest "setof_11_6_accepts_sorted_ints" (match DerCodec.enterCanonicalSetOf soOk with | Ok _ -> true | Error _ -> false)
+    | Error _ -> checkTest "setof_11_6_accepts_sorted_ints" false
+
+    match Asn1.initDecoderForSlice (toRoView setOfReversed) with
+    | Ok soRev -> checkTest "setof_11_6_rejects_reversed" (isErr Asn1NonCanonicalSetOrder (DerCodec.enterCanonicalSetOf soRev) && isErr Asn1DecoderRetired (Asn1.remaining soRev))
+    | Error _ -> checkTest "setof_11_6_rejects_reversed" false
+
+    // Canonical writer enforces SET vs SET OF & EXPLICIT single-TLV!
+    match DerCodec.initWriter 64 with
+    | Ok ws ->
+        checkTest "w_set_accepts_a0_81" (isOkUnit (DerCodec.writeSet ws (toRoView [ 0xA0; 0x02; 0x05; 0x00; 0x81; 0x00 ])))
+        checkTest "w_set_rejects_81_a0" (isErr Asn1NonCanonicalSetOrder (DerCodec.writeSet ws (toRoView [ 0x81; 0x00; 0xA0; 0x02; 0x05; 0x00 ])))
+        checkTest "w_setof_rejects_unsorted" (isErr Asn1NonCanonicalSetOrder (DerCodec.writeSetOf ws (toRoView [ 0x02; 0x01; 0x02; 0x02; 0x01; 0x01 ])))
+        checkTest "w_exp_rejects_empty" (isErr Asn1TruncatedInput (DerCodec.writeContextExplicit ws 0 (toRoView (Array.zeroCreate 0))))
+        checkTest "w_exp_rejects_two_tlvs" (isErr Asn1TrailingGarbage (DerCodec.writeContextExplicit ws 0 (toRoView [ 0x05; 0x00; 0x05; 0x00 ])))
+        // Cycle 3 B3: deep recursive canonical validation inside constructed DerWriter methods
+        checkTest "w_seq_rejects_noncanon_bool" (isErr Asn1NonCanonicalBoolean (DerCodec.writeSequence ws (toRoView [ 0x01; 0x01; 0x01 ])))
+        checkTest "w_seq_rejects_nonmin_int" (isErr Asn1NonCanonicalInteger (DerCodec.writeSequence ws (toRoView [ 0x02; 0x02; 0x00; 0x01 ])))
+        checkTest "w_exp_rejects_bitstr_pad" (isErr Asn1NonCanonicalBitString (DerCodec.writeContextExplicit ws 0 (toRoView [ 0x03; 0x02; 0x03; 0x01 ])))
+        checkTest "w_seq_rejects_nonempty_null" (isErr Asn1NonCanonicalLength (DerCodec.writeSequence ws (toRoView [ 0x05; 0x01; 0x00 ])))
+        checkTest "w_seq_rejects_nested_truncated" (isErr Asn1TruncatedInput (DerCodec.writeSequence ws (toRoView [ 0x30; 0x01; 0x05 ])))
+        checkTest "w_seq_rejects_nested_unsorted_set" (isErr Asn1NonCanonicalSetOrder (DerCodec.writeSequence ws (toRoView [ 0x31; 0x06; 0x02; 0x01; 0x02; 0x02; 0x01; 0x01 ])))
+        // Cycle 4 B1: fail-closed universal primitive admission in constructed writer (top-level & nested)
+        checkTest "w_seq_rejects_enum_empty" (isErr Asn1MalformedTag (DerCodec.writeSequence ws (toRoView [ 0x0A; 0x00 ])))
+        checkTest "w_seq_rejects_enum_nonmin" (isErr Asn1MalformedTag (DerCodec.writeSequence ws (toRoView [ 0x0A; 0x02; 0x00; 0x01 ])))
+        checkTest "w_seq_rejects_reloid_bad" (isErr Asn1MalformedTag (DerCodec.writeSequence ws (toRoView [ 0x0D; 0x01; 0x80 ])))
+        checkTest "w_seq_rejects_bmp_odd" (isErr Asn1MalformedTag (DerCodec.writeSequence ws (toRoView [ 0x1E; 0x01; 0x41 ])))
+        checkTest "w_seq_rejects_numstr_bad" (isErr Asn1MalformedTag (DerCodec.writeSequence ws (toRoView [ 0x12; 0x01; 0x41 ])))
+        checkTest "w_seq_rejects_nested_enum" (isErr Asn1MalformedTag (DerCodec.writeSequence ws (toRoView [ 0x30; 0x04; 0x0A; 0x02; 0x00; 0x01 ])))
+        // Cycle 5 B2: fail-closed constructed universal admission (EXTERNAL 0x28, EMBEDDED PDV 0x2B, CHARACTER STRING 0x3D)
+        checkTest "w_seq_rejects_external_28" (isErr Asn1MalformedTag (DerCodec.writeSequence ws (toRoView [ 0x28; 0x00 ])))
+        checkTest "w_seq_rejects_embedded_pdv_2b" (isErr Asn1MalformedTag (DerCodec.writeSequence ws (toRoView [ 0x2B; 0x00 ])))
+        checkTest "w_seq_rejects_charstr_3d" (isErr Asn1MalformedTag (DerCodec.writeSequence ws (toRoView [ 0x3D; 0x00 ])))
+        checkTest "w_seq_rejects_nested_external_28" (isErr Asn1MalformedTag (DerCodec.writeSequence ws (toRoView [ 0x30; 0x02; 0x28; 0x00 ])))
+        DerCodec.zeroizeWriter ws
+    | Error _ -> checkTest "w_set_init" false
+
+    // =========================================================================
+    // 5. High Context Tags [31], EXPLICIT Single-TLV & Fractional GeneralizedTime (B11)
+    // =========================================================================
+    // Canonical high tag [31] EXPLICIT NULL: BF 1F 02 05 00
+    match DerCodec.initWriter 32 with
+    | Ok wh ->
+        checkTest "w_hightag_31_exp" (isOkUnit (DerCodec.writeContextExplicit wh 31 (toRoView [ 0x05; 0x00 ])))
+        let htBuf : int array = Array.zeroCreate 5
+        checkTest "w_hightag_31_bytes" (isOkInt 5 (DerCodec.copyWriterInto wh (View.ofArray htBuf)) && htBuf.[0] = 0xBF && htBuf.[1] = 0x1F && htBuf.[2] = 0x02)
+        match Asn1.initDecoderForSlice (toRoView htBuf) with
+        | Ok hd ->
+            match DerCodec.enterContextExplicit hd 31 with
+            | Ok hChild -> checkTest "r_hightag_31_exp_null" (isOkUnit (DerCodec.readNull hChild) && isOkUnit (Asn1.expectEnd hChild))
+            | Error _ -> checkTest "r_hightag_31_exp_null" false
+        | Error _ -> checkTest "r_hightag_31_init" false
+        DerCodec.zeroizeWriter wh
+    | Error _ -> checkTest "w_hightag_init" false
+
+    // EXPLICIT context tag rejects empty [0] (A0 00) and multi-TLV [0] (A0 04 05 00 05 00)
+    match Asn1.initDecoderForSlice (toRoView [ 0xA0; 0x00 ]) with
+    | Ok edEmpty -> checkTest "neg_exp_empty" (isErr Asn1TruncatedInput (DerCodec.enterContextExplicit edEmpty 0) && isErr Asn1DecoderRetired (Asn1.remaining edEmpty))
+    | Error _ -> checkTest "neg_exp_empty" false
+    match Asn1.initDecoderForSlice (toRoView [ 0xA0; 0x04; 0x05; 0x00; 0x05; 0x00 ]) with
+    | Ok edTwo -> checkTest "neg_exp_two_tlvs" (isErr Asn1TrailingGarbage (DerCodec.enterContextExplicit edTwo 0) && isErr Asn1DecoderRetired (Asn1.remaining edTwo))
+    | Error _ -> checkTest "neg_exp_two_tlvs" false
+
+    // Canonical fractional GeneralizedTime: 20500102030405.1Z (100_000_000 ns) round-trips, rejected by RFC 5280 profile
+    let fracGt : int array = [ 0x18; 0x11; 0x32; 0x30; 0x35; 0x30; 0x30; 0x31; 0x30; 0x32; 0x30; 0x33; 0x30; 0x34; 0x30; 0x35; 0x2E; 0x31; 0x5A ]
+    match Asn1.initDecoderForSlice (toRoView fracGt) with
+    | Ok fgd ->
+        match DerCodec.readGeneralizedTime fgd with
+        | Ok t -> checkTest "pos_gentime_frac_1" (t.Year = 2050 && t.Nanoseconds = 100000000)
+        | Error _ -> checkTest "pos_gentime_frac_1" false
+    | Error _ -> checkTest "pos_gentime_frac_1" false
+    match Asn1.initDecoderForSlice (toRoView fracGt) with
+    | Ok fgd5280 ->
+        checkTest "neg_gentime_frac_rfc5280" (isErr Asn1InvalidTime (DerCodec.readGeneralizedTimeRfc5280 fgd5280) && isErr Asn1DecoderRetired (Asn1.remaining fgd5280))
+    | Error _ -> checkTest "neg_gentime_frac_rfc5280" false
+    match DerCodec.initWriter 32 with
+    | Ok wgt ->
+        checkTest "w_gentime_frac_1" (isOkUnit (DerCodec.writeGeneralizedTime wgt { Year = 2050; Month = 1; Day = 2; Hour = 3; Minute = 4; Second = 5; Nanoseconds = 100000000 }))
+        let gtOut : int array = Array.zeroCreate 19
+        checkTest "w_gentime_frac_exact" (isOkInt 19 (DerCodec.copyWriterInto wgt (View.ofArray gtOut)) && bytesEqual (toRoView gtOut) 0 (toRoView fracGt) 0 19)
+        DerCodec.zeroizeWriter wgt
+    | Error _ -> checkTest "w_gentime_frac_init" false
+
+    // =========================================================================
+    // 6. StreamingFramer Hardening (B04/B05) + Long-Form Length
+    // =========================================================================
+    let payload140 : int array = Array.zeroCreate 140
+    let mutable pi = 0
+    while pi < 140 do
+        payload140.[pi] <- (pi * 7 + 3) &&& 255
+        pi <- pi + 1
+    let framed143 : int array = Array.zeroCreate 143
+    match DerCodec.initWriter 160 with
+    | Ok w140 ->
+        checkTest "long_len_write" (isOkUnit (DerCodec.writeOctetString w140 (toRoView payload140)))
+        match DerCodec.copyWriterInto w140 (View.ofArray framed143) with
+        | Ok n -> checkTest "long_len_total_143" (n = 143 && framed143.[0] = 0x04 && framed143.[1] = 0x81 && framed143.[2] = 0x8C)
+        | Error _ -> checkTest "long_len_total_143" false
+        DerCodec.zeroizeWriter w140
+    | Error _ -> checkTest "long_len_write" false
+
+    match Asn1.initFramer 143 with
+    | Error _ -> checkTest "framer_init" false
+    | Ok fr ->
+        let c1 = View.slice 0 0 (toRoView framed143)
+        let c2 = View.slice 1 2 (toRoView framed143)
+        let c3 = View.slice 3 99 (toRoView framed143)
+        let c4 = View.slice 100 142 (toRoView framed143)
+        checkTest "framer_chunk1_need" (isFramerNeed (Asn1.appendChunk fr c1))
+        checkTest "framer_chunk2_need" (isFramerNeed (Asn1.appendChunk fr c2))
+        checkTest "framer_chunk3_need" (isFramerNeed (Asn1.appendChunk fr c3))
+        checkTest "framer_chunk4_complete" (isFramerComplete 143 (Asn1.appendChunk fr c4))
+        let outFramed : int array = Array.zeroCreate 143
+        checkTest "framer_read_143" (isOkInt 143 (Asn1.readFramedBytesInto fr (View.ofArray outFramed)))
+        checkTest "framer_exact_bytes" (bytesEqual (toRoView outFramed) 0 (toRoView framed143) 0 143)
+        // Cycle 3 B4: post-complete append returns TrailingGarbage AND permanently retires + zeroizes WITHOUT manual retireFramer!
+        fillSentinel outFramed 0x77
+        checkTest "framer_post_complete_trailing_garbage" (isErr Asn1TrailingGarbage (Asn1.appendChunk fr c1))
+        checkTest "framer_post_trailing_read_refused_auto" (isErr Asn1DecoderRetired (Asn1.readFramedBytesInto fr (View.ofArray outFramed)))
+        checkTest "framer_post_trailing_dst_zeroized" (allZero outFramed)
+        checkTest "framer_post_trailing_second_append_retired" (isErr Asn1DecoderRetired (Asn1.appendChunk fr c1))
+
+    // Cycle 3 B4 counterexample: initFramer 16 -> [05 00] -> [FF] -> TrailingGarbage -> read refused!
+    match Asn1.initFramer 16 with
+    | Ok frB4 ->
+        let dstB4 : int array = Array.zeroCreate 4
+        fillSentinel dstB4 0x88
+        checkTest "b4_complete_null" (isFramerComplete 2 (Asn1.appendChunk frB4 (toRoView [ 0x05; 0x00 ])))
+        checkTest "b4_trailing_ff_garbage" (isErr Asn1TrailingGarbage (Asn1.appendChunk frB4 (toRoView [ 0xFF ])))
+        checkTest "b4_read_immediately_retired" (isErr Asn1DecoderRetired (Asn1.readFramedBytesInto frB4 (View.ofArray dstB4)))
+        checkTest "b4_dst_zeroized" (allZero dstB4)
+    | Error _ -> checkTest "b4_init" false
+
+    // B04: premature readFramedBytesInto retires framer and zeroizes dst!
+    match Asn1.initFramer 4 with
+    | Ok frPrem ->
+        let premDst : int array = Array.zeroCreate 4
+        fillSentinel premDst 0x55
+        checkTest "framer_prem_need" (isFramerNeed (Asn1.appendChunk frPrem (toRoView [ 0x04; 0x01 ])))
+        checkTest "framer_prem_read_fails" (isErr Asn1TruncatedInput (Asn1.readFramedBytesInto frPrem (View.ofArray premDst)))
+        checkTest "framer_prem_dst_zeroized" (allZero premDst)
+        checkTest "framer_prem_retired" (isErr Asn1DecoderRetired (Asn1.appendChunk frPrem (toRoView [ 0x41 ])))
+    | Error _ -> checkTest "framer_prem_init" false
+
+    // B04: undersized readFramedBytesInto on completed framer retires framer (no subsequent disclosure)!
+    match Asn1.initFramer 4 with
+    | Ok frUnder ->
+        let smallDst : int array = Array.zeroCreate 2
+        let bigDst : int array = Array.zeroCreate 4
+        fillSentinel smallDst 0x66
+        checkTest "framer_under_complete" (isFramerComplete 3 (Asn1.appendChunk frUnder (toRoView [ 0x04; 0x01; 0x41 ])))
+        checkTest "framer_under_read_fails" (isErr Asn1CapacityExceeded (Asn1.readFramedBytesInto frUnder (View.ofArray smallDst)))
+        checkTest "framer_under_dst_zeroized" (allZero smallDst)
+        checkTest "framer_under_subsequent_blocked" (isErr Asn1DecoderRetired (Asn1.readFramedBytesInto frUnder (View.ofArray bigDst)))
+    | Error _ -> checkTest "framer_under_init" false
+
+    // B05: framer rejects DER EOC (00 00), primitive SEQUENCE (10 00), constructed OCTET STRING (24 00),
+    // and impossible non-minimal prefix (04 82 00 in cap=3)!
+    let checkFramerReject (name: string) (cap: int) (chunk: int array) (expectedErr: Asn1Error) : unit =
+        match Asn1.initFramer cap with
+        | Ok f ->
+            let r1 = Asn1.appendChunk f (toRoView chunk)
+            let r2 = Asn1.appendChunk f (toRoView [ 0x00 ])
+            checkTest name (isErr expectedErr r1 && isErr Asn1DecoderRetired r2)
+        | Error _ -> checkTest name false
+
+    checkFramerReject "framer_reject_eoc" 8 [ 0x00; 0x00 ] Asn1MalformedTag
+    checkFramerReject "framer_reject_prim_seq" 8 [ 0x10; 0x00 ] Asn1MalformedTag
+    checkFramerReject "framer_reject_cons_oct" 8 [ 0x24; 0x00 ] Asn1MalformedTag
+    checkFramerReject "framer_reject_reserved_tag15" 8 [ 0x0F; 0x00 ] Asn1MalformedTag
+    checkFramerReject "framer_reject_cons_real29" 8 [ 0x29; 0x00 ] Asn1MalformedTag
+    checkFramerReject "framer_reject_cons_reloid2d" 8 [ 0x2D; 0x00 ] Asn1MalformedTag
+    checkFramerReject "framer_reject_early_nonmin_len" 3 [ 0x04; 0x82; 0x00 ] Asn1CapacityExceeded
+    checkFramerReject "framer_reject_early_nonmin_len_cap4" 5 [ 0x04; 0x82; 0x00 ] Asn1NonCanonicalLength
+    checkFramerReject "framer_reject_early_minlen_overflow" 8 [ 0x04; 0x82; 0x01 ] Asn1CapacityExceeded
+    checkFramerReject "framer_reject_indef" 16 [ 0x30; 0x80 ] Asn1IndefiniteLengthRejected
+    checkFramerReject "framer_reject_trailing" 16 [ 0x05; 0x00; 0xFF ] Asn1TrailingGarbage
+
+    // StreamingFramer append bound I(s) /\ 0 <= k <= C - u
+    match Asn1.initFramer 8 with
+    | Ok frCap ->
+        checkTest "framer_cap_need" (isFramerNeed (Asn1.appendChunk frCap (toRoView [ 0x04; 0x06; 0x01; 0x02 ])))
+        checkTest "framer_cap_overflow" (isErr Asn1CapacityExceeded (Asn1.appendChunk frCap (toRoView [ 0x03; 0x04; 0x05; 0x06; 0x07 ])))
+        checkTest "framer_cap_retired_after_overflow" (isErr Asn1DecoderRetired (Asn1.appendChunk frCap (toRoView [ 0x03 ])))
+    | Error _ -> checkTest "framer_cap_init" false
+
+    // Framer accepts canonical high-tag [31]
+    match Asn1.initFramer 8 with
+    | Ok frHt ->
+        checkTest "framer_hightag_31_ok" (isFramerComplete 4 (Asn1.appendChunk frHt (toRoView [ 0x9F; 0x1F; 0x01; 0x41 ])))
+    | Error _ -> checkTest "framer_hightag_31_ok" false
+
+    // =========================================================================
+    // 7. Wycheproof & OpenSSL-Differentiator Exact-Reason DER Negative Controls
+    // =========================================================================
+    let checkDerRejectAndRetired (name: string) (bytes: int array) (readFn: FlatDecoder -> Result<unit, Asn1Error>) (expectedErr: Asn1Error) : unit =
+        match Asn1.initDecoderForSlice (toRoView bytes) with
+        | Error _ -> checkTest name false
+        | Ok d ->
+            let r1 = readFn d
+            let r2 = Asn1.remaining d
+            checkTest name (isErr expectedErr r1 && isErr Asn1DecoderRetired r2)
+
+    checkDerRejectAndRetired "neg_bool_0x01" [ 0x01; 0x01; 0x01 ] (fun d -> match DerCodec.readBoolean d with | Ok _ -> Ok () | Error e -> Error e) Asn1NonCanonicalBoolean
+    checkDerRejectAndRetired "neg_bool_len2" [ 0x01; 0x02; 0x00; 0x00 ] (fun d -> match DerCodec.readBoolean d with | Ok _ -> Ok () | Error e -> Error e) Asn1NonCanonicalBoolean
+    checkDerRejectAndRetired "neg_indef_len" [ 0x30; 0x80; 0x05; 0x00; 0x00; 0x00 ] (fun d -> match DerCodec.enterSequence d with | Ok _ -> Ok () | Error e -> Error e) Asn1IndefiniteLengthRejected
+    checkDerRejectAndRetired "neg_nonmin_len_81_01" [ 0x02; 0x81; 0x01; 0x05 ] (fun d -> match DerCodec.readInteger d with | Ok _ -> Ok () | Error e -> Error e) Asn1NonCanonicalLength
+    checkDerRejectAndRetired "neg_nonmin_len_82_00_80" [ 0x04; 0x82; 0x00; 0x80 ] (fun d -> match DerCodec.readOctetString d with | Ok _ -> Ok () | Error e -> Error e) Asn1NonCanonicalLength
+    checkDerRejectAndRetired "neg_len_0xff" [ 0x04; 0xFF; 0x00 ] (fun d -> match DerCodec.readOctetString d with | Ok _ -> Ok () | Error e -> Error e) Asn1NonCanonicalLength
+    checkDerRejectAndRetired "neg_len_gt4_octets" [ 0x04; 0x85; 0x01; 0x00; 0x00; 0x00; 0x00 ] (fun d -> match DerCodec.readOctetString d with | Ok _ -> Ok () | Error e -> Error e) Asn1NonCanonicalLength
+    checkDerRejectAndRetired "neg_truncated_tlv" [ 0x04; 0x05; 0x01; 0x02 ] (fun d -> match DerCodec.readOctetString d with | Ok _ -> Ok () | Error e -> Error e) Asn1TruncatedInput
+    checkDerRejectAndRetired "neg_unexpected_tag" [ 0x05; 0x00 ] (fun d -> match DerCodec.readBoolean d with | Ok _ -> Ok () | Error e -> Error e) Asn1UnexpectedTag
+    checkDerRejectAndRetired "neg_eoc_tag_00" [ 0x00; 0x00 ] (fun d -> match DerCodec.readTlv d with | Ok _ -> Ok () | Error e -> Error e) Asn1MalformedTag
+    checkDerRejectAndRetired "neg_prim_seq_10" [ 0x10; 0x00 ] (fun d -> match DerCodec.readTlv d with | Ok _ -> Ok () | Error e -> Error e) Asn1MalformedTag
+    checkDerRejectAndRetired "neg_cons_oct_24" [ 0x24; 0x00 ] (fun d -> match DerCodec.readTlv d with | Ok _ -> Ok () | Error e -> Error e) Asn1MalformedTag
+    checkDerRejectAndRetired "neg_reserved_univ_15" [ 0x0F; 0x00 ] (fun d -> match DerCodec.readTlv d with | Ok _ -> Ok () | Error e -> Error e) Asn1MalformedTag
+    checkDerRejectAndRetired "neg_cons_real_29" [ 0x29; 0x00 ] (fun d -> match DerCodec.readTlv d with | Ok _ -> Ok () | Error e -> Error e) Asn1MalformedTag
+    checkDerRejectAndRetired "neg_cons_reloid_2d" [ 0x2D; 0x00 ] (fun d -> match DerCodec.readTlv d with | Ok _ -> Ok () | Error e -> Error e) Asn1MalformedTag
+    checkDerRejectAndRetired "neg_univ_hightag" [ 0x1F; 0x20; 0x00 ] (fun d -> match DerCodec.readTlv d with | Ok _ -> Ok () | Error e -> Error e) Asn1MalformedTag
+    checkDerRejectAndRetired "neg_nonmin_hightag_30" [ 0x9F; 0x1E; 0x00 ] (fun d -> match DerCodec.readTlv d with | Ok _ -> Ok () | Error e -> Error e) Asn1MalformedTag
+    checkDerRejectAndRetired "neg_nonmin_hightag_80" [ 0x9F; 0x80; 0x20; 0x00 ] (fun d -> match DerCodec.readTlv d with | Ok _ -> Ok () | Error e -> Error e) Asn1MalformedTag
+    checkDerRejectAndRetired "neg_int_empty" [ 0x02; 0x00 ] (fun d -> match DerCodec.readInteger d with | Ok _ -> Ok () | Error e -> Error e) Asn1NonCanonicalInteger
+    checkDerRejectAndRetired "neg_int_overlong_pos" [ 0x02; 0x02; 0x00; 0x01 ] (fun d -> match DerCodec.readInteger d with | Ok _ -> Ok () | Error e -> Error e) Asn1NonCanonicalInteger
+    checkDerRejectAndRetired "neg_int_overlong_neg" [ 0x02; 0x02; 0xFF; 0x80 ] (fun d -> match DerCodec.readInteger d with | Ok _ -> Ok () | Error e -> Error e) Asn1NonCanonicalInteger
+    checkDerRejectAndRetired "neg_smallint_negative" [ 0x02; 0x01; 0xFF ] (fun d -> match DerCodec.readNonNegativeSmallInt d with | Ok _ -> Ok () | Error e -> Error e) Asn1NonCanonicalInteger
+    checkDerRejectAndRetired "neg_smallint_9byte_overflow" [ 0x02; 0x09; 0x01; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x01 ] (fun d -> match DerCodec.readNonNegativeSmallInt d with | Ok _ -> Ok () | Error e -> Error e) Asn1CapacityExceeded
+    checkDerRejectAndRetired "neg_bitstr_empty" [ 0x03; 0x00 ] (fun d -> match DerCodec.readBitString d with | Ok _ -> Ok () | Error e -> Error e) Asn1NonCanonicalBitString
+    checkDerRejectAndRetired "neg_bitstr_unused8" [ 0x03; 0x02; 0x08; 0x00 ] (fun d -> match DerCodec.readBitString d with | Ok _ -> Ok () | Error e -> Error e) Asn1NonCanonicalBitString
+    checkDerRejectAndRetired "neg_bitstr_empty_unused1" [ 0x03; 0x01; 0x01 ] (fun d -> match DerCodec.readBitString d with | Ok _ -> Ok () | Error e -> Error e) Asn1NonCanonicalBitString
+    checkDerRejectAndRetired "neg_bitstr_nonzero_pad" [ 0x03; 0x02; 0x03; 0x01 ] (fun d -> match DerCodec.readBitString d with | Ok _ -> Ok () | Error e -> Error e) Asn1NonCanonicalBitString
+    checkDerRejectAndRetired "neg_null_nonempty" [ 0x05; 0x01; 0x00 ] (fun d -> DerCodec.readNull d) Asn1NonCanonicalLength
+    checkDerRejectAndRetired "neg_oid_empty" [ 0x06; 0x00 ] (fun d -> match DerCodec.readOid d with | Ok _ -> Ok () | Error e -> Error e) Asn1NonCanonicalOid
+    checkDerRejectAndRetired "neg_oid_nonmin_80" [ 0x06; 0x03; 0x2A; 0x80; 0x01 ] (fun d -> match DerCodec.readOid d with | Ok _ -> Ok () | Error e -> Error e) Asn1NonCanonicalOid
+    checkDerRejectAndRetired "neg_oid_unterminated" [ 0x06; 0x02; 0x2A; 0x81 ] (fun d -> match DerCodec.readOid d with | Ok _ -> Ok () | Error e -> Error e) Asn1NonCanonicalOid
+    checkDerRejectAndRetired "neg_utf8_overlong" [ 0x0C; 0x02; 0xC0; 0xAF ] (fun d -> match DerCodec.readUtf8String d with | Ok _ -> Ok () | Error e -> Error e) Asn1InvalidString
+    checkDerRejectAndRetired "neg_utf8_surrogate" [ 0x0C; 0x03; 0xED; 0xA0; 0x80 ] (fun d -> match DerCodec.readUtf8String d with | Ok _ -> Ok () | Error e -> Error e) Asn1InvalidString
+    checkDerRejectAndRetired "neg_printable_at" [ 0x13; 0x01; 0x40 ] (fun d -> match DerCodec.readPrintableString d with | Ok _ -> Ok () | Error e -> Error e) Asn1InvalidString
+    checkDerRejectAndRetired "neg_ia5_highbit" [ 0x16; 0x01; 0x80 ] (fun d -> match DerCodec.readIa5String d with | Ok _ -> Ok () | Error e -> Error e) Asn1InvalidString
+    checkDerRejectAndRetired "neg_utctime_no_z" [ 0x17; 0x0D; 0x32; 0x36; 0x31; 0x32; 0x31; 0x35; 0x30; 0x32; 0x33; 0x30; 0x33; 0x35; 0x2B ] (fun d -> match DerCodec.readUtcTime d with | Ok _ -> Ok () | Error e -> Error e) Asn1InvalidTime
+    checkDerRejectAndRetired "neg_utctime_feb29_nonleap" [ 0x17; 0x0D; 0x32; 0x36; 0x30; 0x32; 0x32; 0x39; 0x30; 0x30; 0x30; 0x30; 0x30; 0x30; 0x5A ] (fun d -> match DerCodec.readUtcTime d with | Ok _ -> Ok () | Error e -> Error e) Asn1InvalidTime
+    checkDerRejectAndRetired "neg_gentime_2100_nonleap" [ 0x18; 0x0F; 0x32; 0x31; 0x30; 0x30; 0x30; 0x32; 0x32; 0x39; 0x30; 0x30; 0x30; 0x30; 0x30; 0x30; 0x5A ] (fun d -> match DerCodec.readGeneralizedTime d with | Ok _ -> Ok () | Error e -> Error e) Asn1InvalidTime
+    checkDerRejectAndRetired "neg_gentime_frac_trailing_zero" [ 0x18; 0x12; 0x32; 0x30; 0x35; 0x30; 0x30; 0x31; 0x30; 0x32; 0x30; 0x33; 0x30; 0x34; 0x30; 0x35; 0x2E; 0x31; 0x30; 0x5A ] (fun d -> match DerCodec.readGeneralizedTime d with | Ok _ -> Ok () | Error e -> Error e) Asn1InvalidTime
+    checkDerRejectAndRetired "neg_gentime_frac_dot_only" [ 0x18; 0x10; 0x32; 0x30; 0x35; 0x30; 0x30; 0x31; 0x30; 0x32; 0x30; 0x33; 0x30; 0x34; 0x30; 0x35; 0x2E; 0x5A ] (fun d -> match DerCodec.readGeneralizedTime d with | Ok _ -> Ok () | Error e -> Error e) Asn1InvalidTime
+
+    // Invalid octet (> 255) rejected at ingress AND by UTF-8 writer (B09)
+    checkTest "neg_invalid_octet_0x180" (isErr Asn1InvalidOctet (Asn1.initDecoderForSlice (toRoView [ 0x0C; 0x02; 0xC2; 0x180 ])))
+    match DerCodec.initWriter 16 with
+    | Ok wu8 ->
+        checkTest "neg_w_utf8_0x180" (isErr Asn1InvalidString (DerCodec.writeUtf8String wu8 (toRoView [ 0xC2; 0x180 ])))
+        DerCodec.zeroizeWriter wu8
+    | Error _ -> checkTest "neg_w_utf8_0x180" false
+
+    // Nesting limit > 32 rejected & retires BOTH root d0 and leaf cur!
+    let deepSeq : int array = Array.zeroCreate 66
+    let mutable di = 0
+    while di < 33 do
+        deepSeq.[di * 2] <- 0x30
+        deepSeq.[di * 2 + 1] <- 64 - (di * 2)
+        di <- di + 1
+    match Asn1.initDecoderForSlice (toRoView deepSeq) with
+    | Ok d0 ->
+        let mutable cur = d0
+        let mutable depthOk = true
+        let mutable lv = 0
+        while lv < 32 && depthOk do
+            match DerCodec.enterSequence cur with
+            | Ok nextD -> cur <- nextD
+            | Error _ -> depthOk <- false
+            lv <- lv + 1
+        checkTest "nest_depth_32_allowed" depthOk
+        checkTest "nest_depth_33_rejected" (isErr Asn1NestingLimitExceeded (DerCodec.enterSequence cur))
+        checkTest "nest_depth_33_cur_retired" (isErr Asn1DecoderRetired (Asn1.remaining cur))
+        checkTest "nest_depth_33_root_retired" (isErr Asn1DecoderRetired (Asn1.remaining d0))
+    | Error _ -> checkTest "nest_depth_init" false
+
+    // =========================================================================
+    // 8. Strict RFC 7468 PEM & OpenSSL 04-test_pem_reading Negative Controls (B12/B13/T7)
+    // =========================================================================
+    let outTmp : int array = Array.zeroCreate 64
+    let lblT : int array = [ 84 ]
+
+    // OpenSSL dusty corner #4: non-canonical '==' pad bits ("QR==" vs "QQ==")
+    let pemNonCanonPad2 : int array =
+        [ 45; 45; 45; 45; 45; 66; 69; 71; 73; 78; 32; 84; 45; 45; 45; 45; 45; 10
+          81; 82; 61; 61; 10
+          45; 45; 45; 45; 45; 69; 78; 68; 32; 84; 45; 45; 45; 45; 45; 10 ]
+    fillSentinel outTmp 0xAA
+    checkTest "neg_pem_noncanon_pad2" (isErr Asn1InvalidBase64 (PemCodec.pemDecodeInto (toRoView pemNonCanonPad2) (toRoView lblT) (View.ofArray outTmp)))
+    checkTest "neg_pem_noncanon_pad2_zeroized" (allZero outTmp)
+
+    // Single '=' pad non-canonical bits ("QUF=" where 'F'=5 has low 2 bits = 01; canonical is "QUE=" -> 0x41 0x41)
+    let pemNonCanonPad1 : int array =
+        [ 45; 45; 45; 45; 45; 66; 69; 71; 73; 78; 32; 84; 45; 45; 45; 45; 45; 10
+          81; 85; 70; 61; 10
+          45; 45; 45; 45; 45; 69; 78; 68; 32; 84; 45; 45; 45; 45; 45; 10 ]
+    fillSentinel outTmp 0xAA
+    checkTest "neg_pem_noncanon_pad1" (isErr Asn1InvalidBase64 (PemCodec.pemDecodeInto (toRoView pemNonCanonPad1) (toRoView lblT) (View.ofArray outTmp)))
+    checkTest "neg_pem_noncanon_pad1_zeroized" (allZero outTmp)
+
+    // Positive control: canonical single '=' ("QUE=" -> 0x41 0x41)
+    let pemCanonPad1 : int array =
+        [ 45; 45; 45; 45; 45; 66; 69; 71; 73; 78; 32; 84; 45; 45; 45; 45; 45; 10
+          81; 85; 69; 61; 10
+          45; 45; 45; 45; 45; 69; 78; 68; 32; 84; 45; 45; 45; 45; 45; 10 ]
+    checkTest "pos_pem_canon_pad1" (isOkInt 2 (PemCodec.pemDecodeInto (toRoView pemCanonPad1) (toRoView lblT) (View.ofArray outTmp)) && outTmp.[0] = 0x41 && outTmp.[1] = 0x41)
+
+    // B12: strict RFC 7468 rejects short intermediate line ("QUJD\nREVG\n")
+    let pemShortInter : int array =
+        [ 45; 45; 45; 45; 45; 66; 69; 71; 73; 78; 32; 84; 45; 45; 45; 45; 45; 10
+          81; 85; 74; 68; 10
+          82; 69; 86; 71; 10
+          45; 45; 45; 45; 45; 69; 78; 68; 32; 84; 45; 45; 45; 45; 45; 10 ]
+    checkTest "neg_pem_short_intermediate_line" (isErr Asn1MalformedPem (PemCodec.pemDecodeInto (toRoView pemShortInter) (toRoView lblT) (View.ofArray outTmp)))
+
+    // Actual mismatched END label (BEGIN T ... END U) — exercises PemCodec END-label check!
+    let pemEndMismatch : int array =
+        [ 45; 45; 45; 45; 45; 66; 69; 71; 73; 78; 32; 84; 45; 45; 45; 45; 45; 10
+          81; 81; 61; 61; 10
+          45; 45; 45; 45; 45; 69; 78; 68; 32; 85; 45; 45; 45; 45; 45; 10 ]
+    fillSentinel outTmp 0xCC
+    checkTest "neg_pem_end_label_mismatch" (isErr Asn1PemLabelMismatch (PemCodec.pemDecodeInto (toRoView pemEndMismatch) (toRoView lblT) (View.ofArray outTmp)))
+    checkTest "neg_pem_end_label_zeroized" (allZero outTmp)
+
+    // OpenSSL 04-test_pem_reading cases: beginjunk, cert-onecolumn, cert-misalignedpad, lone CR, blank interior line, illegal base64 char, trailing space, missing final EOL, label injection
+    let pemBeginJunk : int array =
+        [ 10; 45; 45; 45; 45; 45; 66; 69; 71; 73; 78; 32; 84; 45; 45; 45; 45; 45; 10
+          81; 81; 61; 61; 10
+          45; 45; 45; 45; 45; 69; 78; 68; 32; 84; 45; 45; 45; 45; 45; 10 ]
+    checkTest "neg_pem_begin_junk" (isErr Asn1MalformedPem (PemCodec.pemDecodeInto (toRoView pemBeginJunk) (toRoView lblT) (View.ofArray outTmp)))
+
+    let pemOneCol : int array =
+        [ 45; 45; 45; 45; 45; 66; 69; 71; 73; 78; 32; 84; 45; 45; 45; 45; 45; 10
+          81; 10
+          45; 45; 45; 45; 45; 69; 78; 68; 32; 84; 45; 45; 45; 45; 45; 10 ]
+    checkTest "neg_pem_one_column" (isErr Asn1InvalidBase64 (PemCodec.pemDecodeInto (toRoView pemOneCol) (toRoView lblT) (View.ofArray outTmp)))
+
+    let pemMisalignedPad : int array =
+        [ 45; 45; 45; 45; 45; 66; 69; 71; 73; 78; 32; 84; 45; 45; 45; 45; 45; 10
+          81; 81; 61; 65; 10
+          45; 45; 45; 45; 45; 69; 78; 68; 32; 84; 45; 45; 45; 45; 45; 10 ]
+    checkTest "neg_pem_misaligned_pad" (isErr Asn1InvalidBase64 (PemCodec.pemDecodeInto (toRoView pemMisalignedPad) (toRoView lblT) (View.ofArray outTmp)))
+
+    let pemIllegalChar : int array =
+        [ 45; 45; 45; 45; 45; 66; 69; 71; 73; 78; 32; 84; 45; 45; 45; 45; 45; 10
+          81; 81; 33; 65; 10
+          45; 45; 45; 45; 45; 69; 78; 68; 32; 84; 45; 45; 45; 45; 45; 10 ]
+    checkTest "neg_pem_illegal_b64_char" (isErr Asn1InvalidBase64 (PemCodec.pemDecodeInto (toRoView pemIllegalChar) (toRoView lblT) (View.ofArray outTmp)))
+
+    let pemLoneCr : int array =
+        [ 45; 45; 45; 45; 45; 66; 69; 71; 73; 78; 32; 84; 45; 45; 45; 45; 45; 10
+          81; 81; 61; 61; 13
+          45; 45; 45; 45; 45; 69; 78; 68; 32; 84; 45; 45; 45; 45; 45; 10 ]
+    checkTest "neg_pem_lone_cr" (isErr Asn1MalformedPem (PemCodec.pemDecodeInto (toRoView pemLoneCr) (toRoView lblT) (View.ofArray outTmp)))
+
+    let pemBlankLine : int array =
+        [ 45; 45; 45; 45; 45; 66; 69; 71; 73; 78; 32; 84; 45; 45; 45; 45; 45; 10
+          10; 81; 81; 61; 61; 10
+          45; 45; 45; 45; 45; 69; 78; 68; 32; 84; 45; 45; 45; 45; 45; 10 ]
+    checkTest "neg_pem_blank_interior" (isErr Asn1MalformedPem (PemCodec.pemDecodeInto (toRoView pemBlankLine) (toRoView lblT) (View.ofArray outTmp)))
+
+    let pemNoFinalEol : int array =
+        [ 45; 45; 45; 45; 45; 66; 69; 71; 73; 78; 32; 84; 45; 45; 45; 45; 45; 10
+          81; 81; 61; 61; 10
+          45; 45; 45; 45; 45; 69; 78; 68; 32; 84; 45; 45; 45; 45; 45 ]
+    checkTest "neg_pem_no_final_eol" (isErr Asn1MalformedPem (PemCodec.pemDecodeInto (toRoView pemNoFinalEol) (toRoView lblT) (View.ofArray outTmp)))
+
+    let pemTrailingSpace : int array =
+        [ 45; 45; 45; 45; 45; 66; 69; 71; 73; 78; 32; 84; 45; 45; 45; 45; 45; 10
+          81; 81; 61; 61; 10
+          45; 45; 45; 45; 45; 69; 78; 68; 32; 84; 45; 45; 45; 45; 45; 32; 10 ]
+    checkTest "neg_pem_trailing_whitespace" (isErr Asn1TrailingGarbage (PemCodec.pemDecodeInto (toRoView pemTrailingSpace) (toRoView lblT) (View.ofArray outTmp)))
+
+    // Label injection rejected by both decode and encode
+    checkTest "neg_pem_label_inject_nl" (isErr Asn1MalformedPem (PemCodec.pemEncodeInto (toRoView [ 84; 10; 88 ]) derV (View.ofArray reencodedPem)))
+    checkTest "neg_pem_label_inject_lead_dash" (isErr Asn1MalformedPem (PemCodec.pemEncodeInto (toRoView [ 45; 84 ]) derV (View.ofArray reencodedPem)))
+
+    // B13: Overlapping/aliased label & output buffer in BOTH pemDecodeInto AND pemEncodeInto!
+    // In pemDecodeInto: expectedLabel starts as "T" (84) inside sharedBuf.[0..0], decoded byte is "U" (85) ("VQ=="),
+    // PEM ends with "-----END U-----" -> MUST FAIL with Asn1PemLabelMismatch because "T" was snapshotted!
+    let pemAliasAttack : int array =
+        [ 45; 45; 45; 45; 45; 66; 69; 71; 73; 78; 32; 84; 45; 45; 45; 45; 45; 10
+          86; 81; 61; 61; 10
+          45; 45; 45; 45; 45; 69; 78; 68; 32; 85; 45; 45; 45; 45; 45; 10 ]
+    let sharedAlias : int array = Array.zeroCreate 64
+    sharedAlias.[0] <- 84 // 'T'
+    let lblAliasView = View.slice 0 0 (toRoView sharedAlias)
+    checkTest "pem_decode_label_aliasing_blocked" (isErr Asn1PemLabelMismatch (PemCodec.pemDecodeInto (toRoView pemAliasAttack) lblAliasView (View.ofArray sharedAlias)))
+    checkTest "pem_decode_label_aliasing_zeroized" (allZero sharedAlias)
+
+    // In pemEncodeInto: label AND der share the exact same buffer as outPem!
+    let encAlias : int array = Array.zeroCreate 64
+    encAlias.[0] <- 84 // label "T"
+    encAlias.[1] <- 0x41 // DER byte 'A'
+    let encLblV = View.slice 0 0 (toRoView encAlias)
+    let encDerV = View.slice 1 1 (toRoView encAlias)
+    match PemCodec.pemEncodeInto encLblV encDerV (View.ofArray encAlias) with
+    | Ok n ->
+        let expectedPemT : int array =
+            [ 45; 45; 45; 45; 45; 66; 69; 71; 73; 78; 32; 84; 45; 45; 45; 45; 45; 10
+              81; 81; 61; 61; 10
+              45; 45; 45; 45; 45; 69; 78; 68; 32; 84; 45; 45; 45; 45; 45; 10 ]
+        checkTest "pem_encode_aliasing_safe" (n = 39 && bytesEqual (toRoView encAlias) 0 (toRoView expectedPemT) 0 39)
+    | Error _ -> checkTest "pem_encode_aliasing_safe" false
+
+    // Encoder error zeroizes undersized outPem!
+    let tinyPemOut : int array = Array.zeroCreate 20
+    fillSentinel tinyPemOut 0xEE
+    checkTest "neg_pem_encode_undersized" (isErr Asn1CapacityExceeded (PemCodec.pemEncodeInto lblCertV derV (View.ofArray tinyPemOut)))
+    checkTest "neg_pem_encode_undersized_zeroized" (allZero tinyPemOut)
+
+    // OpenSSL dusty corner #5: >64-char base64 line
+    let pemLongLine : int array = Array.zeroCreate (18 + 69 + 16)
+    let hdrT : int array = [ 45; 45; 45; 45; 45; 66; 69; 71; 73; 78; 32; 84; 45; 45; 45; 45; 45; 10 ]
+    let ftrT : int array = [ 45; 45; 45; 45; 45; 69; 78; 68; 32; 84; 45; 45; 45; 45; 45; 10 ]
+    let mutable li = 0
+    while li < 18 do
+        pemLongLine.[li] <- hdrT.[li]
+        li <- li + 1
+    let mutable bi = 0
+    while bi < 68 do
+        pemLongLine.[18 + bi] <- 65
+        bi <- bi + 1
+    pemLongLine.[18 + 68] <- 10
+    let mutable fi = 0
+    while fi < 16 do
+        pemLongLine.[18 + 69 + fi] <- ftrT.[fi]
+        fi <- fi + 1
+    fillSentinel outTmp 0xBB
+    checkTest "neg_pem_line_too_long" (isErr Asn1PemLineTooLong (PemCodec.pemDecodeInto (toRoView pemLongLine) (toRoView lblT) (View.ofArray outTmp)))
+    checkTest "neg_pem_line_too_long_zeroized" (allZero outTmp)
+
+    Console.writeln $"SafeSSL.Asn1CodecTests: passed={passed} failed={failed}"
+    if failed = 0 then 0 else 1

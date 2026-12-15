@@ -1,8 +1,19 @@
-///{ SafeSSL.Asn1 authoritative flat cursor state with irreversible error retirement (SAFESSL-ADL-07).
-     Cursor state lives inside a sealed 4-word flat state slot [offset; limit; depth; lifecycle].
-     Any terminal error or explicit retirement permanently marks the authoritative slot Retired,
-     preventing callers from resuming the original cursor handle.
-     Full canonical DER and PEM codecs land under SafeSSL#3 (M1).
+///{ SafeSSL.Asn1 authoritative flat cursor & streaming framer with irreversible error retirement
+     (SAFESSL-ADL-07).
+     - FlatDecoder holds:
+       * Slot = [| offset; limit; depth |]
+       * Lifecycle = shared 1-word cell across the entire parent/child/sibling decoder tree.
+         Any terminal error in ANY ancestor, descendant, or sibling permanently transitions
+         Lifecycle.[0] -> STATE_RETIRED across the entire family.
+       * WindowStart = immutable lower range bound (0 for root, startOff for child); every byte,
+         range, tag, and child operation is strictly confined to [WindowStart, limit).
+       * MinDepth = immutable minimum nesting depth for this cursor (0 for root, parentDepth + 1
+         for child); leaveContainer can NEVER decrement below MinDepth.
+       * BoundData = immutable octet-validated snapshot bound at initDecoderForSlice.
+     - StreamingFramer enforces I(s) /\ 0 <= k <= C - u on NeedInput, validates fail-closed
+       canonical DER universal/high tags and incremental minimum-length bounds, and permanently
+       retires + zeroizes on ANY terminal failure (including post-complete trailing chunks and
+       premature or undersized readFramedBytesInto).
      Signature-sealed, gradeZero.
 }///
 module SafeSSL.Asn1.Asn1
@@ -13,77 +24,342 @@ type Asn1Error =
     | Asn1MalformedTag
     | Asn1NonCanonicalLength
     | Asn1IndefiniteLengthRejected
+    | Asn1NonCanonicalBoolean
+    | Asn1NonCanonicalInteger
+    | Asn1NonCanonicalBitString
+    | Asn1NonCanonicalOid
+    | Asn1NonCanonicalSetOrder
+    | Asn1UnexpectedTag
     | Asn1TruncatedInput
     | Asn1TrailingGarbage
     | Asn1NestingLimitExceeded
     | Asn1NestingUnderflow
     | Asn1CapacityExceeded
     | Asn1InvalidOctet
+    | Asn1InvalidString
+    | Asn1InvalidTime
+    | Asn1MalformedPem
+    | Asn1PemLabelMismatch
+    | Asn1InvalidBase64
+    | Asn1PemLineTooLong
     | Asn1DecoderRetired
+
+type FramerStatus =
+    | FramerNeedInput
+    | FramerComplete of int
+
+type DerTagInfo = {
+    TagClass: int
+    Constructed: bool
+    TagNumber: int
+    HeaderBytes: int
+}
+
+type DerTlvRaw = {
+    TagInfo: DerTagInfo
+    HeaderStart: int
+    ValueStart: int
+    ValueLength: int
+}
 
 signature
     type FlatDecoder
+    type StreamingFramer
+    type CursorToken
+    type ConstructedChildToken
     val maxNestingDepth : int
     val maxBufferLimit : int
+    val maxTagNumber : int
     val initDecoder (limit: int) : Result<FlatDecoder, Asn1Error>
     val initDecoderForSlice (src: ReadOnlyView<int>) : Result<FlatDecoder, Asn1Error>
+    val enterConstructedTlv (parent: FlatDecoder) (tagClass: int) (tagNum: int) : Result<FlatDecoder, Asn1Error>
+    val enterConstructedChild (parent: FlatDecoder) (tok: ConstructedChildToken) : Result<FlatDecoder, Asn1Error>
+    val createSiblingScan (dec: FlatDecoder) : Result<FlatDecoder, Asn1Error>
     val retireDecoder (dec: FlatDecoder) : unit
+    val isActive (dec: FlatDecoder) : bool
+    val hasBoundData (dec: FlatDecoder) : bool
+    val captureCursorToken (dec: FlatDecoder) : Result<CursorToken, Asn1Error>
+    val matchesCursorToken (dec: FlatDecoder) (tok: CursorToken) : Result<bool, Asn1Error>
+    val windowStart (dec: FlatDecoder) : Result<int, Asn1Error>
+    val byteAt (dec: FlatDecoder) (index: int) : Result<int, Asn1Error>
+    val copyBoundRangeInto (dec: FlatDecoder) (startOff: int) (len: int) (dst: View<int>) : Result<int, Asn1Error>
+    val offset (dec: FlatDecoder) : Result<int, Asn1Error>
+    val limit (dec: FlatDecoder) : Result<int, Asn1Error>
     val remaining (dec: FlatDecoder) : Result<int, Asn1Error>
     val depth (dec: FlatDecoder) : Result<int, Asn1Error>
     val enterContainer (dec: FlatDecoder) : Result<unit, Asn1Error>
     val leaveContainer (dec: FlatDecoder) : Result<unit, Asn1Error>
     val advance (dec: FlatDecoder) (bytes: int) : Result<unit, Asn1Error>
+    val stepTlv (dec: FlatDecoder) : Result<DerTlvRaw, Asn1Error>
+    val stepTlvForChild (dec: FlatDecoder) : Result<DerTlvRaw * Option<ConstructedChildToken>, Asn1Error>
+    val expectEnd (dec: FlatDecoder) : Result<unit, Asn1Error>
+    val parseTagAt (buf: ReadOnlyView<int>) (startOff: int) (endLimit: int) : Result<DerTagInfo, Asn1Error>
+    val parseBoundTagAt (dec: FlatDecoder) (startOff: int) (endLimit: int) : Result<DerTagInfo, Asn1Error>
+    val initFramer (capacity: int) : Result<StreamingFramer, Asn1Error>
+    val appendChunk (framer: StreamingFramer) (chunk: ReadOnlyView<int>) : Result<FramerStatus, Asn1Error>
+    val readFramedBytesInto (framer: StreamingFramer) (dst: View<int>) : Result<int, Asn1Error>
+    val retireFramer (framer: StreamingFramer) : unit
 end
 module Asn1 : gradeZero =
-    type FlatDecoder = {
-        Slot: int array
+    type CursorToken = {
+        Stamp: int array
     }
+
+    // Opaque token issued ONLY by stepTlvForChild when the stepped TLV is genuinely Constructed.
+    // Binds exact validated ValueStart..ValueEnd to parent's private Stamp so no caller can ever
+    // construct an aligned child over arbitrary primitive bytes.
+    type ConstructedChildToken = {
+        ParentStamp: int array
+        ValueStart: int
+        ValueEnd: int
+    }
+
+    type FlatDecoder = {
+        // Slot = [| offset; limit; depth; tlvAligned |]
+        Slot: int array
+        Lifecycle: int array
+        Stamp: int array
+        WindowStart: int
+        MinDepth: int
+        HasBoundData: bool
+        BoundData: int array
+    }
+
+    type StreamingFramer = {
+        // Meta = [| used; capacity; expectedTotal; lifecycle |]
+        Meta: int array
+        Buf: int array
+    }
+
     let literal IDX_OFFSET = 0
     let literal IDX_LIMIT = 1
     let literal IDX_DEPTH = 2
-    let literal IDX_LIFECYCLE = 3
+    let literal IDX_ALIGNED = 3
     let literal STATE_ACTIVE = 1
     let literal STATE_RETIRED = 2
+    let literal STATE_COMPLETE = 3
+
+    let literal F_USED = 0
+    let literal F_CAP = 1
+    let literal F_EXPECTED = 2
+    let literal F_STATE = 3
+
     let maxNestingDepth : int = 32
     let maxBufferLimit : int = 1048576
+    let maxTagNumber : int = 268435455
 
-    let initDecoder (limit: int) : Result<FlatDecoder, Asn1Error> =
-        if limit < 0 || limit > maxBufferLimit then
+    let emptyBound : int array = Array.zeroCreate 0
+
+    let retireDecoder (dec: FlatDecoder) : unit =
+        if dec.Lifecycle.Length >= 1 then
+            dec.Lifecycle.[0] <- STATE_RETIRED
+
+    let validateActive (dec: FlatDecoder) : Result<unit, Asn1Error> =
+        if dec.Lifecycle.Length < 1 || dec.Slot.Length < 4 || dec.Stamp.Length < 1 then
+            Error Asn1DecoderRetired
+        elif dec.Lifecycle.[0] <> STATE_ACTIVE then
+            Error Asn1DecoderRetired
+        elif dec.Slot.[IDX_DEPTH] < dec.MinDepth || dec.Slot.[IDX_DEPTH] > maxNestingDepth then
+            dec.Lifecycle.[0] <- STATE_RETIRED
+            Error Asn1NestingLimitExceeded
+        elif dec.WindowStart < 0 || dec.Slot.[IDX_LIMIT] < dec.WindowStart || dec.Slot.[IDX_LIMIT] > maxBufferLimit then
+            dec.Lifecycle.[0] <- STATE_RETIRED
+            Error Asn1CapacityExceeded
+        elif dec.HasBoundData && dec.Slot.[IDX_LIMIT] > dec.BoundData.Length then
+            dec.Lifecycle.[0] <- STATE_RETIRED
+            Error Asn1CapacityExceeded
+        elif dec.Slot.[IDX_OFFSET] < dec.WindowStart || dec.Slot.[IDX_OFFSET] > dec.Slot.[IDX_LIMIT] then
+            dec.Lifecycle.[0] <- STATE_RETIRED
+            Error Asn1CapacityExceeded
+        else
+            Ok ()
+
+    let isActive (dec: FlatDecoder) : bool =
+        match validateActive dec with
+        | Ok () -> true
+        | Error _ -> false
+
+    let hasBoundData (dec: FlatDecoder) : bool =
+        dec.HasBoundData
+
+    let initDecoder (limitVal: int) : Result<FlatDecoder, Asn1Error> =
+        if limitVal < 0 || limitVal > maxBufferLimit then
             Error Asn1CapacityExceeded
         else
             let slot : int array = Array.zeroCreate 4
             slot.[IDX_OFFSET] <- 0
-            slot.[IDX_LIMIT] <- limit
+            slot.[IDX_LIMIT] <- limitVal
             slot.[IDX_DEPTH] <- 0
-            slot.[IDX_LIFECYCLE] <- STATE_ACTIVE
-            Ok { Slot = slot }
+            slot.[IDX_ALIGNED] <- 1
+            let lc : int array = Array.zeroCreate 1
+            lc.[0] <- STATE_ACTIVE
+            let stamp : int array = Array.zeroCreate 1
+            Ok {
+                Slot = slot
+                Lifecycle = lc
+                Stamp = stamp
+                WindowStart = 0
+                MinDepth = 0
+                HasBoundData = false
+                BoundData = emptyBound
+            }
 
     let initDecoderForSlice (src: ReadOnlyView<int>) : Result<FlatDecoder, Asn1Error> =
-        if not (Octets.allOctetsValid src) then
+        let n = View.length src
+        if n < 0 || n > maxBufferLimit then
+            Error Asn1CapacityExceeded
+        elif not (Octets.allOctetsValid src) then
             Error Asn1InvalidOctet
         else
-            initDecoder (View.length src)
+            let copy : int array = Array.zeroCreate n
+            let mutable i = 0
+            while i < n do
+                copy.[i] <- src.[i]
+                i <- i + 1
+            let slot : int array = Array.zeroCreate 4
+            slot.[IDX_OFFSET] <- 0
+            slot.[IDX_LIMIT] <- n
+            slot.[IDX_DEPTH] <- 0
+            slot.[IDX_ALIGNED] <- 1
+            let lc : int array = Array.zeroCreate 1
+            lc.[0] <- STATE_ACTIVE
+            let stamp : int array = Array.zeroCreate 1
+            Ok {
+                Slot = slot
+                Lifecycle = lc
+                Stamp = stamp
+                WindowStart = 0
+                MinDepth = 0
+                HasBoundData = true
+                BoundData = copy
+            }
 
-    let retireDecoder (dec: FlatDecoder) : unit =
-        if dec.Slot.Length >= 4 then
-            dec.Slot.[IDX_LIFECYCLE] <- STATE_RETIRED
+    // Private child constructor: called ONLY from enterConstructedTlv / enterConstructedChild
+    // after stepTlv has proven the TLV is Constructed and aligned.
+    let createChildPrivate (parent: FlatDecoder) (startOff: int) (endOff: int) : Result<FlatDecoder, Asn1Error> =
+        match validateActive parent with
+        | Error e -> Error e
+        | Ok () ->
+            let pDepth = parent.Slot.[IDX_DEPTH]
+            let pLimit = parent.Slot.[IDX_LIMIT]
+            if not parent.HasBoundData then
+                retireDecoder parent
+                Error Asn1CapacityExceeded
+            elif parent.Slot.[IDX_ALIGNED] <> 1 then
+                retireDecoder parent
+                Error Asn1MalformedTag
+            elif pDepth >= maxNestingDepth then
+                retireDecoder parent
+                Error Asn1NestingLimitExceeded
+            elif startOff < parent.WindowStart || endOff < startOff || endOff > pLimit then
+                retireDecoder parent
+                Error Asn1CapacityExceeded
+            else
+                let childDepth = pDepth + 1
+                let slot : int array = Array.zeroCreate 4
+                slot.[IDX_OFFSET] <- startOff
+                slot.[IDX_LIMIT] <- endOff
+                slot.[IDX_DEPTH] <- childDepth
+                slot.[IDX_ALIGNED] <- 1
+                let stamp : int array = Array.zeroCreate 1
+                Ok {
+                    Slot = slot
+                    Lifecycle = parent.Lifecycle
+                    Stamp = stamp
+                    WindowStart = startOff
+                    MinDepth = childDepth
+                    HasBoundData = true
+                    BoundData = parent.BoundData
+                }
 
-    let validateActive (dec: FlatDecoder) : Result<unit, Asn1Error> =
-        if dec.Slot.Length < 4 then
-            Error Asn1DecoderRetired
-        elif dec.Slot.[IDX_LIFECYCLE] <> STATE_ACTIVE then
-            Error Asn1DecoderRetired
-        elif dec.Slot.[IDX_DEPTH] < 0 || dec.Slot.[IDX_DEPTH] > maxNestingDepth then
-            dec.Slot.[IDX_LIFECYCLE] <- STATE_RETIRED
-            Error Asn1NestingLimitExceeded
-        elif dec.Slot.[IDX_LIMIT] < 0 || dec.Slot.[IDX_LIMIT] > maxBufferLimit then
-            dec.Slot.[IDX_LIFECYCLE] <- STATE_RETIRED
-            Error Asn1CapacityExceeded
-        elif dec.Slot.[IDX_OFFSET] < 0 || dec.Slot.[IDX_OFFSET] > dec.Slot.[IDX_LIMIT] then
-            dec.Slot.[IDX_LIFECYCLE] <- STATE_RETIRED
-            Error Asn1CapacityExceeded
-        else
-            Ok ()
+    // Creates a read-only sibling scan cursor confined to the same window & depth sharing Lifecycle & BoundData.
+    let createSiblingScan (dec: FlatDecoder) : Result<FlatDecoder, Asn1Error> =
+        match validateActive dec with
+        | Error e -> Error e
+        | Ok () ->
+            if not dec.HasBoundData then
+                retireDecoder dec
+                Error Asn1CapacityExceeded
+            else
+                let slot : int array = Array.zeroCreate 4
+                slot.[IDX_OFFSET] <- dec.Slot.[IDX_OFFSET]
+                slot.[IDX_LIMIT] <- dec.Slot.[IDX_LIMIT]
+                slot.[IDX_DEPTH] <- dec.Slot.[IDX_DEPTH]
+                slot.[IDX_ALIGNED] <- dec.Slot.[IDX_ALIGNED]
+                let stamp : int array = Array.zeroCreate 1
+                Ok {
+                    Slot = slot
+                    Lifecycle = dec.Lifecycle
+                    Stamp = stamp
+                    WindowStart = dec.WindowStart
+                    MinDepth = dec.MinDepth
+                    HasBoundData = true
+                    BoundData = dec.BoundData
+                }
+
+    // Per-cursor identity token with ZERO shared global mutable state (safe under concurrent decoder creation).
+    let captureCursorToken (dec: FlatDecoder) : Result<CursorToken, Asn1Error> =
+        match validateActive dec with
+        | Error e -> Error e
+        | Ok () -> Ok { Stamp = dec.Stamp }
+
+    let matchesCursorToken (dec: FlatDecoder) (tok: CursorToken) : Result<bool, Asn1Error> =
+        match validateActive dec with
+        | Error e -> Error e
+        | Ok () ->
+            if tok.Stamp.Length < 1 then
+                Ok false
+            else
+                let prev = dec.Stamp.[0]
+                let probe = if prev = 1 then 2 else 1
+                dec.Stamp.[0] <- probe
+                let same = (tok.Stamp.[0] = probe)
+                dec.Stamp.[0] <- prev
+                Ok same
+
+    let windowStart (dec: FlatDecoder) : Result<int, Asn1Error> =
+        match validateActive dec with
+        | Error e -> Error e
+        | Ok () -> Ok dec.WindowStart
+
+    let byteAt (dec: FlatDecoder) (index: int) : Result<int, Asn1Error> =
+        match validateActive dec with
+        | Error e -> Error e
+        | Ok () ->
+            let lim = dec.Slot.[IDX_LIMIT]
+            if not dec.HasBoundData || index < dec.WindowStart || index >= lim then
+                retireDecoder dec
+                Error Asn1CapacityExceeded
+            else
+                Ok dec.BoundData.[index]
+
+    let copyBoundRangeInto (dec: FlatDecoder) (startOff: int) (len: int) (dst: View<int>) : Result<int, Asn1Error> =
+        match validateActive dec with
+        | Error e ->
+            Octets.zeroize dst
+            Error e
+        | Ok () ->
+            let lim = dec.Slot.[IDX_LIMIT]
+            if not dec.HasBoundData || startOff < dec.WindowStart || startOff > lim || len < 0 || len > lim - startOff || View.length dst < len then
+                retireDecoder dec
+                Octets.zeroize dst
+                Error Asn1CapacityExceeded
+            else
+                let mutable i = 0
+                while i < len do
+                    dst.[i] <- dec.BoundData.[startOff + i]
+                    i <- i + 1
+                Ok len
+
+    let offset (dec: FlatDecoder) : Result<int, Asn1Error> =
+        match validateActive dec with
+        | Error e -> Error e
+        | Ok () -> Ok dec.Slot.[IDX_OFFSET]
+
+    let limit (dec: FlatDecoder) : Result<int, Asn1Error> =
+        match validateActive dec with
+        | Error e -> Error e
+        | Ok () -> Ok dec.Slot.[IDX_LIMIT]
 
     let remaining (dec: FlatDecoder) : Result<int, Asn1Error> =
         match validateActive dec with
@@ -100,7 +376,7 @@ module Asn1 : gradeZero =
         | Error e -> Error e
         | Ok () ->
             if dec.Slot.[IDX_DEPTH] >= maxNestingDepth then
-                dec.Slot.[IDX_LIFECYCLE] <- STATE_RETIRED
+                retireDecoder dec
                 Error Asn1NestingLimitExceeded
             else
                 dec.Slot.[IDX_DEPTH] <- dec.Slot.[IDX_DEPTH] + 1
@@ -110,21 +386,446 @@ module Asn1 : gradeZero =
         match validateActive dec with
         | Error e -> Error e
         | Ok () ->
-            if dec.Slot.[IDX_DEPTH] <= 0 then
-                dec.Slot.[IDX_LIFECYCLE] <- STATE_RETIRED
+            if dec.Slot.[IDX_DEPTH] <= dec.MinDepth then
+                retireDecoder dec
                 Error Asn1NestingUnderflow
             else
                 dec.Slot.[IDX_DEPTH] <- dec.Slot.[IDX_DEPTH] - 1
                 Ok ()
 
+    // Raw byte advance: marks bound cursors as unaligned (Slot.[IDX_ALIGNED] <- 0) so DER TLV
+    // decoders (stepTlv / DerCodec) can NEVER be positioned mid-element (e.g. inside an OCTET STRING).
     let advance (dec: FlatDecoder) (bytes: int) : Result<unit, Asn1Error> =
         match validateActive dec with
         | Error e -> Error e
         | Ok () ->
             let rem = dec.Slot.[IDX_LIMIT] - dec.Slot.[IDX_OFFSET]
             if bytes < 0 || bytes > rem then
-                dec.Slot.[IDX_LIFECYCLE] <- STATE_RETIRED
+                retireDecoder dec
                 Error Asn1TruncatedInput
             else
                 dec.Slot.[IDX_OFFSET] <- dec.Slot.[IDX_OFFSET] + bytes
+                if bytes > 0 then
+                    dec.Slot.[IDX_ALIGNED] <- 0
                 Ok ()
+
+    let expectEnd (dec: FlatDecoder) : Result<unit, Asn1Error> =
+        match validateActive dec with
+        | Error e -> Error e
+        | Ok () ->
+            if dec.Slot.[IDX_OFFSET] <> dec.Slot.[IDX_LIMIT] then
+                retireDecoder dec
+                Error Asn1TrailingGarbage
+            else
+                Ok ()
+
+    // === Fail-Closed Canonical DER Universal Tag Validator (ITU-T X.680 Table 1 & X.690 §8.5/§10.2) ===
+    // Rejects EOC (0), reserved tag 15, universal high tags >= 31, constructed primitive-only types
+    // (including REAL=9, ObjectDescriptor=7, RELATIVE-OID=13, TIME=14, strings, BIT/OCTET STRING),
+    // and primitive forms of constructed-only types (EXTERNAL=8, EMBEDDED PDV=11, SEQUENCE=16, SET=17,
+    // CHARACTER STRING=29).
+    let isValidUniversalDerTag (constructed: bool) (tagNum: int) : bool =
+        if tagNum = 8 || tagNum = 11 || tagNum = 16 || tagNum = 17 || tagNum = 29 then
+            constructed
+        elif tagNum = 1 || tagNum = 2 || tagNum = 3 || tagNum = 4 || tagNum = 5 || tagNum = 6
+             || tagNum = 7 || tagNum = 9 || tagNum = 10 || tagNum = 12 || tagNum = 13 || tagNum = 14
+             || (tagNum >= 18 && tagNum <= 28) || tagNum = 30 then
+            not constructed
+        else
+            false
+
+    let parseTagFromArray (arr: int array) (startOff: int) (endLimit: int) : Result<DerTagInfo, Asn1Error> =
+        if startOff < 0 || endLimit < startOff || endLimit > arr.Length then
+            Error Asn1CapacityExceeded
+        elif startOff >= endLimit then
+            Error Asn1TruncatedInput
+        else
+            let t0 = arr.[startOff]
+            if t0 < 0 || t0 > 255 then
+                Error Asn1InvalidOctet
+            else
+                let tagClass = (t0 >>> 6) &&& 3
+                let constructed = (t0 &&& 0x20) <> 0
+                let low5 = t0 &&& 0x1F
+                if low5 < 31 then
+                    if tagClass = 0 && not (isValidUniversalDerTag constructed low5) then
+                        Error Asn1MalformedTag
+                    else
+                        Ok {
+                            TagClass = tagClass
+                            Constructed = constructed
+                            TagNumber = low5
+                            HeaderBytes = 1
+                        }
+                else
+                    // High-tag-number form (X.690 §8.1.2.4): universal high tags rejected in DER.
+                    if tagClass = 0 then
+                        Error Asn1MalformedTag
+                    elif startOff + 1 >= endLimit then
+                        Error Asn1TruncatedInput
+                    else
+                        let firstCont = arr.[startOff + 1]
+                        if firstCont < 0 || firstCont > 255 then
+                            Error Asn1InvalidOctet
+                        elif firstCont = 0x80 || firstCont = 0x00 then
+                            Error Asn1MalformedTag
+                        else
+                            let mutable tagNum = 0
+                            let mutable idx = 1
+                            let mutable doneFlag = false
+                            let mutable hasErr = false
+                            let mutable errOpt : Option<Asn1Error> = None
+                            while not doneFlag && not hasErr do
+                                if idx > 4 then
+                                    errOpt <- Some Asn1MalformedTag
+                                    hasErr <- true
+                                elif startOff + idx >= endLimit then
+                                    errOpt <- Some Asn1TruncatedInput
+                                    hasErr <- true
+                                else
+                                    let b = arr.[startOff + idx]
+                                    if b < 0 || b > 255 then
+                                        errOpt <- Some Asn1InvalidOctet
+                                        hasErr <- true
+                                    else
+                                        tagNum <- (tagNum <<< 7) ||| (b &&& 0x7F)
+                                        idx <- idx + 1
+                                        if (b &&& 0x80) = 0 then
+                                            doneFlag <- true
+                            match errOpt with
+                            | Some e -> Error e
+                            | None ->
+                                if tagNum < 31 || tagNum > maxTagNumber then
+                                    Error Asn1MalformedTag
+                                else
+                                    Ok {
+                                        TagClass = tagClass
+                                        Constructed = constructed
+                                        TagNumber = tagNum
+                                        HeaderBytes = idx
+                                    }
+
+    let parseTagAt (buf: ReadOnlyView<int>) (startOff: int) (endLimit: int) : Result<DerTagInfo, Asn1Error> =
+        if startOff < 0 || endLimit < startOff || endLimit > View.length buf then
+            Error Asn1CapacityExceeded
+        elif startOff >= endLimit then
+            Error Asn1TruncatedInput
+        else
+            let maxSlice = if endLimit - startOff > 5 then 5 else endLimit - startOff
+            let tmp : int array = Array.zeroCreate maxSlice
+            let mutable i = 0
+            while i < maxSlice do
+                tmp.[i] <- buf.[startOff + i]
+                i <- i + 1
+            parseTagFromArray tmp 0 maxSlice
+
+    // Confined strictly to [dec.WindowStart, dec.Slot.[IDX_LIMIT]), requires TLV alignment,
+    // and permanently retires shared Lifecycle on ANY error (SAFESSL-ADL-07).
+    let parseBoundTagAt (dec: FlatDecoder) (startOff: int) (endLimit: int) : Result<DerTagInfo, Asn1Error> =
+        match validateActive dec with
+        | Error e -> Error e
+        | Ok () ->
+            let lim = dec.Slot.[IDX_LIMIT]
+            if not dec.HasBoundData || startOff < dec.WindowStart || endLimit < startOff || endLimit > lim then
+                retireDecoder dec
+                Error Asn1CapacityExceeded
+            elif dec.Slot.[IDX_ALIGNED] <> 1 then
+                retireDecoder dec
+                Error Asn1MalformedTag
+            else
+                match parseTagFromArray dec.BoundData startOff endLimit with
+                | Ok info -> Ok info
+                | Error e ->
+                    retireDecoder dec
+                    Error e
+
+    // Canonical TLV-aligned step: requires Slot.[IDX_ALIGNED] = 1 (never after raw advance!),
+    // validates canonical tag + canonical length, and advances Slot.[IDX_OFFSET] across the complete TLV.
+    let stepTlv (dec: FlatDecoder) : Result<DerTlvRaw, Asn1Error> =
+        match validateActive dec with
+        | Error e -> Error e
+        | Ok () ->
+            if not dec.HasBoundData then
+                retireDecoder dec
+                Error Asn1CapacityExceeded
+            elif dec.Slot.[IDX_ALIGNED] <> 1 then
+                retireDecoder dec
+                Error Asn1MalformedTag
+            else
+                let pos = dec.Slot.[IDX_OFFSET]
+                let lim = dec.Slot.[IDX_LIMIT]
+                match parseTagFromArray dec.BoundData pos lim with
+                | Error e ->
+                    retireDecoder dec
+                    Error e
+                | Ok tagInfo ->
+                    let lenPos = pos + tagInfo.HeaderBytes
+                    if lenPos >= lim then
+                        retireDecoder dec
+                        Error Asn1TruncatedInput
+                    else
+                        let lenByte = dec.BoundData.[lenPos]
+                        if lenByte < 0x80 then
+                            let valStart = lenPos + 1
+                            if lenByte > lim - valStart then
+                                retireDecoder dec
+                                Error Asn1TruncatedInput
+                            else
+                                dec.Slot.[IDX_OFFSET] <- valStart + lenByte
+                                Ok {
+                                    TagInfo = tagInfo
+                                    HeaderStart = pos
+                                    ValueStart = valStart
+                                    ValueLength = lenByte
+                                }
+                        elif lenByte = 0x80 then
+                            retireDecoder dec
+                            Error Asn1IndefiniteLengthRejected
+                        elif lenByte = 0xFF then
+                            retireDecoder dec
+                            Error Asn1NonCanonicalLength
+                        else
+                            let numOctets = lenByte &&& 0x7F
+                            if numOctets > 4 then
+                                retireDecoder dec
+                                Error Asn1NonCanonicalLength
+                            elif numOctets > lim - (lenPos + 1) then
+                                retireDecoder dec
+                                Error Asn1TruncatedInput
+                            elif dec.BoundData.[lenPos + 1] = 0 then
+                                retireDecoder dec
+                                Error Asn1NonCanonicalLength
+                            else
+                                let mutable valLen = 0
+                                let mutable i = 0
+                                while i < numOctets do
+                                    valLen <- (valLen <<< 8) ||| dec.BoundData.[lenPos + 1 + i]
+                                    i <- i + 1
+                                if valLen < 128 then
+                                    retireDecoder dec
+                                    Error Asn1NonCanonicalLength
+                                else
+                                    let valStart = lenPos + 1 + numOctets
+                                    if valLen > lim - valStart then
+                                        retireDecoder dec
+                                        Error Asn1TruncatedInput
+                                    else
+                                        dec.Slot.[IDX_OFFSET] <- valStart + valLen
+                                        Ok {
+                                            TagInfo = tagInfo
+                                            HeaderStart = pos
+                                            ValueStart = valStart
+                                            ValueLength = valLen
+                                        }
+
+    // Steps a canonical TLV and emits an opaque ConstructedChildToken ONLY when TagInfo.Constructed = true.
+    let stepTlvForChild (dec: FlatDecoder) : Result<DerTlvRaw * Option<ConstructedChildToken>, Asn1Error> =
+        match stepTlv dec with
+        | Error e -> Error e
+        | Ok raw ->
+            if raw.TagInfo.Constructed then
+                let tok = {
+                    ParentStamp = dec.Stamp
+                    ValueStart = raw.ValueStart
+                    ValueEnd = raw.ValueStart + raw.ValueLength
+                }
+                Ok (raw, Some tok)
+            else
+                Ok (raw, None)
+
+    // Enters a child cursor STRICTLY from an opaque ConstructedChildToken produced by stepTlvForChild on parent.
+    let enterConstructedChild (parent: FlatDecoder) (tok: ConstructedChildToken) : Result<FlatDecoder, Asn1Error> =
+        match validateActive parent with
+        | Error e -> Error e
+        | Ok () ->
+            let prev = parent.Stamp.[0]
+            let probe = if prev = 1 then 2 else 1
+            parent.Stamp.[0] <- probe
+            let sameParent = (tok.ParentStamp.Length >= 1 && tok.ParentStamp.[0] = probe)
+            parent.Stamp.[0] <- prev
+            if not sameParent then
+                retireDecoder parent
+                Error Asn1MalformedTag
+            else
+                createChildPrivate parent tok.ValueStart tok.ValueEnd
+
+    // Steps and enters a validated constructed TLV matching (tagClass, tagNum); unconditionally rejects
+    // primitive TLVs (e.g. OCTET STRING) and unaligned cursors, permanently retiring parent on any failure.
+    let enterConstructedTlv (parent: FlatDecoder) (tagClass: int) (tagNum: int) : Result<FlatDecoder, Asn1Error> =
+        match validateActive parent with
+        | Error e -> Error e
+        | Ok () ->
+            if tagClass < 0 || tagClass > 3 || tagNum < 0 || tagNum > maxTagNumber then
+                retireDecoder parent
+                Error Asn1MalformedTag
+            elif parent.Slot.[IDX_DEPTH] >= maxNestingDepth then
+                retireDecoder parent
+                Error Asn1NestingLimitExceeded
+            else
+                match stepTlv parent with
+                | Error e -> Error e
+                | Ok raw ->
+                    if not raw.TagInfo.Constructed || raw.TagInfo.TagClass <> tagClass || raw.TagInfo.TagNumber <> tagNum then
+                        retireDecoder parent
+                        Error Asn1UnexpectedTag
+                    else
+                        createChildPrivate parent raw.ValueStart (raw.ValueStart + raw.ValueLength)
+
+    // === Bounded Streaming DER Frame Accumulator (SAFESSL-ADL-07) ===
+    // Maintains I(s): 0 <= used <= capacity <= maxBufferLimit; checks 0 <= k <= capacity - used
+    // on every chunk append; validates fail-closed canonical tags and incremental minimum-length
+    // capacity bounds; permanently retires and zeroizes on ANY terminal failure including
+    // post-complete trailing chunks and premature or undersized readFramedBytesInto.
+    let initFramer (capacity: int) : Result<StreamingFramer, Asn1Error> =
+        if capacity < 2 || capacity > maxBufferLimit then
+            Error Asn1CapacityExceeded
+        else
+            let meta : int array = Array.zeroCreate 4
+            meta.[F_USED] <- 0
+            meta.[F_CAP] <- capacity
+            meta.[F_EXPECTED] <- 0
+            meta.[F_STATE] <- STATE_ACTIVE
+            let buf : int array = Array.zeroCreate capacity
+            Ok { Meta = meta; Buf = buf }
+
+    let retireFramer (framer: StreamingFramer) : unit =
+        if framer.Meta.Length >= 4 then
+            framer.Meta.[F_STATE] <- STATE_RETIRED
+            Octets.zeroize (View.ofArray framer.Buf)
+
+    let tryResolveDerTotalLength (buf: int array) (used: int) (cap: int) : Result<int, Asn1Error> =
+        let safeUsed = if used > buf.Length then buf.Length else used
+        if safeUsed = 0 then
+            Ok 0
+        else
+            let t0 = buf.[0]
+            let tagClass = (t0 >>> 6) &&& 3
+            let constructed = (t0 &&& 0x20) <> 0
+            let low5 = t0 &&& 0x1F
+            if low5 < 31 && tagClass = 0 && not (isValidUniversalDerTag constructed low5) then
+                Error Asn1MalformedTag
+            elif low5 = 31 && tagClass = 0 then
+                Error Asn1MalformedTag
+            else
+                match parseTagFromArray buf 0 safeUsed with
+                | Error Asn1TruncatedInput ->
+                    if safeUsed + 2 > cap then Error Asn1CapacityExceeded
+                    elif safeUsed >= 2 && (buf.[1] = 0x80 || buf.[1] = 0x00) then Error Asn1MalformedTag
+                    else Ok 0
+                | Error e -> Error e
+                | Ok tagInfo ->
+                    let lenOff = tagInfo.HeaderBytes
+                    if lenOff + 1 > cap then
+                        Error Asn1CapacityExceeded
+                    elif safeUsed <= lenOff then
+                        Ok 0
+                    else
+                        let lenByte = buf.[lenOff]
+                        if lenByte < 0x80 then
+                            let total = lenOff + 1 + lenByte
+                            if total > cap then Error Asn1CapacityExceeded else Ok total
+                        elif lenByte = 0x80 then
+                            Error Asn1IndefiniteLengthRejected
+                        elif lenByte = 0xFF then
+                            Error Asn1NonCanonicalLength
+                        else
+                            let numOctets = lenByte &&& 0x7F
+                            if numOctets > 4 then
+                                Error Asn1NonCanonicalLength
+                            elif lenOff + 1 + numOctets > cap then
+                                Error Asn1CapacityExceeded
+                            elif safeUsed > lenOff + 1 && buf.[lenOff + 1] = 0 then
+                                Error Asn1NonCanonicalLength
+                            else
+                                let availOctets = safeUsed - (lenOff + 1)
+                                let haveOctets = if availOctets < numOctets then availOctets else numOctets
+                                let mutable partialVal = 0
+                                let mutable i = 0
+                                while i < haveOctets do
+                                    partialVal <- (partialVal <<< 8) ||| buf.[lenOff + 1 + i]
+                                    i <- i + 1
+                                if haveOctets < numOctets then
+                                    // Compute minimum possible canonical length from already-arrived high bytes:
+                                    // reject immediately if even the minimum completion exceeds capacity!
+                                    let missingOctets = numOctets - haveOctets
+                                    let minLen =
+                                        if haveOctets = 0 then
+                                            if numOctets = 1 then 128
+                                            else 1 <<< (8 * (numOctets - 1))
+                                        else
+                                            partialVal <<< (8 * missingOctets)
+                                    let minTotal = lenOff + 1 + numOctets + minLen
+                                    if minTotal > cap then Error Asn1CapacityExceeded else Ok 0
+                                else
+                                    if partialVal < 128 then
+                                        Error Asn1NonCanonicalLength
+                                    else
+                                        let total = lenOff + 1 + numOctets + partialVal
+                                        if total > cap then Error Asn1CapacityExceeded else Ok total
+
+    let appendChunk (framer: StreamingFramer) (chunk: ReadOnlyView<int>) : Result<FramerStatus, Asn1Error> =
+        if framer.Meta.Length < 4 || framer.Meta.[F_STATE] = STATE_RETIRED then
+            Error Asn1DecoderRetired
+        elif framer.Meta.[F_STATE] = STATE_COMPLETE then
+            // Any chunk appended after frame completion is trailing garbage: permanently retire and zeroize!
+            retireFramer framer
+            Error Asn1TrailingGarbage
+        elif framer.Meta.[F_STATE] <> STATE_ACTIVE then
+            retireFramer framer
+            Error Asn1DecoderRetired
+        else
+            let used = framer.Meta.[F_USED]
+            let cap = framer.Buf.Length
+            let k = View.length chunk
+            if used < 0 || used > cap || cap <> framer.Meta.[F_CAP] then
+                retireFramer framer
+                Error Asn1CapacityExceeded
+            elif not (Octets.allOctetsValid chunk) then
+                retireFramer framer
+                Error Asn1InvalidOctet
+            elif k < 0 || k > cap - used then
+                retireFramer framer
+                Error Asn1CapacityExceeded
+            else
+                let mutable i = 0
+                while i < k do
+                    framer.Buf.[used + i] <- chunk.[i]
+                    i <- i + 1
+                let newUsed = used + k
+                framer.Meta.[F_USED] <- newUsed
+                match tryResolveDerTotalLength framer.Buf newUsed cap with
+                | Error e ->
+                    retireFramer framer
+                    Error e
+                | Ok 0 -> Ok FramerNeedInput
+                | Ok expectedTotal ->
+                    framer.Meta.[F_EXPECTED] <- expectedTotal
+                    if newUsed < expectedTotal then
+                        Ok FramerNeedInput
+                    elif newUsed > expectedTotal then
+                        retireFramer framer
+                        Error Asn1TrailingGarbage
+                    else
+                        framer.Meta.[F_STATE] <- STATE_COMPLETE
+                        Ok (FramerComplete expectedTotal)
+
+    let readFramedBytesInto (framer: StreamingFramer) (dst: View<int>) : Result<int, Asn1Error> =
+        if framer.Meta.Length < 4 || framer.Meta.[F_STATE] = STATE_RETIRED then
+            Octets.zeroize dst
+            Error Asn1DecoderRetired
+        elif framer.Meta.[F_STATE] <> STATE_COMPLETE then
+            retireFramer framer
+            Octets.zeroize dst
+            Error Asn1TruncatedInput
+        else
+            let total = framer.Meta.[F_EXPECTED]
+            if total <= 0 || total > framer.Buf.Length || View.length dst < total then
+                retireFramer framer
+                Octets.zeroize dst
+                Error Asn1CapacityExceeded
+            else
+                let mutable i = 0
+                while i < total do
+                    dst.[i] <- framer.Buf.[i]
+                    i <- i + 1
+                Ok total

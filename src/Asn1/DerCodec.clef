@@ -1,0 +1,1243 @@
+///{ SafeSSL.Asn1.DerCodec: strict ITU-T X.690 §10 canonical DER reader and flat canonical writer.
+     - Operates strictly on FlatDecoder's bound, octet-validated snapshot (source substitution and
+       post-init buffer aliasing are impossible by construction).
+     - Shares one authoritative Lifecycle cell across the entire parent/child/sibling decoder tree:
+       any terminal error in any descendant or ancestor permanently retires the entire family.
+     - Separates X.690 §10.3 SET (strict ascending (class, tagNumber) disregarding constructed bit)
+       from X.690 §11.6 SET OF (ascending lexicographical TLV bytes).
+     - Supports canonical low (< 31) and high (>= 31) context tags, distinguishing EXPLICIT
+       (single inner TLV enforced) from IMPLICIT constructed and IMPLICIT primitive tags.
+     - Supports full X.690 §11.7 canonical fractional GeneralizedTime (no trailing zeros) AND
+       strict RFC 5280 §4.1.2.5.2 non-fractional GeneralizedTime.
+     - Exposes ONLY validated canonical DER writer operations (no public unchecked writeHeader/writeRawTlv).
+     Signature-sealed, gradeZero (SAFESSL-ADL-07).
+}///
+module SafeSSL.Asn1.DerCodec
+
+open Fidelity.Cryptography.Core.Octets
+open SafeSSL.Asn1.Asn1
+
+type DerSpan = {
+    TagClass: int
+    Constructed: bool
+    TagNumber: int
+    HeaderStart: int
+    ValueStart: int
+    ValueLength: int
+}
+
+type BitStringSpan = {
+    UnusedBits: int
+    BytesStart: int
+    BytesLength: int
+}
+
+type DerTime = {
+    Year: int
+    Month: int
+    Day: int
+    Hour: int
+    Minute: int
+    Second: int
+    Nanoseconds: int
+}
+
+signature
+    type DerWriter
+    type OidToken
+    val classUniversal : int
+    val classApplication : int
+    val classContext : int
+    val classPrivate : int
+    val tagNumBoolean : int
+    val tagNumInteger : int
+    val tagNumBitString : int
+    val tagNumOctetString : int
+    val tagNumNull : int
+    val tagNumOid : int
+    val tagNumUtf8String : int
+    val tagNumSequence : int
+    val tagNumSet : int
+    val tagNumPrintableString : int
+    val tagNumIa5String : int
+    val tagNumUtcTime : int
+    val tagNumGeneralizedTime : int
+    val peekTag (dec: FlatDecoder) : Result<Option<DerTagInfo>, Asn1Error>
+    val readTlv (dec: FlatDecoder) : Result<DerSpan, Asn1Error>
+    val readExpectedTag (dec: FlatDecoder) (tagClass: int) (constructed: bool) (tagNum: int) : Result<DerSpan, Asn1Error>
+    val readContextImplicitPrimitive (dec: FlatDecoder) (tagNum: int) : Result<DerSpan, Asn1Error>
+    val enterSequence (dec: FlatDecoder) : Result<FlatDecoder, Asn1Error>
+    val enterCanonicalSet (dec: FlatDecoder) : Result<FlatDecoder, Asn1Error>
+    val enterCanonicalSetOf (dec: FlatDecoder) : Result<FlatDecoder, Asn1Error>
+    val enterContextExplicit (dec: FlatDecoder) (tagNum: int) : Result<FlatDecoder, Asn1Error>
+    val enterContextImplicitConstructed (dec: FlatDecoder) (tagNum: int) : Result<FlatDecoder, Asn1Error>
+    val readBoolean (dec: FlatDecoder) : Result<bool, Asn1Error>
+    val readNull (dec: FlatDecoder) : Result<unit, Asn1Error>
+    val readInteger (dec: FlatDecoder) : Result<DerSpan, Asn1Error>
+    val readNonNegativeSmallInt (dec: FlatDecoder) : Result<int, Asn1Error>
+    val readBitString (dec: FlatDecoder) : Result<BitStringSpan, Asn1Error>
+    val readOctetString (dec: FlatDecoder) : Result<DerSpan, Asn1Error>
+    val readOid (dec: FlatDecoder) : Result<OidToken, Asn1Error>
+    val oidSpan (tok: OidToken) : DerSpan
+    val readUtf8String (dec: FlatDecoder) : Result<DerSpan, Asn1Error>
+    val readPrintableString (dec: FlatDecoder) : Result<DerSpan, Asn1Error>
+    val readIa5String (dec: FlatDecoder) : Result<DerSpan, Asn1Error>
+    val readUtcTime (dec: FlatDecoder) : Result<DerTime, Asn1Error>
+    val readGeneralizedTime (dec: FlatDecoder) : Result<DerTime, Asn1Error>
+    val readGeneralizedTimeRfc5280 (dec: FlatDecoder) : Result<DerTime, Asn1Error>
+    val oidMatches (dec: FlatDecoder) (tok: OidToken) (expectedOidBytes: ReadOnlyView<int>) : Result<bool, Asn1Error>
+    val copySpanInto (dec: FlatDecoder) (span: DerSpan) (dst: View<int>) : Result<int, Asn1Error>
+    val initWriter (capacity: int) : Result<DerWriter, Asn1Error>
+    val writerLength (w: DerWriter) : int
+    val writeBoolean (w: DerWriter) (v: bool) : Result<unit, Asn1Error>
+    val writeNull (w: DerWriter) : Result<unit, Asn1Error>
+    val writeIntegerBytes (w: DerWriter) (canonicalBytes: ReadOnlyView<int>) : Result<unit, Asn1Error>
+    val writeOctetString (w: DerWriter) (bytes: ReadOnlyView<int>) : Result<unit, Asn1Error>
+    val writeBitString (w: DerWriter) (unusedBits: int) (bytes: ReadOnlyView<int>) : Result<unit, Asn1Error>
+    val writeOidBytes (w: DerWriter) (oidBytes: ReadOnlyView<int>) : Result<unit, Asn1Error>
+    val writeUtf8String (w: DerWriter) (bytes: ReadOnlyView<int>) : Result<unit, Asn1Error>
+    val writePrintableString (w: DerWriter) (bytes: ReadOnlyView<int>) : Result<unit, Asn1Error>
+    val writeIa5String (w: DerWriter) (bytes: ReadOnlyView<int>) : Result<unit, Asn1Error>
+    val writeUtcTime (w: DerWriter) (t: DerTime) : Result<unit, Asn1Error>
+    val writeGeneralizedTime (w: DerWriter) (t: DerTime) : Result<unit, Asn1Error>
+    val writeSequence (w: DerWriter) (bodyTlvs: ReadOnlyView<int>) : Result<unit, Asn1Error>
+    val writeSet (w: DerWriter) (bodyTlvs: ReadOnlyView<int>) : Result<unit, Asn1Error>
+    val writeSetOf (w: DerWriter) (bodyTlvs: ReadOnlyView<int>) : Result<unit, Asn1Error>
+    val writeContextExplicit (w: DerWriter) (tagNum: int) (singleInnerTlv: ReadOnlyView<int>) : Result<unit, Asn1Error>
+    val writeContextImplicitPrimitive (w: DerWriter) (tagNum: int) (body: ReadOnlyView<int>) : Result<unit, Asn1Error>
+    val writeContextImplicitConstructed (w: DerWriter) (tagNum: int) (bodyTlvs: ReadOnlyView<int>) : Result<unit, Asn1Error>
+    val copyWriterInto (w: DerWriter) (dst: View<int>) : Result<int, Asn1Error>
+    val zeroizeWriter (w: DerWriter) : unit
+end
+module DerCodec : gradeZero =
+    type DerWriter = {
+        Pos: int array
+        Buf: int array
+    }
+
+    // Opaque OID provenance token sealed behind signature: binds parsed OID span strictly
+    // to its originating FlatDecoder's private CursorToken (zero global mutable state, safe
+    // under concurrent decoder creation) and TLV-aligned parse boundary (stepTlv).
+    type OidToken = {
+        Origin: CursorToken
+        Span: DerSpan
+    }
+
+    let oidSpan (tok: OidToken) : DerSpan =
+        tok.Span
+
+    let classUniversal : int = 0
+    let classApplication : int = 1
+    let classContext : int = 2
+    let classPrivate : int = 3
+
+    let tagNumBoolean : int = 1
+    let tagNumInteger : int = 2
+    let tagNumBitString : int = 3
+    let tagNumOctetString : int = 4
+    let tagNumNull : int = 5
+    let tagNumOid : int = 6
+    let tagNumUtf8String : int = 12
+    let tagNumSequence : int = 16
+    let tagNumSet : int = 17
+    let tagNumPrintableString : int = 19
+    let tagNumIa5String : int = 22
+    let tagNumUtcTime : int = 23
+    let tagNumGeneralizedTime : int = 24
+
+    let failAndRetire (dec: FlatDecoder) (err: Asn1Error) : Result<'T, Asn1Error> =
+        Asn1.retireDecoder dec
+        Error err
+
+    let getByteUnsafe (dec: FlatDecoder) (idx: int) : int =
+        match Asn1.byteAt dec idx with
+        | Ok b -> b
+        | Error _ -> -1
+
+    let peekTag (dec: FlatDecoder) : Result<Option<DerTagInfo>, Asn1Error> =
+        match Asn1.offset dec with
+        | Error e -> Error e
+        | Ok pos ->
+            match Asn1.limit dec with
+            | Error e -> Error e
+            | Ok lim ->
+                if not (Asn1.hasBoundData dec) then
+                    failAndRetire dec Asn1CapacityExceeded
+                elif pos = lim then
+                    Ok None
+                else
+                    match Asn1.parseBoundTagAt dec pos lim with
+                    | Error e -> failAndRetire dec e
+                    | Ok info -> Ok (Some info)
+
+    let readTlv (dec: FlatDecoder) : Result<DerSpan, Asn1Error> =
+        match Asn1.stepTlv dec with
+        | Error e -> Error e
+        | Ok raw ->
+            Ok {
+                TagClass = raw.TagInfo.TagClass
+                Constructed = raw.TagInfo.Constructed
+                TagNumber = raw.TagInfo.TagNumber
+                HeaderStart = raw.HeaderStart
+                ValueStart = raw.ValueStart
+                ValueLength = raw.ValueLength
+            }
+
+    let readExpectedTag (dec: FlatDecoder) (tagClass: int) (constructed: bool) (tagNum: int) : Result<DerSpan, Asn1Error> =
+        // Check active lifecycle FIRST so retired state is never masked by argument errors.
+        if not (Asn1.isActive dec) then
+            Error Asn1DecoderRetired
+        elif tagClass < 0 || tagClass > 3 || tagNum < 0 || tagNum > Asn1.maxTagNumber then
+            failAndRetire dec Asn1MalformedTag
+        else
+            match readTlv dec with
+            | Error e -> Error e
+            | Ok span ->
+                if span.TagClass <> tagClass || span.Constructed <> constructed || span.TagNumber <> tagNum then
+                    failAndRetire dec Asn1UnexpectedTag
+                else
+                    Ok span
+
+    let readContextImplicitPrimitive (dec: FlatDecoder) (tagNum: int) : Result<DerSpan, Asn1Error> =
+        readExpectedTag dec classContext false tagNum
+
+    let enterConstructed (dec: FlatDecoder) (tagClass: int) (tagNum: int) : Result<FlatDecoder, Asn1Error> =
+        Asn1.enterConstructedTlv dec tagClass tagNum
+
+    let enterSequence (dec: FlatDecoder) : Result<FlatDecoder, Asn1Error> =
+        enterConstructed dec classUniversal tagNumSequence
+
+    let enterContextImplicitConstructed (dec: FlatDecoder) (tagNum: int) : Result<FlatDecoder, Asn1Error> =
+        enterConstructed dec classContext tagNum
+
+    // EXPLICIT context tag MUST contain exactly ONE canonical inner DER TLV.
+    let enterContextExplicit (dec: FlatDecoder) (tagNum: int) : Result<FlatDecoder, Asn1Error> =
+        match enterConstructed dec classContext tagNum with
+        | Error e -> Error e
+        | Ok child ->
+            match Asn1.createSiblingScan child with
+            | Error e -> Error e
+            | Ok scan ->
+                match readTlv scan with
+                | Error e -> Error e
+                | Ok _ ->
+                    match Asn1.expectEnd scan with
+                    | Error e -> Error e
+                    | Ok () -> Ok child
+
+    // Lexicographical byte comparison of two DER TLV slices inside dec's bound snapshot.
+    let compareBoundSlices (dec: FlatDecoder) (aStart: int) (aLen: int) (bStart: int) (bLen: int) : int =
+        let minLen = if aLen < bLen then aLen else bLen
+        let mutable diff = 0
+        let mutable i = 0
+        while i < minLen && diff = 0 do
+            let av = getByteUnsafe dec (aStart + i)
+            let bv = getByteUnsafe dec (bStart + i)
+            if av < bv then diff <- -1
+            elif av > bv then diff <- 1
+            i <- i + 1
+        if diff <> 0 then diff
+        elif aLen < bLen then -1
+        elif aLen > bLen then 1
+        else 0
+
+    // ITU-T X.690 §10.3: DER SET components MUST appear in strict ascending canonical tag order
+    // (TagClass, TagNumber), DISREGARDING the primitive/constructed bit (0x20), with no duplicate tags.
+    let enterCanonicalSet (dec: FlatDecoder) : Result<FlatDecoder, Asn1Error> =
+        match enterConstructed dec classUniversal tagNumSet with
+        | Error e -> Error e
+        | Ok child ->
+            match Asn1.createSiblingScan child with
+            | Error e -> Error e
+            | Ok scan ->
+                let mutable hasPrev = false
+                let mutable prevClass = 0
+                let mutable prevNum = 0
+                let mutable scanning = true
+                let mutable errOpt : Option<Asn1Error> = None
+                while scanning do
+                    match Asn1.remaining scan with
+                    | Error e ->
+                        errOpt <- Some e
+                        scanning <- false
+                    | Ok 0 ->
+                        scanning <- false
+                    | Ok _ ->
+                        match readTlv scan with
+                        | Error e ->
+                            errOpt <- Some e
+                            scanning <- false
+                        | Ok elem ->
+                            if hasPrev then
+                                let ordered =
+                                    if prevClass < elem.TagClass then true
+                                    elif prevClass > elem.TagClass then false
+                                    else prevNum < elem.TagNumber
+                                if not ordered then
+                                    errOpt <- Some Asn1NonCanonicalSetOrder
+                                    scanning <- false
+                            prevClass <- elem.TagClass
+                            prevNum <- elem.TagNumber
+                            hasPrev <- true
+                match errOpt with
+                | Some e -> failAndRetire dec e
+                | None -> Ok child
+
+    // ITU-T X.690 §11.6: DER SET OF elements MUST appear in ascending lexicographical TLV octet order.
+    let enterCanonicalSetOf (dec: FlatDecoder) : Result<FlatDecoder, Asn1Error> =
+        match enterConstructed dec classUniversal tagNumSet with
+        | Error e -> Error e
+        | Ok child ->
+            match Asn1.createSiblingScan child with
+            | Error e -> Error e
+            | Ok scan ->
+                let mutable hasPrev = false
+                let mutable prevStart = 0
+                let mutable prevLen = 0
+                let mutable scanning = true
+                let mutable errOpt : Option<Asn1Error> = None
+                while scanning do
+                    match Asn1.remaining scan with
+                    | Error e ->
+                        errOpt <- Some e
+                        scanning <- false
+                    | Ok 0 ->
+                        scanning <- false
+                    | Ok _ ->
+                        match readTlv scan with
+                        | Error e ->
+                            errOpt <- Some e
+                            scanning <- false
+                        | Ok elem ->
+                            let elemStart = elem.HeaderStart
+                            let elemLen = (elem.ValueStart + elem.ValueLength) - elem.HeaderStart
+                            if hasPrev && compareBoundSlices scan prevStart prevLen elemStart elemLen > 0 then
+                                errOpt <- Some Asn1NonCanonicalSetOrder
+                                scanning <- false
+                            prevStart <- elemStart
+                            prevLen <- elemLen
+                            hasPrev <- true
+                match errOpt with
+                | Some e -> failAndRetire dec e
+                | None -> Ok child
+
+    let readBoolean (dec: FlatDecoder) : Result<bool, Asn1Error> =
+        match readExpectedTag dec classUniversal false tagNumBoolean with
+        | Error e -> Error e
+        | Ok span ->
+            if span.ValueLength <> 1 then
+                failAndRetire dec Asn1NonCanonicalBoolean
+            else
+                let b = getByteUnsafe dec span.ValueStart
+                if b = 0x00 then Ok false
+                elif b = 0xFF then Ok true
+                else failAndRetire dec Asn1NonCanonicalBoolean
+
+    let readNull (dec: FlatDecoder) : Result<unit, Asn1Error> =
+        match readExpectedTag dec classUniversal false tagNumNull with
+        | Error e -> Error e
+        | Ok span ->
+            if span.ValueLength <> 0 then
+                failAndRetire dec Asn1NonCanonicalLength
+            else
+                Ok ()
+
+    let isCanonicalIntegerView (src: ReadOnlyView<int>) (startOff: int) (len: int) : bool =
+        if len <= 0 then
+            false
+        elif len = 1 then
+            true
+        else
+            let b0 = src.[startOff]
+            let b1 = src.[startOff + 1]
+            if b0 = 0x00 && (b1 &&& 0x80) = 0 then false
+            elif b0 = 0xFF && (b1 &&& 0x80) <> 0 then false
+            else true
+
+    let isCanonicalIntegerBound (dec: FlatDecoder) (startOff: int) (len: int) : bool =
+        if len <= 0 then
+            false
+        elif len = 1 then
+            true
+        else
+            let b0 = getByteUnsafe dec startOff
+            let b1 = getByteUnsafe dec (startOff + 1)
+            if b0 = 0x00 && (b1 &&& 0x80) = 0 then false
+            elif b0 = 0xFF && (b1 &&& 0x80) <> 0 then false
+            else true
+
+    let readInteger (dec: FlatDecoder) : Result<DerSpan, Asn1Error> =
+        match readExpectedTag dec classUniversal false tagNumInteger with
+        | Error e -> Error e
+        | Ok span ->
+            if not (isCanonicalIntegerBound dec span.ValueStart span.ValueLength) then
+                failAndRetire dec Asn1NonCanonicalInteger
+            else
+                Ok span
+
+    // On [platform] word_size = 64, Clef int is signed 64-bit; positive integers up to 8 octets
+    // with MSB 0 (0 .. 2^63 - 1) fit without overflow.
+    let readNonNegativeSmallInt (dec: FlatDecoder) : Result<int, Asn1Error> =
+        match readInteger dec with
+        | Error e -> Error e
+        | Ok span ->
+            let b0 = getByteUnsafe dec span.ValueStart
+            if (b0 &&& 0x80) <> 0 then
+                failAndRetire dec Asn1NonCanonicalInteger
+            elif span.ValueLength > 8 then
+                failAndRetire dec Asn1CapacityExceeded
+            else
+                let mutable acc = 0
+                let mutable i = 0
+                while i < span.ValueLength do
+                    acc <- (acc <<< 8) ||| (getByteUnsafe dec (span.ValueStart + i))
+                    i <- i + 1
+                Ok acc
+
+    let readBitString (dec: FlatDecoder) : Result<BitStringSpan, Asn1Error> =
+        match readExpectedTag dec classUniversal false tagNumBitString with
+        | Error e -> Error e
+        | Ok span ->
+            if span.ValueLength < 1 then
+                failAndRetire dec Asn1NonCanonicalBitString
+            else
+                let unusedBits = getByteUnsafe dec span.ValueStart
+                let contentLen = span.ValueLength - 1
+                if unusedBits < 0 || unusedBits > 7 then
+                    failAndRetire dec Asn1NonCanonicalBitString
+                elif contentLen = 0 && unusedBits <> 0 then
+                    failAndRetire dec Asn1NonCanonicalBitString
+                elif contentLen > 0 && unusedBits > 0 then
+                    let lastByte = getByteUnsafe dec (span.ValueStart + span.ValueLength - 1)
+                    let padMask = (1 <<< unusedBits) - 1
+                    if (lastByte &&& padMask) <> 0 then
+                        failAndRetire dec Asn1NonCanonicalBitString
+                    else
+                        Ok { UnusedBits = unusedBits; BytesStart = span.ValueStart + 1; BytesLength = contentLen }
+                else
+                    Ok { UnusedBits = unusedBits; BytesStart = span.ValueStart + 1; BytesLength = contentLen }
+
+    let readOctetString (dec: FlatDecoder) : Result<DerSpan, Asn1Error> =
+        readExpectedTag dec classUniversal false tagNumOctetString
+
+    // ITU-T X.690 §8.19: Every base-128 OID subidentifier must be minimally encoded (no leading 0x80)
+    // and the final byte must have MSB == 0.
+    let isCanonicalOidView (src: ReadOnlyView<int>) (startOff: int) (len: int) : bool =
+        if len < 1 then
+            false
+        else
+            let mutable valid = true
+            let mutable atSubStart = true
+            let mutable i = 0
+            while i < len && valid do
+                let b = src.[startOff + i]
+                if b < 0 || b > 255 then valid <- false
+                elif atSubStart && b = 0x80 then valid <- false
+                elif (b &&& 0x80) = 0 then atSubStart <- true
+                else atSubStart <- false
+                i <- i + 1
+            valid && atSubStart
+
+    let isCanonicalOidBound (dec: FlatDecoder) (startOff: int) (len: int) : bool =
+        if len < 1 then
+            false
+        else
+            let mutable valid = true
+            let mutable atSubStart = true
+            let mutable i = 0
+            while i < len && valid do
+                let b = getByteUnsafe dec (startOff + i)
+                if b < 0 || b > 255 then valid <- false
+                elif atSubStart && b = 0x80 then valid <- false
+                elif (b &&& 0x80) = 0 then atSubStart <- true
+                else atSubStart <- false
+                i <- i + 1
+            valid && atSubStart
+
+    let readOid (dec: FlatDecoder) : Result<OidToken, Asn1Error> =
+        match Asn1.captureCursorToken dec with
+        | Error e -> Error e
+        | Ok origin ->
+            match readExpectedTag dec classUniversal false tagNumOid with
+            | Error e -> Error e
+            | Ok span ->
+                if not (isCanonicalOidBound dec span.ValueStart span.ValueLength) then
+                    failAndRetire dec Asn1NonCanonicalOid
+                else
+                    Ok { Origin = origin; Span = span }
+
+    // Strict RFC 3629 UTF-8 validation: explicit 0x80..0xBF continuation range (no mask-only bypass),
+    // rejects overlongs, UTF-16 surrogates, > U+10FFFF, and truncated sequences.
+    let isUtf8Cont (b: int) : bool =
+        b >= 0x80 && b <= 0xBF
+
+    let isValidUtf8View (src: ReadOnlyView<int>) (startOff: int) (len: int) : bool =
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            let b0 = src.[startOff + i]
+            if b0 < 0 || b0 > 255 then
+                ok <- false
+            elif b0 <= 0x7F then
+                i <- i + 1
+            elif b0 >= 0xC2 && b0 <= 0xDF then
+                if i + 1 >= len then ok <- false
+                else
+                    let b1 = src.[startOff + i + 1]
+                    if not (isUtf8Cont b1) then ok <- false
+                    else i <- i + 2
+            elif b0 >= 0xE0 && b0 <= 0xEF then
+                if i + 2 >= len then ok <- false
+                else
+                    let b1 = src.[startOff + i + 1]
+                    let b2 = src.[startOff + i + 2]
+                    if not (isUtf8Cont b1) || not (isUtf8Cont b2) then ok <- false
+                    elif b0 = 0xE0 && b1 < 0xA0 then ok <- false
+                    elif b0 = 0xED && b1 >= 0xA0 then ok <- false
+                    else i <- i + 3
+            elif b0 >= 0xF0 && b0 <= 0xF4 then
+                if i + 3 >= len then ok <- false
+                else
+                    let b1 = src.[startOff + i + 1]
+                    let b2 = src.[startOff + i + 2]
+                    let b3 = src.[startOff + i + 3]
+                    if not (isUtf8Cont b1) || not (isUtf8Cont b2) || not (isUtf8Cont b3) then ok <- false
+                    elif b0 = 0xF0 && b1 < 0x90 then ok <- false
+                    elif b0 = 0xF4 && b1 > 0x8F then ok <- false
+                    else i <- i + 4
+            else
+                ok <- false
+        ok
+
+    let isValidUtf8Bound (dec: FlatDecoder) (startOff: int) (len: int) : bool =
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            let b0 = getByteUnsafe dec (startOff + i)
+            if b0 < 0 || b0 > 255 then
+                ok <- false
+            elif b0 <= 0x7F then
+                i <- i + 1
+            elif b0 >= 0xC2 && b0 <= 0xDF then
+                if i + 1 >= len then ok <- false
+                else
+                    let b1 = getByteUnsafe dec (startOff + i + 1)
+                    if not (isUtf8Cont b1) then ok <- false
+                    else i <- i + 2
+            elif b0 >= 0xE0 && b0 <= 0xEF then
+                if i + 2 >= len then ok <- false
+                else
+                    let b1 = getByteUnsafe dec (startOff + i + 1)
+                    let b2 = getByteUnsafe dec (startOff + i + 2)
+                    if not (isUtf8Cont b1) || not (isUtf8Cont b2) then ok <- false
+                    elif b0 = 0xE0 && b1 < 0xA0 then ok <- false
+                    elif b0 = 0xED && b1 >= 0xA0 then ok <- false
+                    else i <- i + 3
+            elif b0 >= 0xF0 && b0 <= 0xF4 then
+                if i + 3 >= len then ok <- false
+                else
+                    let b1 = getByteUnsafe dec (startOff + i + 1)
+                    let b2 = getByteUnsafe dec (startOff + i + 2)
+                    let b3 = getByteUnsafe dec (startOff + i + 3)
+                    if not (isUtf8Cont b1) || not (isUtf8Cont b2) || not (isUtf8Cont b3) then ok <- false
+                    elif b0 = 0xF0 && b1 < 0x90 then ok <- false
+                    elif b0 = 0xF4 && b1 > 0x8F then ok <- false
+                    else i <- i + 4
+            else
+                ok <- false
+        ok
+
+    // ITU-T X.680 PrintableString character set.
+    let isPrintableChar (c: int) : bool =
+        (c >= 65 && c <= 90)
+        || (c >= 97 && c <= 122)
+        || (c >= 48 && c <= 57)
+        || c = 32 || c = 39 || c = 40 || c = 41 || c = 43 || c = 44
+        || c = 45 || c = 46 || c = 47 || c = 58 || c = 61 || c = 63
+
+    let isValidPrintableView (src: ReadOnlyView<int>) (startOff: int) (len: int) : bool =
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            if not (isPrintableChar src.[startOff + i]) then ok <- false
+            i <- i + 1
+        ok
+
+    let isValidPrintableBound (dec: FlatDecoder) (startOff: int) (len: int) : bool =
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            if not (isPrintableChar (getByteUnsafe dec (startOff + i))) then ok <- false
+            i <- i + 1
+        ok
+
+    let isValidIa5View (src: ReadOnlyView<int>) (startOff: int) (len: int) : bool =
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            let b = src.[startOff + i]
+            if b < 0 || b > 0x7F then ok <- false
+            i <- i + 1
+        ok
+
+    let isValidIa5Bound (dec: FlatDecoder) (startOff: int) (len: int) : bool =
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            let b = getByteUnsafe dec (startOff + i)
+            if b < 0 || b > 0x7F then ok <- false
+            i <- i + 1
+        ok
+
+    let readUtf8String (dec: FlatDecoder) : Result<DerSpan, Asn1Error> =
+        match readExpectedTag dec classUniversal false tagNumUtf8String with
+        | Error e -> Error e
+        | Ok span ->
+            if not (isValidUtf8Bound dec span.ValueStart span.ValueLength) then
+                failAndRetire dec Asn1InvalidString
+            else
+                Ok span
+
+    let readPrintableString (dec: FlatDecoder) : Result<DerSpan, Asn1Error> =
+        match readExpectedTag dec classUniversal false tagNumPrintableString with
+        | Error e -> Error e
+        | Ok span ->
+            if not (isValidPrintableBound dec span.ValueStart span.ValueLength) then
+                failAndRetire dec Asn1InvalidString
+            else
+                Ok span
+
+    let readIa5String (dec: FlatDecoder) : Result<DerSpan, Asn1Error> =
+        match readExpectedTag dec classUniversal false tagNumIa5String with
+        | Error e -> Error e
+        | Ok span ->
+            if not (isValidIa5Bound dec span.ValueStart span.ValueLength) then
+                failAndRetire dec Asn1InvalidString
+            else
+                Ok span
+
+    let isLeapYear (year: int) : bool =
+        (year % 4 = 0 && year % 100 <> 0) || (year % 400 = 0)
+
+    let daysInMonth (year: int) (month: int) : int =
+        if month = 2 then
+            if isLeapYear year then 29 else 28
+        elif month = 4 || month = 6 || month = 9 || month = 11 then
+            30
+        elif month >= 1 && month <= 12 then
+            31
+        else
+            0
+
+    let isValidDerTime (t: DerTime) : bool =
+        if t.Year < 0 || t.Year > 9999 then false
+        elif t.Month < 1 || t.Month > 12 then false
+        elif t.Day < 1 || t.Day > daysInMonth t.Year t.Month then false
+        elif t.Hour < 0 || t.Hour > 23 then false
+        elif t.Minute < 0 || t.Minute > 59 then false
+        elif t.Second < 0 || t.Second > 59 then false
+        elif t.Nanoseconds < 0 || t.Nanoseconds > 999999999 then false
+        else true
+
+    let parseTwoDigitsBound (dec: FlatDecoder) (off: int) : int =
+        let d0 = getByteUnsafe dec off - 48
+        let d1 = getByteUnsafe dec (off + 1) - 48
+        if d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9 then -1
+        else d0 * 10 + d1
+
+    // ITU-T X.690 §11.8 + RFC 5280 §4.1.2.5.1: YYMMDDHHMMSSZ (13 bytes, UTC Z only).
+    let parseUtcTimeBound (dec: FlatDecoder) (startOff: int) (len: int) : Result<DerTime, Asn1Error> =
+        if len <> 13 || getByteUnsafe dec (startOff + 12) <> 90 then
+            Error Asn1InvalidTime
+        else
+            let yy = parseTwoDigitsBound dec startOff
+            let mm = parseTwoDigitsBound dec (startOff + 2)
+            let dd = parseTwoDigitsBound dec (startOff + 4)
+            let hh = parseTwoDigitsBound dec (startOff + 6)
+            let mi = parseTwoDigitsBound dec (startOff + 8)
+            let ss = parseTwoDigitsBound dec (startOff + 10)
+            if yy < 0 || mm < 0 || dd < 0 || hh < 0 || mi < 0 || ss < 0 then
+                Error Asn1InvalidTime
+            else
+                let year = if yy >= 50 then 1900 + yy else 2000 + yy
+                let t = { Year = year; Month = mm; Day = dd; Hour = hh; Minute = mi; Second = ss; Nanoseconds = 0 }
+                if not (isValidDerTime t) then
+                    Error Asn1InvalidTime
+                else
+                    Ok t
+
+    let readUtcTime (dec: FlatDecoder) : Result<DerTime, Asn1Error> =
+        match readExpectedTag dec classUniversal false tagNumUtcTime with
+        | Error e -> Error e
+        | Ok span ->
+            match parseUtcTimeBound dec span.ValueStart span.ValueLength with
+            | Ok t -> Ok t
+            | Error e -> failAndRetire dec e
+
+    // ITU-T X.690 §11.7: YYYYMMDDHHMMSSZ or YYYYMMDDHHMMSS.<1..9 digits>Z (no trailing '0').
+    let parseGeneralizedTimeBound (dec: FlatDecoder) (startOff: int) (len: int) : Result<DerTime, Asn1Error> =
+        if len < 15 || len > 25 || getByteUnsafe dec (startOff + len - 1) <> 90 then
+            Error Asn1InvalidTime
+        else
+            let cc = parseTwoDigitsBound dec startOff
+            let yy = parseTwoDigitsBound dec (startOff + 2)
+            let mm = parseTwoDigitsBound dec (startOff + 4)
+            let dd = parseTwoDigitsBound dec (startOff + 6)
+            let hh = parseTwoDigitsBound dec (startOff + 8)
+            let mi = parseTwoDigitsBound dec (startOff + 10)
+            let ss = parseTwoDigitsBound dec (startOff + 12)
+            if cc < 0 || yy < 0 || mm < 0 || dd < 0 || hh < 0 || mi < 0 || ss < 0 then
+                Error Asn1InvalidTime
+            else
+                let mutable fracOk = true
+                let mutable ns = 0
+                if len = 15 then
+                    ns <- 0
+                elif len = 16 then
+                    fracOk <- false
+                elif getByteUnsafe dec (startOff + 14) <> 46 then
+                    fracOk <- false
+                else
+                    let fracCount = len - 16
+                    if fracCount < 1 || fracCount > 9 then
+                        fracOk <- false
+                    else
+                        let lastDigit = getByteUnsafe dec (startOff + 15 + fracCount - 1) - 48
+                        if lastDigit <= 0 || lastDigit > 9 then
+                            fracOk <- false
+                        else
+                            let mutable scale = 100000000
+                            let mutable fi = 0
+                            while fi < fracCount && fracOk do
+                                let d = getByteUnsafe dec (startOff + 15 + fi) - 48
+                                if d < 0 || d > 9 then
+                                    fracOk <- false
+                                else
+                                    ns <- ns + d * scale
+                                    scale <- scale / 10
+                                fi <- fi + 1
+                if not fracOk then
+                    Error Asn1InvalidTime
+                else
+                    let year = cc * 100 + yy
+                    let t = { Year = year; Month = mm; Day = dd; Hour = hh; Minute = mi; Second = ss; Nanoseconds = ns }
+                    if not (isValidDerTime t) then
+                        Error Asn1InvalidTime
+                    else
+                        Ok t
+
+    let readGeneralizedTime (dec: FlatDecoder) : Result<DerTime, Asn1Error> =
+        match readExpectedTag dec classUniversal false tagNumGeneralizedTime with
+        | Error e -> Error e
+        | Ok span ->
+            match parseGeneralizedTimeBound dec span.ValueStart span.ValueLength with
+            | Ok t -> Ok t
+            | Error e -> failAndRetire dec e
+
+    // RFC 5280 §4.1.2.5.2 X.509 profile: GeneralizedTime MUST NOT include fractional seconds.
+    let readGeneralizedTimeRfc5280 (dec: FlatDecoder) : Result<DerTime, Asn1Error> =
+        match readGeneralizedTime dec with
+        | Error e -> Error e
+        | Ok t ->
+            if t.Nanoseconds <> 0 then
+                failAndRetire dec Asn1InvalidTime
+            else
+                Ok t
+
+    // Verifies opaque OidToken provenance strictly against dec's private CursorToken (zero global state)
+    // and structural TLV alignment enforced by stepTlv.
+    let oidMatches (dec: FlatDecoder) (tok: OidToken) (expectedOidBytes: ReadOnlyView<int>) : Result<bool, Asn1Error> =
+        match Asn1.matchesCursorToken dec tok.Origin with
+        | Error e -> Error e
+        | Ok sameOrigin ->
+            if not (Asn1.hasBoundData dec) then
+                failAndRetire dec Asn1CapacityExceeded
+            elif not sameOrigin then
+                Ok false
+            else
+                let span = tok.Span
+                if span.TagClass <> classUniversal || span.Constructed || span.TagNumber <> tagNumOid then
+                    Ok false
+                elif span.ValueLength <> View.length expectedOidBytes then
+                    Ok false
+                else
+                    let mutable eq = true
+                    let mutable errOpt : Option<Asn1Error> = None
+                    let mutable i = 0
+                    while i < span.ValueLength && eq do
+                        match Asn1.byteAt dec (span.ValueStart + i) with
+                        | Error e ->
+                            errOpt <- Some e
+                            eq <- false
+                        | Ok b ->
+                            if b <> expectedOidBytes.[i] then eq <- false
+                        i <- i + 1
+                    match errOpt with
+                    | Some e -> Error e
+                    | None -> Ok eq
+
+    let copySpanInto (dec: FlatDecoder) (span: DerSpan) (dst: View<int>) : Result<int, Asn1Error> =
+        Asn1.copyBoundRangeInto dec span.ValueStart span.ValueLength dst
+
+    // === Bounded Canonical DER Writer (No Public Unchecked Bypass) ===
+    let initWriter (capacity: int) : Result<DerWriter, Asn1Error> =
+        if capacity <= 0 || capacity > Asn1.maxBufferLimit then
+            Error Asn1CapacityExceeded
+        else
+            let pos : int array = Array.zeroCreate 1
+            let buf : int array = Array.zeroCreate capacity
+            Ok { Pos = pos; Buf = buf }
+
+    let writerLength (w: DerWriter) : int =
+        w.Pos.[0]
+
+    let zeroizeWriter (w: DerWriter) : unit =
+        Octets.zeroize (View.ofArray w.Buf)
+        w.Pos.[0] <- 0
+
+    let encodedTagSize (tagNum: int) : int =
+        if tagNum < 31 then 1
+        elif tagNum <= 0x7F then 2
+        elif tagNum <= 0x3FFF then 3
+        elif tagNum <= 0x1FFFFF then 4
+        else 5
+
+    let encodedLengthSize (valLen: int) : int =
+        if valLen < 0x80 then 1
+        elif valLen <= 0xFF then 2
+        elif valLen <= 0xFFFF then 3
+        elif valLen <= 0xFFFFFF then 4
+        else 5
+
+    // Private checked tag+length header emitter (called ONLY after full total-size check).
+    let writeTagAndLengthPrivate (w: DerWriter) (tagClass: int) (constructed: bool) (tagNum: int) (valLen: int) : Result<unit, Asn1Error> =
+        if tagClass < 0 || tagClass > 3 || tagNum < 0 || tagNum > Asn1.maxTagNumber then
+            Error Asn1MalformedTag
+        elif valLen < 0 || valLen > Asn1.maxBufferLimit then
+            Error Asn1CapacityExceeded
+        else
+            let tSize = encodedTagSize tagNum
+            let lSize = encodedLengthSize valLen
+            let totalNeeded = tSize + lSize + valLen
+            let pos = w.Pos.[0]
+            if pos < 0 || totalNeeded > w.Buf.Length - pos then
+                Error Asn1CapacityExceeded
+            else
+                let leadPrefix = (tagClass <<< 6) ||| (if constructed then 0x20 else 0)
+                if tSize = 1 then
+                    w.Buf.[pos] <- leadPrefix ||| tagNum
+                elif tSize = 2 then
+                    w.Buf.[pos] <- leadPrefix ||| 0x1F
+                    w.Buf.[pos + 1] <- tagNum &&& 0x7F
+                elif tSize = 3 then
+                    w.Buf.[pos] <- leadPrefix ||| 0x1F
+                    w.Buf.[pos + 1] <- 0x80 ||| ((tagNum >>> 7) &&& 0x7F)
+                    w.Buf.[pos + 2] <- tagNum &&& 0x7F
+                elif tSize = 4 then
+                    w.Buf.[pos] <- leadPrefix ||| 0x1F
+                    w.Buf.[pos + 1] <- 0x80 ||| ((tagNum >>> 14) &&& 0x7F)
+                    w.Buf.[pos + 2] <- 0x80 ||| ((tagNum >>> 7) &&& 0x7F)
+                    w.Buf.[pos + 3] <- tagNum &&& 0x7F
+                else
+                    w.Buf.[pos] <- leadPrefix ||| 0x1F
+                    w.Buf.[pos + 1] <- 0x80 ||| ((tagNum >>> 21) &&& 0x7F)
+                    w.Buf.[pos + 2] <- 0x80 ||| ((tagNum >>> 14) &&& 0x7F)
+                    w.Buf.[pos + 3] <- 0x80 ||| ((tagNum >>> 7) &&& 0x7F)
+                    w.Buf.[pos + 4] <- tagNum &&& 0x7F
+                let lOff = pos + tSize
+                if lSize = 1 then
+                    w.Buf.[lOff] <- valLen
+                elif lSize = 2 then
+                    w.Buf.[lOff] <- 0x81
+                    w.Buf.[lOff + 1] <- valLen &&& 255
+                elif lSize = 3 then
+                    w.Buf.[lOff] <- 0x82
+                    w.Buf.[lOff + 1] <- (valLen >>> 8) &&& 255
+                    w.Buf.[lOff + 2] <- valLen &&& 255
+                elif lSize = 4 then
+                    w.Buf.[lOff] <- 0x83
+                    w.Buf.[lOff + 1] <- (valLen >>> 16) &&& 255
+                    w.Buf.[lOff + 2] <- (valLen >>> 8) &&& 255
+                    w.Buf.[lOff + 3] <- valLen &&& 255
+                else
+                    w.Buf.[lOff] <- 0x84
+                    w.Buf.[lOff + 1] <- (valLen >>> 24) &&& 255
+                    w.Buf.[lOff + 2] <- (valLen >>> 16) &&& 255
+                    w.Buf.[lOff + 3] <- (valLen >>> 8) &&& 255
+                    w.Buf.[lOff + 4] <- valLen &&& 255
+                w.Pos.[0] <- lOff + lSize
+                Ok ()
+
+    let writeValidatedTlvPrivate (w: DerWriter) (tagClass: int) (constructed: bool) (tagNum: int) (body: ReadOnlyView<int>) : Result<unit, Asn1Error> =
+        if not (Octets.allOctetsValid body) then
+            Error Asn1InvalidOctet
+        else
+            let bodyLen = View.length body
+            match writeTagAndLengthPrivate w tagClass constructed tagNum bodyLen with
+            | Error e -> Error e
+            | Ok () ->
+                let start = w.Pos.[0]
+                let mutable i = 0
+                while i < bodyLen do
+                    w.Buf.[start + i] <- body.[i]
+                    i <- i + 1
+                w.Pos.[0] <- start + bodyLen
+                Ok ()
+
+    let writeBoolean (w: DerWriter) (v: bool) : Result<unit, Asn1Error> =
+        let b : int array = Array.zeroCreate 1
+        b.[0] <- if v then 0xFF else 0x00
+        writeValidatedTlvPrivate w classUniversal false tagNumBoolean (View.asReadOnly (View.ofArray b))
+
+    let writeNull (w: DerWriter) : Result<unit, Asn1Error> =
+        writeTagAndLengthPrivate w classUniversal false tagNumNull 0
+
+    let writeIntegerBytes (w: DerWriter) (canonicalBytes: ReadOnlyView<int>) : Result<unit, Asn1Error> =
+        if not (Octets.allOctetsValid canonicalBytes) then
+            Error Asn1InvalidOctet
+        elif not (isCanonicalIntegerView canonicalBytes 0 (View.length canonicalBytes)) then
+            Error Asn1NonCanonicalInteger
+        else
+            writeValidatedTlvPrivate w classUniversal false tagNumInteger canonicalBytes
+
+    let writeOctetString (w: DerWriter) (bytes: ReadOnlyView<int>) : Result<unit, Asn1Error> =
+        writeValidatedTlvPrivate w classUniversal false tagNumOctetString bytes
+
+    let writeBitString (w: DerWriter) (unusedBits: int) (bytes: ReadOnlyView<int>) : Result<unit, Asn1Error> =
+        let n = View.length bytes
+        if not (Octets.allOctetsValid bytes) then
+            Error Asn1InvalidOctet
+        elif unusedBits < 0 || unusedBits > 7 || (n = 0 && unusedBits <> 0) then
+            Error Asn1NonCanonicalBitString
+        elif n > 0 && unusedBits > 0 && (bytes.[n - 1] &&& ((1 <<< unusedBits) - 1)) <> 0 then
+            Error Asn1NonCanonicalBitString
+        else
+            let valLen = 1 + n
+            match writeTagAndLengthPrivate w classUniversal false tagNumBitString valLen with
+            | Error e -> Error e
+            | Ok () ->
+                let start = w.Pos.[0]
+                w.Buf.[start] <- unusedBits
+                let mutable i = 0
+                while i < n do
+                    w.Buf.[start + 1 + i] <- bytes.[i]
+                    i <- i + 1
+                w.Pos.[0] <- start + valLen
+                Ok ()
+
+    let writeOidBytes (w: DerWriter) (oidBytes: ReadOnlyView<int>) : Result<unit, Asn1Error> =
+        let n = View.length oidBytes
+        if not (Octets.allOctetsValid oidBytes) then
+            Error Asn1InvalidOctet
+        elif not (isCanonicalOidView oidBytes 0 n) then
+            Error Asn1NonCanonicalOid
+        else
+            writeValidatedTlvPrivate w classUniversal false tagNumOid oidBytes
+
+    let writeUtf8String (w: DerWriter) (bytes: ReadOnlyView<int>) : Result<unit, Asn1Error> =
+        if not (isValidUtf8View bytes 0 (View.length bytes)) then
+            Error Asn1InvalidString
+        else
+            writeValidatedTlvPrivate w classUniversal false tagNumUtf8String bytes
+
+    let writePrintableString (w: DerWriter) (bytes: ReadOnlyView<int>) : Result<unit, Asn1Error> =
+        if not (isValidPrintableView bytes 0 (View.length bytes)) then
+            Error Asn1InvalidString
+        else
+            writeValidatedTlvPrivate w classUniversal false tagNumPrintableString bytes
+
+    let writeIa5String (w: DerWriter) (bytes: ReadOnlyView<int>) : Result<unit, Asn1Error> =
+        if not (isValidIa5View bytes 0 (View.length bytes)) then
+            Error Asn1InvalidString
+        else
+            writeValidatedTlvPrivate w classUniversal false tagNumIa5String bytes
+
+    let writeTwoDigits (buf: int array) (off: int) (v: int) : unit =
+        buf.[off] <- 48 + (v / 10)
+        buf.[off + 1] <- 48 + (v % 10)
+
+    let writeUtcTime (w: DerWriter) (t: DerTime) : Result<unit, Asn1Error> =
+        if not (isValidDerTime t) || t.Nanoseconds <> 0 || t.Year < 1950 || t.Year > 2049 then
+            Error Asn1InvalidTime
+        else
+            let tmp : int array = Array.zeroCreate 13
+            writeTwoDigits tmp 0 (t.Year % 100)
+            writeTwoDigits tmp 2 t.Month
+            writeTwoDigits tmp 4 t.Day
+            writeTwoDigits tmp 6 t.Hour
+            writeTwoDigits tmp 8 t.Minute
+            writeTwoDigits tmp 10 t.Second
+            tmp.[12] <- 90
+            writeValidatedTlvPrivate w classUniversal false tagNumUtcTime (View.asReadOnly (View.ofArray tmp))
+
+    let writeGeneralizedTime (w: DerWriter) (t: DerTime) : Result<unit, Asn1Error> =
+        if not (isValidDerTime t) then
+            Error Asn1InvalidTime
+        else
+            if t.Nanoseconds = 0 then
+                let tmp : int array = Array.zeroCreate 15
+                writeTwoDigits tmp 0 (t.Year / 100)
+                writeTwoDigits tmp 2 (t.Year % 100)
+                writeTwoDigits tmp 4 t.Month
+                writeTwoDigits tmp 6 t.Day
+                writeTwoDigits tmp 8 t.Hour
+                writeTwoDigits tmp 10 t.Minute
+                writeTwoDigits tmp 12 t.Second
+                tmp.[14] <- 90
+                writeValidatedTlvPrivate w classUniversal false tagNumGeneralizedTime (View.asReadOnly (View.ofArray tmp))
+            else
+                // Canonical minimal fractional digits (strip trailing zeros).
+                let digits : int array = Array.zeroCreate 9
+                let mutable rem = t.Nanoseconds
+                let mutable k = 8
+                while k >= 0 do
+                    digits.[k] <- rem % 10
+                    rem <- rem / 10
+                    k <- k - 1
+                let mutable fracLen = 9
+                while fracLen > 1 && digits.[fracLen - 1] = 0 do
+                    fracLen <- fracLen - 1
+                let totalLen = 14 + 1 + fracLen + 1
+                let tmp : int array = Array.zeroCreate totalLen
+                writeTwoDigits tmp 0 (t.Year / 100)
+                writeTwoDigits tmp 2 (t.Year % 100)
+                writeTwoDigits tmp 4 t.Month
+                writeTwoDigits tmp 6 t.Day
+                writeTwoDigits tmp 8 t.Hour
+                writeTwoDigits tmp 10 t.Minute
+                writeTwoDigits tmp 12 t.Second
+                tmp.[14] <- 46
+                let mutable fi = 0
+                while fi < fracLen do
+                    tmp.[15 + fi] <- 48 + digits.[fi]
+                    fi <- fi + 1
+                tmp.[15 + fracLen] <- 90
+                writeValidatedTlvPrivate w classUniversal false tagNumGeneralizedTime (View.asReadOnly (View.ofArray tmp))
+
+    // Deep bounded canonical validator for constructed DER writer bodies (bounded by maxNestingDepth).
+    // Validates EVERY universal primitive value AND recurses into nested constructed containers!
+    // mode: 0 = SEQUENCE / IMPLICIT constructed, 1 = SET (X.690 §10.3), 2 = SET OF (X.690 §11.6),
+    //       3 = EXPLICIT single TLV, 4 = nested universal SET (admits either §10.3 SET or §11.6 SET OF).
+    let rec validateBodyRecursive (scan: FlatDecoder) (mode: int) (curDepth: int) : Result<unit, Asn1Error> =
+        if curDepth > Asn1.maxNestingDepth then
+            Error Asn1NestingLimitExceeded
+        else
+            let mutable count = 0
+            let mutable hasPrev = false
+            let mutable prevClass = 0
+            let mutable prevNum = 0
+            let mutable prevStart = 0
+            let mutable prevLen = 0
+            let mutable nestedSetOk = true
+            let mutable nestedSetOfOk = true
+            let mutable scanning = true
+            let mutable errOpt : Option<Asn1Error> = None
+            while scanning do
+                match Asn1.remaining scan with
+                | Error e ->
+                    errOpt <- Some e
+                    scanning <- false
+                | Ok 0 ->
+                    scanning <- false
+                | Ok _ ->
+                    match Asn1.stepTlvForChild scan with
+                    | Error e ->
+                        errOpt <- Some e
+                        scanning <- false
+                    | Ok (rawElem, childTokOpt) ->
+                        let elem : DerSpan = {
+                            TagClass = rawElem.TagInfo.TagClass
+                            Constructed = rawElem.TagInfo.Constructed
+                            TagNumber = rawElem.TagInfo.TagNumber
+                            HeaderStart = rawElem.HeaderStart
+                            ValueStart = rawElem.ValueStart
+                            ValueLength = rawElem.ValueLength
+                        }
+                        count <- count + 1
+                        let elemStart = elem.HeaderStart
+                        let elemLen = (elem.ValueStart + elem.ValueLength) - elem.HeaderStart
+                        // Check container ordering/cardinality rules first.
+                        if mode = 1 && hasPrev then
+                            let ordered =
+                                if prevClass < elem.TagClass then true
+                                elif prevClass > elem.TagClass then false
+                                else prevNum < elem.TagNumber
+                            if not ordered then
+                                errOpt <- Some Asn1NonCanonicalSetOrder
+                                scanning <- false
+                        elif mode = 2 && hasPrev then
+                            if compareBoundSlices scan prevStart prevLen elemStart elemLen > 0 then
+                                errOpt <- Some Asn1NonCanonicalSetOrder
+                                scanning <- false
+                        elif mode = 3 && count > 1 then
+                            errOpt <- Some Asn1TrailingGarbage
+                            scanning <- false
+                        elif mode = 4 && hasPrev then
+                            let setOrdered =
+                                if prevClass < elem.TagClass then true
+                                elif prevClass > elem.TagClass then false
+                                else prevNum < elem.TagNumber
+                            if not setOrdered then nestedSetOk <- false
+                            if compareBoundSlices scan prevStart prevLen elemStart elemLen > 0 then nestedSetOfOk <- false
+                            if not nestedSetOk && not nestedSetOfOk then
+                                errOpt <- Some Asn1NonCanonicalSetOrder
+                                scanning <- false
+                        // Validate element content & recurse into nested containers.
+                        if scanning then
+                            if elem.TagClass = classUniversal && not elem.Constructed then
+                                if elem.TagNumber = tagNumBoolean then
+                                    if elem.ValueLength <> 1 then
+                                        errOpt <- Some Asn1NonCanonicalBoolean
+                                        scanning <- false
+                                    else
+                                        let bv = getByteUnsafe scan elem.ValueStart
+                                        if bv <> 0x00 && bv <> 0xFF then
+                                            errOpt <- Some Asn1NonCanonicalBoolean
+                                            scanning <- false
+                                elif elem.TagNumber = tagNumInteger then
+                                    if not (isCanonicalIntegerBound scan elem.ValueStart elem.ValueLength) then
+                                        errOpt <- Some Asn1NonCanonicalInteger
+                                        scanning <- false
+                                elif elem.TagNumber = tagNumBitString then
+                                    if elem.ValueLength < 1 then
+                                        errOpt <- Some Asn1NonCanonicalBitString
+                                        scanning <- false
+                                    else
+                                        let unusedBits = getByteUnsafe scan elem.ValueStart
+                                        let contentLen = elem.ValueLength - 1
+                                        if unusedBits < 0 || unusedBits > 7 || (contentLen = 0 && unusedBits <> 0) then
+                                            errOpt <- Some Asn1NonCanonicalBitString
+                                            scanning <- false
+                                        elif contentLen > 0 && unusedBits > 0 then
+                                            let lastB = getByteUnsafe scan (elem.ValueStart + elem.ValueLength - 1)
+                                            if (lastB &&& ((1 <<< unusedBits) - 1)) <> 0 then
+                                                errOpt <- Some Asn1NonCanonicalBitString
+                                                scanning <- false
+                                elif elem.TagNumber = tagNumOctetString then
+                                    // Unrestricted validated octets (0..255 already checked at ingress).
+                                    ()
+                                elif elem.TagNumber = tagNumNull then
+                                    if elem.ValueLength <> 0 then
+                                        errOpt <- Some Asn1NonCanonicalLength
+                                        scanning <- false
+                                elif elem.TagNumber = tagNumOid then
+                                    if not (isCanonicalOidBound scan elem.ValueStart elem.ValueLength) then
+                                        errOpt <- Some Asn1NonCanonicalOid
+                                        scanning <- false
+                                elif elem.TagNumber = tagNumUtf8String then
+                                    if not (isValidUtf8Bound scan elem.ValueStart elem.ValueLength) then
+                                        errOpt <- Some Asn1InvalidString
+                                        scanning <- false
+                                elif elem.TagNumber = tagNumPrintableString then
+                                    if not (isValidPrintableBound scan elem.ValueStart elem.ValueLength) then
+                                        errOpt <- Some Asn1InvalidString
+                                        scanning <- false
+                                elif elem.TagNumber = tagNumIa5String then
+                                    if not (isValidIa5Bound scan elem.ValueStart elem.ValueLength) then
+                                        errOpt <- Some Asn1InvalidString
+                                        scanning <- false
+                                elif elem.TagNumber = tagNumUtcTime then
+                                    match parseUtcTimeBound scan elem.ValueStart elem.ValueLength with
+                                    | Ok _ -> ()
+                                    | Error e ->
+                                        errOpt <- Some e
+                                        scanning <- false
+                                elif elem.TagNumber = tagNumGeneralizedTime then
+                                    match parseGeneralizedTimeBound scan elem.ValueStart elem.ValueLength with
+                                    | Ok _ -> ()
+                                    | Error e ->
+                                        errOpt <- Some e
+                                        scanning <- false
+                                else
+                                    // Fail closed on any universal primitive outside the validated canonical set
+                                    // (e.g., ENUMERATED, RELATIVE-OID, BMPString, NumericString, REAL).
+                                    errOpt <- Some Asn1MalformedTag
+                                    scanning <- false
+                            elif elem.Constructed then
+                                if elem.TagClass = classUniversal && elem.TagNumber <> tagNumSequence && elem.TagNumber <> tagNumSet then
+                                    // Fail closed on unsupported constructed universal types (e.g. EXTERNAL 0x28, EMBEDDED PDV 0x2B, CHARACTER STRING 0x3D).
+                                    errOpt <- Some Asn1MalformedTag
+                                    scanning <- false
+                                else
+                                    let childMode =
+                                        if elem.TagClass = classUniversal && elem.TagNumber = tagNumSet then 4
+                                        else 0
+                                    match childTokOpt with
+                                    | None ->
+                                        errOpt <- Some Asn1MalformedTag
+                                        scanning <- false
+                                    | Some childTok ->
+                                        match Asn1.enterConstructedChild scan childTok with
+                                        | Error e ->
+                                            errOpt <- Some e
+                                            scanning <- false
+                                        | Ok child ->
+                                            match validateBodyRecursive child childMode (curDepth + 1) with
+                                            | Ok () -> ()
+                                            | Error e ->
+                                                errOpt <- Some e
+                                                scanning <- false
+                        prevClass <- elem.TagClass
+                        prevNum <- elem.TagNumber
+                        prevStart <- elemStart
+                        prevLen <- elemLen
+                        hasPrev <- true
+            match errOpt with
+            | Some e -> Error e
+            | None ->
+                if mode = 3 && count <> 1 then Error Asn1TruncatedInput
+                else Ok ()
+
+    let validateConstructedBody (bodyTlvs: ReadOnlyView<int>) (mode: int) : Result<unit, Asn1Error> =
+        match Asn1.initDecoderForSlice bodyTlvs with
+        | Error e -> Error e
+        | Ok scan -> validateBodyRecursive scan mode 1
+
+    let writeSequence (w: DerWriter) (bodyTlvs: ReadOnlyView<int>) : Result<unit, Asn1Error> =
+        match validateConstructedBody bodyTlvs 0 with
+        | Error e -> Error e
+        | Ok () -> writeValidatedTlvPrivate w classUniversal true tagNumSequence bodyTlvs
+
+    let writeSet (w: DerWriter) (bodyTlvs: ReadOnlyView<int>) : Result<unit, Asn1Error> =
+        match validateConstructedBody bodyTlvs 1 with
+        | Error e -> Error e
+        | Ok () -> writeValidatedTlvPrivate w classUniversal true tagNumSet bodyTlvs
+
+    let writeSetOf (w: DerWriter) (bodyTlvs: ReadOnlyView<int>) : Result<unit, Asn1Error> =
+        match validateConstructedBody bodyTlvs 2 with
+        | Error e -> Error e
+        | Ok () -> writeValidatedTlvPrivate w classUniversal true tagNumSet bodyTlvs
+
+    let writeContextExplicit (w: DerWriter) (tagNum: int) (singleInnerTlv: ReadOnlyView<int>) : Result<unit, Asn1Error> =
+        if tagNum < 0 || tagNum > Asn1.maxTagNumber then
+            Error Asn1MalformedTag
+        else
+            match validateConstructedBody singleInnerTlv 3 with
+            | Error e -> Error e
+            | Ok () -> writeValidatedTlvPrivate w classContext true tagNum singleInnerTlv
+
+    let writeContextImplicitPrimitive (w: DerWriter) (tagNum: int) (body: ReadOnlyView<int>) : Result<unit, Asn1Error> =
+        if tagNum < 0 || tagNum > Asn1.maxTagNumber then
+            Error Asn1MalformedTag
+        else
+            writeValidatedTlvPrivate w classContext false tagNum body
+
+    let writeContextImplicitConstructed (w: DerWriter) (tagNum: int) (bodyTlvs: ReadOnlyView<int>) : Result<unit, Asn1Error> =
+        if tagNum < 0 || tagNum > Asn1.maxTagNumber then
+            Error Asn1MalformedTag
+        else
+            match validateConstructedBody bodyTlvs 0 with
+            | Error e -> Error e
+            | Ok () -> writeValidatedTlvPrivate w classContext true tagNum bodyTlvs
+
+    let copyWriterInto (w: DerWriter) (dst: View<int>) : Result<int, Asn1Error> =
+        let n = w.Pos.[0]
+        if n < 0 || n > w.Buf.Length || View.length dst < n then
+            Octets.zeroize dst
+            Error Asn1CapacityExceeded
+        else
+            let mutable i = 0
+            while i < n do
+                dst.[i] <- w.Buf.[i]
+                i <- i + 1
+            Ok n

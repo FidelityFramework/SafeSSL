@@ -1,0 +1,468 @@
+///{ SafeSSL.Asn1.PemCodec: strict RFC 7468 §3 stricttextualmsg PEM armor/de-armor codec.
+     - Enforces exact "-----BEGIN <LABEL>-----" at byte 0 and matching "-----END <LABEL>-----"
+       at column 0, with RFC 7468 §2 label validation and at most one trailing EOL (\n or \r\n).
+     - Enforces RFC 7468 §3 strict base64 line wrapping: every non-final base64 line MUST be
+       exactly 64 characters; a short line (< 64 chars) MUST be immediately followed by END.
+     - Enforces canonical RFC 4648 §3.5 base64 decoding (rejects non-base64 junk, unaligned
+       lines, non-zero trailing pad bits for both '=' and '==', post-padding data, blank lines,
+       lone CR, and empty bodies).
+     - Snapshots bounded labels (and encoder input) before mutating output buffers to prevent
+       view-aliasing corruption; deterministically zeroizes scratch & output on any error.
+     - Consistent DER/PEM capacity limits: maxDerLength = 1,048,576, maxPemLength = 1,450,000.
+     Signature-sealed, gradeZero (SAFESSL-ADL-07).
+}///
+module SafeSSL.Asn1.PemCodec
+
+open Fidelity.Cryptography.Core.Octets
+open SafeSSL.Asn1.Asn1
+
+signature
+    val maxPemLineLength : int
+    val maxDerLength : int
+    val maxPemLength : int
+    val pemDecodeInto (pem: ReadOnlyView<int>) (expectedLabel: ReadOnlyView<int>) (outDer: View<int>) : Result<int, Asn1Error>
+    val pemEncodeInto (label: ReadOnlyView<int>) (der: ReadOnlyView<int>) (outPem: View<int>) : Result<int, Asn1Error>
+end
+module PemCodec : gradeZero =
+    let maxPemLineLength : int = 64
+    let maxDerLength : int = Asn1.maxBufferLimit
+    // 1,048,576 DER -> 1,398,104 b64 chars + 21,846 CRLFs (43,692) + max 64B label headers (~174) = 1,441,970 <= 1,450,000
+    let maxPemLength : int = 1450000
+
+    // "-----BEGIN " (11 bytes)
+    let beginPrefix : int array = [ 45; 45; 45; 45; 45; 66; 69; 71; 73; 78; 32 ]
+    // "-----END " (9 bytes)
+    let endPrefix : int array = [ 45; 45; 45; 45; 45; 69; 78; 68; 32 ]
+    // "-----" (5 bytes)
+    let dashes5 : int array = [ 45; 45; 45; 45; 45 ]
+    // Base64 alphabet A-Z a-z 0-9 + /
+    let b64Alphabet : int array =
+        [ 65; 66; 67; 68; 69; 70; 71; 72; 73; 74; 75; 76; 77; 78; 79; 80
+          81; 82; 83; 84; 85; 86; 87; 88; 89; 90; 97; 98; 99; 100; 101; 102
+          103; 104; 105; 106; 107; 108; 109; 110; 111; 112; 113; 114; 115; 116
+          117; 118; 119; 120; 121; 122; 48; 49; 50; 51; 52; 53; 54; 55; 56; 57
+          43; 47 ]
+
+    let decodeB64Char (c: int) : int =
+        if c >= 65 && c <= 90 then c - 65
+        elif c >= 97 && c <= 122 then c - 71
+        elif c >= 48 && c <= 57 then c + 4
+        elif c = 43 then 62
+        elif c = 47 then 63
+        else -1
+
+    // RFC 7468 §2 label validation: printable ASCII 0x21..0x7E with single internal space/hyphen allowed,
+    // no leading/trailing space or hyphen, no consecutive spaces/hyphens, no control chars.
+    let isValidPemLabelArr (lbl: int array) : bool =
+        let n = lbl.Length
+        if n <= 0 || n > 64 then
+            false
+        else
+            let first = lbl.[0]
+            let last = lbl.[n - 1]
+            if first <= 32 || first >= 127 || first = 45 then false
+            elif last <= 32 || last >= 127 || last = 45 then false
+            else
+                let mutable ok = true
+                let mutable prevSep = false
+                let mutable i = 0
+                while i < n && ok do
+                    let c = lbl.[i]
+                    if c < 32 || c >= 127 then
+                        ok <- false
+                    elif c = 32 || c = 45 then
+                        if prevSep then ok <- false
+                        else prevSep <- true
+                    else
+                        prevSep <- false
+                    i <- i + 1
+                ok
+
+    let matchesArrInArr (src: int array) (off: int) (pat: int array) : bool =
+        let n = pat.Length
+        if off < 0 || off + n > src.Length then
+            false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while i < n && ok do
+                if src.[off + i] <> pat.[i] then ok <- false
+                i <- i + 1
+            ok
+
+    let pemDecodeInto (pem: ReadOnlyView<int>) (expectedLabel: ReadOnlyView<int>) (outDer: View<int>) : Result<int, Asn1Error> =
+        let pemLen = View.length pem
+        let lblLen = View.length expectedLabel
+        if pemLen > maxPemLength then
+            Octets.zeroize outDer
+            Error Asn1CapacityExceeded
+        elif lblLen <= 0 || lblLen > 64 then
+            Octets.zeroize outDer
+            Error Asn1MalformedPem
+        elif not (Octets.allOctetsValid pem) || not (Octets.allOctetsValid expectedLabel) then
+            Octets.zeroize outDer
+            Error Asn1InvalidOctet
+        else
+            // Snapshot both expectedLabel and pem before mutating outDer (prevents any view-aliasing corruption).
+            let lblCopy : int array = Array.zeroCreate lblLen
+            let mutable li = 0
+            while li < lblLen do
+                lblCopy.[li] <- expectedLabel.[li]
+                li <- li + 1
+            let pemCopy : int array = Array.zeroCreate pemLen
+            let mutable pi = 0
+            while pi < pemLen do
+                pemCopy.[pi] <- pem.[pi]
+                pi <- pi + 1
+            if not (isValidPemLabelArr lblCopy) then
+                Octets.zeroize (View.ofArray pemCopy)
+                Octets.zeroize (View.ofArray lblCopy)
+                Octets.zeroize outDer
+                Error Asn1MalformedPem
+            elif not (matchesArrInArr pemCopy 0 beginPrefix) then
+                Octets.zeroize (View.ofArray pemCopy)
+                Octets.zeroize (View.ofArray lblCopy)
+                Octets.zeroize outDer
+                Error Asn1MalformedPem
+            else
+                let mutable pos = 11
+                if not (matchesArrInArr pemCopy pos lblCopy) then
+                    Octets.zeroize (View.ofArray pemCopy)
+                    Octets.zeroize (View.ofArray lblCopy)
+                    Octets.zeroize outDer
+                    Error Asn1PemLabelMismatch
+                else
+                    pos <- pos + lblLen
+                    if not (matchesArrInArr pemCopy pos dashes5) then
+                        Octets.zeroize (View.ofArray pemCopy)
+                        Octets.zeroize (View.ofArray lblCopy)
+                        Octets.zeroize outDer
+                        Error Asn1MalformedPem
+                    else
+                        pos <- pos + 5
+                        // Require strict EOL (\r\n or \n) immediately after BEGIN header.
+                        let mutable headerEolOk = false
+                        if pos < pemLen && pemCopy.[pos] = 13 then
+                            if pos + 1 < pemLen && pemCopy.[pos + 1] = 10 then
+                                pos <- pos + 2
+                                headerEolOk <- true
+                        elif pos < pemLen && pemCopy.[pos] = 10 then
+                            pos <- pos + 1
+                            headerEolOk <- true
+                        if not headerEolOk then
+                            Octets.zeroize (View.ofArray pemCopy)
+                            Octets.zeroize (View.ofArray lblCopy)
+                            Octets.zeroize outDer
+                            Error Asn1MalformedPem
+                        else
+                            let outCap = View.length outDer
+                            let q : int array = Array.zeroCreate 4
+                            let mutable qCount = 0
+                            let mutable lineChars = 0
+                            let mutable atLineStart = true
+                            let mutable sawShortLine = false
+                            let mutable outPos = 0
+                            let mutable sawPadding = false
+                            let mutable foundEnd = false
+                            let mutable errOpt : Option<Asn1Error> = None
+                            let mutable hasErr = false
+                            while pos < pemLen && not foundEnd && not hasErr do
+                                let b = pemCopy.[pos]
+                                if b = 10 || b = 13 then
+                                    if qCount <> 0 then
+                                        errOpt <- Some Asn1InvalidBase64
+                                        hasErr <- true
+                                    elif lineChars = 0 then
+                                        // Blank interior line forbidden in RFC 7468 §3 stricttextualmsg.
+                                        errOpt <- Some Asn1MalformedPem
+                                        hasErr <- true
+                                    else
+                                        if lineChars < maxPemLineLength then
+                                            sawShortLine <- true
+                                        if b = 13 then
+                                            if pos + 1 < pemLen && pemCopy.[pos + 1] = 10 then
+                                                pos <- pos + 2
+                                                lineChars <- 0
+                                                atLineStart <- true
+                                            else
+                                                errOpt <- Some Asn1MalformedPem
+                                                hasErr <- true
+                                        else
+                                            pos <- pos + 1
+                                            lineChars <- 0
+                                            atLineStart <- true
+                                elif b = 45 then
+                                    if not atLineStart || qCount <> 0 then
+                                        errOpt <- Some Asn1MalformedPem
+                                        hasErr <- true
+                                    elif not (matchesArrInArr pemCopy pos endPrefix) then
+                                        errOpt <- Some Asn1MalformedPem
+                                        hasErr <- true
+                                    else
+                                        pos <- pos + 9
+                                        if not (matchesArrInArr pemCopy pos lblCopy) then
+                                            errOpt <- Some Asn1PemLabelMismatch
+                                            hasErr <- true
+                                        else
+                                            pos <- pos + lblLen
+                                            if not (matchesArrInArr pemCopy pos dashes5) then
+                                                errOpt <- Some Asn1MalformedPem
+                                                hasErr <- true
+                                            else
+                                                pos <- pos + 5
+                                                // RFC 7468 §3 stricttextualmsg: require single trailing EOL (\n or \r\n) and EOF.
+                                                let mutable endEolOk = false
+                                                if pos < pemLen && pemCopy.[pos] = 10 then
+                                                    pos <- pos + 1
+                                                    endEolOk <- (pos = pemLen)
+                                                elif pos + 1 < pemLen && pemCopy.[pos] = 13 && pemCopy.[pos + 1] = 10 then
+                                                    pos <- pos + 2
+                                                    endEolOk <- (pos = pemLen)
+                                                if not endEolOk then
+                                                    if pos < pemLen then
+                                                        errOpt <- Some Asn1TrailingGarbage
+                                                    else
+                                                        errOpt <- Some Asn1MalformedPem
+                                                    hasErr <- true
+                                                else
+                                                    foundEnd <- true
+                                else
+                                    if sawPadding then
+                                        errOpt <- Some Asn1InvalidBase64
+                                        hasErr <- true
+                                    elif sawShortLine then
+                                        // RFC 7468 §3 stricttextualmsg: short line MUST be the final base64 line before END.
+                                        errOpt <- Some Asn1MalformedPem
+                                        hasErr <- true
+                                    elif lineChars >= maxPemLineLength then
+                                        errOpt <- Some Asn1PemLineTooLong
+                                        hasErr <- true
+                                    else
+                                        atLineStart <- false
+                                        q.[qCount] <- b
+                                        qCount <- qCount + 1
+                                        lineChars <- lineChars + 1
+                                        pos <- pos + 1
+                                        if qCount = 4 then
+                                            let c0 = decodeB64Char q.[0]
+                                            let c1 = decodeB64Char q.[1]
+                                            let isPad2 = q.[2] = 61
+                                            let isPad3 = q.[3] = 61
+                                            if c0 < 0 || c1 < 0 then
+                                                errOpt <- Some Asn1InvalidBase64
+                                                hasErr <- true
+                                            elif isPad2 && isPad3 then
+                                                if (c1 &&& 0x0F) <> 0 then
+                                                    errOpt <- Some Asn1InvalidBase64
+                                                    hasErr <- true
+                                                elif outPos + 1 > outCap || outPos + 1 > maxDerLength then
+                                                    errOpt <- Some Asn1CapacityExceeded
+                                                    hasErr <- true
+                                                else
+                                                    outDer.[outPos] <- (c0 <<< 2) ||| (c1 >>> 4)
+                                                    outPos <- outPos + 1
+                                                    sawPadding <- true
+                                            elif isPad2 && not isPad3 then
+                                                errOpt <- Some Asn1InvalidBase64
+                                                hasErr <- true
+                                            elif isPad3 then
+                                                let c2 = decodeB64Char q.[2]
+                                                if c2 < 0 || (c2 &&& 0x03) <> 0 then
+                                                    errOpt <- Some Asn1InvalidBase64
+                                                    hasErr <- true
+                                                elif outPos + 2 > outCap || outPos + 2 > maxDerLength then
+                                                    errOpt <- Some Asn1CapacityExceeded
+                                                    hasErr <- true
+                                                else
+                                                    outDer.[outPos] <- (c0 <<< 2) ||| (c1 >>> 4)
+                                                    outDer.[outPos + 1] <- ((c1 &&& 0x0F) <<< 4) ||| (c2 >>> 2)
+                                                    outPos <- outPos + 2
+                                                    sawPadding <- true
+                                            else
+                                                let c2 = decodeB64Char q.[2]
+                                                let c3 = decodeB64Char q.[3]
+                                                if c2 < 0 || c3 < 0 then
+                                                    errOpt <- Some Asn1InvalidBase64
+                                                    hasErr <- true
+                                                elif outPos + 3 > outCap || outPos + 3 > maxDerLength then
+                                                    errOpt <- Some Asn1CapacityExceeded
+                                                    hasErr <- true
+                                                else
+                                                    outDer.[outPos] <- (c0 <<< 2) ||| (c1 >>> 4)
+                                                    outDer.[outPos + 1] <- ((c1 &&& 0x0F) <<< 4) ||| (c2 >>> 2)
+                                                    outDer.[outPos + 2] <- ((c2 &&& 0x03) <<< 6) ||| c3
+                                                    outPos <- outPos + 3
+                                            qCount <- 0
+                            Octets.zeroize (View.ofArray q)
+                            Octets.zeroize (View.ofArray pemCopy)
+                            Octets.zeroize (View.ofArray lblCopy)
+                            match errOpt with
+                            | Some e ->
+                                Octets.zeroize outDer
+                                Error e
+                            | None ->
+                                if not foundEnd || qCount <> 0 || outPos = 0 then
+                                    Octets.zeroize outDer
+                                    Error Asn1MalformedPem
+                                else
+                                    Ok outPos
+
+    let appendArr (dst: View<int>) (pos: int) (src: int array) : Result<int, Asn1Error> =
+        let n = src.Length
+        if pos < 0 || n > View.length dst - pos then
+            Error Asn1CapacityExceeded
+        else
+            let mutable i = 0
+            while i < n do
+                dst.[pos + i] <- src.[i]
+                i <- i + 1
+            Ok (pos + n)
+
+    let pemEncodeInto (label: ReadOnlyView<int>) (der: ReadOnlyView<int>) (outPem: View<int>) : Result<int, Asn1Error> =
+        let lblLen = View.length label
+        let derLen = View.length der
+        if derLen > maxDerLength then
+            Octets.zeroize outPem
+            Error Asn1CapacityExceeded
+        elif lblLen <= 0 || lblLen > 64 || derLen = 0 then
+            Octets.zeroize outPem
+            Error Asn1MalformedPem
+        elif not (Octets.allOctetsValid label) || not (Octets.allOctetsValid der) then
+            Octets.zeroize outPem
+            Error Asn1InvalidOctet
+        else
+            // Snapshot both label and DER input before mutating outPem (prevents overlapping-view corruption).
+            let lblCopy : int array = Array.zeroCreate lblLen
+            let mutable li = 0
+            while li < lblLen do
+                lblCopy.[li] <- label.[li]
+                li <- li + 1
+            if not (isValidPemLabelArr lblCopy) then
+                Octets.zeroize (View.ofArray lblCopy)
+                Octets.zeroize outPem
+                Error Asn1MalformedPem
+            else
+                // Checked exact output length before writing:
+                // header = 11 + lblLen + 5 + 1 = lblLen + 17
+                // b64Chars = ((derLen + 2) / 3) * 4
+                // lines = (b64Chars + 63) / 64 (each line ends with 1 '\n')
+                // footer = 9 + lblLen + 5 + 1 = lblLen + 15
+                let b64Chars = ((derLen + 2) / 3) * 4
+                let b64Lines = (b64Chars + maxPemLineLength - 1) / maxPemLineLength
+                let totalOut = (lblLen + 17) + b64Chars + b64Lines + (lblLen + 15)
+                if totalOut > maxPemLength || totalOut > View.length outPem then
+                    Octets.zeroize (View.ofArray lblCopy)
+                    Octets.zeroize outPem
+                    Error Asn1CapacityExceeded
+                else
+                    let derCopy : int array = Array.zeroCreate derLen
+                    let mutable di = 0
+                    while di < derLen do
+                        derCopy.[di] <- der.[di]
+                        di <- di + 1
+                    let outCap = View.length outPem
+                    let mutable pos = 0
+                    let mutable errOpt : Option<Asn1Error> = None
+                    let mutable hasErr = false
+                    match appendArr outPem pos beginPrefix with
+                    | Error e ->
+                        errOpt <- Some e
+                        hasErr <- true
+                    | Ok p1 ->
+                        match appendArr outPem p1 lblCopy with
+                        | Error e ->
+                            errOpt <- Some e
+                            hasErr <- true
+                        | Ok p2 ->
+                            match appendArr outPem p2 dashes5 with
+                            | Error e ->
+                                errOpt <- Some e
+                                hasErr <- true
+                            | Ok p3 ->
+                                if p3 + 1 > outCap then
+                                    errOpt <- Some Asn1CapacityExceeded
+                                    hasErr <- true
+                                else
+                                    outPem.[p3] <- 10
+                                    pos <- p3 + 1
+                    let mutable i = 0
+                    let mutable col = 0
+                    while i < derLen && not hasErr do
+                        let rem = derLen - i
+                        if pos + 4 > outCap then
+                            errOpt <- Some Asn1CapacityExceeded
+                            hasErr <- true
+                        elif rem >= 3 then
+                            let b0 = derCopy.[i]
+                            let b1 = derCopy.[i + 1]
+                            let b2 = derCopy.[i + 2]
+                            outPem.[pos] <- b64Alphabet.[(b0 >>> 2) &&& 63]
+                            outPem.[pos + 1] <- b64Alphabet.[((b0 &&& 3) <<< 4) ||| ((b1 >>> 4) &&& 15)]
+                            outPem.[pos + 2] <- b64Alphabet.[((b1 &&& 15) <<< 2) ||| ((b2 >>> 6) &&& 3)]
+                            outPem.[pos + 3] <- b64Alphabet.[b2 &&& 63]
+                            pos <- pos + 4
+                            i <- i + 3
+                            col <- col + 4
+                        elif rem = 2 then
+                            let b0 = derCopy.[i]
+                            let b1 = derCopy.[i + 1]
+                            outPem.[pos] <- b64Alphabet.[(b0 >>> 2) &&& 63]
+                            outPem.[pos + 1] <- b64Alphabet.[((b0 &&& 3) <<< 4) ||| ((b1 >>> 4) &&& 15)]
+                            outPem.[pos + 2] <- b64Alphabet.[(b1 &&& 15) <<< 2]
+                            outPem.[pos + 3] <- 61
+                            pos <- pos + 4
+                            i <- i + 2
+                            col <- col + 4
+                        else
+                            let b0 = derCopy.[i]
+                            outPem.[pos] <- b64Alphabet.[(b0 >>> 2) &&& 63]
+                            outPem.[pos + 1] <- b64Alphabet.[(b0 &&& 3) <<< 4]
+                            outPem.[pos + 2] <- 61
+                            outPem.[pos + 3] <- 61
+                            pos <- pos + 4
+                            i <- i + 1
+                            col <- col + 4
+                        if not hasErr && col = maxPemLineLength then
+                            if pos + 1 > outCap then
+                                errOpt <- Some Asn1CapacityExceeded
+                                hasErr <- true
+                            else
+                                outPem.[pos] <- 10
+                                pos <- pos + 1
+                                col <- 0
+                    if not hasErr && col > 0 then
+                        if pos + 1 > outCap then
+                            errOpt <- Some Asn1CapacityExceeded
+                            hasErr <- true
+                        else
+                            outPem.[pos] <- 10
+                            pos <- pos + 1
+                    if not hasErr then
+                        match appendArr outPem pos endPrefix with
+                        | Error e ->
+                            errOpt <- Some e
+                            hasErr <- true
+                        | Ok p1 ->
+                            match appendArr outPem p1 lblCopy with
+                            | Error e ->
+                                errOpt <- Some e
+                                hasErr <- true
+                            | Ok p2 ->
+                                match appendArr outPem p2 dashes5 with
+                                | Error e ->
+                                    errOpt <- Some e
+                                    hasErr <- true
+                                | Ok p3 ->
+                                    if p3 + 1 > outCap then
+                                        errOpt <- Some Asn1CapacityExceeded
+                                        hasErr <- true
+                                    else
+                                        outPem.[p3] <- 10
+                                        pos <- p3 + 1
+                    Octets.zeroize (View.ofArray derCopy)
+                    Octets.zeroize (View.ofArray lblCopy)
+                    match errOpt with
+                    | Some e ->
+                        Octets.zeroize outPem
+                        Error e
+                    | None -> Ok pos
