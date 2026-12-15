@@ -216,6 +216,13 @@ let concatTwo (a: int array) (b: int array) : int array =
         j <- j + 1
     out
 
+// Top-level URI SAN extension builder (avoids nested-closure clef#234 dossier label).
+let buildUriSanExt (uriStr: string) : int array =
+    let ub = String.toBytes uriStr
+    let gn = concatTwo [ 0x86; ub.Length ] ub
+    let gnSeq = concatTwo [ 0x30; gn.Length ] gn
+    buildExtension [ 0x55; 0x1D; 0x11 ] false false gnSeq
+
 let buildFullExtensions (includeAll7: bool) : int array =
     if not includeAll7 then
         // Minimal valid CA BasicConstraints (critical, CA=TRUE, no pathLen so valid without KeyUsage): 30 03 01 01 FF
@@ -365,6 +372,26 @@ let wrapCertDer (tbsDer: int array) (outerAlgOid: int array) (sigBytes: int arra
         let _ = DerCodec.copyWriterInto cw (View.ofArray out)
         out
 
+// Top-level ML-DSA-65 self-signed + CNSA-2.0 controls (keeps runSelfContainedSuite at 16 direct dynamic arrays, under Alex#78's 32-entry block-exit cap).
+let runMlDsa65Controls (rnd32: int array) : bool * bool * bool * bool * bool =
+    let p65 = mlDsaParamsOf MlDsa65Param
+    let pk65 : int array = Array.zeroCreate p65.PublicKeyBytes
+    let sk65 : int array = Array.zeroCreate p65.SecretKeyBytes
+    let sig65 : int array = Array.zeroCreate p65.SignatureBytes
+    let emptyCtx : int array = Array.zeroCreate 0
+    let seed65 = makeSeed 65 32
+    let kgOk = match MlDsa.keygenInternal MlDsa65Param (toRoView seed65) (View.ofArray pk65) (View.ofArray sk65) with | Ok () -> true | Error _ -> false
+    let oid65 = oidBytesForLeaf 18
+    let tbs65 = buildTbsDer oid65 false oid65 pk65 false false (buildFullExtensions false)
+    let signOk = match MlDsa.signPureInternal MlDsa65Param (toRoView sk65) (toRoView tbs65) (toRoView emptyCtx) (toRoView rnd32) (View.ofArray sig65) with | Ok () -> true | Error _ -> false
+    let cert65 = wrapCertDer tbs65 oid65 sig65
+    let (defOk, algOk) =
+        match X509Verify.verifySelfSignedCertificate Policy.defaultOptions (toRoView cert65) with
+        | Ok parsed65 -> (true, PkixOids.pqAlgCode (X509Parser.signatureAlgorithm parsed65) = 18)
+        | Error _ -> (false, false)
+    let cnsaBlocked = isPkixErr (PkixPolicyRejected ErrBlockedByProfile) (X509Verify.verifySelfSignedCertificate Policy.cnsa20Options (toRoView cert65))
+    (kgOk, signOk, defOk, algOk, cnsaBlocked)
+
 let runSelfContainedSuite () : int =
     let mutable passed = 0
     let mutable failed = 0
@@ -427,6 +454,16 @@ let runSelfContainedSuite () : int =
             mutCert44.[20] <- mutCert44.[20] ^^^ 0xFF // corrupt original caller buffer after parse!
             checkTest "mldsa44_post_parse_mutation_isolated" (match X509Verify.verifyCertificateSignature Policy.defaultOptions isoParsed AlgMlDsa44 (toRoView pk44) with | Ok () -> true | Error _ -> false)
         | Error _ -> checkTest "mldsa44_post_parse_mutation_isolated" false
+
+    // =========================================================================
+    // 1b. Live-Signed ML-DSA-65 Cert (DefaultPq Admitted, CNSA-2.0 Explicitly Blocked)
+    // =========================================================================
+    let (m65Kg, m65Sign, m65Def, m65Alg, m65Cnsa) = runMlDsa65Controls rnd32
+    checkTest "mldsa65_keygen" m65Kg
+    checkTest "mldsa65_sign_tbs" m65Sign
+    checkTest "mldsa65_verify_default" m65Def
+    checkTest "mldsa65_alg_eq" m65Alg
+    checkTest "mldsa65_cnsa20_blocked" m65Cnsa
 
     // =========================================================================
     // 2. Live-Signed ML-DSA-87 Cert Admitted Under BOTH DefaultPq AND CNSA-2.0!
@@ -741,6 +778,15 @@ let runSelfContainedSuite () : int =
     // "a@*.a.b" (wildcard domain in mailbox)
     let sanWildEmail = buildExtension [ 0x55; 0x1D; 0x11 ] false false [ 0x30; 0x09; 0x81; 0x07; 0x61; 0x40; 0x2A; 0x2E; 0x61; 0x2E; 0x62 ]
     checkTest "pos_san_uri_ipv6_valid" (match X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanGoodIpv6Uri) oid44 sig44)) with | Ok _ -> true | Error _ -> false)
+    // RFC 3986 §3.2.3 leading-zero numeric URI port controls (SafeSSL#23): 0..65535 allowed, >= 65536 and two's-complement wrap (2^64+443) rejected!
+    checkTest "pos_san_uri_leading_zero_port_443" (match X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false (buildUriSanExt "https://a.b:000443/p")) oid44 sig44)) with | Ok _ -> true | Error _ -> false)
+    checkTest "pos_san_uri_leading_zero_port_65535" (match X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false (buildUriSanExt "https://a.b:00065535/")) oid44 sig44)) with | Ok _ -> true | Error _ -> false)
+    checkTest "pos_san_uri_leading_zero_port_zero" (match X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false (buildUriSanExt "https://a.b:000000/")) oid44 sig44)) with | Ok _ -> true | Error _ -> false)
+    checkTest "pos_san_uri_ipv6_leading_zero_port" (match X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false (buildUriSanExt "https://[2001:db8::1]:000443/p")) oid44 sig44)) with | Ok _ -> true | Error _ -> false)
+    checkTest "neg_san_uri_port_65536" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false (buildUriSanExt "https://a.b:65536/")) oid44 sig44))))
+    checkTest "neg_san_uri_leading_zero_port_65536" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false (buildUriSanExt "https://a.b:00065536/")) oid44 sig44))))
+    checkTest "neg_san_uri_port_overflow_20digits" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false (buildUriSanExt "https://a.b:99999999999999999999/")) oid44 sig44))))
+    checkTest "neg_san_uri_port_overflow_wrap443" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false (buildUriSanExt "https://a.b:18446744073709552059/")) oid44 sig44))))
     checkTest "pos_san_dns_leftmost_wildcard" (match X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanDnsWildOk) oid44 sig44)) with | Ok _ -> true | Error _ -> false)
     checkTest "neg_san_dns_inner_wildcard" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanDnsWildInner) oid44 sig44))))
     checkTest "neg_san_dns_partial_wildcard" (isPkixErr PkixMalformedExtension (X509Parser.parseCertificate (toRoView (wrapCertDer (buildTbsDer oid44 false oid44 pk44 false false sanDnsWildPartial) oid44 sig44))))
@@ -989,8 +1035,9 @@ let runSelfContainedSuite () : int =
         checkTest "fndsa1024_invalid_sig_rejected" (isPkixErr PkixSignatureInvalid (X509Verify.verifySelfSignedCertificate Policy.defaultOptions (toRoView certFn1024)))
     | Error _ -> checkTest "fndsa1024_parse_ok" false
 
-    Console.writeln $"SafeSSL.PkixTests: passed={passed} failed={failed}"
-    if failed = 0 then 0 else 1
+    let expectedPassed = 125
+    Console.writeln $"SafeSSL.PkixTests: passed={passed} failed={failed} expected={expectedPassed}"
+    if failed = 0 && passed = expectedPassed then 0 else 1
 
 let resolveProfile (profile: string) : Option<PolicyOptions> =
     if profile = "default" then Some Policy.defaultOptions
