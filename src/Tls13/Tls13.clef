@@ -1,0 +1,155 @@
+///{ SafeSSL.Tls13 protocol contract and ordered key-exchange/cipher-suite selection
+     (SAFESSL-ADL-04, SAFESSL-ADL-10).
+     Full record layer, key schedule, and handshake automaton land under M3 (#8-#10).
+     Signature-sealed, gradeZero.
+}///
+module SafeSSL.Tls13.Tls13
+
+open SafeSSL.Policy.Policy
+
+type TlsError =
+    | TlsProtocolVersionRejected
+    | TlsUnknownCipherSuite
+    | TlsUnknownNamedGroup
+    | TlsPolicyRejected of PolicyError
+    | TlsNoMutualGroup
+    | TlsConnectionRetired
+
+type SelectedGroup = {
+    GroupCode: int
+    Outcome: AdmissionOutcome
+}
+
+signature
+    val tlsVersion13 : int
+    val cipherAes128GcmSha256 : int
+    val cipherAes256GcmSha384 : int
+    val cipherChaCha20Poly1305Sha256 : int
+    val groupX25519MlKem768 : int
+    val groupMlKem768 : int
+    val groupMlKem1024 : int
+    val checkSupportedVersionExtension (supportedVersionCode: int) : Result<unit, TlsError>
+    val checkCipherSuite (opts: PolicyOptions) (cipherCode: int) : Result<AdmissionOutcome, TlsError>
+    val checkNamedGroup (opts: PolicyOptions) (groupCode: int) : Result<AdmissionOutcome, TlsError>
+    val selectPreferredGroup (opts: PolicyOptions) (offeredGroups: ReadOnlyView<int>) : Result<SelectedGroup, TlsError>
+end
+module Tls13 : gradeZero =
+    // RFC 8446 supported_versions wire code (never legacy_version 0x0303).
+    let tlsVersion13 : int = 0x0304
+    let cipherAes128GcmSha256 : int = 0x1301
+    let cipherAes256GcmSha384 : int = 0x1302
+    let cipherChaCha20Poly1305Sha256 : int = 0x1303
+    // IANA TLS Supported Groups: RFC 10024 X25519MLKEM768 (0x11EC), MLKEM768 (0x0201), MLKEM1024 (0x0202).
+    let groupX25519MlKem768 : int = 0x11EC
+    let groupMlKem768 : int = 0x0201
+    let groupMlKem1024 : int = 0x0202
+    // Retired classical/hybrid-P256 groups rejected explicitly at wire ingress.
+    let literal GROUP_SECP256R1 = 0x0017
+    let literal GROUP_SECP384R1 = 0x0018
+    let literal GROUP_X25519 = 0x001D
+    let literal GROUP_SECP256R1_MLKEM768 = 0x11EB
+
+    let checkSupportedVersionExtension (supportedVersionCode: int) : Result<unit, TlsError> =
+        if supportedVersionCode = tlsVersion13 then
+            Ok ()
+        else
+            Error TlsProtocolVersionRejected
+
+    let checkCipherSuite (opts: PolicyOptions) (cipherCode: int) : Result<AdmissionOutcome, TlsError> =
+        if cipherCode = cipherAes256GcmSha384 then
+            match Policy.admit opts PrimAes256Gcm RoleTlsCipherSuite with
+            | Ok outcome -> Ok outcome
+            | Error pe -> Error (TlsPolicyRejected pe)
+        elif cipherCode = cipherChaCha20Poly1305Sha256 then
+            match Policy.admit opts PrimChaCha20Poly1305 RoleTlsCipherSuite with
+            | Ok outcome -> Ok outcome
+            | Error pe -> Error (TlsPolicyRejected pe)
+        elif cipherCode = cipherAes128GcmSha256 then
+            match Policy.admit opts PrimAes128Gcm RoleTlsCipherSuite with
+            | Ok outcome -> Ok outcome
+            | Error pe -> Error (TlsPolicyRejected pe)
+        else
+            Error TlsUnknownCipherSuite
+
+    let checkNamedGroup (opts: PolicyOptions) (groupCode: int) : Result<AdmissionOutcome, TlsError> =
+        if groupCode = groupX25519MlKem768 then
+            match Policy.admit opts PrimX25519MlKem768 RoleTlsKeyExchange with
+            | Ok outcome -> Ok outcome
+            | Error pe -> Error (TlsPolicyRejected pe)
+        elif groupCode = groupMlKem1024 then
+            match Policy.admit opts PrimMlKem1024 RoleTlsKeyExchange with
+            | Ok outcome -> Ok outcome
+            | Error pe -> Error (TlsPolicyRejected pe)
+        elif groupCode = groupMlKem768 then
+            match Policy.admit opts PrimMlKem768 RoleTlsKeyExchange with
+            | Ok outcome -> Ok outcome
+            | Error pe -> Error (TlsPolicyRejected pe)
+        elif groupCode = GROUP_SECP256R1 || groupCode = GROUP_SECP384R1 || groupCode = GROUP_X25519 || groupCode = GROUP_SECP256R1_MLKEM768 then
+            Error (TlsPolicyRejected ErrLegacyClassicalKeyRetired)
+        else
+            Error TlsUnknownNamedGroup
+
+    let containsGroup (offeredGroups: ReadOnlyView<int>) (target: int) : bool =
+        let n = View.length offeredGroups
+        let mutable found = false
+        let mutable i = 0
+        while i < n && not found do
+            if offeredGroups.[i] = target then
+                found <- true
+            i <- i + 1
+        found
+
+    // Enforces SAFESSL-ADL-04 server/client preference order:
+    // X25519MLKEM768 (when admitted by profile) -> ML-KEM-1024 -> ML-KEM-768.
+    // Preserves typed policy rejections when offered groups fail policy rather than
+    // masking them behind TlsNoMutualGroup.
+    let selectPreferredGroup (opts: PolicyOptions) (offeredGroups: ReadOnlyView<int>) : Result<SelectedGroup, TlsError> =
+        if containsGroup offeredGroups groupX25519MlKem768 then
+            match checkNamedGroup opts groupX25519MlKem768 with
+            | Ok outcome -> Ok { GroupCode = groupX25519MlKem768; Outcome = outcome }
+            | Error hybridErr ->
+                if containsGroup offeredGroups groupMlKem1024 then
+                    match checkNamedGroup opts groupMlKem1024 with
+                    | Ok outcome -> Ok { GroupCode = groupMlKem1024; Outcome = outcome }
+                    | Error kem1024Err ->
+                        if containsGroup offeredGroups groupMlKem768 then
+                            match checkNamedGroup opts groupMlKem768 with
+                            | Ok outcome -> Ok { GroupCode = groupMlKem768; Outcome = outcome }
+                            | Error _ -> Error hybridErr
+                        else
+                            Error kem1024Err
+                elif containsGroup offeredGroups groupMlKem768 then
+                    match checkNamedGroup opts groupMlKem768 with
+                    | Ok outcome -> Ok { GroupCode = groupMlKem768; Outcome = outcome }
+                    | Error _ -> Error hybridErr
+                else
+                    Error hybridErr
+        elif containsGroup offeredGroups groupMlKem1024 then
+            match checkNamedGroup opts groupMlKem1024 with
+            | Ok outcome -> Ok { GroupCode = groupMlKem1024; Outcome = outcome }
+            | Error kem1024Err ->
+                if containsGroup offeredGroups groupMlKem768 then
+                    match checkNamedGroup opts groupMlKem768 with
+                    | Ok outcome -> Ok { GroupCode = groupMlKem768; Outcome = outcome }
+                    | Error _ -> Error kem1024Err
+                else
+                    Error kem1024Err
+        elif containsGroup offeredGroups groupMlKem768 then
+            match checkNamedGroup opts groupMlKem768 with
+            | Ok outcome -> Ok { GroupCode = groupMlKem768; Outcome = outcome }
+            | Error kem768Err -> Error kem768Err
+        else
+            // Check whether any offered group was a retired classical group so the exact
+            // policy rejection is preserved instead of returning a generic mismatch.
+            let n = View.length offeredGroups
+            let mutable retiredFound = false
+            let mutable i = 0
+            while i < n && not retiredFound do
+                let g = offeredGroups.[i]
+                if g = GROUP_SECP256R1 || g = GROUP_SECP384R1 || g = GROUP_X25519 || g = GROUP_SECP256R1_MLKEM768 then
+                    retiredFound <- true
+                i <- i + 1
+            if retiredFound then
+                Error (TlsPolicyRejected ErrLegacyClassicalKeyRetired)
+            else
+                Error TlsNoMutualGroup

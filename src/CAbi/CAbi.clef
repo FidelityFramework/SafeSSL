@@ -1,0 +1,184 @@
+///{ SafeSSL.CAbi generation-tagged opaque handle table (SAFESSL-ADL-02, SAFESSL-ADL-08).
+     Eliminates raw heap pointers across the C ABI: every handle token canonically packs
+     (tableId: 8 bits, generation: 24 bits, slot: 12 bits, typeTag: 8 bits) = 52 bits total
+     inside positive 64-bit platform word values.
+     - Table identities are allocated strictly monotonically (1..255) by a private process-wide
+       counter inside the CAbi boundary shell (zero public registry constructor, zero caller-chosen
+       table IDs), preventing cross-table collisions and table-recreation resurrection.
+     - Non-canonical high bits are rejected by a single shared canonical decoder.
+     - Generations never wrap: once a slot reaches maxGeneration, it enters STATE_EXHAUSTED
+       permanently so ABA handle resurrection is impossible.
+     - HandleTable is an abstract sealed type; bounds check live array lengths directly.
+     Signature-sealed, gradeZero.
+}///
+module SafeSSL.CAbi.CAbi
+
+type HandleError =
+    | HandleTableFull
+    | HandleInvalid
+    | HandleNonCanonicalToken
+    | HandleOwnerMismatch
+    | HandleStaleGeneration
+    | HandleTypeMismatch
+    | HandleRetired
+
+signature
+    type HandleTable
+    val maxCapacity : int
+    val maxTypeTag : int
+    val maxGeneration : int
+    val maxTableId : int
+    val createTable (capacity: int) : Result<HandleTable, HandleError>
+    val createTableBoundedGen (capacity: int) (genLimit: int) : Result<HandleTable, HandleError>
+    val tableIdentity (table: HandleTable) : int
+    val allocHandle (table: HandleTable) (typeTag: int) : Result<int, HandleError>
+    val validateHandle (table: HandleTable) (handleToken: int) (expectedTypeTag: int) : Result<int, HandleError>
+    val retireHandle (table: HandleTable) (handleToken: int) (expectedTypeTag: int) : Result<unit, HandleError>
+    val freeHandle (table: HandleTable) (handleToken: int) (expectedTypeTag: int) : Result<unit, HandleError>
+end
+module CAbi : gradeZero =
+    type HandleTable = {
+        TableId: int
+        MaxGen: int
+        States: int array
+        Generations: int array
+        TypeTags: int array
+    }
+
+    let literal STATE_FREE = 0
+    let literal STATE_ACTIVE = 1
+    let literal STATE_RETIRED = 2
+    let literal STATE_EXHAUSTED = 3
+
+    let maxCapacity : int = 4096
+    let maxTypeTag : int = 255
+    let maxGeneration : int = 16777215
+    let maxTableId : int = 255
+
+    let literal TAG_MASK = 255
+    let literal SLOT_MASK = 4095
+    let literal GEN_MASK = 16777215
+    let literal TABLE_MASK = 255
+
+    // Process-wide monotonic, non-reusable table-ID allocator in static .bss (issued count 0..maxTableId).
+    // No public registry constructor or caller-supplied tableId exists, so no two tables
+    // in the process can ever share a tableId and table recreation can never resurrect handles.
+    let issuedTableCountBss : int array = Array.zeroCreate 1
+
+    let packHandle (tableId: int) (slot: int) (generation: int) (typeTag: int) : int =
+        ((tableId &&& TABLE_MASK) <<< 44)
+        ||| ((generation &&& GEN_MASK) <<< 20)
+        ||| ((slot &&& SLOT_MASK) <<< 8)
+        ||| (typeTag &&& TAG_MASK)
+
+    let decodeCanonical (table: HandleTable) (handleToken: int) (expectedTypeTag: int) : Result<int * int, HandleError> =
+        if handleToken <= 0 || expectedTypeTag <= 0 || expectedTypeTag > maxTypeTag then
+            Error HandleInvalid
+        else
+            let tag = handleToken &&& TAG_MASK
+            let slot = (handleToken >>> 8) &&& SLOT_MASK
+            let gen = (handleToken >>> 20) &&& GEN_MASK
+            let tid = (handleToken >>> 44) &&& TABLE_MASK
+            if packHandle tid slot gen tag <> handleToken then
+                Error HandleNonCanonicalToken
+            elif tid <= 0 || gen <= 0 || tag <= 0 then
+                Error HandleInvalid
+            elif tid <> table.TableId then
+                Error HandleOwnerMismatch
+            elif slot < 0 || slot >= table.States.Length || slot >= table.Generations.Length || slot >= table.TypeTags.Length then
+                Error HandleInvalid
+            elif tag <> expectedTypeTag then
+                Error HandleTypeMismatch
+            else
+                Ok (slot, gen)
+
+    let createTableBoundedGen (capacity: int) (genLimit: int) : Result<HandleTable, HandleError> =
+        if capacity <= 0 || capacity > maxCapacity then
+            Error HandleInvalid
+        elif genLimit <= 0 || genLimit > maxGeneration then
+            Error HandleInvalid
+        else
+            let issued = issuedTableCountBss.[0]
+            if issued < 0 || issued >= maxTableId then
+                Error HandleTableFull
+            else
+                let assignedId = issued + 1
+                issuedTableCountBss.[0] <- assignedId
+                let states : int array = Array.zeroCreate capacity
+                let gens : int array = Array.zeroCreate capacity
+                let tags : int array = Array.zeroCreate capacity
+                let mutable i = 0
+                while i < capacity do
+                    gens.[i] <- 1
+                    i <- i + 1
+                Ok {
+                    TableId = assignedId
+                    MaxGen = genLimit
+                    States = states
+                    Generations = gens
+                    TypeTags = tags
+                }
+
+    let createTable (capacity: int) : Result<HandleTable, HandleError> =
+        createTableBoundedGen capacity maxGeneration
+
+    let tableIdentity (table: HandleTable) : int =
+        table.TableId
+
+    let allocHandle (table: HandleTable) (typeTag: int) : Result<int, HandleError> =
+        if typeTag <= 0 || typeTag > maxTypeTag then
+            Error HandleInvalid
+        else
+            let n = table.States.Length
+            let mutable found = -1
+            let mutable i = 0
+            while i < n && found = -1 do
+                if table.States.[i] = STATE_FREE then
+                    found <- i
+                i <- i + 1
+            if found = -1 then
+                Error HandleTableFull
+            else
+                table.States.[found] <- STATE_ACTIVE
+                table.TypeTags.[found] <- typeTag
+                Ok (packHandle table.TableId found table.Generations.[found] typeTag)
+
+    let validateHandle (table: HandleTable) (handleToken: int) (expectedTypeTag: int) : Result<int, HandleError> =
+        match decodeCanonical table handleToken expectedTypeTag with
+        | Error e -> Error e
+        | Ok (slot, gen) ->
+            if table.Generations.[slot] <> gen then
+                Error HandleStaleGeneration
+            elif table.States.[slot] = STATE_RETIRED then
+                Error HandleRetired
+            elif table.States.[slot] <> STATE_ACTIVE then
+                Error HandleStaleGeneration
+            elif table.TypeTags.[slot] <> expectedTypeTag then
+                Error HandleTypeMismatch
+            else
+                Ok slot
+
+    let retireHandle (table: HandleTable) (handleToken: int) (expectedTypeTag: int) : Result<unit, HandleError> =
+        match validateHandle table handleToken expectedTypeTag with
+        | Error e -> Error e
+        | Ok slot ->
+            table.States.[slot] <- STATE_RETIRED
+            Ok ()
+
+    let freeHandle (table: HandleTable) (handleToken: int) (expectedTypeTag: int) : Result<unit, HandleError> =
+        match decodeCanonical table handleToken expectedTypeTag with
+        | Error e -> Error e
+        | Ok (slot, gen) ->
+            if table.Generations.[slot] <> gen || table.States.[slot] = STATE_FREE || table.States.[slot] = STATE_EXHAUSTED then
+                Error HandleStaleGeneration
+            elif table.TypeTags.[slot] <> expectedTypeTag then
+                Error HandleTypeMismatch
+            else
+                table.TypeTags.[slot] <- 0
+                if gen >= table.MaxGen then
+                    table.States.[slot] <- STATE_EXHAUSTED
+                    table.Generations.[slot] <- table.MaxGen
+                else
+                    table.States.[slot] <- STATE_FREE
+                    table.Generations.[slot] <- gen + 1
+                Ok ()

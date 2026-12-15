@@ -1,0 +1,130 @@
+///{ SafeSSL.Asn1 authoritative flat cursor state with irreversible error retirement (SAFESSL-ADL-07).
+     Cursor state lives inside a sealed 4-word flat state slot [offset; limit; depth; lifecycle].
+     Any terminal error or explicit retirement permanently marks the authoritative slot Retired,
+     preventing callers from resuming the original cursor handle.
+     Full canonical DER and PEM codecs land under SafeSSL#3 (M1).
+     Signature-sealed, gradeZero.
+}///
+module SafeSSL.Asn1.Asn1
+
+open Fidelity.Cryptography.Core.Octets
+
+type Asn1Error =
+    | Asn1MalformedTag
+    | Asn1NonCanonicalLength
+    | Asn1IndefiniteLengthRejected
+    | Asn1TruncatedInput
+    | Asn1TrailingGarbage
+    | Asn1NestingLimitExceeded
+    | Asn1NestingUnderflow
+    | Asn1CapacityExceeded
+    | Asn1InvalidOctet
+    | Asn1DecoderRetired
+
+signature
+    type FlatDecoder
+    val maxNestingDepth : int
+    val maxBufferLimit : int
+    val initDecoder (limit: int) : Result<FlatDecoder, Asn1Error>
+    val initDecoderForSlice (src: ReadOnlyView<int>) : Result<FlatDecoder, Asn1Error>
+    val retireDecoder (dec: FlatDecoder) : unit
+    val remaining (dec: FlatDecoder) : Result<int, Asn1Error>
+    val depth (dec: FlatDecoder) : Result<int, Asn1Error>
+    val enterContainer (dec: FlatDecoder) : Result<unit, Asn1Error>
+    val leaveContainer (dec: FlatDecoder) : Result<unit, Asn1Error>
+    val advance (dec: FlatDecoder) (bytes: int) : Result<unit, Asn1Error>
+end
+module Asn1 : gradeZero =
+    type FlatDecoder = {
+        Slot: int array
+    }
+    let literal IDX_OFFSET = 0
+    let literal IDX_LIMIT = 1
+    let literal IDX_DEPTH = 2
+    let literal IDX_LIFECYCLE = 3
+    let literal STATE_ACTIVE = 1
+    let literal STATE_RETIRED = 2
+    let maxNestingDepth : int = 32
+    let maxBufferLimit : int = 1048576
+
+    let initDecoder (limit: int) : Result<FlatDecoder, Asn1Error> =
+        if limit < 0 || limit > maxBufferLimit then
+            Error Asn1CapacityExceeded
+        else
+            let slot : int array = Array.zeroCreate 4
+            slot.[IDX_OFFSET] <- 0
+            slot.[IDX_LIMIT] <- limit
+            slot.[IDX_DEPTH] <- 0
+            slot.[IDX_LIFECYCLE] <- STATE_ACTIVE
+            Ok { Slot = slot }
+
+    let initDecoderForSlice (src: ReadOnlyView<int>) : Result<FlatDecoder, Asn1Error> =
+        if not (Octets.allOctetsValid src) then
+            Error Asn1InvalidOctet
+        else
+            initDecoder (View.length src)
+
+    let retireDecoder (dec: FlatDecoder) : unit =
+        if dec.Slot.Length >= 4 then
+            dec.Slot.[IDX_LIFECYCLE] <- STATE_RETIRED
+
+    let validateActive (dec: FlatDecoder) : Result<unit, Asn1Error> =
+        if dec.Slot.Length < 4 then
+            Error Asn1DecoderRetired
+        elif dec.Slot.[IDX_LIFECYCLE] <> STATE_ACTIVE then
+            Error Asn1DecoderRetired
+        elif dec.Slot.[IDX_DEPTH] < 0 || dec.Slot.[IDX_DEPTH] > maxNestingDepth then
+            dec.Slot.[IDX_LIFECYCLE] <- STATE_RETIRED
+            Error Asn1NestingLimitExceeded
+        elif dec.Slot.[IDX_LIMIT] < 0 || dec.Slot.[IDX_LIMIT] > maxBufferLimit then
+            dec.Slot.[IDX_LIFECYCLE] <- STATE_RETIRED
+            Error Asn1CapacityExceeded
+        elif dec.Slot.[IDX_OFFSET] < 0 || dec.Slot.[IDX_OFFSET] > dec.Slot.[IDX_LIMIT] then
+            dec.Slot.[IDX_LIFECYCLE] <- STATE_RETIRED
+            Error Asn1CapacityExceeded
+        else
+            Ok ()
+
+    let remaining (dec: FlatDecoder) : Result<int, Asn1Error> =
+        match validateActive dec with
+        | Error e -> Error e
+        | Ok () -> Ok (dec.Slot.[IDX_LIMIT] - dec.Slot.[IDX_OFFSET])
+
+    let depth (dec: FlatDecoder) : Result<int, Asn1Error> =
+        match validateActive dec with
+        | Error e -> Error e
+        | Ok () -> Ok dec.Slot.[IDX_DEPTH]
+
+    let enterContainer (dec: FlatDecoder) : Result<unit, Asn1Error> =
+        match validateActive dec with
+        | Error e -> Error e
+        | Ok () ->
+            if dec.Slot.[IDX_DEPTH] >= maxNestingDepth then
+                dec.Slot.[IDX_LIFECYCLE] <- STATE_RETIRED
+                Error Asn1NestingLimitExceeded
+            else
+                dec.Slot.[IDX_DEPTH] <- dec.Slot.[IDX_DEPTH] + 1
+                Ok ()
+
+    let leaveContainer (dec: FlatDecoder) : Result<unit, Asn1Error> =
+        match validateActive dec with
+        | Error e -> Error e
+        | Ok () ->
+            if dec.Slot.[IDX_DEPTH] <= 0 then
+                dec.Slot.[IDX_LIFECYCLE] <- STATE_RETIRED
+                Error Asn1NestingUnderflow
+            else
+                dec.Slot.[IDX_DEPTH] <- dec.Slot.[IDX_DEPTH] - 1
+                Ok ()
+
+    let advance (dec: FlatDecoder) (bytes: int) : Result<unit, Asn1Error> =
+        match validateActive dec with
+        | Error e -> Error e
+        | Ok () ->
+            let rem = dec.Slot.[IDX_LIMIT] - dec.Slot.[IDX_OFFSET]
+            if bytes < 0 || bytes > rem then
+                dec.Slot.[IDX_LIFECYCLE] <- STATE_RETIRED
+                Error Asn1TruncatedInput
+            else
+                dec.Slot.[IDX_OFFSET] <- dec.Slot.[IDX_OFFSET] + bytes
+                Ok ()
