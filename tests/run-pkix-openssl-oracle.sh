@@ -20,9 +20,18 @@ echo 01 > demoCA/serial
 echo 01 > demoCA/crlnumber
 
 echo "=== Environment & Oracle Version Binding ==="
+OPENSSL_BIN="$(command -v openssl)"
+OPENSSL_BIN_SHA256="$(sha256sum "$OPENSSL_BIN" | awk '{print $1}')"
+test -n "$OPENSSL_BIN_SHA256"
+echo "OPENSSL_BIN=$OPENSSL_BIN"
+echo "OPENSSL_BIN_SHA256=$OPENSSL_BIN_SHA256"
 OSSL_VER="$(openssl version)"
 echo "$OSSL_VER"
 echo "$OSSL_VER" | grep -q "^OpenSSL 4\.1\.1 "
+ORACLE_BINARY_SHA256="$(sha256sum "$BIN" | awk '{print $1}')"
+test -n "$ORACLE_BINARY_SHA256"
+echo "ORACLE_BINARY=$BIN"
+echo "ORACLE_BINARY_SHA256=$ORACLE_BINARY_SHA256"
 ORACLE_HEAD="$(git -C "$ORACLE_REPO" rev-parse HEAD)"
 echo "ORACLE_REPO_HEAD=$ORACLE_HEAD"
 test "$ORACLE_HEAD" = "e6d19b7ea82019f3b12f1dc6c291e4d7bda36e39"
@@ -161,9 +170,11 @@ O_RSA_ROOT_H=$(to_hex "$ORACLE_REPO/test/certs/root-cert.pem")
 O_RSA_LEAF_H=$(to_hex "$ORACLE_REPO/test/certs/servercert.pem")
 
 expect_ok() {
-    local label="$1"; shift
-    echo -n "[$label] SafeSSL: "
-    "$@"
+    local label="$1" want="$2"; shift 2
+    local out
+    out=$("$@" 2>&1)
+    echo "[$label] SafeSSL: $out"
+    test "$out" = "$want"
 }
 expect_err() {
     local label="$1" want="$2"; shift 2
@@ -174,7 +185,7 @@ expect_err() {
     set -e
     echo "[$label] SafeSSL (rc=$rc): $out"
     test "$rc" -eq 1
-    echo "$out" | grep -qxF "$want"
+    test "$out" = "$want"
 }
 expect_openssl_fail() {
     local label="$1" want="$2"; shift 2
@@ -199,11 +210,11 @@ expect_openssl_ocsp() {
 echo "=== Suite A: PQ-adapted 25-test_verify (OpenSSL vs SafeSSL) ==="
 echo -n "[A1_openssl_verify_3tier] OpenSSL: "
 openssl verify -CAfile root.pem -untrusted inter.pem -verify_hostname api.safessl.dev leaf.pem
-expect_ok "A1_safessl_verify_3tier_dns" "$BIN" --verify-chain default server api.safessl.dev "$LEAF_H" "$INTER_H" "$ROOT_H" "$NOW_UTC"
+expect_ok "A1_safessl_verify_3tier_dns" "CHAIN_OK len=3 anchor=0" "$BIN" --verify-chain default server api.safessl.dev "$LEAF_H" "$INTER_H" "$ROOT_H" "$NOW_UTC"
 
 echo -n "[A2_openssl_verify_wild] OpenSSL: "
 openssl verify -CAfile root.pem -untrusted inter.pem -verify_hostname foo.svc.safessl.dev leaf.pem
-expect_ok "A2_safessl_verify_3tier_wild" "$BIN" --verify-chain default server foo.svc.safessl.dev "$LEAF_H" "$INTER_H" "$ROOT_H" "$NOW_UTC"
+expect_ok "A2_safessl_verify_3tier_wild" "CHAIN_OK len=3 anchor=0" "$BIN" --verify-chain default server foo.svc.safessl.dev "$LEAF_H" "$INTER_H" "$ROOT_H" "$NOW_UTC"
 
 expect_openssl_fail "A3_openssl_verify_bad_nc" "excluded subtree violation" openssl verify -CAfile root.pem -untrusted inter.pem badnc.pem
 expect_err "A3_safessl_verify_bad_nc" "CHAIN_ERR code=19" "$BIN" --verify-chain default server bad.safessl.dev "$BADNC_H" "$INTER_H" "$ROOT_H" "$NOW_UTC"
@@ -213,12 +224,12 @@ expect_err "A4_safessl_verify_wrong_host" "CHAIN_ERR code=18" "$BIN" --verify-ch
 
 echo -n "[A5_openssl_verify_cnsa20_87] OpenSSL: "
 openssl verify -CAfile root87.pem -verify_hostname api.safessl.dev leaf87.pem
-expect_ok "A5_safessl_verify_cnsa20_87" "$BIN" --verify-chain cnsa20 server api.safessl.dev "$LEAF87_H" none "$ROOT87_H" "$NOW_UTC"
+expect_ok "A5_safessl_verify_cnsa20_87" "CHAIN_OK len=2 anchor=0" "$BIN" --verify-chain cnsa20 server api.safessl.dev "$LEAF87_H" none "$ROOT87_H" "$NOW_UTC"
 expect_err "A6_safessl_cnsa20_blocks_65" "CHAIN_ERR code=101" "$BIN" --verify-chain cnsa20 server api.safessl.dev "$LEAF_H" "$INTER_H" "$ROOT_H" "$NOW_UTC"
 
 echo -n "[A7_openssl_upstream_mldsa44] OpenSSL: "
 openssl verify -CAfile "$ORACLE_REPO/test/certs/root-ml-dsa-44-cert.pem" "$ORACLE_REPO/test/certs/server-ml-dsa-44-cert.pem"
-expect_ok "A7_safessl_upstream_mldsa44" "$BIN" --verify-chain default server none "$O_LEAF_H" none "$O_ROOT_H" "$NOW_UTC"
+expect_ok "A7_safessl_upstream_mldsa44" "CHAIN_OK len=2 anchor=0" "$BIN" --verify-chain default server none "$O_LEAF_H" none "$O_ROOT_H" "$NOW_UTC"
 
 expect_err "A8_safessl_tier_red_rsa_chain" "PARSE_ERR code=2" "$BIN" --verify-chain default server none "$O_RSA_LEAF_H" none "$O_RSA_ROOT_H" "$NOW_UTC"
 
@@ -227,20 +238,20 @@ echo -n "[B1_openssl_crl_verify_good] OpenSSL: "
 openssl crl -in crl_good.pem -CAfile inter.pem -noout -verify 2>&1
 echo -n "[B1_openssl_verify_crl_check_good] OpenSSL: "
 openssl verify -CAfile root.pem -untrusted inter.pem -CRLfile crl_good.pem -crl_check leaf.pem
-expect_ok "B1_safessl_crl_good" "$BIN" --verify-crl default "$CRL_GOOD_H" "$INTER_H" "$LEAF_H" "$NOW_UTC"
+expect_ok "B1_safessl_crl_good" "CRL_OK" "$BIN" --verify-crl default "$CRL_GOOD_H" "$INTER_H" "$LEAF_H" "$NOW_UTC"
 
 expect_openssl_fail "B2_openssl_verify_crl_revoked" "certificate revoked" openssl verify -CAfile root.pem -untrusted inter.pem -CRLfile crl_rev.pem -crl_check leaf.pem
 expect_err "B2_safessl_crl_revoked" "CRL_ERR code=24" "$BIN" --verify-crl default "$CRL_REV_H" "$INTER_H" "$LEAF_H" "$NOW_UTC"
 
 echo "=== Suite C: PQ-adapted 80-test_ocsp & 82-test_ocsp_cert_chain (OpenSSL vs SafeSSL) ==="
 expect_openssl_ocsp "C1_openssl_ocsp_direct_good" "leaf.pem: good" openssl ocsp -no_nonce -sha256 -respin ocsp_direct_good.der -CAfile chain_ca.pem -issuer inter.pem -cert leaf.pem
-expect_ok "C1_safessl_ocsp_direct_good" "$BIN" --verify-ocsp default "$OCSP_DIR_GOOD_H" "$INTER_H" "$LEAF_H" "$NOW_UTC"
+expect_ok "C1_safessl_ocsp_direct_good" "OCSP_OK" "$BIN" --verify-ocsp default "$OCSP_DIR_GOOD_H" "$INTER_H" "$LEAF_H" "$NOW_UTC"
 
 expect_openssl_ocsp "C2_openssl_ocsp_direct_sha384" "leaf.pem: good" openssl ocsp -no_nonce -sha384 -respin ocsp_direct_sha384.der -CAfile chain_ca.pem -issuer inter.pem -cert leaf.pem
-expect_ok "C2_safessl_ocsp_direct_sha384" "$BIN" --verify-ocsp default "$OCSP_DIR_384_H" "$INTER_H" "$LEAF_H" "$NOW_UTC"
+expect_ok "C2_safessl_ocsp_direct_sha384" "OCSP_OK" "$BIN" --verify-ocsp default "$OCSP_DIR_384_H" "$INTER_H" "$LEAF_H" "$NOW_UTC"
 
 expect_openssl_ocsp "C3_openssl_ocsp_deleg_good" "leaf.pem: good" openssl ocsp -no_nonce -sha256 -respin ocsp_deleg_good.der -CAfile chain_ca.pem -issuer inter.pem -cert leaf.pem
-expect_ok "C3_safessl_ocsp_deleg_good" "$BIN" --verify-ocsp default "$OCSP_DEL_GOOD_H" "$INTER_H" "$LEAF_H" "$NOW_UTC"
+expect_ok "C3_safessl_ocsp_deleg_good" "OCSP_OK" "$BIN" --verify-ocsp default "$OCSP_DEL_GOOD_H" "$INTER_H" "$LEAF_H" "$NOW_UTC"
 
 expect_openssl_ocsp "C4_openssl_ocsp_direct_revoked" "leaf.pem: revoked" openssl ocsp -no_nonce -sha256 -respin ocsp_direct_rev.der -CAfile chain_ca.pem -issuer inter.pem -cert leaf.pem
 expect_err "C4_safessl_ocsp_direct_revoked" "OCSP_ERR code=24" "$BIN" --verify-ocsp default "$OCSP_DIR_REV_H" "$INTER_H" "$LEAF_H" "$NOW_UTC"
@@ -261,7 +272,7 @@ expect_err "D3_safessl_wrong_issuer_sig" "CHAIN_ERR code=13" "$BIN" --verify-cha
 cat root.pem root.pem > dup_root.pem
 echo -n "[D4_openssl_dup_cert_store] OpenSSL: "
 openssl verify -CAfile dup_root.pem -untrusted inter.pem leaf.pem
-expect_ok "D4_safessl_dup_root_in_store" "$BIN" --verify-chain-dup-root default server api.safessl.dev "$LEAF_H" "$INTER_H" "$ROOT_H" "$NOW_UTC"
+expect_ok "D4_safessl_dup_root_in_store" "CHAIN_OK len=3 anchor=0" "$BIN" --verify-chain-dup-root default server api.safessl.dev "$LEAF_H" "$INTER_H" "$ROOT_H" "$NOW_UTC"
 
 echo "=== Suite E: Independent OpenSSL SHA-256 Verification of 4-Leaf RFC 9162 / PLANTS Reference Tree ==="
 hex_to_bin() { perl -e 'print pack("H*", $ARGV[0])' "$1"; }

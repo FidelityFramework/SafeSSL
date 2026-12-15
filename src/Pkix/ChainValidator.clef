@@ -1,7 +1,13 @@
 ///{ SafeSSL.Pkix.ChainValidator: flat bounded-depth RFC 5280 PKIX path builder & validator
-     (SafeSSL#5, SAFESSL-ADL-00, SAFESSL-ADL-01, SAFESSL-ADL-06, SAFESSL-ADL-07).
-     - Flat fixed-depth iterative backtracking path builder (maxChainDepth = 8, maxExploredStates = 64,
-       zero recursion, zero inner closures, order-independent within the bounded search budget).
+     (SafeSSL#5, SafeSSL#26, SAFESSL-ADL-00, SAFESSL-ADL-01, SAFESSL-ADL-06, SAFESSL-ADL-07).
+     - Flat fixed-depth iterative backtracking path builder (maxChainDepth = 8, maxIntermediates = 16,
+       maxTrustAnchors = 64, maxExploredStates = 64; zero recursion, zero inner closures,
+       order-independent within the bounded search budget).
+     - Total worst-case PQ signature-verification budget per verifyCertificateChain call:
+       at most (1 + maxExploredStates) = 65 explored frames, each attempting at most
+       maxTrustAnchors (64) anchor terminations plus maxIntermediates (16) intermediate pushes,
+       bounding total PQ signature verifications at <= 65 * (64 + 16) = 5,200 (bounded linearly
+       by caller-supplied intermediate and trust-anchor counts).
      - Enforces SafeSSL.Policy admission on BOTH signatureAlgorithm AND publicKeyAlgorithm
        for EVERY certificate in the validated path (prevents cross-issuer CNSA-2.0 bypass).
      - Enforces validity window (now: DerTime), BasicConstraints (cA=TRUE, critical),
@@ -57,8 +63,10 @@ signature
     val matchDnsSan (sanBytes: ReadOnlyView<int>) (targetHost: ReadOnlyView<int>) : bool
     val matchDnsSubtree (nameBytes: ReadOnlyView<int>) (constraintBytes: ReadOnlyView<int>) : bool
     val matchIpCidr (ipBytes: ReadOnlyView<int>) (cidrBytes: ReadOnlyView<int>) : bool
+    val matchDirectorySubtree (subDer: ReadOnlyView<int>) (baseDer: ReadOnlyView<int>) : Result<bool, PkixError>
     val namesEqualNormalizedDer (aDer: ReadOnlyView<int>) (bDer: ReadOnlyView<int>) : bool
     val issuerMatchesSubjectNormalized (child: ParsedCertificate) (issuer: ParsedCertificate) : bool
+    val isValidCaIssuer (ca: ParsedCertificate) : bool
     val checkSubordinateAgainstCaNc (ca: ParsedCertificate) (sub: ParsedCertificate) : Result<unit, PkixError>
     val verifyCertificateChain
         (opts: PolicyOptions)
@@ -73,6 +81,8 @@ module ChainValidator : gradeZero =
     let maxChainDepth : int = 8
     let maxIntermediates : int = 16
     let maxTrustAnchors : int = 64
+    // Bounded backtracking state budget: at most 1 root frame + 64 pushed intermediate frames (65 total).
+    // Structural upper bound on total PQ signature verifications: (1 + maxExploredStates) * (maxTrustAnchors + maxIntermediates) = 5,200.
     let maxExploredStates : int = 64
 
     let expectEndOk (dec: FlatDecoder) : bool =
@@ -597,7 +607,7 @@ module ChainValidator : gradeZero =
         match Asn1.initDecoderForSlice subDer, Asn1.initDecoderForSlice baseDer with
         | Ok sRoot, Ok bRoot ->
             match DerCodec.enterSequence sRoot, DerCodec.enterSequence bRoot with
-            | Ok sSeq, Ok bSeq ->
+            | Ok sSeq, Ok bSeq when expectEndOk sRoot && expectEndOk bRoot ->
                 let mutable ok = true
                 let mutable errOpt : Option<PkixError> = None
                 let mutable inLoop = true
@@ -620,9 +630,15 @@ module ChainValidator : gradeZero =
                                 | Ok true -> ()
                             | _ -> errOpt <- Some PkixNameConstraintViolation
                 match errOpt with
-                | Some pe -> Error pe
+                | Some pe ->
+                    Asn1.retireDecoder sRoot
+                    Asn1.retireDecoder bRoot
+                    Error pe
                 | None -> Ok ok
-            | _ -> Error PkixNameConstraintViolation
+            | _ ->
+                Asn1.retireDecoder sRoot
+                Asn1.retireDecoder bRoot
+                Error PkixNameConstraintViolation
         | _ -> Error PkixNameConstraintViolation
 
     // Full RFC 5280 §7.1 DN equality (identical RDN count + normalized RDN match; fast-path byte equality).
@@ -759,8 +775,7 @@ module ChainValidator : gradeZero =
         | Error _ -> Error PkixMalformedCertificate
         | Ok root ->
             match DerCodec.enterSequence root with
-            | Error _ -> Error PkixMalformedCertificate
-            | Ok seqDec ->
+            | Ok seqDec when expectEndOk root ->
                 let mutable errOpt : Option<PkixError> = None
                 let mutable inSeq = true
                 while inSeq && (match errOpt with | None -> true | Some _ -> false) do
@@ -795,6 +810,7 @@ module ChainValidator : gradeZero =
                 match errOpt with
                 | Some pe -> Error pe
                 | None -> Ok ()
+            | _ -> Error PkixMalformedCertificate
 
     // Enforce CA NameConstraints over a subordinate certificate's Subject DN, Subject emailAddress, and all SAN entries.
     let checkSubordinateAgainstCaNc (ca: ParsedCertificate) (sub: ParsedCertificate) : Result<unit, PkixError> =
@@ -997,6 +1013,29 @@ module ChainValidator : gradeZero =
             Octets.zeroize (View.ofArray pkBuf)
             res
 
+    // Shared active-path identity uniqueness check (leaf + slots 1..depth) used by both 2a and 2b.
+    let isCertOnActivePath (leaf: ParsedCertificate) (intermediates: ParsedCertificate array) (chainInterIdx: int array) (depth: int) (cand: ParsedCertificate) : bool =
+        let mutable onPath = X509Parser.rawDerEquals leaf cand
+        let mutable pi = 1
+        while pi <= depth && not onPath do
+            if X509Parser.rawDerEquals intermediates.[chainInterIdx.[pi]] cand then
+                onPath <- true
+            pi <- pi + 1
+        onPath
+
+    // Check whether a candidate intermediate is byte-identical to any trust anchor.
+    // Because 2a already evaluates every trust anchor at the current frame and validateCompletePath is
+    // monotone in path length, pushing a failed trust anchor as an intermediate can never yield a valid
+    // chain and would only waste a PQ verify or mask the true failure diagnostic with a bogus cycle.
+    let isInTrustAnchors (trustAnchors: ParsedCertificate array) (cand: ParsedCertificate) : bool =
+        let mutable found = false
+        let mutable ai = 0
+        while ai < trustAnchors.Length && not found do
+            if X509Parser.rawDerEquals trustAnchors.[ai] cand then
+                found <- true
+            ai <- ai + 1
+        found
+
     // Top-level slot lookup (zero inner closures!)
     let getChainCertAt (leaf: ParsedCertificate) (intermediates: ParsedCertificate array) (chainInterIdx: int array) (chainCount: int) (anchor: ParsedCertificate) (slot: int) : ParsedCertificate =
         if slot = 0 then leaf
@@ -1109,13 +1148,7 @@ module ChainValidator : gradeZero =
                                     while ai < trustAnchors.Length && (match validatedOpt with | None -> true | Some _ -> false) do
                                         let ta = trustAnchors.[ai]
                                         if issuerMatchesSubjectNormalized curCert ta && akiMatchesSkiIfPresent curCert ta then
-                                            let mutable taOnPath = X509Parser.rawDerEquals leaf ta
-                                            let mutable tpi = 1
-                                            while tpi <= depth && not taOnPath do
-                                                if X509Parser.rawDerEquals intermediates.[chainInterIdx.[tpi]] ta then
-                                                    taOnPath <- true
-                                                tpi <- tpi + 1
-                                            if taOnPath then
+                                            if isCertOnActivePath leaf intermediates chainInterIdx depth ta then
                                                 bestErr <- Some PkixCycleDetected
                                             elif not (isValidCaIssuer ta) then
                                                 bestErr <- Some PkixPurposeViolation
@@ -1146,13 +1179,9 @@ module ChainValidator : gradeZero =
                                         frameNextInter.[depth] <- ii + 1
                                         let cand = intermediates.[ii]
                                         if issuerMatchesSubjectNormalized curCert cand && akiMatchesSkiIfPresent curCert cand then
-                                            let mutable onActivePath = usedInter.[ii] <> 0 || X509Parser.rawDerEquals leaf cand
-                                            let mutable pi = 1
-                                            while pi <= depth && not onActivePath do
-                                                if X509Parser.rawDerEquals intermediates.[chainInterIdx.[pi]] cand then
-                                                    onActivePath <- true
-                                                pi <- pi + 1
-                                            if onActivePath then
+                                            if isInTrustAnchors trustAnchors cand then
+                                                ()
+                                            elif usedInter.[ii] <> 0 || isCertOnActivePath leaf intermediates chainInterIdx depth cand then
                                                 bestErr <- Some PkixCycleDetected
                                             elif not (isValidCaIssuer cand) then
                                                 bestErr <- Some PkixPurposeViolation
