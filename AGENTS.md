@@ -15,3 +15,16 @@ SafeSSL is a clean-room, post-quantum replacement for OpenSSL (`libcrypto`, `lib
 6. **Zero Fallbacks:** Every error fails closed with an explicit typed error or RFC 8446 fatal alert. Never mask or downgrade on error.
 7. **OpenSSL Oracle & Adversarial Blind Audit (`SAFESSL-ADL-09`):** Validate every increment against official KATs and the live OpenSSL 4.x/3.5+ oracle (`openssl` / `test/recipes/*`), include positive, exact-reason negative, and fault-injection controls, and run independent adversarial review (Codex + Claude Code) under `fidelity-colloquium` and `fidelity-blind-audit` before landing on `main`.
 8. **Branch & Lease Discipline:** All work is on `main` (no branches, no out-of-tree patches). Run all builds and test suites under Bozzetto work leases (`acquire_full_build_lease` / `acquire_test_suite_lease`).
+
+## Clef 0.5.0 & Pre-Audit Engineering Invariants
+
+9. **Clef `0.5.0-selfhost` Codegen & Memory Discipline:**
+   - `View.slice lo hi v` is **inclusive** `[lo..hi]` (`length = hi - lo + 1`). Never slice `0 0` for an empty view; guard `len > 0` or pass `Array.zeroCreate 0` / an explicit flag.
+   - Never call `Array.zeroCreate` on payload-DU, `Result`, or record arrays (`clef#239`); use flat `int array` SoA tables.
+   - Keep dynamic local arrays `<= 16` per lexical block (`Alex#78`), always `let`-bind dynamic buffers (no anonymous `View.ofArray (Array.zeroCreate n)` arguments), use indexed `while` loops over views (`clef#246`), keep helper functions top-level (`clef#234`), and keep hot/reusable workspaces stack-resident (`0/0` allocs) or strictly matched `malloc == free` with zeroization on every exit path.
+10. **Parser, Policy & Revocation Seams:**
+   - Public parser/validator entrypoints accept a single self-contained `ReadOnlyView<int>` and return typed `Result<'T, 'E>` diagnostics (never parallel `rawBase`, `baseOffset`, and `FlatDecoder` arguments or lossy `bool` error collapse). Internal decoder slices extract bytes via `Asn1.windowStart`, `Asn1.remaining`, and `Asn1.copyBoundRangeInto` with zero manual caller offset arithmetic.
+   - Every local `FlatDecoder` rejection path calls `Asn1.retireDecoder`.
+   - Enforce `SafeSSL.Policy.admit` on every algorithm parameter (including hash suites and cosigners) and enforce `ChainValidator.isValidCaIssuer` in standalone revocation entrypoints.
+11. **Pre-Cycle-1 Verification Gate:**
+   - Use the `clef-native-tranche` skill (`~/.gemini/config/skills/clef-native-tranche/scripts/verify-tranche.sh`) before dispatching Cycle 1 blind audits. Every new accept path, refusal path (preserving exact nested error identity), and oracle expectation (`test "$out" = "$want"`) must carry a discriminating control and a verified controlled-`exit=1` mutant (zero crashes, zero shadowed guards).
