@@ -1,0 +1,325 @@
+///{ Discriminating policy-gating, CNSA-2.0 profile lock, Tier Red rejection, >=16B salt/output floor,
+     input/output overlap, deterministic zeroization, and live OpenSSL 4.1.1 oracle tests for
+     SafeSSL.Kdf (SafeSSL#25 Phase 2).
+}///
+module SafeSSL.KdfPolicyTests
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Kdf.Scrypt
+open Fidelity.Cryptography.Kdf.Argon2id
+open SafeSSL.Policy.Policy
+open SafeSSL.Kdf.Kdf
+
+let roOf (arr: int array) : ReadOnlyView<int> =
+    View.asReadOnly (View.ofArray arr)
+
+let asciiToBytes (s: string) : int array =
+    let n = s.Length
+    let out : int array = Array.zeroCreate n
+    let mutable i = 0
+    while i < n do
+        out.[i] <- int s.[i]
+        i <- i + 1
+    out
+
+let repeatByte (b: int) (len: int) : int array =
+    let out : int array = Array.zeroCreate len
+    let mutable i = 0
+    while i < len do
+        out.[i] <- b
+        i <- i + 1
+    out
+
+let hexNib (v: int) : string =
+    match v with
+    | 0 -> "0" | 1 -> "1" | 2 -> "2" | 3 -> "3"
+    | 4 -> "4" | 5 -> "5" | 6 -> "6" | 7 -> "7"
+    | 8 -> "8" | 9 -> "9" | 10 -> "a" | 11 -> "b"
+    | 12 -> "c" | 13 -> "d" | 14 -> "e" | _ -> "f"
+
+let toHex (arr: int array) : string =
+    let mutable ok = true
+    let mutable s = ""
+    let mutable i = 0
+    while i < arr.Length && ok do
+        let v = arr.[i]
+        if v < 0 || v > 255 then
+            ok <- false
+        else
+            s <- s + hexNib (v >>> 4) + hexNib (v &&& 15)
+        i <- i + 1
+    if ok then s else "INVALID_OCTET"
+
+let copySlice (arr: int array) (off: int) (len: int) : int array =
+    let out : int array = Array.zeroCreate len
+    let mutable i = 0
+    while i < len do
+        out.[i] <- arr.[off + i]
+        i <- i + 1
+    out
+
+let poisonBuf (arr: int array) : unit =
+    let mutable i = 0
+    while i < arr.Length do
+        arr.[i] <- 165
+        i <- i + 1
+
+let isAllZero (arr: int array) : bool =
+    let mutable ok = true
+    let mutable i = 0
+    while i < arr.Length do
+        if arr.[i] <> 0 then ok <- false
+        i <- i + 1
+    ok
+
+let assertCase (counts: int array) (name: string) (cond: bool) : unit =
+    if cond then
+        counts.[0] <- counts.[0] + 1
+    else
+        counts.[1] <- counts.[1] + 1
+        Console.writeln ("FAIL: " + name)
+
+let policyErrCode (e: PolicyError) : int =
+    match e with
+    | ErrLegacyClassicalKeyRetired -> 1
+    | ErrTierRedPermanentlyExcluded -> 2
+    | ErrAmberOptInRequired -> 3
+    | ErrBlockedByProfile -> 4
+    | ErrProhibitedForUsageRole -> 5
+    | ErrHybridDisabledInPurePq -> 6
+
+let cryptoErrCode (e: CryptoError) : int =
+    match e with
+    | InvalidPublicInput -> 101
+    | InvalidOctet idx -> 1000 + idx
+    | InvalidLength -> 102
+    | AuthenticationFailed -> 103
+    | StaleKeyReference -> 104
+    | UnavailableCapability -> 105
+    | ExhaustedRandomness -> 106
+    | ResourceExhausted -> 107
+    | DeviceFault -> 108
+
+let kdfErrCode (e: KdfError) : int =
+    match e with
+    | KdfPolicyRejected pe -> policyErrCode pe
+    | KdfCryptoFailed ce -> cryptoErrCode ce
+
+let isGreenOk (r: Result<KdfResult, KdfError>) (expLen: int) : bool =
+    match r with
+    | Error _ -> false
+    | Ok kr ->
+        kr.Admission.Tier = TierGreen
+        && kr.Admission.Warning = WarnNone
+        && kr.BytesWritten = expLen
+
+let isKdfErr (r: Result<KdfResult, KdfError>) (expCode: int) : bool =
+    match r with
+    | Ok _ -> false
+    | Error e -> kdfErrCode e = expCode
+
+let test_tier_red_and_profile_gating (counts: int array) : unit =
+    assertCase counts "kdf: minSaltLen = 16 and minDkLen = 16" (Kdf.minSaltLen = 16 && Kdf.minDkLen = 16)
+
+    // Tier Red permanent exclusion (PBKDF2-SHA1, PBKDF2-MD5, PBKDF1, EVP_BytesToKey)
+    let redOut : int array = Array.zeroCreate 32
+    poisonBuf redOut
+    let rRed = Kdf.rejectRetiredPasswordKdf (View.ofArray redOut)
+    assertCase counts "kdf: Tier Red rejected ErrTierRedPermanentlyExcluded + zeroized" (isKdfErr rRed 2 && isAllZero redOut)
+
+    let pw = asciiToBytes "safessl-kdf-policy-pass"
+    let salt16 = asciiToBytes "0123456789abcdef"
+    let out32 : int array = Array.zeroCreate 32
+
+    // CNSA-2.0 MUST block PBKDF2-SHA256, scrypt, and Argon2id even with valid inputs (and even with short salt: policy-first!)
+    let shortSalt8 = asciiToBytes "12345678"
+    poisonBuf out32
+    let rCnsa256 = Kdf.derivePbkdf2Sha256Into Policy.cnsa20Options (roOf pw) (roOf salt16) 1000 (View.ofArray out32)
+    assertCase counts "cnsa20: PBKDF2-SHA256 blocked ErrBlockedByProfile + zeroized" (isKdfErr rCnsa256 4 && isAllZero out32)
+
+    poisonBuf out32
+    let rCnsa256Short = Kdf.derivePbkdf2Sha256Into Policy.cnsa20Options (roOf pw) (roOf shortSalt8) 1000 (View.ofArray out32)
+    assertCase counts "cnsa20: PBKDF2-SHA256 policy-first precedes salt floor" (isKdfErr rCnsa256Short 4 && isAllZero out32)
+
+    poisonBuf out32
+    let rCnsaScrypt = Kdf.deriveScryptInto Policy.cnsa20Options (roOf pw) (roOf salt16) 16 1 1 (View.ofArray out32)
+    assertCase counts "cnsa20: scrypt blocked ErrBlockedByProfile + zeroized" (isKdfErr rCnsaScrypt 4 && isAllZero out32)
+
+    poisonBuf out32
+    let rCnsaScryptBud = Kdf.deriveScryptWithBudgetInto Policy.cnsa20Options (roOf pw) (roOf salt16) 16 1 1 Scrypt.defaultMaxMemBytes (View.ofArray out32)
+    assertCase counts "cnsa20: scrypt budgeted blocked ErrBlockedByProfile + zeroized" (isKdfErr rCnsaScryptBud 4 && isAllZero out32)
+
+    poisonBuf out32
+    let rCnsaA2 = Kdf.deriveArgon2idInto Policy.cnsa20Options (roOf pw) (roOf salt16) 32 1 1 (View.ofArray out32)
+    assertCase counts "cnsa20: Argon2id blocked ErrBlockedByProfile + zeroized" (isKdfErr rCnsaA2 4 && isAllZero out32)
+
+    let empty : int array = Array.zeroCreate 0
+    poisonBuf out32
+    let rCnsaA2Full = Kdf.deriveArgon2idFullInto Policy.cnsa20Options (roOf pw) (roOf salt16) (roOf empty) (roOf empty) 32 1 1 Argon2id.defaultMaxMemKiB (View.ofArray out32)
+    assertCase counts "cnsa20: Argon2idFull blocked ErrBlockedByProfile + zeroized" (isKdfErr rCnsaA2Full 4 && isAllZero out32)
+
+    // CNSA-2.0 MUST admit PBKDF2-SHA384 and PBKDF2-SHA512 (TierGreen, WarnNone)
+    let out48 : int array = Array.zeroCreate 48
+    let rCnsa384 = Kdf.derivePbkdf2Sha384Into Policy.cnsa20Options (roOf pw) (roOf salt16) 1000 (View.ofArray out48)
+    assertCase counts "cnsa20: PBKDF2-SHA384 admitted TierGreen" (isGreenOk rCnsa384 48)
+    Console.writeln ("ORACLE_SAFESSL_CNSA20_PBKDF2_SHA384=" + toHex out48)
+
+    let out64 : int array = Array.zeroCreate 64
+    let rCnsa512 = Kdf.derivePbkdf2Sha512Into Policy.cnsa20Options (roOf pw) (roOf salt16) 1000 (View.ofArray out64)
+    assertCase counts "cnsa20: PBKDF2-SHA512 admitted TierGreen" (isGreenOk rCnsa512 64)
+    Console.writeln ("ORACLE_SAFESSL_CNSA20_PBKDF2_SHA512=" + toHex out64)
+
+    // PurePq and PqStrict admit all 5 Tier Green password KDFs
+    let rPure256 = Kdf.derivePbkdf2Sha256Into Policy.purePqOptions (roOf pw) (roOf salt16) 1000 (View.ofArray out32)
+    assertCase counts "purePq: PBKDF2-SHA256 admitted TierGreen" (isGreenOk rPure256 32)
+    Console.writeln ("ORACLE_SAFESSL_PUREPQ_PBKDF2_SHA256=" + toHex out32)
+
+    let rStrictScrypt = Kdf.deriveScryptInto Policy.pqStrictOptions (roOf pw) (roOf salt16) 16384 8 1 (View.ofArray out32)
+    assertCase counts "pqStrict: scrypt admitted TierGreen" (isGreenOk rStrictScrypt 32)
+    Console.writeln ("ORACLE_SAFESSL_PQSTRICT_SCRYPT=" + toHex out32)
+
+    let rStrictA2 = Kdf.deriveArgon2idInto Policy.pqStrictOptions (roOf pw) (roOf salt16) 64 2 2 (View.ofArray out32)
+    assertCase counts "pqStrict: Argon2id admitted TierGreen" (isGreenOk rStrictA2 32)
+    Console.writeln ("ORACLE_SAFESSL_PQSTRICT_ARGON2ID=" + toHex out32)
+
+let test_kats_and_oracle_vectors (counts: int array) : unit =
+    let pw = asciiToBytes "passwordPASSWORDpassword"
+    let salt = asciiToBytes "saltSALTsaltSALTsaltSALTsaltSALTsalt"
+
+    let out256 : int array = Array.zeroCreate 40
+    let r256 = Kdf.derivePbkdf2Sha256Into Policy.defaultOptions (roOf pw) (roOf salt) 4096 (View.ofArray out256)
+    assertCase counts "defaultPq: PBKDF2-SHA256 iter=4096 40B KAT" (isGreenOk r256 40 && toHex out256 = "348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1c635518c7dac47e9")
+    Console.writeln ("ORACLE_SAFESSL_PBKDF2_SHA256_4096=" + toHex out256)
+
+    let out384 : int array = Array.zeroCreate 64
+    let r384 = Kdf.derivePbkdf2Sha384Into Policy.defaultOptions (roOf pw) (roOf salt) 4096 (View.ofArray out384)
+    assertCase counts "defaultPq: PBKDF2-SHA384 iter=4096 64B" (isGreenOk r384 64)
+    Console.writeln ("ORACLE_SAFESSL_PBKDF2_SHA384_4096=" + toHex out384)
+
+    let out512 : int array = Array.zeroCreate 64
+    let r512 = Kdf.derivePbkdf2Sha512Into Policy.defaultOptions (roOf pw) (roOf salt) 4096 (View.ofArray out512)
+    assertCase counts "defaultPq: PBKDF2-SHA512 iter=4096 64B" (isGreenOk r512 64)
+    Console.writeln ("ORACLE_SAFESSL_PBKDF2_SHA512_4096=" + toHex out512)
+
+    // scrypt RFC 7914 N < 2^(16*r) accepted boundaries with 16B salt
+    let bPw = asciiToBytes "rfc7914-bound"
+    let bSalt = asciiToBytes "0123456789abcdef"
+    let sOut32 : int array = Array.zeroCreate 32
+    let rS1 = Kdf.deriveScryptInto Policy.defaultOptions (roOf bPw) (roOf bSalt) 32768 1 1 (View.ofArray sOut32)
+    assertCase counts "defaultPq: scrypt r=1 N=32768 KAT" (isGreenOk rS1 32 && toHex sOut32 = "f6602464a8aba09c03f72848e551123eea1d5573dd1b029e43c2ed958e4ad0ea")
+    Console.writeln ("ORACLE_SAFESSL_SCRYPT_R1_N32768=" + toHex sOut32)
+
+    let rS2 = Kdf.deriveScryptWithBudgetInto Policy.defaultOptions (roOf bPw) (roOf bSalt) 65536 2 1 Scrypt.defaultMaxMemBytes (View.ofArray sOut32)
+    assertCase counts "defaultPq: scrypt r=2 N=65536 budgeted KAT" (isGreenOk rS2 32 && toHex sOut32 = "f5b4a5f5b60645bcade407164263c7081c0e8aaa850a0392e48b3a8d76035ba0")
+    Console.writeln ("ORACLE_SAFESSL_SCRYPT_R2_N65536=" + toHex sOut32)
+
+    // Argon2id RFC 9106 §5.3 full vector (16B salt, 32B tag, secret + AD)
+    let p1 = repeatByte 1 32
+    let s1 = repeatByte 2 16
+    let k1 = repeatByte 3 8
+    let x1 = repeatByte 4 12
+    let aOut32 : int array = Array.zeroCreate 32
+    let rA1 = Kdf.deriveArgon2idFullInto Policy.defaultOptions (roOf p1) (roOf s1) (roOf k1) (roOf x1) 32 3 4 Argon2id.defaultMaxMemKiB (View.ofArray aOut32)
+    assertCase counts "defaultPq: Argon2id RFC 9106 §5.3 KAT" (isGreenOk rA1 32 && toHex aOut32 = "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659")
+    Console.writeln ("ORACLE_SAFESSL_ARGON2ID_RFC9106=" + toHex aOut32)
+
+    // Argon2id m=35 non-divisible (cross-checked via libcrypto EVP_KDF_derive)
+    let rA2 = Kdf.deriveArgon2idInto Policy.defaultOptions (roOf p1) (roOf s1) 35 3 4 (View.ofArray aOut32)
+    assertCase counts "defaultPq: Argon2id m=35 KAT" (isGreenOk rA2 32 && toHex aOut32 = "3171edc37c4ed1b58c16f35ee067df6fcb043aa492667aab1345ba82deb88e1c")
+    Console.writeln ("ORACLE_SAFESSL_ARGON2ID_M35=" + toHex aOut32)
+
+let test_floors_negatives_and_overlaps (counts: int array) : unit =
+    let pw = asciiToBytes "safessl-floor-test-pass"
+    let empty : int array = Array.zeroCreate 0
+    let salt15 = repeatByte 65 15
+    let salt16 = repeatByte 65 16
+    let out15 : int array = Array.zeroCreate 15
+    let out32 : int array = Array.zeroCreate 32
+
+    // Empty salt (0B) and 15B salt (<16B) MUST fail closed with InvalidLength + zeroized output across ALL 5 KDFs
+    poisonBuf out32
+    assertCase counts "floor: PBKDF2-SHA256 15B salt rejected + zeroized" (isKdfErr (Kdf.derivePbkdf2Sha256Into Policy.defaultOptions (roOf pw) (roOf salt15) 1000 (View.ofArray out32)) 102 && isAllZero out32)
+    poisonBuf out32
+    assertCase counts "floor: PBKDF2-SHA384 15B salt rejected + zeroized" (isKdfErr (Kdf.derivePbkdf2Sha384Into Policy.defaultOptions (roOf pw) (roOf salt15) 1000 (View.ofArray out32)) 102 && isAllZero out32)
+    poisonBuf out32
+    assertCase counts "floor: PBKDF2-SHA512 15B salt rejected + zeroized" (isKdfErr (Kdf.derivePbkdf2Sha512Into Policy.defaultOptions (roOf pw) (roOf salt15) 1000 (View.ofArray out32)) 102 && isAllZero out32)
+    poisonBuf out32
+    assertCase counts "floor: scrypt empty salt rejected + zeroized" (isKdfErr (Kdf.deriveScryptInto Policy.defaultOptions (roOf pw) (roOf empty) 16 1 1 (View.ofArray out32)) 102 && isAllZero out32)
+    poisonBuf out32
+    assertCase counts "floor: scrypt 15B salt rejected + zeroized" (isKdfErr (Kdf.deriveScryptInto Policy.defaultOptions (roOf pw) (roOf salt15) 16 1 1 (View.ofArray out32)) 102 && isAllZero out32)
+    poisonBuf out32
+    assertCase counts "floor: Argon2id 15B salt rejected + zeroized" (isKdfErr (Kdf.deriveArgon2idInto Policy.defaultOptions (roOf pw) (roOf salt15) 32 1 1 (View.ofArray out32)) 102 && isAllZero out32)
+    poisonBuf out32
+    assertCase counts "floor: Argon2idFull 15B salt rejected + zeroized" (isKdfErr (Kdf.deriveArgon2idFullInto Policy.defaultOptions (roOf pw) (roOf salt15) (roOf empty) (roOf empty) 32 1 1 Argon2id.defaultMaxMemKiB (View.ofArray out32)) 102 && isAllZero out32)
+
+    // 15B derived key (<16B) MUST fail closed with InvalidLength + zeroized output across ALL 5 KDFs
+    poisonBuf out15
+    assertCase counts "floor: PBKDF2-SHA256 15B dk rejected + zeroized" (isKdfErr (Kdf.derivePbkdf2Sha256Into Policy.defaultOptions (roOf pw) (roOf salt16) 1000 (View.ofArray out15)) 102 && isAllZero out15)
+    poisonBuf out15
+    assertCase counts "floor: PBKDF2-SHA384 15B dk rejected + zeroized" (isKdfErr (Kdf.derivePbkdf2Sha384Into Policy.defaultOptions (roOf pw) (roOf salt16) 1000 (View.ofArray out15)) 102 && isAllZero out15)
+    poisonBuf out15
+    assertCase counts "floor: PBKDF2-SHA512 15B dk rejected + zeroized" (isKdfErr (Kdf.derivePbkdf2Sha512Into Policy.defaultOptions (roOf pw) (roOf salt16) 1000 (View.ofArray out15)) 102 && isAllZero out15)
+    poisonBuf out15
+    assertCase counts "floor: scrypt 15B dk rejected + zeroized" (isKdfErr (Kdf.deriveScryptInto Policy.defaultOptions (roOf pw) (roOf salt16) 16 1 1 (View.ofArray out15)) 102 && isAllZero out15)
+    poisonBuf out15
+    assertCase counts "floor: Argon2id 15B tag rejected + zeroized" (isKdfErr (Kdf.deriveArgon2idInto Policy.defaultOptions (roOf pw) (roOf salt16) 32 1 1 (View.ofArray out15)) 102 && isAllZero out15)
+    poisonBuf out15
+    assertCase counts "floor: Argon2idFull 15B tag rejected + zeroized" (isKdfErr (Kdf.deriveArgon2idFullInto Policy.defaultOptions (roOf pw) (roOf salt16) (roOf empty) (roOf empty) 32 1 1 Argon2id.defaultMaxMemKiB (View.ofArray out15)) 102 && isAllZero out15)
+
+    // Underlying cryptographic negatives propagated with exact error & zeroized output
+    poisonBuf out32
+    assertCase counts "crypto: PBKDF2-SHA256 iter=999 rejected + zeroized" (isKdfErr (Kdf.derivePbkdf2Sha256Into Policy.defaultOptions (roOf pw) (roOf salt16) 999 (View.ofArray out32)) 101 && isAllZero out32)
+    poisonBuf out32
+    assertCase counts "crypto: PBKDF2-SHA384 iter=999 rejected + zeroized" (isKdfErr (Kdf.derivePbkdf2Sha384Into Policy.defaultOptions (roOf pw) (roOf salt16) 999 (View.ofArray out32)) 101 && isAllZero out32)
+    poisonBuf out32
+    assertCase counts "crypto: PBKDF2-SHA512 iter=999 rejected + zeroized" (isKdfErr (Kdf.derivePbkdf2Sha512Into Policy.defaultOptions (roOf pw) (roOf salt16) 999 (View.ofArray out32)) 101 && isAllZero out32)
+    poisonBuf out32
+    assertCase counts "crypto: scrypt r=1 N=65536 RFC 7914 rejected + zeroized" (isKdfErr (Kdf.deriveScryptInto Policy.defaultOptions (roOf pw) (roOf salt16) 65536 1 1 (View.ofArray out32)) 101 && isAllZero out32)
+    poisonBuf out32
+    assertCase counts "crypto: scrypt budget exceeded ResourceExhausted + zeroized" (isKdfErr (Kdf.deriveScryptWithBudgetInto Policy.defaultOptions (roOf pw) (roOf salt16) 1024 8 1 65536 (View.ofArray out32)) 107 && isAllZero out32)
+    poisonBuf out32
+    assertCase counts "crypto: Argon2id m < 8*p rejected + zeroized" (isKdfErr (Kdf.deriveArgon2idInto Policy.defaultOptions (roOf pw) (roOf salt16) 24 2 4 (View.ofArray out32)) 101 && isAllZero out32)
+    poisonBuf out32
+    assertCase counts "crypto: Argon2idFull budget exceeded ResourceExhausted + zeroized" (isKdfErr (Kdf.deriveArgon2idFullInto Policy.defaultOptions (roOf pw) (roOf salt16) (roOf empty) (roOf empty) 64 2 2 32 (View.ofArray out32)) 107 && isAllZero out32)
+
+    // +1-shifted input/output overlap across PBKDF2, scrypt, and Argon2id
+    let refPb : int array = Array.zeroCreate 32
+    let refSc : int array = Array.zeroCreate 32
+    let refA2 : int array = Array.zeroCreate 32
+    assertCase counts "overlap: refs ok" (
+        isGreenOk (Kdf.derivePbkdf2Sha256Into Policy.defaultOptions (roOf pw) (roOf salt16) 1000 (View.ofArray refPb)) 32
+        && isGreenOk (Kdf.deriveScryptInto Policy.defaultOptions (roOf pw) (roOf salt16) 16 1 1 (View.ofArray refSc)) 32
+        && isGreenOk (Kdf.deriveArgon2idInto Policy.defaultOptions (roOf pw) (roOf salt16) 32 1 1 (View.ofArray refA2)) 32
+    )
+
+    let ovl : int array = Array.zeroCreate 40
+    let mutable i = 0
+    while i < 16 do
+        ovl.[i] <- salt16.[i]
+        i <- i + 1
+    let rOvlPb = Kdf.derivePbkdf2Sha256Into Policy.defaultOptions (roOf pw) (View.asReadOnly (View.slice 0 15 (View.ofArray ovl))) 1000 (View.slice 1 32 (View.ofArray ovl))
+    assertCase counts "overlap: PBKDF2-SHA256 +1 shifted out/salt safe" (isGreenOk rOvlPb 32 && toHex (copySlice ovl 1 32) = toHex refPb)
+
+    i <- 0
+    while i < 16 do
+        ovl.[i] <- salt16.[i]
+        i <- i + 1
+    let rOvlSc = Kdf.deriveScryptInto Policy.defaultOptions (roOf pw) (View.asReadOnly (View.slice 0 15 (View.ofArray ovl))) 16 1 1 (View.slice 1 32 (View.ofArray ovl))
+    assertCase counts "overlap: scrypt +1 shifted out/salt safe" (isGreenOk rOvlSc 32 && toHex (copySlice ovl 1 32) = toHex refSc)
+
+    i <- 0
+    while i < 16 do
+        ovl.[i] <- salt16.[i]
+        i <- i + 1
+    let rOvlA2 = Kdf.deriveArgon2idInto Policy.defaultOptions (roOf pw) (View.asReadOnly (View.slice 0 15 (View.ofArray ovl))) 32 1 1 (View.slice 1 32 (View.ofArray ovl))
+    assertCase counts "overlap: Argon2id +1 shifted out/salt safe" (isGreenOk rOvlA2 32 && toHex (copySlice ovl 1 32) = toHex refA2)
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let counts : int array = Array.zeroCreate 2
+    test_tier_red_and_profile_gating counts
+    test_kats_and_oracle_vectors counts
+    test_floors_negatives_and_overlaps counts
+    Console.writeln ("SafeSSL.KdfPolicyTests: passed=" + Format.int counts.[0] + " failed=" + Format.int counts.[1])
+    if counts.[1] = 0 && counts.[0] = 44 then 0 else 1

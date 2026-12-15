@@ -1,0 +1,221 @@
+///{ Policy-gated Tier Green password-based KDF wrappers for SafeSSL (SafeSSL#25,
+     SAFESSL-ADL-00, SAFESSL-ADL-06, SAFESSL-ADL-07, SAFESSL-ADL-08, SAFESSL-ADL-10).
+     - Single source of cryptographic truth: delegates every KDF directly to
+       Fidelity.Cryptography.Kdf (Pbkdf2, Scrypt, Argon2id) with zero duplicated math.
+     - Enforces SafeSSL.Policy.admit (RoleMacOrKdf) BEFORE any derivation:
+       * CNSA-2.0 admits PBKDF2-HMAC-SHA384 and PBKDF2-HMAC-SHA512 only, hard-blocking
+         Argon2id, scrypt, and PBKDF2-HMAC-SHA256 with ErrBlockedByProfile.
+       * Tier Red retired password KDFs (PBKDF2-SHA1, PBKDF2-MD5, PBKDF1, EVP_BytesToKey)
+         are permanently excluded via rejectRetiredPasswordKdf.
+     - Enforces SafeSSL normative floors across all password KDFs: salt >= 16 octets and
+       derived key >= 16 octets, deterministically zeroizing caller output on every policy
+       rejection, floor violation, or cryptographic error.
+     - Zero heap allocations added by this wrapper; inherits exact transitive malloc == free
+       and zero hot-loop allocations from Fidelity.Cryptography.Kdf.
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int>.
+}///
+module SafeSSL.Kdf.Kdf
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Kdf.Pbkdf2
+open Fidelity.Cryptography.Kdf.Scrypt
+open Fidelity.Cryptography.Kdf.Argon2id
+open SafeSSL.Policy.Policy
+
+type KdfError =
+    | KdfPolicyRejected of PolicyError
+    | KdfCryptoFailed of CryptoError
+
+type KdfResult = {
+    Admission: AdmissionOutcome
+    BytesWritten: int
+}
+
+signature
+    val minSaltLen : int
+    val minDkLen : int
+
+    // Tier Red explicit ingress rejection (PBKDF2-SHA1, PBKDF2-MD5, PBKDF1, EVP_BytesToKey)
+    val rejectRetiredPasswordKdf (outDk: View<int>) : Result<KdfResult, KdfError>
+
+    // Tier Green PBKDF2-HMAC-SHA256 / SHA384 / SHA512 (RFC 8018 / NIST SP 800-132)
+    val derivePbkdf2Sha256Into (opts: PolicyOptions) (password: ReadOnlyView<int>) (salt: ReadOnlyView<int>) (iterations: int) (outDk: View<int>) : Result<KdfResult, KdfError>
+    val derivePbkdf2Sha384Into (opts: PolicyOptions) (password: ReadOnlyView<int>) (salt: ReadOnlyView<int>) (iterations: int) (outDk: View<int>) : Result<KdfResult, KdfError>
+    val derivePbkdf2Sha512Into (opts: PolicyOptions) (password: ReadOnlyView<int>) (salt: ReadOnlyView<int>) (iterations: int) (outDk: View<int>) : Result<KdfResult, KdfError>
+
+    // Tier Green scrypt (RFC 7914) with SafeSSL >= 16B salt and >= 16B output floors
+    val deriveScryptInto (opts: PolicyOptions) (password: ReadOnlyView<int>) (salt: ReadOnlyView<int>) (nCost: int) (r: int) (p: int) (outDk: View<int>) : Result<KdfResult, KdfError>
+    val deriveScryptWithBudgetInto (opts: PolicyOptions) (password: ReadOnlyView<int>) (salt: ReadOnlyView<int>) (nCost: int) (r: int) (p: int) (maxMemBytes: int) (outDk: View<int>) : Result<KdfResult, KdfError>
+
+    // Tier Green Argon2id (RFC 9106) with SafeSSL >= 16B salt and >= 16B output floors
+    val deriveArgon2idInto (opts: PolicyOptions) (password: ReadOnlyView<int>) (salt: ReadOnlyView<int>) (memoryKiB: int) (iterations: int) (lanes: int) (outTag: View<int>) : Result<KdfResult, KdfError>
+    val deriveArgon2idFullInto (opts: PolicyOptions) (password: ReadOnlyView<int>) (salt: ReadOnlyView<int>) (secret: ReadOnlyView<int>) (associatedData: ReadOnlyView<int>) (memoryKiB: int) (iterations: int) (lanes: int) (maxMemKiB: int) (outTag: View<int>) : Result<KdfResult, KdfError>
+end
+module Kdf : gradeZero =
+    let literal MIN_SALT_LEN = 16
+    let literal MIN_DK_LEN = 16
+
+    let minSaltLen = MIN_SALT_LEN
+    let minDkLen = MIN_DK_LEN
+
+    let mkOk (adm: AdmissionOutcome) (written: int) : Result<KdfResult, KdfError> =
+        Ok {
+            Admission = adm
+            BytesWritten = written
+        }
+
+    let rejectRetiredPasswordKdf (outDk: View<int>) : Result<KdfResult, KdfError> =
+        Octets.zeroize outDk
+        match Policy.rejectLegacyWireAlgorithm false with
+        | Error pe -> Error (KdfPolicyRejected pe)
+        | Ok _ -> Error (KdfPolicyRejected ErrTierRedPermanentlyExcluded)
+
+    let checkFloors (salt: ReadOnlyView<int>) (outDk: View<int>) : bool =
+        View.length salt >= MIN_SALT_LEN && View.length outDk >= MIN_DK_LEN
+
+    let derivePbkdf2Sha256Into
+        (opts: PolicyOptions)
+        (password: ReadOnlyView<int>)
+        (salt: ReadOnlyView<int>)
+        (iterations: int)
+        (outDk: View<int>) : Result<KdfResult, KdfError> =
+        match Policy.admit opts PrimPbkdf2Sha256 RoleMacOrKdf with
+        | Error pe ->
+            Octets.zeroize outDk
+            Error (KdfPolicyRejected pe)
+        | Ok adm ->
+            if not (checkFloors salt outDk) then
+                Octets.zeroize outDk
+                Error (KdfCryptoFailed InvalidLength)
+            else
+                match Pbkdf2.deriveSha256Into password salt iterations outDk with
+                | Ok () -> mkOk adm (View.length outDk)
+                | Error ce ->
+                    Octets.zeroize outDk
+                    Error (KdfCryptoFailed ce)
+
+    let derivePbkdf2Sha384Into
+        (opts: PolicyOptions)
+        (password: ReadOnlyView<int>)
+        (salt: ReadOnlyView<int>)
+        (iterations: int)
+        (outDk: View<int>) : Result<KdfResult, KdfError> =
+        match Policy.admit opts PrimPbkdf2Sha384 RoleMacOrKdf with
+        | Error pe ->
+            Octets.zeroize outDk
+            Error (KdfPolicyRejected pe)
+        | Ok adm ->
+            if not (checkFloors salt outDk) then
+                Octets.zeroize outDk
+                Error (KdfCryptoFailed InvalidLength)
+            else
+                match Pbkdf2.deriveSha384Into password salt iterations outDk with
+                | Ok () -> mkOk adm (View.length outDk)
+                | Error ce ->
+                    Octets.zeroize outDk
+                    Error (KdfCryptoFailed ce)
+
+    let derivePbkdf2Sha512Into
+        (opts: PolicyOptions)
+        (password: ReadOnlyView<int>)
+        (salt: ReadOnlyView<int>)
+        (iterations: int)
+        (outDk: View<int>) : Result<KdfResult, KdfError> =
+        match Policy.admit opts PrimPbkdf2Sha512 RoleMacOrKdf with
+        | Error pe ->
+            Octets.zeroize outDk
+            Error (KdfPolicyRejected pe)
+        | Ok adm ->
+            if not (checkFloors salt outDk) then
+                Octets.zeroize outDk
+                Error (KdfCryptoFailed InvalidLength)
+            else
+                match Pbkdf2.deriveSha512Into password salt iterations outDk with
+                | Ok () -> mkOk adm (View.length outDk)
+                | Error ce ->
+                    Octets.zeroize outDk
+                    Error (KdfCryptoFailed ce)
+
+    let deriveScryptWithBudgetInto
+        (opts: PolicyOptions)
+        (password: ReadOnlyView<int>)
+        (salt: ReadOnlyView<int>)
+        (nCost: int)
+        (r: int)
+        (p: int)
+        (maxMemBytes: int)
+        (outDk: View<int>) : Result<KdfResult, KdfError> =
+        match Policy.admit opts PrimScrypt RoleMacOrKdf with
+        | Error pe ->
+            Octets.zeroize outDk
+            Error (KdfPolicyRejected pe)
+        | Ok adm ->
+            if not (checkFloors salt outDk) then
+                Octets.zeroize outDk
+                Error (KdfCryptoFailed InvalidLength)
+            else
+                match Scrypt.deriveWithBudgetInto password salt nCost r p maxMemBytes outDk with
+                | Ok () -> mkOk adm (View.length outDk)
+                | Error ce ->
+                    Octets.zeroize outDk
+                    Error (KdfCryptoFailed ce)
+
+    let deriveScryptInto
+        (opts: PolicyOptions)
+        (password: ReadOnlyView<int>)
+        (salt: ReadOnlyView<int>)
+        (nCost: int)
+        (r: int)
+        (p: int)
+        (outDk: View<int>) : Result<KdfResult, KdfError> =
+        deriveScryptWithBudgetInto opts password salt nCost r p Scrypt.defaultMaxMemBytes outDk
+
+    let deriveArgon2idFullInto
+        (opts: PolicyOptions)
+        (password: ReadOnlyView<int>)
+        (salt: ReadOnlyView<int>)
+        (secret: ReadOnlyView<int>)
+        (associatedData: ReadOnlyView<int>)
+        (memoryKiB: int)
+        (iterations: int)
+        (lanes: int)
+        (maxMemKiB: int)
+        (outTag: View<int>) : Result<KdfResult, KdfError> =
+        match Policy.admit opts PrimArgon2id RoleMacOrKdf with
+        | Error pe ->
+            Octets.zeroize outTag
+            Error (KdfPolicyRejected pe)
+        | Ok adm ->
+            if not (checkFloors salt outTag) then
+                Octets.zeroize outTag
+                Error (KdfCryptoFailed InvalidLength)
+            else
+                match Argon2id.deriveFullInto password salt secret associatedData memoryKiB iterations lanes maxMemKiB outTag with
+                | Ok () -> mkOk adm (View.length outTag)
+                | Error ce ->
+                    Octets.zeroize outTag
+                    Error (KdfCryptoFailed ce)
+
+    let deriveArgon2idInto
+        (opts: PolicyOptions)
+        (password: ReadOnlyView<int>)
+        (salt: ReadOnlyView<int>)
+        (memoryKiB: int)
+        (iterations: int)
+        (lanes: int)
+        (outTag: View<int>) : Result<KdfResult, KdfError> =
+        match Policy.admit opts PrimArgon2id RoleMacOrKdf with
+        | Error pe ->
+            Octets.zeroize outTag
+            Error (KdfPolicyRejected pe)
+        | Ok adm ->
+            if not (checkFloors salt outTag) then
+                Octets.zeroize outTag
+                Error (KdfCryptoFailed InvalidLength)
+            else
+                match Argon2id.deriveInto password salt memoryKiB iterations lanes outTag with
+                | Ok () -> mkOk adm (View.length outTag)
+                | Error ce ->
+                    Octets.zeroize outTag
+                    Error (KdfCryptoFailed ce)
