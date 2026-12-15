@@ -1,0 +1,864 @@
+module SafeSSL.Tests.SymmetricPolicyTests
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open SafeSSL.Policy.Policy
+open SafeSSL.Symmetric.Symmetric
+
+let hexChars : int array =
+    [ 48; 49; 50; 51; 52; 53; 54; 55; 56; 57; 97; 98; 99; 100; 101; 102 ]
+
+let toHexLen (bytes: int array) (len: int) : string =
+    if len < 0 || len > bytes.Length then
+        "INVALID_LENGTH"
+    else
+        let out : int array = Array.zeroCreate (len * 2)
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            let b = bytes.[i]
+            if b < 0 || b > 255 then
+                ok <- false
+            else
+                out.[i * 2] <- hexChars.[(b >>> 4) &&& 15]
+                out.[i * 2 + 1] <- hexChars.[b &&& 15]
+            i <- i + 1
+        if ok then String.fromBytes out else "INVALID_OCTET"
+
+let toHex (bytes: int array) : string =
+    toHexLen bytes bytes.Length
+
+let hexNibble (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 97 && c <= 102 then c - 87
+    elif c >= 65 && c <= 70 then c - 55
+    else -1
+
+let fromHex (s: string) : int array option =
+    if s = "empty" then Some (Array.zeroCreate 0)
+    else
+        let raw = String.toBytes s
+        if (raw.Length &&& 1) <> 0 then None
+        else
+            let n = raw.Length >>> 1
+            let out : int array = Array.zeroCreate n
+            let mutable ok = true
+            let mutable i = 0
+            while i < n && ok do
+                let hi = hexNibble raw.[i * 2]
+                let lo = hexNibble raw.[i * 2 + 1]
+                if hi < 0 || lo < 0 then ok <- false
+                else out.[i] <- (hi <<< 4) ||| lo
+                i <- i + 1
+            if ok then Some out else None
+
+let mustHex (s: string) : int array =
+    match fromHex s with
+    | Some a -> a
+    | None -> Array.zeroCreate 0
+
+let fillConst (buf: int array) (v: int) : unit =
+    let mutable i = 0
+    while i < buf.Length do
+        buf.[i] <- v
+        i <- i + 1
+
+let allZero (buf: int array) : bool =
+    let mutable acc = 0
+    let mutable i = 0
+    while i < buf.Length do
+        acc <- acc ||| buf.[i]
+        i <- i + 1
+    acc = 0
+
+let policyErrCode (e: PolicyError) : int =
+    match e with
+    | ErrLegacyClassicalKeyRetired -> 1
+    | ErrTierRedPermanentlyExcluded -> 2
+    | ErrAmberOptInRequired -> 3
+    | ErrBlockedByProfile -> 4
+    | ErrProhibitedForUsageRole -> 5
+    | ErrHybridDisabledInPurePq -> 6
+
+let cryptoErrCode (e: CryptoError) : int =
+    match e with
+    | InvalidPublicInput -> 10
+    | InvalidOctet _ -> 11
+    | InvalidLength -> 12
+    | AuthenticationFailed -> 13
+    | StaleKeyReference -> 14
+    | UnavailableCapability -> 15
+    | ExhaustedRandomness -> 16
+    | ResourceExhausted -> 17
+    | DeviceFault -> 18
+
+let symErrCode (e: SymmetricError) : int =
+    match e with
+    | PolicyRejected pe -> policyErrCode pe
+    | CryptoFailed ce -> cryptoErrCode ce
+
+let isPolicyErr (expected: PolicyError) (res: Result<SymmetricResult, SymmetricError>) : bool =
+    match res with
+    | Error (PolicyRejected pe) -> policyErrCode pe = policyErrCode expected
+    | _ -> false
+
+let isCryptoErr (expected: CryptoError) (res: Result<SymmetricResult, SymmetricError>) : bool =
+    match res with
+    | Error (CryptoFailed ce) -> cryptoErrCode ce = cryptoErrCode expected
+    | _ -> false
+
+let isGreenOk (expectedBytes: int) (res: Result<SymmetricResult, SymmetricError>) : bool =
+    match res with
+    | Ok r ->
+        r.Admission.Tier = TierGreen
+        && r.Admission.Warning = WarnNone
+        && r.WarningTag = ""
+        && r.BytesWritten = expectedBytes
+    | Error _ -> false
+
+let isAmberOk (expectedWarn: WarningCode) (expectedTag: string) (expectedBytes: int) (res: Result<SymmetricResult, SymmetricError>) : bool =
+    match res with
+    | Ok r ->
+        r.Admission.Tier = TierAmber
+        && r.Admission.Warning = expectedWarn
+        && r.WarningTag = expectedTag
+        && r.BytesWritten = expectedBytes
+    | Error _ -> false
+
+let checkCond (counts: int array) (name: string) (cond: bool) : unit =
+    if cond then
+        counts.[0] <- counts.[0] + 1
+    else
+        counts.[1] <- counts.[1] + 1
+        Console.writeln $"FAIL: {name}"
+
+let runAllTests () : int =
+    let counts : int array = Array.zeroCreate 2
+    let emptyArr : int array = Array.zeroCreate 0
+
+    let defOpts = Policy.defaultOptions
+    let cnsaOpts = Policy.cnsa20Options
+    let strictOpts = Policy.pqStrictOptions
+    let pureOpts = Policy.purePqOptions
+    let interopOpts : PolicyOptions = {
+        Profile = ProfileNistGeneralInterop
+        AllowAes128 = true
+        AllowUnauthenticatedModes = true
+        AllowLegacyCbcDecrypt = true
+        AllowNonCryptoChecksums = false
+    }
+    let allOptInDefault : PolicyOptions = {
+        Profile = ProfileDefaultPq
+        AllowAes128 = true
+        AllowUnauthenticatedModes = true
+        AllowLegacyCbcDecrypt = true
+        AllowNonCryptoChecksums = false
+    }
+    let allOptInCnsa : PolicyOptions = {
+        Profile = ProfileCnsa20
+        AllowAes128 = true
+        AllowUnauthenticatedModes = true
+        AllowLegacyCbcDecrypt = true
+        AllowNonCryptoChecksums = false
+    }
+    let allOptInStrict : PolicyOptions = {
+        Profile = ProfilePqStrict
+        AllowAes128 = true
+        AllowUnauthenticatedModes = true
+        AllowLegacyCbcDecrypt = true
+        AllowNonCryptoChecksums = false
+    }
+    let allOptInPure : PolicyOptions = {
+        Profile = ProfilePurePq
+        AllowAes128 = true
+        AllowUnauthenticatedModes = true
+        AllowLegacyCbcDecrypt = true
+        AllowNonCryptoChecksums = false
+    }
+    let onlyAes128Opts : PolicyOptions = {
+        Profile = ProfileDefaultPq
+        AllowAes128 = true
+        AllowUnauthenticatedModes = false
+        AllowLegacyCbcDecrypt = false
+        AllowNonCryptoChecksums = false
+    }
+    let onlyUnauthOpts : PolicyOptions = {
+        Profile = ProfileDefaultPq
+        AllowAes128 = false
+        AllowUnauthenticatedModes = true
+        AllowLegacyCbcDecrypt = false
+        AllowNonCryptoChecksums = false
+    }
+    let onlyCbcOpts : PolicyOptions = {
+        Profile = ProfileDefaultPq
+        AllowAes128 = false
+        AllowUnauthenticatedModes = false
+        AllowLegacyCbcDecrypt = true
+        AllowNonCryptoChecksums = false
+    }
+
+    // =========================================================================
+    // 1. Test harness discriminators, warning code strings/advisories & Tier Red rejection
+    // =========================================================================
+    let badHiOct : int array = [ 360 ]
+    let badNegOct : int array = [ -1 ]
+    checkCond counts "test_harness_error_and_octet_discriminators" (
+        toHex badHiOct = "INVALID_OCTET"
+        && toHex badNegOct = "INVALID_OCTET"
+        && cryptoErrCode AuthenticationFailed <> cryptoErrCode InvalidLength
+        && cryptoErrCode AuthenticationFailed <> cryptoErrCode InvalidPublicInput
+        && cryptoErrCode AuthenticationFailed <> cryptoErrCode DeviceFault
+        && not (isCryptoErr InvalidLength (Error (CryptoFailed AuthenticationFailed)))
+    )
+
+    checkCond counts "warning_code_strings_exact" (
+        Symmetric.warningCodeString WarnNone = ""
+        && Symmetric.warningCodeString WarnReducedSymmetricMargin = "SAFESSL_WARN_REDUCED_SYMMETRIC_MARGIN"
+        && Symmetric.warningCodeString WarnUnauthenticatedCipherMode = "SAFESSL_WARN_UNAUTHENTICATED_CIPHER_MODE"
+        && Symmetric.warningCodeString WarnCbcPaddingRisk = "SAFESSL_WARN_CBC_PADDING_RISK"
+        && Symmetric.warningCodeString WarnCollisionBrokenDigest = "SAFESSL_WARN_COLLISION_BROKEN_DIGEST"
+        && Symmetric.warningAdvisory WarnNone = ""
+        && Symmetric.warningAdvisory WarnReducedSymmetricMargin = "SAFESSL_WARN_REDUCED_SYMMETRIC_MARGIN: 128-bit symmetric key has reduced post-quantum Grover margin (64-bit); prefer AES-256-GCM or ChaCha20-Poly1305."
+        && Symmetric.warningAdvisory WarnUnauthenticatedCipherMode = "SAFESSL_WARN_UNAUTHENTICATED_CIPHER_MODE: mode provides confidentiality without integrity authentication; use AEAD unless strictly scoped to storage/stream migration."
+        && Symmetric.warningAdvisory WarnCbcPaddingRisk = "SAFESSL_WARN_CBC_PADDING_RISK: decrypt-only legacy CBC migration helper; although unpadding is constant-time, exposing pad-error status to untrusted callers creates an API-level padding oracle."
+        && Symmetric.warningAdvisory WarnCollisionBrokenDigest = "SAFESSL_WARN_COLLISION_BROKEN_DIGEST: collision-broken digest restricted strictly to non-cryptographic checksums."
+    )
+
+    let redBuf : int array = Array.zeroCreate 16
+    fillConst redBuf 0xAA
+    checkCond counts "neg_tier_red_symmetric_rejected_and_wiped" (
+        isPolicyErr ErrTierRedPermanentlyExcluded (Symmetric.rejectRetiredSymmetricCipher (View.ofArray redBuf))
+        && allZero redBuf
+    )
+
+    // =========================================================================
+    // 2. Tier Green AEAD: AES-256-GCM (Default + CNSA-2.0 + Overlap + Role/Tamper Negatives)
+    // =========================================================================
+    let g256K = mustHex "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308"
+    let gIv12 = mustHex "cafebabefacedbaddecaf888"
+    let gAad = mustHex "feedfacedeadbeeffeedfacedeadbeefabaddad2"
+    let gPt = mustHex "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39"
+    let gCt : int array = Array.zeroCreate gPt.Length
+    let gTag : int array = Array.zeroCreate 16
+    let gDec : int array = Array.zeroCreate gPt.Length
+
+    let rG256S = Symmetric.sealAes256GcmInto defOpts RoleGeneralAead (View.asReadOnly (View.ofArray g256K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.asReadOnly (View.ofArray gPt)) (View.ofArray gCt) (View.ofArray gTag)
+    let rG256O = Symmetric.openAes256GcmInto cnsaOpts RoleTlsCipherSuite (View.asReadOnly (View.ofArray g256K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.asReadOnly (View.ofArray gCt)) (View.asReadOnly (View.ofArray gTag)) (View.ofArray gDec)
+    checkCond counts "green_aes256_gcm_default_and_cnsa20_kat" (
+        isGreenOk gPt.Length rG256S && isGreenOk gPt.Length rG256O
+        && toHex gCt = "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662"
+        && toHex gTag = "76fc6ece0f4e1768cddf8853bb2d551b"
+        && toHex gDec = toHex gPt
+    )
+
+    // AES-256-GCM overlap safety (+1 shift on BOTH seal & open, plus seal ct overlapping aad!)
+    let ovG256 : int array = Array.zeroCreate (gPt.Length + 1)
+    let ovTag : int array = Array.zeroCreate 16
+    let mutable oi = 0
+    while oi < gPt.Length do
+        ovG256.[oi] <- gPt.[oi]
+        oi <- oi + 1
+    let rG256OvS = Symmetric.sealAes256GcmInto defOpts RoleGeneralAead (View.asReadOnly (View.ofArray g256K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.slice 0 (gPt.Length - 1) (View.asReadOnly (View.ofArray ovG256))) (View.slice 1 gPt.Length (View.ofArray ovG256)) (View.ofArray ovTag)
+    let mutable g256OvOk = isGreenOk gPt.Length rG256OvS && toHex ovTag = toHex gTag
+    oi <- 0
+    while oi < gCt.Length && g256OvOk do
+        if ovG256.[oi + 1] <> gCt.[oi] then g256OvOk <- false
+        oi <- oi + 1
+    oi <- 0
+    while oi < gCt.Length do
+        ovG256.[oi] <- gCt.[oi]
+        oi <- oi + 1
+    let rG256OvO = Symmetric.openAes256GcmInto defOpts RoleGeneralAead (View.asReadOnly (View.ofArray g256K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.slice 0 (gCt.Length - 1) (View.asReadOnly (View.ofArray ovG256))) (View.asReadOnly (View.ofArray gTag)) (View.slice 1 gCt.Length (View.ofArray ovG256))
+    if not (isGreenOk gPt.Length rG256OvO) then g256OvOk <- false
+    oi <- 0
+    while oi < gPt.Length && g256OvOk do
+        if ovG256.[oi + 1] <> gPt.[oi] then g256OvOk <- false
+        oi <- oi + 1
+    let ovAad256 : int array = Array.zeroCreate gPt.Length
+    oi <- 0
+    while oi < gAad.Length do
+        ovAad256.[oi] <- gAad.[oi]
+        oi <- oi + 1
+    let rG256OvAad = Symmetric.sealAes256GcmInto defOpts RoleGeneralAead (View.asReadOnly (View.ofArray g256K)) (View.asReadOnly (View.ofArray gIv12)) (View.slice 0 (gAad.Length - 1) (View.asReadOnly (View.ofArray ovAad256))) (View.asReadOnly (View.ofArray gPt)) (View.ofArray ovAad256) (View.ofArray ovTag)
+    if not (isGreenOk gPt.Length rG256OvAad) || toHex ovAad256 <> toHex gCt || toHex ovTag <> toHex gTag then g256OvOk <- false
+    checkCond counts "green_aes256_gcm_partial_overlap_and_aad_overlap" g256OvOk
+
+    // AES-256-GCM wrong role & tag tamper wipe poisoned outputs!
+    fillConst gDec 0xAA
+    fillConst ovTag 0xBB
+    let rG256BadRoleS = Symmetric.sealAes256GcmInto defOpts RoleStorageEncryption (View.asReadOnly (View.ofArray g256K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.asReadOnly (View.ofArray gPt)) (View.ofArray gDec) (View.ofArray ovTag)
+    let g256BadRoleSWiped = allZero gDec && allZero ovTag
+    fillConst gDec 0xCC
+    let rG256BadRoleO = Symmetric.openAes256GcmInto defOpts RoleKeyWrap (View.asReadOnly (View.ofArray g256K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.asReadOnly (View.ofArray gCt)) (View.asReadOnly (View.ofArray gTag)) (View.ofArray gDec)
+    let g256BadRoleOWiped = allZero gDec
+    gTag.[15] <- gTag.[15] ^^^ 1
+    fillConst gDec 0xDD
+    let rG256Tamper = Symmetric.openAes256GcmInto defOpts RoleGeneralAead (View.asReadOnly (View.ofArray g256K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.asReadOnly (View.ofArray gCt)) (View.asReadOnly (View.ofArray gTag)) (View.ofArray gDec)
+    checkCond counts "neg_green_aes256_gcm_role_and_tamper_wipe" (
+        isPolicyErr ErrProhibitedForUsageRole rG256BadRoleS && g256BadRoleSWiped
+        && isPolicyErr ErrProhibitedForUsageRole rG256BadRoleO && g256BadRoleOWiped
+        && isCryptoErr AuthenticationFailed rG256Tamper && allZero gDec
+    )
+
+    // =========================================================================
+    // 3. Tier Green AEAD: AES-192-GCM, AES-256-GCM-SIV, AES-256-CCM, ChaCha20, XChaCha20
+    // =========================================================================
+    let g192K = mustHex "feffe9928665731c6d6a8f9467308308feffe9928665731c"
+    let rG192S = Symmetric.sealAes192GcmInto defOpts (View.asReadOnly (View.ofArray g192K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.asReadOnly (View.ofArray gPt)) (View.ofArray gCt) (View.ofArray gTag)
+    let rG192O = Symmetric.openAes192GcmInto defOpts (View.asReadOnly (View.ofArray g192K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.asReadOnly (View.ofArray gCt)) (View.asReadOnly (View.ofArray gTag)) (View.ofArray gDec)
+    checkCond counts "green_aes192_gcm_default_kat" (
+        isGreenOk gPt.Length rG192S && isGreenOk gPt.Length rG192O
+        && toHex gCt = "3980ca0b3c00e841eb06fac4872a2757859e1ceaa6efd984628593b40ca1e19c7d773d00c144c525ac619d18c84a3f4718e2448b2fe324d9ccda2710"
+        && toHex gTag = "2519498e80f1478f37ba55bd6d27618c"
+        && toHex gDec = toHex gPt
+    )
+    fillConst gDec 0xAA
+    fillConst ovTag 0xBB
+    let rG192CnsaS = Symmetric.sealAes192GcmInto cnsaOpts (View.asReadOnly (View.ofArray g192K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.asReadOnly (View.ofArray gPt)) (View.ofArray gDec) (View.ofArray ovTag)
+    let g192CnsaSWiped = allZero gDec && allZero ovTag
+    fillConst gDec 0xCC
+    let rG192CnsaO = Symmetric.openAes192GcmInto cnsaOpts (View.asReadOnly (View.ofArray g192K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.asReadOnly (View.ofArray gCt)) (View.asReadOnly (View.ofArray gTag)) (View.ofArray gDec)
+    checkCond counts "neg_aes192_gcm_blocked_under_cnsa20_and_wiped" (
+        isPolicyErr ErrBlockedByProfile rG192CnsaS && g192CnsaSWiped
+        && isPolicyErr ErrBlockedByProfile rG192CnsaO && allZero gDec
+    )
+
+    // AES-256-GCM-SIV: admitted under DefaultPq, blocked under CNSA-2.0
+    let sivK = mustHex "0100000000000000000000000000000000000000000000000000000000000000"
+    let sivN = mustHex "030000000000000000000000"
+    let sivPt = mustHex "0100000000000000000000000000000002000000000000000000000000000000"
+    let sivCt : int array = Array.zeroCreate 32
+    let sivTag : int array = Array.zeroCreate 16
+    let sivDec : int array = Array.zeroCreate 32
+    let rSivS = Symmetric.sealAes256GcmSivInto defOpts (View.asReadOnly (View.ofArray sivK)) (View.asReadOnly (View.ofArray sivN)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray sivPt)) (View.ofArray sivCt) (View.ofArray sivTag)
+    let rSivO = Symmetric.openAes256GcmSivInto defOpts (View.asReadOnly (View.ofArray sivK)) (View.asReadOnly (View.ofArray sivN)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray sivCt)) (View.asReadOnly (View.ofArray sivTag)) (View.ofArray sivDec)
+    checkCond counts "green_aes256_gcm_siv_default_kat" (
+        isGreenOk 32 rSivS && isGreenOk 32 rSivO
+        && toHex sivCt = "4a6a9db4c8c6549201b9edb53006cba821ec9cf850948a7c86c68ac7539d027f"
+        && toHex sivTag = "e819e63abcd020b006a976397632eb5d"
+        && toHex sivDec = toHex sivPt
+    )
+    fillConst sivDec 0xAA
+    fillConst ovTag 0xBB
+    let rSivCnsaS = Symmetric.sealAes256GcmSivInto cnsaOpts (View.asReadOnly (View.ofArray sivK)) (View.asReadOnly (View.ofArray sivN)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray sivPt)) (View.ofArray sivDec) (View.ofArray ovTag)
+    let sivCnsaSWiped = allZero sivDec && allZero ovTag
+    fillConst sivDec 0xCC
+    let rSivCnsaO = Symmetric.openAes256GcmSivInto cnsaOpts (View.asReadOnly (View.ofArray sivK)) (View.asReadOnly (View.ofArray sivN)) (View.asReadOnly (View.ofArray emptyArr)) (View.asReadOnly (View.ofArray sivCt)) (View.asReadOnly (View.ofArray sivTag)) (View.ofArray sivDec)
+    checkCond counts "neg_aes256_gcm_siv_blocked_under_cnsa20_and_wiped" (
+        isPolicyErr ErrBlockedByProfile rSivCnsaS && sivCnsaSWiped
+        && isPolicyErr ErrBlockedByProfile rSivCnsaO && allZero sivDec
+    )
+
+    // AES-256-CCM: admitted under BOTH DefaultPq AND CNSA-2.0!
+    let ccmK = mustHex "705334e30f53dd2f92d190d2c1437c8772f940c55aa35e562214ed45bd458ffe"
+    let ccmN = mustHex "a544218dadd3c1"
+    let ccmAad = mustHex "d3d5424e20fbec43ae495353ed830271515ab104f8860c988d15b6d36c038eab"
+    let ccmPt = mustHex "78c46e3249ca28e1ef0531d80fd37c124d9aecb7be6668e3"
+    let ccmCt : int array = Array.zeroCreate ccmPt.Length
+    let ccmTag : int array = Array.zeroCreate 16
+    let ccmDec : int array = Array.zeroCreate ccmPt.Length
+    let rCcmS = Symmetric.sealAes256CcmInto cnsaOpts (View.asReadOnly (View.ofArray ccmK)) (View.asReadOnly (View.ofArray ccmN)) (View.asReadOnly (View.ofArray ccmAad)) (View.asReadOnly (View.ofArray ccmPt)) (View.ofArray ccmCt) (View.ofArray ccmTag)
+    let rCcmO = Symmetric.openAes256CcmInto defOpts (View.asReadOnly (View.ofArray ccmK)) (View.asReadOnly (View.ofArray ccmN)) (View.asReadOnly (View.ofArray ccmAad)) (View.asReadOnly (View.ofArray ccmCt)) (View.asReadOnly (View.ofArray ccmTag)) (View.ofArray ccmDec)
+    checkCond counts "green_aes256_ccm_default_and_cnsa20_kat" (
+        isGreenOk ccmPt.Length rCcmS && isGreenOk ccmPt.Length rCcmO
+        && toHex ccmCt = "3341168eb8c48468c414347fb08f71d2086f7c2d1bd581ce"
+        && toHex ccmTag = "1ac68bd42f5ec7fa7e068cc0ecd79c2a"
+        && toHex ccmDec = toHex ccmPt
+    )
+    ccmTag.[0] <- ccmTag.[0] ^^^ 1
+    fillConst ccmDec 0xDD
+    checkCond counts "neg_green_aes256_ccm_tamper_wipes" (
+        isCryptoErr AuthenticationFailed (Symmetric.openAes256CcmInto cnsaOpts (View.asReadOnly (View.ofArray ccmK)) (View.asReadOnly (View.ofArray ccmN)) (View.asReadOnly (View.ofArray ccmAad)) (View.asReadOnly (View.ofArray ccmCt)) (View.asReadOnly (View.ofArray ccmTag)) (View.ofArray ccmDec))
+        && allZero ccmDec
+    )
+
+    // ChaCha20-Poly1305: RFC 8439 KAT + overlap (+1 shift) + blocked under CNSA-2.0 + tamper wipe
+    let ccK = mustHex "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"
+    let ccN = mustHex "070000004041424344454647"
+    let ccAad = mustHex "50515253c0c1c2c3c4c5c6c7"
+    let ccPt = String.toBytes "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    let ccCt : int array = Array.zeroCreate ccPt.Length
+    let ccTag : int array = Array.zeroCreate 16
+    let ccDec : int array = Array.zeroCreate ccPt.Length
+    let rCcS = Symmetric.sealChaCha20Poly1305Into defOpts RoleTlsCipherSuite (View.asReadOnly (View.ofArray ccK)) (View.asReadOnly (View.ofArray ccN)) (View.asReadOnly (View.ofArray ccAad)) (View.asReadOnly (View.ofArray ccPt)) (View.ofArray ccCt) (View.ofArray ccTag)
+    let rCcO = Symmetric.openChaCha20Poly1305Into defOpts RoleGeneralAead (View.asReadOnly (View.ofArray ccK)) (View.asReadOnly (View.ofArray ccN)) (View.asReadOnly (View.ofArray ccAad)) (View.asReadOnly (View.ofArray ccCt)) (View.asReadOnly (View.ofArray ccTag)) (View.ofArray ccDec)
+    checkCond counts "green_chacha20_poly1305_rfc8439_kat" (
+        isGreenOk ccPt.Length rCcS && isGreenOk ccPt.Length rCcO
+        && toHex ccTag = "1ae10b594f09e26a7e902ecbd0600691"
+        && toHex ccDec = toHex ccPt
+    )
+    let ovCc : int array = Array.zeroCreate (ccPt.Length + 1)
+    oi <- 0
+    while oi < ccPt.Length do
+        ovCc.[oi] <- ccPt.[oi]
+        oi <- oi + 1
+    let rCcOvS = Symmetric.sealChaCha20Poly1305Into defOpts RoleGeneralAead (View.asReadOnly (View.ofArray ccK)) (View.asReadOnly (View.ofArray ccN)) (View.asReadOnly (View.ofArray ccAad)) (View.slice 0 (ccPt.Length - 1) (View.asReadOnly (View.ofArray ovCc))) (View.slice 1 ccPt.Length (View.ofArray ovCc)) (View.ofArray ovTag)
+    let mutable ccOvOk = isGreenOk ccPt.Length rCcOvS && toHex ovTag = toHex ccTag
+    oi <- 0
+    while oi < ccCt.Length && ccOvOk do
+        if ovCc.[oi + 1] <> ccCt.[oi] then ccOvOk <- false
+        oi <- oi + 1
+    oi <- 0
+    while oi < ccCt.Length do
+        ovCc.[oi] <- ccCt.[oi]
+        oi <- oi + 1
+    let rCcOvO = Symmetric.openChaCha20Poly1305Into defOpts RoleGeneralAead (View.asReadOnly (View.ofArray ccK)) (View.asReadOnly (View.ofArray ccN)) (View.asReadOnly (View.ofArray ccAad)) (View.slice 0 (ccCt.Length - 1) (View.asReadOnly (View.ofArray ovCc))) (View.asReadOnly (View.ofArray ccTag)) (View.slice 1 ccCt.Length (View.ofArray ovCc))
+    if not (isGreenOk ccPt.Length rCcOvO) then ccOvOk <- false
+    oi <- 0
+    while oi < ccPt.Length && ccOvOk do
+        if ovCc.[oi + 1] <> ccPt.[oi] then ccOvOk <- false
+        oi <- oi + 1
+    checkCond counts "green_chacha20_poly1305_partial_overlap_shift1" ccOvOk
+
+    fillConst ccDec 0xAA
+    fillConst ovTag 0xBB
+    let rCcCnsaS = Symmetric.sealChaCha20Poly1305Into cnsaOpts RoleTlsCipherSuite (View.asReadOnly (View.ofArray ccK)) (View.asReadOnly (View.ofArray ccN)) (View.asReadOnly (View.ofArray ccAad)) (View.asReadOnly (View.ofArray ccPt)) (View.ofArray ccDec) (View.ofArray ovTag)
+    let ccCnsaSWiped = allZero ccDec && allZero ovTag
+    fillConst ccDec 0xCC
+    let rCcCnsaO = Symmetric.openChaCha20Poly1305Into cnsaOpts RoleTlsCipherSuite (View.asReadOnly (View.ofArray ccK)) (View.asReadOnly (View.ofArray ccN)) (View.asReadOnly (View.ofArray ccAad)) (View.asReadOnly (View.ofArray ccCt)) (View.asReadOnly (View.ofArray ccTag)) (View.ofArray ccDec)
+    let ccCnsaOWiped = allZero ccDec
+    ccTag.[0] <- ccTag.[0] ^^^ 1
+    fillConst ccDec 0xDD
+    let rCcTamper = Symmetric.openChaCha20Poly1305Into defOpts RoleGeneralAead (View.asReadOnly (View.ofArray ccK)) (View.asReadOnly (View.ofArray ccN)) (View.asReadOnly (View.ofArray ccAad)) (View.asReadOnly (View.ofArray ccCt)) (View.asReadOnly (View.ofArray ccTag)) (View.ofArray ccDec)
+    checkCond counts "neg_chacha20_cnsa20_blocked_and_tamper_wiped" (
+        isPolicyErr ErrBlockedByProfile rCcCnsaS && ccCnsaSWiped
+        && isPolicyErr ErrBlockedByProfile rCcCnsaO && ccCnsaOWiped
+        && isCryptoErr AuthenticationFailed rCcTamper && allZero ccDec
+    )
+
+    // XChaCha20-Poly1305: admitted under DefaultPq, blocked under CNSA-2.0
+    let xcN24 = mustHex "404142434445464748494a4b4c4d4e4f5051525354555657"
+    let xcCt : int array = Array.zeroCreate ccPt.Length
+    let xcTag : int array = Array.zeroCreate 16
+    let xcDec : int array = Array.zeroCreate ccPt.Length
+    let rXcS = Symmetric.sealXChaCha20Poly1305Into defOpts (View.asReadOnly (View.ofArray ccK)) (View.asReadOnly (View.ofArray xcN24)) (View.asReadOnly (View.ofArray ccAad)) (View.asReadOnly (View.ofArray ccPt)) (View.ofArray xcCt) (View.ofArray xcTag)
+    let rXcO = Symmetric.openXChaCha20Poly1305Into defOpts (View.asReadOnly (View.ofArray ccK)) (View.asReadOnly (View.ofArray xcN24)) (View.asReadOnly (View.ofArray ccAad)) (View.asReadOnly (View.ofArray xcCt)) (View.asReadOnly (View.ofArray xcTag)) (View.ofArray xcDec)
+    checkCond counts "green_xchacha20_default_kat" (
+        isGreenOk ccPt.Length rXcS && isGreenOk ccPt.Length rXcO
+        && toHex xcTag = "c0875924c1c7987947deafd8780acf49"
+        && toHex xcDec = toHex ccPt
+    )
+    fillConst xcDec 0xAA
+    fillConst ovTag 0xBB
+    let rXcCnsaS = Symmetric.sealXChaCha20Poly1305Into cnsaOpts (View.asReadOnly (View.ofArray ccK)) (View.asReadOnly (View.ofArray xcN24)) (View.asReadOnly (View.ofArray ccAad)) (View.asReadOnly (View.ofArray ccPt)) (View.ofArray xcDec) (View.ofArray ovTag)
+    let xcCnsaSWiped = allZero xcDec && allZero ovTag
+    fillConst xcDec 0xCC
+    let rXcCnsaO = Symmetric.openXChaCha20Poly1305Into cnsaOpts (View.asReadOnly (View.ofArray ccK)) (View.asReadOnly (View.ofArray xcN24)) (View.asReadOnly (View.ofArray ccAad)) (View.asReadOnly (View.ofArray xcCt)) (View.asReadOnly (View.ofArray xcTag)) (View.ofArray xcDec)
+    checkCond counts "neg_xchacha20_cnsa20_blocked_and_wiped" (
+        isPolicyErr ErrBlockedByProfile rXcCnsaS && xcCnsaSWiped
+        && isPolicyErr ErrBlockedByProfile rXcCnsaO && allZero xcDec
+    )
+
+    // =========================================================================
+    // 4. Tier Green Key Wrap (KW + KWP) & AES-256-CMAC (Default + CNSA-2.0)
+    // =========================================================================
+    let kwKek = mustHex "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let kwPt16 = mustHex "00112233445566778899aabbccddeeff"
+    let kwCt24 : int array = Array.zeroCreate 24
+    let kwOut16 : int array = Array.zeroCreate 16
+    let rKwW = Symmetric.wrapAes256KwInto cnsaOpts (View.asReadOnly (View.ofArray kwKek)) (View.asReadOnly (View.ofArray kwPt16)) (View.ofArray kwCt24)
+    let rKwU = Symmetric.unwrapAes256KwInto defOpts (View.asReadOnly (View.ofArray kwKek)) (View.asReadOnly (View.ofArray kwCt24)) (View.ofArray kwOut16)
+    checkCond counts "green_aes256_kw_cnsa20_kat" (
+        isGreenOk 24 rKwW && isGreenOk 16 rKwU
+        && toHex kwCt24 = "64e8c3f9ce0f5ba263e9777905818a2a93c8191e7d6e8ae7"
+        && toHex kwOut16 = toHex kwPt16
+    )
+    kwCt24.[0] <- kwCt24.[0] ^^^ 1
+    fillConst kwOut16 0xCC
+    checkCond counts "neg_green_aes256_kw_tamper_wipes" (
+        isCryptoErr AuthenticationFailed (Symmetric.unwrapAes256KwInto cnsaOpts (View.asReadOnly (View.ofArray kwKek)) (View.asReadOnly (View.ofArray kwCt24)) (View.ofArray kwOut16))
+        && allZero kwOut16
+    )
+
+    let kwpPt5 = mustHex "68656c6c6f"
+    let kwpCt16 : int array = Array.zeroCreate 16
+    let kwpOut8 : int array = Array.zeroCreate 8
+    let rKwpW = Symmetric.wrapAes256KwpInto cnsaOpts (View.asReadOnly (View.ofArray kwKek)) (View.asReadOnly (View.ofArray kwpPt5)) (View.ofArray kwpCt16)
+    let rKwpU = Symmetric.unwrapAes256KwpInto cnsaOpts (View.asReadOnly (View.ofArray kwKek)) (View.asReadOnly (View.ofArray kwpCt16)) (View.ofArray kwpOut8)
+    checkCond counts "green_aes256_kwp_cnsa20_roundtrip" (
+        isGreenOk 16 rKwpW && isGreenOk 5 rKwpU
+        && toHexLen kwpOut8 5 = toHex kwpPt5
+    )
+
+    let cmacKey = mustHex "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4"
+    let cmacM16 = mustHex "6bc1bee22e409f96e93d7e117393172a"
+    let cmacTag : int array = Array.zeroCreate 16
+    let rCmMac = Symmetric.macAes256CmacInto cnsaOpts (View.asReadOnly (View.ofArray cmacKey)) (View.asReadOnly (View.ofArray cmacM16)) (View.ofArray cmacTag)
+    let rCmVer = Symmetric.verifyAes256Cmac16 cnsaOpts (View.asReadOnly (View.ofArray cmacKey)) (View.asReadOnly (View.ofArray cmacM16)) (View.asReadOnly (View.ofArray cmacTag))
+    let cmacBadTag = mustHex "28a7023f452e8f83"
+    let rCmVer8 = Symmetric.verifyAes256CmacLen cnsaOpts 8 (View.asReadOnly (View.ofArray cmacKey)) (View.asReadOnly (View.ofArray cmacM16)) (View.asReadOnly (View.ofArray cmacBadTag))
+    let cmacVerOk =
+        match rCmVer, rCmVer8 with
+        | Ok v1, Ok v2 ->
+            v1.Admission.Tier = TierGreen && v1.WarningTag = "" && v1.Verified
+            && v2.Admission.Tier = TierGreen && not v2.Verified
+        | _ -> false
+    checkCond counts "green_aes256_cmac_cnsa20_oneshot_and_verify" (
+        isGreenOk 16 rCmMac && toHex cmacTag = "28a7023f452e8f82bd4bf28d8c37c35c" && cmacVerOk
+    )
+
+    // Streaming CMAC wrapper + permanent retirement check
+    let cmacStreamOk =
+        match Symmetric.createAes256Cmac cnsaOpts (View.asReadOnly (View.ofArray cmacKey)) with
+        | Error _ -> false
+        | Ok sess ->
+            let adm = Symmetric.cmacSessionAdmission sess
+            let r0 = Symmetric.isAes256CmacRetired sess
+            let u1 = Symmetric.updateAes256Cmac sess (View.slice 0 7 (View.asReadOnly (View.ofArray cmacM16)))
+            let u2 = Symmetric.updateAes256Cmac sess (View.slice 8 15 (View.asReadOnly (View.ofArray cmacM16)))
+            let sTag : int array = Array.zeroCreate 16
+            let f1 = Symmetric.finalizeAes256CmacInto sess (View.ofArray sTag)
+            let r1 = Symmetric.isAes256CmacRetired sess
+            let probe : int array = Array.zeroCreate 16
+            fillConst probe 0xEE
+            let f2 = Symmetric.finalizeAes256CmacInto sess (View.ofArray probe)
+            let uOk = match u1, u2, f1 with | Ok (), Ok (), Ok () -> true | _ -> false
+            let f2Ok = match f2 with | Error InvalidPublicInput -> true | _ -> false
+            adm.Tier = TierGreen && adm.Warning = WarnNone
+            && (not r0) && r1 && uOk
+            && toHex sTag = "28a7023f452e8f82bd4bf28d8c37c35c"
+            && f2Ok && allZero probe
+    checkCond counts "green_aes256_cmac_streaming_and_retirement" cmacStreamOk
+
+    // =========================================================================
+    // 5. Tier Amber: AES-128-GCM (fail-closed default, cross-flag isolation, opt-in WARN, CNSA/PQ-STRICT/PURE-PQ hard-block, wrong role)
+    // =========================================================================
+    let g128K = mustHex "feffe9928665731c6d6a8f9467308308"
+    let g128Ct : int array = Array.zeroCreate gPt.Length
+    let g128Tag : int array = Array.zeroCreate 16
+    let g128Dec : int array = Array.zeroCreate gPt.Length
+
+    // (a) Default fails closed & wipes
+    fillConst g128Ct 0xAA
+    fillConst g128Tag 0xBB
+    let rA128DefS = Symmetric.sealAes128GcmInto defOpts RoleTlsCipherSuite (View.asReadOnly (View.ofArray g128K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.asReadOnly (View.ofArray gPt)) (View.ofArray g128Ct) (View.ofArray g128Tag)
+    let a128DefSWiped = allZero g128Ct && allZero g128Tag
+    fillConst g128Dec 0xCC
+    let rA128DefO = Symmetric.openAes128GcmInto defOpts RoleGeneralAead (View.asReadOnly (View.ofArray g128K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.asReadOnly (View.ofArray g128Ct)) (View.asReadOnly (View.ofArray g128Tag)) (View.ofArray g128Dec)
+    checkCond counts "amber_aes128_gcm_default_fails_closed_and_wipes" (
+        isPolicyErr ErrAmberOptInRequired rA128DefS && a128DefSWiped
+        && isPolicyErr ErrAmberOptInRequired rA128DefO && allZero g128Dec
+    )
+
+    // (b) Cross-flag isolation: AllowUnauthenticatedModes / AllowLegacyCbcDecrypt do NOT unlock AES-128-GCM!
+    fillConst g128Ct 0xAA
+    fillConst g128Tag 0xBB
+    let rA128WrongFlag1 = Symmetric.sealAes128GcmInto onlyUnauthOpts RoleGeneralAead (View.asReadOnly (View.ofArray g128K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.asReadOnly (View.ofArray gPt)) (View.ofArray g128Ct) (View.ofArray g128Tag)
+    let a128WF1Wiped = allZero g128Ct && allZero g128Tag
+    fillConst g128Ct 0xCC
+    fillConst g128Tag 0xDD
+    let rA128WrongFlag2 = Symmetric.sealAes128GcmInto onlyCbcOpts RoleGeneralAead (View.asReadOnly (View.ofArray g128K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.asReadOnly (View.ofArray gPt)) (View.ofArray g128Ct) (View.ofArray g128Tag)
+    checkCond counts "amber_aes128_gcm_cross_flag_isolated" (
+        isPolicyErr ErrAmberOptInRequired rA128WrongFlag1 && a128WF1Wiped
+        && isPolicyErr ErrAmberOptInRequired rA128WrongFlag2 && allZero g128Ct && allZero g128Tag
+    )
+
+    // (c) Explicit AllowAes128=true under DefaultPq & NistGeneralInterop succeeds with exact SAFESSL_WARN_REDUCED_SYMMETRIC_MARGIN!
+    let rA128OptS = Symmetric.sealAes128GcmInto onlyAes128Opts RoleTlsCipherSuite (View.asReadOnly (View.ofArray g128K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.asReadOnly (View.ofArray gPt)) (View.ofArray g128Ct) (View.ofArray g128Tag)
+    let rA128OptO = Symmetric.openAes128GcmInto interopOpts RoleGeneralAead (View.asReadOnly (View.ofArray g128K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.asReadOnly (View.ofArray g128Ct)) (View.asReadOnly (View.ofArray g128Tag)) (View.ofArray g128Dec)
+    checkCond counts "amber_aes128_gcm_optin_succeeds_with_exact_warning" (
+        isAmberOk WarnReducedSymmetricMargin "SAFESSL_WARN_REDUCED_SYMMETRIC_MARGIN" gPt.Length rA128OptS
+        && isAmberOk WarnReducedSymmetricMargin "SAFESSL_WARN_REDUCED_SYMMETRIC_MARGIN" gPt.Length rA128OptO
+        && toHex g128Ct = "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091"
+        && toHex g128Tag = "5bc94fbc3221a5db94fae95ae7121a47"
+        && toHex g128Dec = toHex gPt
+    )
+
+    // (d) Hard-blocked under CNSA-2.0, PQ-STRICT, and PURE-PQ on BOTH seal AND open EVEN WHEN AllowAes128=true + wrong role rejected!
+    fillConst g128Dec 0xAA
+    fillConst ovTag 0xBB
+    let rA128CnsaS = Symmetric.sealAes128GcmInto allOptInCnsa RoleTlsCipherSuite (View.asReadOnly (View.ofArray g128K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.asReadOnly (View.ofArray gPt)) (View.ofArray g128Dec) (View.ofArray ovTag)
+    let a128CnsaSWiped = allZero g128Dec && allZero ovTag
+    fillConst g128Dec 0xAA
+    let rA128Cnsa = Symmetric.openAes128GcmInto allOptInCnsa RoleTlsCipherSuite (View.asReadOnly (View.ofArray g128K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.asReadOnly (View.ofArray g128Ct)) (View.asReadOnly (View.ofArray g128Tag)) (View.ofArray g128Dec)
+    let a128CnsaWiped = allZero g128Dec
+    fillConst g128Dec 0xBB
+    fillConst ovTag 0xCC
+    let rA128StrictS = Symmetric.sealAes128GcmInto allOptInStrict RoleTlsCipherSuite (View.asReadOnly (View.ofArray g128K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.asReadOnly (View.ofArray gPt)) (View.ofArray g128Dec) (View.ofArray ovTag)
+    let a128StrictSWiped = allZero g128Dec && allZero ovTag
+    fillConst g128Dec 0xBB
+    let rA128Strict = Symmetric.openAes128GcmInto allOptInStrict RoleTlsCipherSuite (View.asReadOnly (View.ofArray g128K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.asReadOnly (View.ofArray g128Ct)) (View.asReadOnly (View.ofArray g128Tag)) (View.ofArray g128Dec)
+    let a128StrictWiped = allZero g128Dec
+    fillConst g128Dec 0xCC
+    fillConst ovTag 0xDD
+    let rA128PureS = Symmetric.sealAes128GcmInto allOptInPure RoleGeneralAead (View.asReadOnly (View.ofArray g128K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.asReadOnly (View.ofArray gPt)) (View.ofArray g128Dec) (View.ofArray ovTag)
+    let a128PureSWiped = allZero g128Dec && allZero ovTag
+    fillConst g128Dec 0xCC
+    let rA128Pure = Symmetric.openAes128GcmInto allOptInPure RoleGeneralAead (View.asReadOnly (View.ofArray g128K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.asReadOnly (View.ofArray g128Ct)) (View.asReadOnly (View.ofArray g128Tag)) (View.ofArray g128Dec)
+    let a128PureWiped = allZero g128Dec
+    fillConst g128Dec 0xDD
+    let rA128Role = Symmetric.openAes128GcmInto onlyAes128Opts RoleKeyWrap (View.asReadOnly (View.ofArray g128K)) (View.asReadOnly (View.ofArray gIv12)) (View.asReadOnly (View.ofArray gAad)) (View.asReadOnly (View.ofArray g128Ct)) (View.asReadOnly (View.ofArray g128Tag)) (View.ofArray g128Dec)
+    checkCond counts "amber_aes128_gcm_hard_blocked_strict_profiles_and_bad_role" (
+        isPolicyErr ErrBlockedByProfile rA128CnsaS && a128CnsaSWiped
+        && isPolicyErr ErrBlockedByProfile rA128Cnsa && a128CnsaWiped
+        && isPolicyErr ErrBlockedByProfile rA128StrictS && a128StrictSWiped
+        && isPolicyErr ErrBlockedByProfile rA128Strict && a128StrictWiped
+        && isPolicyErr ErrBlockedByProfile rA128PureS && a128PureSWiped
+        && isPolicyErr ErrBlockedByProfile rA128Pure && a128PureWiped
+        && isPolicyErr ErrProhibitedForUsageRole rA128Role && allZero g128Dec
+    )
+
+    // =========================================================================
+    // 6. Tier Amber: AES-256-XTS (fail-closed, cross-flag, opt-in WARN, strict blocks, FIPS K1==K2)
+    // =========================================================================
+    let xtsK = mustHex "27182818284590452353602874713526624977572470936999595749669676273141592653589793238462643383279502884197169399375105820974944592"
+    let xtsTw = mustHex "00000000000000000000000000000000"
+    let xtsPt17 = mustHex "000102030405060708090a0b0c0d0e0f10"
+    let xtsCt17 : int array = Array.zeroCreate 17
+    let xtsDec17 : int array = Array.zeroCreate 17
+
+    fillConst xtsCt17 0xAA
+    let rXtsDefE = Symmetric.encryptAes256XtsInto defOpts (View.asReadOnly (View.ofArray xtsK)) (View.asReadOnly (View.ofArray xtsTw)) (View.asReadOnly (View.ofArray xtsPt17)) (View.ofArray xtsCt17)
+    let xtsDefEWiped = allZero xtsCt17
+    fillConst xtsCt17 0xBB
+    let rXtsWrongFlag = Symmetric.encryptAes256XtsInto onlyAes128Opts (View.asReadOnly (View.ofArray xtsK)) (View.asReadOnly (View.ofArray xtsTw)) (View.asReadOnly (View.ofArray xtsPt17)) (View.ofArray xtsCt17)
+    checkCond counts "amber_aes256_xts_default_and_cross_flag_fail_closed" (
+        isPolicyErr ErrAmberOptInRequired rXtsDefE && xtsDefEWiped
+        && isPolicyErr ErrAmberOptInRequired rXtsWrongFlag && allZero xtsCt17
+    )
+
+    let rXtsOptE = Symmetric.encryptAes256XtsInto onlyUnauthOpts (View.asReadOnly (View.ofArray xtsK)) (View.asReadOnly (View.ofArray xtsTw)) (View.asReadOnly (View.ofArray xtsPt17)) (View.ofArray xtsCt17)
+    let rXtsOptD = Symmetric.decryptAes256XtsInto onlyUnauthOpts (View.asReadOnly (View.ofArray xtsK)) (View.asReadOnly (View.ofArray xtsTw)) (View.asReadOnly (View.ofArray xtsCt17)) (View.ofArray xtsDec17)
+    checkCond counts "amber_aes256_xts_optin_succeeds_with_exact_warning" (
+        isAmberOk WarnUnauthenticatedCipherMode "SAFESSL_WARN_UNAUTHENTICATED_CIPHER_MODE" 17 rXtsOptE
+        && isAmberOk WarnUnauthenticatedCipherMode "SAFESSL_WARN_UNAUTHENTICATED_CIPHER_MODE" 17 rXtsOptD
+        && toHex xtsCt17 = "b5f737852b18e4cf31d7353ff220ca5e3a"
+        && toHex xtsDec17 = toHex xtsPt17
+    )
+
+    fillConst xtsDec17 0xAA
+    let rXtsCnsaE = Symmetric.encryptAes256XtsInto allOptInCnsa (View.asReadOnly (View.ofArray xtsK)) (View.asReadOnly (View.ofArray xtsTw)) (View.asReadOnly (View.ofArray xtsPt17)) (View.ofArray xtsDec17)
+    let xtsCnsaEWiped = allZero xtsDec17
+    fillConst xtsDec17 0xAA
+    let rXtsCnsa = Symmetric.decryptAes256XtsInto allOptInCnsa (View.asReadOnly (View.ofArray xtsK)) (View.asReadOnly (View.ofArray xtsTw)) (View.asReadOnly (View.ofArray xtsCt17)) (View.ofArray xtsDec17)
+    let xtsCnsaWiped = allZero xtsDec17
+    fillConst xtsDec17 0xBB
+    let rXtsStrictE = Symmetric.encryptAes256XtsInto allOptInStrict (View.asReadOnly (View.ofArray xtsK)) (View.asReadOnly (View.ofArray xtsTw)) (View.asReadOnly (View.ofArray xtsPt17)) (View.ofArray xtsDec17)
+    let xtsStrictEWiped = allZero xtsDec17
+    fillConst xtsDec17 0xBB
+    let rXtsStrict = Symmetric.decryptAes256XtsInto allOptInStrict (View.asReadOnly (View.ofArray xtsK)) (View.asReadOnly (View.ofArray xtsTw)) (View.asReadOnly (View.ofArray xtsCt17)) (View.ofArray xtsDec17)
+    let xtsStrictWiped = allZero xtsDec17
+    fillConst xtsDec17 0xCC
+    let rXtsPureE = Symmetric.encryptAes256XtsInto allOptInPure (View.asReadOnly (View.ofArray xtsK)) (View.asReadOnly (View.ofArray xtsTw)) (View.asReadOnly (View.ofArray xtsPt17)) (View.ofArray xtsDec17)
+    let xtsPureEWiped = allZero xtsDec17
+    fillConst xtsDec17 0xCC
+    let rXtsPure = Symmetric.decryptAes256XtsInto allOptInPure (View.asReadOnly (View.ofArray xtsK)) (View.asReadOnly (View.ofArray xtsTw)) (View.asReadOnly (View.ofArray xtsCt17)) (View.ofArray xtsDec17)
+    let xtsPureWiped = allZero xtsDec17
+    let xtsDupK = mustHex "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    fillConst xtsDec17 0xDD
+    let rXtsDup = Symmetric.encryptAes256XtsInto onlyUnauthOpts (View.asReadOnly (View.ofArray xtsDupK)) (View.asReadOnly (View.ofArray xtsTw)) (View.asReadOnly (View.ofArray xtsPt17)) (View.ofArray xtsDec17)
+    checkCond counts "amber_aes256_xts_strict_profiles_and_k1_eq_k2" (
+        isPolicyErr ErrBlockedByProfile rXtsCnsaE && xtsCnsaEWiped
+        && isPolicyErr ErrBlockedByProfile rXtsCnsa && xtsCnsaWiped
+        && isPolicyErr ErrBlockedByProfile rXtsStrictE && xtsStrictEWiped
+        && isPolicyErr ErrBlockedByProfile rXtsStrict && xtsStrictWiped
+        && isPolicyErr ErrBlockedByProfile rXtsPureE && xtsPureEWiped
+        && isPolicyErr ErrBlockedByProfile rXtsPure && xtsPureWiped
+        && isCryptoErr InvalidPublicInput rXtsDup && allZero xtsDec17
+    )
+
+    // =========================================================================
+    // 7. Tier Amber: AES-256-CTR (fail-closed, cross-flag, opt-in WARN, strict blocks, wrong role)
+    // =========================================================================
+    let ctrK = mustHex "f6d66d6bd52d59bb0796365879eff886c66dd51a5b6a99744b50590c87a23884"
+    let ctrIv = mustHex "00faac24c1585ef15a43d87500000001"
+    let ctrPt = mustHex "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    let ctrCt : int array = Array.zeroCreate 32
+    let ctrDec : int array = Array.zeroCreate 32
+
+    fillConst ctrCt 0xAA
+    let rCtrDef = Symmetric.xorAes256CtrInto defOpts RoleUnauthenticatedStream (View.asReadOnly (View.ofArray ctrK)) (View.asReadOnly (View.ofArray ctrIv)) (View.asReadOnly (View.ofArray ctrPt)) (View.ofArray ctrCt)
+    let ctrDefWiped = allZero ctrCt
+    fillConst ctrCt 0xBB
+    let rCtrWrongFlag = Symmetric.xorAes256CtrInto onlyCbcOpts RoleStorageEncryption (View.asReadOnly (View.ofArray ctrK)) (View.asReadOnly (View.ofArray ctrIv)) (View.asReadOnly (View.ofArray ctrPt)) (View.ofArray ctrCt)
+    checkCond counts "amber_aes256_ctr_default_and_cross_flag_fail_closed" (
+        isPolicyErr ErrAmberOptInRequired rCtrDef && ctrDefWiped
+        && isPolicyErr ErrAmberOptInRequired rCtrWrongFlag && allZero ctrCt
+    )
+
+    let rCtrOpt1 = Symmetric.xorAes256CtrInto onlyUnauthOpts RoleUnauthenticatedStream (View.asReadOnly (View.ofArray ctrK)) (View.asReadOnly (View.ofArray ctrIv)) (View.asReadOnly (View.ofArray ctrPt)) (View.ofArray ctrCt)
+    let rCtrOpt2 = Symmetric.xorAes256CtrInto allOptInDefault RoleStorageEncryption (View.asReadOnly (View.ofArray ctrK)) (View.asReadOnly (View.ofArray ctrIv)) (View.asReadOnly (View.ofArray ctrCt)) (View.ofArray ctrDec)
+    checkCond counts "amber_aes256_ctr_optin_succeeds_with_exact_warning" (
+        isAmberOk WarnUnauthenticatedCipherMode "SAFESSL_WARN_UNAUTHENTICATED_CIPHER_MODE" 32 rCtrOpt1
+        && isAmberOk WarnUnauthenticatedCipherMode "SAFESSL_WARN_UNAUTHENTICATED_CIPHER_MODE" 32 rCtrOpt2
+        && toHex ctrCt = "f05e231b3894612c49ee000b804eb2a9b8306b508f839d6a5530831d9344af1c"
+        && toHex ctrDec = toHex ctrPt
+    )
+
+    fillConst ctrDec 0xAA
+    let rCtrCnsa = Symmetric.xorAes256CtrInto allOptInCnsa RoleUnauthenticatedStream (View.asReadOnly (View.ofArray ctrK)) (View.asReadOnly (View.ofArray ctrIv)) (View.asReadOnly (View.ofArray ctrPt)) (View.ofArray ctrDec)
+    let ctrCnsaWiped = allZero ctrDec
+    fillConst ctrDec 0xBB
+    let rCtrStrict = Symmetric.xorAes256CtrInto allOptInStrict RoleUnauthenticatedStream (View.asReadOnly (View.ofArray ctrK)) (View.asReadOnly (View.ofArray ctrIv)) (View.asReadOnly (View.ofArray ctrPt)) (View.ofArray ctrDec)
+    let ctrStrictWiped = allZero ctrDec
+    fillConst ctrDec 0xCC
+    let rCtrPure = Symmetric.xorAes256CtrInto allOptInPure RoleStorageEncryption (View.asReadOnly (View.ofArray ctrK)) (View.asReadOnly (View.ofArray ctrIv)) (View.asReadOnly (View.ofArray ctrPt)) (View.ofArray ctrDec)
+    let ctrPureWiped = allZero ctrDec
+    fillConst ctrDec 0xDD
+    let rCtrBadRole = Symmetric.xorAes256CtrInto onlyUnauthOpts RoleTlsCipherSuite (View.asReadOnly (View.ofArray ctrK)) (View.asReadOnly (View.ofArray ctrIv)) (View.asReadOnly (View.ofArray ctrPt)) (View.ofArray ctrDec)
+    checkCond counts "amber_aes256_ctr_strict_profiles_and_bad_role" (
+        isPolicyErr ErrBlockedByProfile rCtrCnsa && ctrCnsaWiped
+        && isPolicyErr ErrBlockedByProfile rCtrStrict && ctrStrictWiped
+        && isPolicyErr ErrBlockedByProfile rCtrPure && ctrPureWiped
+        && isPolicyErr ErrProhibitedForUsageRole rCtrBadRole && allZero ctrDec
+    )
+
+    // =========================================================================
+    // 8. Tier Amber: Decrypt-Only AES-256-CBC (NoPad + PKCS#7, fail-closed, cross-flag, opt-in WARN, strict blocks, bad-pad wipe)
+    // =========================================================================
+    let cbcK = mustHex "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4"
+    let cbcIv = mustHex "000102030405060708090a0b0c0d0e0f"
+    let cbcCt64 = mustHex "f58c4c04d6e5f1ba779eabfb5f7bfbd69cfc4e967edb808d679f777bc6702c7d39f23369a9d9bacfa530e26304231461b2eb05e2c39be9fcda6c19078c6a9d1b"
+    let cbcPt64 = mustHex "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710"
+    let cbcOut64 : int array = Array.zeroCreate 64
+
+    // OpenSSL 4.1.1 encrypted "hello" (5B) with PKCS#7 under kwKek + ctrIv
+    let cbcPkcsCt16 = mustHex "f811d9fc0554fcdc897d9286cf779ec2"
+    let cbcPkcsOut16 : int array = Array.zeroCreate 16
+
+    fillConst cbcOut64 0xAA
+    let rCbcDefNp = Symmetric.decryptAes256CbcNoPadInto defOpts (View.asReadOnly (View.ofArray cbcK)) (View.asReadOnly (View.ofArray cbcIv)) (View.asReadOnly (View.ofArray cbcCt64)) (View.ofArray cbcOut64)
+    let cbcDefNpWiped = allZero cbcOut64
+    fillConst cbcPkcsOut16 0xBB
+    let rCbcDefPk = Symmetric.decryptAes256CbcPkcs7Into defOpts (View.asReadOnly (View.ofArray kwKek)) (View.asReadOnly (View.ofArray ctrIv)) (View.asReadOnly (View.ofArray cbcPkcsCt16)) (View.ofArray cbcPkcsOut16)
+    let cbcDefPkWiped = allZero cbcPkcsOut16
+    fillConst cbcPkcsOut16 0xCC
+    let rCbcWrongFlag = Symmetric.decryptAes256CbcPkcs7Into onlyUnauthOpts (View.asReadOnly (View.ofArray kwKek)) (View.asReadOnly (View.ofArray ctrIv)) (View.asReadOnly (View.ofArray cbcPkcsCt16)) (View.ofArray cbcPkcsOut16)
+    checkCond counts "amber_aes256_cbc_default_and_cross_flag_fail_closed" (
+        isPolicyErr ErrAmberOptInRequired rCbcDefNp && cbcDefNpWiped
+        && isPolicyErr ErrAmberOptInRequired rCbcDefPk && cbcDefPkWiped
+        && isPolicyErr ErrAmberOptInRequired rCbcWrongFlag && allZero cbcPkcsOut16
+    )
+
+    let rCbcOptNp = Symmetric.decryptAes256CbcNoPadInto onlyCbcOpts (View.asReadOnly (View.ofArray cbcK)) (View.asReadOnly (View.ofArray cbcIv)) (View.asReadOnly (View.ofArray cbcCt64)) (View.ofArray cbcOut64)
+    let rCbcOptPk = Symmetric.decryptAes256CbcPkcs7Into onlyCbcOpts (View.asReadOnly (View.ofArray kwKek)) (View.asReadOnly (View.ofArray ctrIv)) (View.asReadOnly (View.ofArray cbcPkcsCt16)) (View.ofArray cbcPkcsOut16)
+    checkCond counts "amber_aes256_cbc_optin_succeeds_with_exact_warning" (
+        isAmberOk WarnCbcPaddingRisk "SAFESSL_WARN_CBC_PADDING_RISK" 64 rCbcOptNp
+        && toHex cbcOut64 = toHex cbcPt64
+        && isAmberOk WarnCbcPaddingRisk "SAFESSL_WARN_CBC_PADDING_RISK" 5 rCbcOptPk
+        && toHexLen cbcPkcsOut16 5 = "68656c6c6f"
+    )
+
+    fillConst cbcOut64 0xAA
+    let rCbcCnsaNp = Symmetric.decryptAes256CbcNoPadInto allOptInCnsa (View.asReadOnly (View.ofArray cbcK)) (View.asReadOnly (View.ofArray cbcIv)) (View.asReadOnly (View.ofArray cbcCt64)) (View.ofArray cbcOut64)
+    let cbcCnsaNpWiped = allZero cbcOut64
+    fillConst cbcPkcsOut16 0xAA
+    let rCbcCnsa = Symmetric.decryptAes256CbcPkcs7Into allOptInCnsa (View.asReadOnly (View.ofArray kwKek)) (View.asReadOnly (View.ofArray ctrIv)) (View.asReadOnly (View.ofArray cbcPkcsCt16)) (View.ofArray cbcPkcsOut16)
+    let cbcCnsaWiped = allZero cbcPkcsOut16
+    fillConst cbcOut64 0xBB
+    let rCbcStrictNp = Symmetric.decryptAes256CbcNoPadInto allOptInStrict (View.asReadOnly (View.ofArray cbcK)) (View.asReadOnly (View.ofArray cbcIv)) (View.asReadOnly (View.ofArray cbcCt64)) (View.ofArray cbcOut64)
+    let cbcStrictNpWiped = allZero cbcOut64
+    fillConst cbcPkcsOut16 0xBB
+    let rCbcStrict = Symmetric.decryptAes256CbcPkcs7Into allOptInStrict (View.asReadOnly (View.ofArray kwKek)) (View.asReadOnly (View.ofArray ctrIv)) (View.asReadOnly (View.ofArray cbcPkcsCt16)) (View.ofArray cbcPkcsOut16)
+    let cbcStrictWiped = allZero cbcPkcsOut16
+    fillConst cbcOut64 0xCC
+    let rCbcPureNp = Symmetric.decryptAes256CbcNoPadInto allOptInPure (View.asReadOnly (View.ofArray cbcK)) (View.asReadOnly (View.ofArray cbcIv)) (View.asReadOnly (View.ofArray cbcCt64)) (View.ofArray cbcOut64)
+    let cbcPureNpWiped = allZero cbcOut64
+    fillConst cbcPkcsOut16 0xCC
+    let rCbcPurePk = Symmetric.decryptAes256CbcPkcs7Into allOptInPure (View.asReadOnly (View.ofArray kwKek)) (View.asReadOnly (View.ofArray ctrIv)) (View.asReadOnly (View.ofArray cbcPkcsCt16)) (View.ofArray cbcPkcsOut16)
+    let cbcPurePkWiped = allZero cbcPkcsOut16
+    // Bad PKCS#7 pad via flipped last IV byte wipes destination
+    let badCbcIv : int array = Array.zeroCreate 16
+    oi <- 0
+    while oi < 16 do
+        badCbcIv.[oi] <- ctrIv.[oi]
+        oi <- oi + 1
+    badCbcIv.[15] <- badCbcIv.[15] ^^^ 1
+    fillConst cbcPkcsOut16 0xDD
+    let rCbcBadPad = Symmetric.decryptAes256CbcPkcs7Into onlyCbcOpts (View.asReadOnly (View.ofArray kwKek)) (View.asReadOnly (View.ofArray badCbcIv)) (View.asReadOnly (View.ofArray cbcPkcsCt16)) (View.ofArray cbcPkcsOut16)
+    checkCond counts "amber_aes256_cbc_strict_profiles_and_bad_pad_wipes" (
+        isPolicyErr ErrBlockedByProfile rCbcCnsaNp && cbcCnsaNpWiped
+        && isPolicyErr ErrBlockedByProfile rCbcCnsa && cbcCnsaWiped
+        && isPolicyErr ErrBlockedByProfile rCbcStrictNp && cbcStrictNpWiped
+        && isPolicyErr ErrBlockedByProfile rCbcStrict && cbcStrictWiped
+        && isPolicyErr ErrBlockedByProfile rCbcPureNp && cbcPureNpWiped
+        && isPolicyErr ErrBlockedByProfile rCbcPurePk && cbcPurePkWiped
+        && isCryptoErr AuthenticationFailed rCbcBadPad && allZero cbcPkcsOut16
+        && not (isCryptoErr InvalidLength rCbcBadPad)
+    )
+
+    let expectedPassed = 35
+    Console.writeln $"SafeSSL.SymmetricPolicyTests: passed={counts.[0]} failed={counts.[1]} expected={expectedPassed}"
+    if counts.[1] = 0 && counts.[0] = expectedPassed then 0 else 1
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    let defOpts = Policy.defaultOptions
+    let optInOpts : PolicyOptions = {
+        Profile = ProfileDefaultPq
+        AllowAes128 = true
+        AllowUnauthenticatedModes = true
+        AllowLegacyCbcDecrypt = true
+        AllowNonCryptoChecksums = false
+    }
+    if argv.Length = 0 then
+        runAllTests ()
+    elif argv.[0] = "--gcm256" && argv.Length = 5 then
+        match fromHex argv.[1], fromHex argv.[2], fromHex argv.[3], fromHex argv.[4] with
+        | Some k, Some iv, Some aad, Some pt ->
+            let ct : int array = Array.zeroCreate pt.Length
+            let tag : int array = Array.zeroCreate 16
+            match Symmetric.sealAes256GcmInto defOpts RoleGeneralAead (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray iv)) (View.asReadOnly (View.ofArray aad)) (View.asReadOnly (View.ofArray pt)) (View.ofArray ct) (View.ofArray tag) with
+            | Ok r -> Console.writeln $"{r.WarningTag}|{toHex ct}:{toHex tag}"; 0
+            | Error _ -> 1
+        | _ -> 2
+    elif argv.[0] = "--gcm128-optin" && argv.Length = 5 then
+        match fromHex argv.[1], fromHex argv.[2], fromHex argv.[3], fromHex argv.[4] with
+        | Some k, Some iv, Some aad, Some pt ->
+            let ct : int array = Array.zeroCreate pt.Length
+            let tag : int array = Array.zeroCreate 16
+            match Symmetric.sealAes128GcmInto optInOpts RoleTlsCipherSuite (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray iv)) (View.asReadOnly (View.ofArray aad)) (View.asReadOnly (View.ofArray pt)) (View.ofArray ct) (View.ofArray tag) with
+            | Ok r -> Console.writeln $"{r.WarningTag}|{toHex ct}:{toHex tag}"; 0
+            | Error _ -> 1
+        | _ -> 2
+    elif argv.[0] = "--xts-optin" && argv.Length = 4 then
+        match fromHex argv.[1], fromHex argv.[2], fromHex argv.[3] with
+        | Some k, Some tw, Some pt ->
+            let ct : int array = Array.zeroCreate pt.Length
+            match Symmetric.encryptAes256XtsInto optInOpts (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray tw)) (View.asReadOnly (View.ofArray pt)) (View.ofArray ct) with
+            | Ok r -> Console.writeln $"{r.WarningTag}|{toHex ct}"; 0
+            | Error _ -> 1
+        | _ -> 2
+    elif argv.[0] = "--ctr-optin" && argv.Length = 4 then
+        match fromHex argv.[1], fromHex argv.[2], fromHex argv.[3] with
+        | Some k, Some iv, Some pt ->
+            let ct : int array = Array.zeroCreate pt.Length
+            match Symmetric.xorAes256CtrInto optInOpts RoleUnauthenticatedStream (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray iv)) (View.asReadOnly (View.ofArray pt)) (View.ofArray ct) with
+            | Ok r -> Console.writeln $"{r.WarningTag}|{toHex ct}"; 0
+            | Error _ -> 1
+        | _ -> 2
+    elif argv.[0] = "--cbc-dec-optin" && argv.Length = 4 then
+        match fromHex argv.[1], fromHex argv.[2], fromHex argv.[3] with
+        | Some k, Some iv, Some ct ->
+            let pt : int array = Array.zeroCreate ct.Length
+            match Symmetric.decryptAes256CbcPkcs7Into optInOpts (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray iv)) (View.asReadOnly (View.ofArray ct)) (View.ofArray pt) with
+            | Ok r -> Console.writeln $"{r.WarningTag}|{toHexLen pt r.BytesWritten}"; 0
+            | Error _ -> 1
+        | _ -> 2
+    elif argv.[0] = "--chacha" && argv.Length = 5 then
+        match fromHex argv.[1], fromHex argv.[2], fromHex argv.[3], fromHex argv.[4] with
+        | Some k, Some n, Some aad, Some pt ->
+            let ct : int array = Array.zeroCreate pt.Length
+            let tag : int array = Array.zeroCreate 16
+            match Symmetric.sealChaCha20Poly1305Into defOpts RoleTlsCipherSuite (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray n)) (View.asReadOnly (View.ofArray aad)) (View.asReadOnly (View.ofArray pt)) (View.ofArray ct) (View.ofArray tag) with
+            | Ok r -> Console.writeln $"{r.WarningTag}|{toHex ct}:{toHex tag}"; 0
+            | Error _ -> 1
+        | _ -> 2
+    elif argv.[0] = "--kw" && argv.Length = 3 then
+        match fromHex argv.[1], fromHex argv.[2] with
+        | Some k, Some pt ->
+            let ct : int array = Array.zeroCreate (pt.Length + 8)
+            match Symmetric.wrapAes256KwInto Policy.cnsa20Options (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray pt)) (View.ofArray ct) with
+            | Ok r -> Console.writeln $"{r.WarningTag}|{toHex ct}"; 0
+            | Error _ -> 1
+        | _ -> 2
+    elif argv.[0] = "--cmac" && argv.Length = 3 then
+        match fromHex argv.[1], fromHex argv.[2] with
+        | Some k, Some msg ->
+            let tag : int array = Array.zeroCreate 16
+            match Symmetric.macAes256CmacInto Policy.cnsa20Options (View.asReadOnly (View.ofArray k)) (View.asReadOnly (View.ofArray msg)) (View.ofArray tag) with
+            | Ok r -> Console.writeln $"{r.WarningTag}|{toHex tag}"; 0
+            | Error _ -> 1
+        | _ -> 2
+    else
+        2

@@ -1,0 +1,724 @@
+///{ Policy-gated Tier Green and Tier Amber symmetric wrappers for SafeSSL (SafeSSL#24,
+     SAFESSL-ADL-00, SAFESSL-ADL-06, SAFESSL-ADL-07, SAFESSL-ADL-08, SAFESSL-ADL-10).
+     - Single source of cryptographic truth: delegates every primitive directly to
+       Fidelity.Cryptography.Symmetric without re-implementing any cipher or MAC.
+     - Zero AesCore raw-block/scratch re-exports; zero CBC encryption API.
+     - Enforces SafeSSL.Policy.admit BEFORE invoking any cryptographic operation,
+       zeroizes all caller output buffers on EVERY policy rejection or crypto failure,
+       emits exact SAFESSL_WARN_* codes on admitted Tier Amber usage, and hard-blocks
+       all Tier Amber modes under CNSA-2.0, PQ-STRICT, and PURE-PQ profiles even when
+       opt-in booleans are enabled.
+     - Stages private output buffers around pre-existing Aes256Gcm / ChaCha20Poly1305
+       entry points so partial overlapping input/output views are sound across every mode.
+     Signature-sealed, gradeZero, native Clef ReadOnlyView<int> / View<int>.
+}///
+module SafeSSL.Symmetric.Symmetric
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Symmetric.Aes256Gcm
+open Fidelity.Cryptography.Symmetric.ChaCha20Poly1305
+open Fidelity.Cryptography.Symmetric.AesKeyWrap
+open Fidelity.Cryptography.Symmetric.AesCmac
+open Fidelity.Cryptography.Symmetric.AesAeadModes
+open Fidelity.Cryptography.Symmetric.AesAmberModes
+open SafeSSL.Policy.Policy
+
+type SymmetricError =
+    | PolicyRejected of PolicyError
+    | CryptoFailed of CryptoError
+
+type SymmetricResult = {
+    Admission: AdmissionOutcome
+    WarningTag: string
+    BytesWritten: int
+}
+
+type SymmetricVerifyResult = {
+    Admission: AdmissionOutcome
+    WarningTag: string
+    Verified: bool
+}
+
+signature
+    type CmacSession
+    val warningCodeString (code: WarningCode) : string
+    val warningAdvisory (code: WarningCode) : string
+
+    // Tier Red explicit ingress rejection
+    val rejectRetiredSymmetricCipher (outBuf: View<int>) : Result<SymmetricResult, SymmetricError>
+
+    // Tier Green AEAD
+    val sealAes256GcmInto (opts: PolicyOptions) (role: UsageRole) (key32: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) (outTag16: View<int>) : Result<SymmetricResult, SymmetricError>
+    val openAes256GcmInto (opts: PolicyOptions) (role: UsageRole) (key32: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (tag16: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError>
+    val sealAes192GcmInto (opts: PolicyOptions) (key24: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) (outTag16: View<int>) : Result<SymmetricResult, SymmetricError>
+    val openAes192GcmInto (opts: PolicyOptions) (key24: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (tag16: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError>
+    val sealAes256GcmSivInto (opts: PolicyOptions) (key32: ReadOnlyView<int>) (nonce12: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) (outTag16: View<int>) : Result<SymmetricResult, SymmetricError>
+    val openAes256GcmSivInto (opts: PolicyOptions) (key32: ReadOnlyView<int>) (nonce12: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (tag16: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError>
+    val sealAes256CcmInto (opts: PolicyOptions) (key32: ReadOnlyView<int>) (nonce: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) (outTag: View<int>) : Result<SymmetricResult, SymmetricError>
+    val openAes256CcmInto (opts: PolicyOptions) (key32: ReadOnlyView<int>) (nonce: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (tag: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError>
+    val sealChaCha20Poly1305Into (opts: PolicyOptions) (role: UsageRole) (key32: ReadOnlyView<int>) (nonce12: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) (outTag16: View<int>) : Result<SymmetricResult, SymmetricError>
+    val openChaCha20Poly1305Into (opts: PolicyOptions) (role: UsageRole) (key32: ReadOnlyView<int>) (nonce12: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (tag16: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError>
+    val sealXChaCha20Poly1305Into (opts: PolicyOptions) (key32: ReadOnlyView<int>) (nonce24: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) (outTag16: View<int>) : Result<SymmetricResult, SymmetricError>
+    val openXChaCha20Poly1305Into (opts: PolicyOptions) (key32: ReadOnlyView<int>) (nonce24: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (tag16: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError>
+
+    // Tier Green Key Wrap (RFC 3394 / RFC 5649)
+    val wrapAes256KwInto (opts: PolicyOptions) (kek32: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) : Result<SymmetricResult, SymmetricError>
+    val unwrapAes256KwInto (opts: PolicyOptions) (kek32: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError>
+    val wrapAes256KwpInto (opts: PolicyOptions) (kek32: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) : Result<SymmetricResult, SymmetricError>
+    val unwrapAes256KwpInto (opts: PolicyOptions) (kek32: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError>
+
+    // Tier Green MAC (SP 800-38B AES-256-CMAC streaming & one-shot)
+    val createAes256Cmac (opts: PolicyOptions) (key32: ReadOnlyView<int>) : Result<CmacSession, SymmetricError>
+    val cmacSessionAdmission (session: CmacSession) : AdmissionOutcome
+    val updateAes256Cmac (session: CmacSession) (input: ReadOnlyView<int>) : Result<unit, CryptoError>
+    val finalizeAes256CmacInto (session: CmacSession) (outTag16: View<int>) : Result<unit, CryptoError>
+    val isAes256CmacRetired (session: CmacSession) : bool
+    val zeroizeAes256Cmac (session: CmacSession) : unit
+    val macAes256CmacInto (opts: PolicyOptions) (key32: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outTag16: View<int>) : Result<SymmetricResult, SymmetricError>
+    val verifyAes256Cmac16 (opts: PolicyOptions) (key32: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedTag16: ReadOnlyView<int>) : Result<SymmetricVerifyResult, SymmetricError>
+    val verifyAes256CmacLen (opts: PolicyOptions) (expectedLen: int) (key32: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (expectedTag: ReadOnlyView<int>) : Result<SymmetricVerifyResult, SymmetricError>
+
+    // Tier Amber Opt-In Modes (fail closed without opt-in, emit SAFESSL_WARN_*, hard-blocked under CNSA-2.0/PQ-STRICT/PURE-PQ)
+    val sealAes128GcmInto (opts: PolicyOptions) (role: UsageRole) (key16: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) (outTag16: View<int>) : Result<SymmetricResult, SymmetricError>
+    val openAes128GcmInto (opts: PolicyOptions) (role: UsageRole) (key16: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (aad: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (tag16: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError>
+    val encryptAes256XtsInto (opts: PolicyOptions) (key64: ReadOnlyView<int>) (tweak16: ReadOnlyView<int>) (plaintext: ReadOnlyView<int>) (outCiphertext: View<int>) : Result<SymmetricResult, SymmetricError>
+    val decryptAes256XtsInto (opts: PolicyOptions) (key64: ReadOnlyView<int>) (tweak16: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError>
+    val xorAes256CtrInto (opts: PolicyOptions) (role: UsageRole) (key32: ReadOnlyView<int>) (iv16: ReadOnlyView<int>) (input: ReadOnlyView<int>) (output: View<int>) : Result<SymmetricResult, SymmetricError>
+    val decryptAes256CbcNoPadInto (opts: PolicyOptions) (key32: ReadOnlyView<int>) (iv16: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError>
+    val decryptAes256CbcPkcs7Into (opts: PolicyOptions) (key32: ReadOnlyView<int>) (iv16: ReadOnlyView<int>) (ciphertext: ReadOnlyView<int>) (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError>
+end
+module Symmetric : gradeZero =
+    type CmacSession = {
+        Inner: Aes256CmacState
+        Admission: AdmissionOutcome
+    }
+
+    let warningCodeString (code: WarningCode) : string =
+        match code with
+        | WarnNone -> ""
+        | WarnReducedSymmetricMargin -> "SAFESSL_WARN_REDUCED_SYMMETRIC_MARGIN"
+        | WarnUnauthenticatedCipherMode -> "SAFESSL_WARN_UNAUTHENTICATED_CIPHER_MODE"
+        | WarnCbcPaddingRisk -> "SAFESSL_WARN_CBC_PADDING_RISK"
+        | WarnCollisionBrokenDigest -> "SAFESSL_WARN_COLLISION_BROKEN_DIGEST"
+
+    let warningAdvisory (code: WarningCode) : string =
+        match code with
+        | WarnNone -> ""
+        | WarnReducedSymmetricMargin ->
+            "SAFESSL_WARN_REDUCED_SYMMETRIC_MARGIN: 128-bit symmetric key has reduced post-quantum Grover margin (64-bit); prefer AES-256-GCM or ChaCha20-Poly1305."
+        | WarnUnauthenticatedCipherMode ->
+            "SAFESSL_WARN_UNAUTHENTICATED_CIPHER_MODE: mode provides confidentiality without integrity authentication; use AEAD unless strictly scoped to storage/stream migration."
+        | WarnCbcPaddingRisk ->
+            "SAFESSL_WARN_CBC_PADDING_RISK: decrypt-only legacy CBC migration helper; although unpadding is constant-time, exposing pad-error status to untrusted callers creates an API-level padding oracle."
+        | WarnCollisionBrokenDigest ->
+            "SAFESSL_WARN_COLLISION_BROKEN_DIGEST: collision-broken digest restricted strictly to non-cryptographic checksums."
+
+    let mkOk (adm: AdmissionOutcome) (written: int) : Result<SymmetricResult, SymmetricError> =
+        Ok {
+            Admission = adm
+            WarningTag = warningCodeString adm.Warning
+            BytesWritten = written
+        }
+
+    let rejectRetiredSymmetricCipher (outBuf: View<int>) : Result<SymmetricResult, SymmetricError> =
+        Octets.zeroize outBuf
+        match Policy.rejectLegacyWireAlgorithm false with
+        | Error pe -> Error (PolicyRejected pe)
+        | Ok _ -> Error (PolicyRejected ErrTierRedPermanentlyExcluded)
+
+    // =========================================================================
+    // 1. Tier Green AEAD
+    // =========================================================================
+
+    // Stages private tmpCt/tmpTag16 before calling pre-existing Aes256Gcm.sealInto so
+    // partially overlapping input/output views (including outCiphertext overlapping aad) are sound.
+    // Callers must pass disjoint destination views (outCiphertext vs outTag16); on error, outputs are zeroized.
+    let sealAes256GcmInto
+        (opts: PolicyOptions)
+        (role: UsageRole)
+        (key32: ReadOnlyView<int>)
+        (iv: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (plaintext: ReadOnlyView<int>)
+        (outCiphertext: View<int>)
+        (outTag16: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimAes256Gcm role with
+        | Error pe ->
+            Octets.zeroize outCiphertext
+            Octets.zeroize outTag16
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            let ptLen = View.length plaintext
+            if View.length key32 <> 32 || View.length iv <= 0 || View.length outTag16 <> 16 || View.length outCiphertext <> ptLen || ptLen > 68719476704 then
+                Octets.zeroize outCiphertext
+                Octets.zeroize outTag16
+                Error (CryptoFailed InvalidLength)
+            else
+                let tmpCt : int array = Array.zeroCreate ptLen
+                let tmpTag : int array = Array.zeroCreate 16
+                match Aes256Gcm.sealInto key32 iv aad plaintext (View.ofArray tmpCt) (View.ofArray tmpTag) with
+                | Ok () ->
+                    let mutable i = 0
+                    while i < ptLen do
+                        outCiphertext.[i] <- tmpCt.[i]
+                        i <- i + 1
+                    i <- 0
+                    while i < 16 do
+                        outTag16.[i] <- tmpTag.[i]
+                        i <- i + 1
+                    Octets.zeroize (View.ofArray tmpCt)
+                    Octets.zeroize (View.ofArray tmpTag)
+                    mkOk adm ptLen
+                | Error ce ->
+                    Octets.zeroize (View.ofArray tmpCt)
+                    Octets.zeroize (View.ofArray tmpTag)
+                    Octets.zeroize outCiphertext
+                    Octets.zeroize outTag16
+                    Error (CryptoFailed ce)
+
+    // Stages private tmpPt before calling pre-existing Aes256Gcm.openInto so partial overlap
+    // and deterministic output zeroization on failure both hold.
+    let openAes256GcmInto
+        (opts: PolicyOptions)
+        (role: UsageRole)
+        (key32: ReadOnlyView<int>)
+        (iv: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (ciphertext: ReadOnlyView<int>)
+        (tag16: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimAes256Gcm role with
+        | Error pe ->
+            Octets.zeroize outPlaintext
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            let ctLen = View.length ciphertext
+            if View.length key32 <> 32 || View.length iv <= 0 || View.length tag16 <> 16 || View.length outPlaintext <> ctLen || ctLen > 68719476704 then
+                Octets.zeroize outPlaintext
+                Error (CryptoFailed InvalidLength)
+            else
+                let tmpPt : int array = Array.zeroCreate ctLen
+                match Aes256Gcm.openInto key32 iv aad ciphertext tag16 (View.ofArray tmpPt) with
+                | Ok () ->
+                    let mutable i = 0
+                    while i < ctLen do
+                        outPlaintext.[i] <- tmpPt.[i]
+                        i <- i + 1
+                    Octets.zeroize (View.ofArray tmpPt)
+                    mkOk adm ctLen
+                | Error ce ->
+                    Octets.zeroize (View.ofArray tmpPt)
+                    Octets.zeroize outPlaintext
+                    Error (CryptoFailed ce)
+
+    let sealAes192GcmInto
+        (opts: PolicyOptions)
+        (key24: ReadOnlyView<int>)
+        (iv: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (plaintext: ReadOnlyView<int>)
+        (outCiphertext: View<int>)
+        (outTag16: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimAes192Gcm RoleGeneralAead with
+        | Error pe ->
+            Octets.zeroize outCiphertext
+            Octets.zeroize outTag16
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            match AesAeadModes.sealAes192GcmInto key24 iv aad plaintext outCiphertext outTag16 with
+            | Ok () -> mkOk adm (View.length plaintext)
+            | Error ce ->
+                Octets.zeroize outCiphertext
+                Octets.zeroize outTag16
+                Error (CryptoFailed ce)
+
+    let openAes192GcmInto
+        (opts: PolicyOptions)
+        (key24: ReadOnlyView<int>)
+        (iv: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (ciphertext: ReadOnlyView<int>)
+        (tag16: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimAes192Gcm RoleGeneralAead with
+        | Error pe ->
+            Octets.zeroize outPlaintext
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            match AesAeadModes.openAes192GcmInto key24 iv aad ciphertext tag16 outPlaintext with
+            | Ok () -> mkOk adm (View.length ciphertext)
+            | Error ce ->
+                Octets.zeroize outPlaintext
+                Error (CryptoFailed ce)
+
+    let sealAes256GcmSivInto
+        (opts: PolicyOptions)
+        (key32: ReadOnlyView<int>)
+        (nonce12: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (plaintext: ReadOnlyView<int>)
+        (outCiphertext: View<int>)
+        (outTag16: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimAes256GcmSiv RoleGeneralAead with
+        | Error pe ->
+            Octets.zeroize outCiphertext
+            Octets.zeroize outTag16
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            match AesAeadModes.sealAes256GcmSivInto key32 nonce12 aad plaintext outCiphertext outTag16 with
+            | Ok () -> mkOk adm (View.length plaintext)
+            | Error ce ->
+                Octets.zeroize outCiphertext
+                Octets.zeroize outTag16
+                Error (CryptoFailed ce)
+
+    let openAes256GcmSivInto
+        (opts: PolicyOptions)
+        (key32: ReadOnlyView<int>)
+        (nonce12: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (ciphertext: ReadOnlyView<int>)
+        (tag16: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimAes256GcmSiv RoleGeneralAead with
+        | Error pe ->
+            Octets.zeroize outPlaintext
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            match AesAeadModes.openAes256GcmSivInto key32 nonce12 aad ciphertext tag16 outPlaintext with
+            | Ok () -> mkOk adm (View.length ciphertext)
+            | Error ce ->
+                Octets.zeroize outPlaintext
+                Error (CryptoFailed ce)
+
+    let sealAes256CcmInto
+        (opts: PolicyOptions)
+        (key32: ReadOnlyView<int>)
+        (nonce: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (plaintext: ReadOnlyView<int>)
+        (outCiphertext: View<int>)
+        (outTag: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimAes256Ccm RoleGeneralAead with
+        | Error pe ->
+            Octets.zeroize outCiphertext
+            Octets.zeroize outTag
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            match AesAeadModes.sealAes256CcmInto key32 nonce aad plaintext outCiphertext outTag with
+            | Ok () -> mkOk adm (View.length plaintext)
+            | Error ce ->
+                Octets.zeroize outCiphertext
+                Octets.zeroize outTag
+                Error (CryptoFailed ce)
+
+    let openAes256CcmInto
+        (opts: PolicyOptions)
+        (key32: ReadOnlyView<int>)
+        (nonce: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (ciphertext: ReadOnlyView<int>)
+        (tag: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimAes256Ccm RoleGeneralAead with
+        | Error pe ->
+            Octets.zeroize outPlaintext
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            match AesAeadModes.openAes256CcmInto key32 nonce aad ciphertext tag outPlaintext with
+            | Ok () -> mkOk adm (View.length ciphertext)
+            | Error ce ->
+                Octets.zeroize outPlaintext
+                Error (CryptoFailed ce)
+
+    // Stages private tmpCt/tmpTag16 before calling pre-existing ChaCha20Poly1305.sealInto for overlap safety.
+    // Callers must pass disjoint destination views (outCiphertext vs outTag16); on error, outputs are zeroized.
+    let sealChaCha20Poly1305Into
+        (opts: PolicyOptions)
+        (role: UsageRole)
+        (key32: ReadOnlyView<int>)
+        (nonce12: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (plaintext: ReadOnlyView<int>)
+        (outCiphertext: View<int>)
+        (outTag16: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimChaCha20Poly1305 role with
+        | Error pe ->
+            Octets.zeroize outCiphertext
+            Octets.zeroize outTag16
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            let ptLen = View.length plaintext
+            if View.length key32 <> 32 || View.length nonce12 <> 12 || View.length outTag16 <> 16 || View.length outCiphertext <> ptLen || ptLen > 274877906880 then
+                Octets.zeroize outCiphertext
+                Octets.zeroize outTag16
+                Error (CryptoFailed InvalidLength)
+            else
+                let tmpCt : int array = Array.zeroCreate ptLen
+                let tmpTag : int array = Array.zeroCreate 16
+                match ChaCha20Poly1305.sealInto key32 nonce12 aad plaintext (View.ofArray tmpCt) (View.ofArray tmpTag) with
+                | Ok () ->
+                    let mutable i = 0
+                    while i < ptLen do
+                        outCiphertext.[i] <- tmpCt.[i]
+                        i <- i + 1
+                    i <- 0
+                    while i < 16 do
+                        outTag16.[i] <- tmpTag.[i]
+                        i <- i + 1
+                    Octets.zeroize (View.ofArray tmpCt)
+                    Octets.zeroize (View.ofArray tmpTag)
+                    mkOk adm ptLen
+                | Error ce ->
+                    Octets.zeroize (View.ofArray tmpCt)
+                    Octets.zeroize (View.ofArray tmpTag)
+                    Octets.zeroize outCiphertext
+                    Octets.zeroize outTag16
+                    Error (CryptoFailed ce)
+
+    // Stages private tmpPt before calling pre-existing ChaCha20Poly1305.openInto for overlap & zeroize safety.
+    let openChaCha20Poly1305Into
+        (opts: PolicyOptions)
+        (role: UsageRole)
+        (key32: ReadOnlyView<int>)
+        (nonce12: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (ciphertext: ReadOnlyView<int>)
+        (tag16: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimChaCha20Poly1305 role with
+        | Error pe ->
+            Octets.zeroize outPlaintext
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            let ctLen = View.length ciphertext
+            if View.length key32 <> 32 || View.length nonce12 <> 12 || View.length tag16 <> 16 || View.length outPlaintext <> ctLen || ctLen > 274877906880 then
+                Octets.zeroize outPlaintext
+                Error (CryptoFailed InvalidLength)
+            else
+                let tmpPt : int array = Array.zeroCreate ctLen
+                match ChaCha20Poly1305.openInto key32 nonce12 aad ciphertext tag16 (View.ofArray tmpPt) with
+                | Ok () ->
+                    let mutable i = 0
+                    while i < ctLen do
+                        outPlaintext.[i] <- tmpPt.[i]
+                        i <- i + 1
+                    Octets.zeroize (View.ofArray tmpPt)
+                    mkOk adm ctLen
+                | Error ce ->
+                    Octets.zeroize (View.ofArray tmpPt)
+                    Octets.zeroize outPlaintext
+                    Error (CryptoFailed ce)
+
+    let sealXChaCha20Poly1305Into
+        (opts: PolicyOptions)
+        (key32: ReadOnlyView<int>)
+        (nonce24: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (plaintext: ReadOnlyView<int>)
+        (outCiphertext: View<int>)
+        (outTag16: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimXChaCha20Poly1305 RoleGeneralAead with
+        | Error pe ->
+            Octets.zeroize outCiphertext
+            Octets.zeroize outTag16
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            match AesAeadModes.sealXChaCha20Poly1305Into key32 nonce24 aad plaintext outCiphertext outTag16 with
+            | Ok () -> mkOk adm (View.length plaintext)
+            | Error ce ->
+                Octets.zeroize outCiphertext
+                Octets.zeroize outTag16
+                Error (CryptoFailed ce)
+
+    let openXChaCha20Poly1305Into
+        (opts: PolicyOptions)
+        (key32: ReadOnlyView<int>)
+        (nonce24: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (ciphertext: ReadOnlyView<int>)
+        (tag16: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimXChaCha20Poly1305 RoleGeneralAead with
+        | Error pe ->
+            Octets.zeroize outPlaintext
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            match AesAeadModes.openXChaCha20Poly1305Into key32 nonce24 aad ciphertext tag16 outPlaintext with
+            | Ok () -> mkOk adm (View.length ciphertext)
+            | Error ce ->
+                Octets.zeroize outPlaintext
+                Error (CryptoFailed ce)
+
+    // =========================================================================
+    // 2. Tier Green Key Wrap (RFC 3394 AES-256-KW & RFC 5649 AES-256-KWP)
+    // =========================================================================
+
+    let wrapAes256KwInto
+        (opts: PolicyOptions)
+        (kek32: ReadOnlyView<int>)
+        (plaintext: ReadOnlyView<int>)
+        (outCiphertext: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimAes256Kw RoleKeyWrap with
+        | Error pe ->
+            Octets.zeroize outCiphertext
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            match AesKeyWrap.wrap256Into kek32 plaintext outCiphertext with
+            | Ok () -> mkOk adm (View.length outCiphertext)
+            | Error ce ->
+                Octets.zeroize outCiphertext
+                Error (CryptoFailed ce)
+
+    let unwrapAes256KwInto
+        (opts: PolicyOptions)
+        (kek32: ReadOnlyView<int>)
+        (ciphertext: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimAes256Kw RoleKeyWrap with
+        | Error pe ->
+            Octets.zeroize outPlaintext
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            match AesKeyWrap.unwrap256Into kek32 ciphertext outPlaintext with
+            | Ok () -> mkOk adm (View.length outPlaintext)
+            | Error ce ->
+                Octets.zeroize outPlaintext
+                Error (CryptoFailed ce)
+
+    let wrapAes256KwpInto
+        (opts: PolicyOptions)
+        (kek32: ReadOnlyView<int>)
+        (plaintext: ReadOnlyView<int>)
+        (outCiphertext: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimAes256Kw RoleKeyWrap with
+        | Error pe ->
+            Octets.zeroize outCiphertext
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            match AesKeyWrap.wrapPad256Into kek32 plaintext outCiphertext with
+            | Ok () -> mkOk adm (View.length outCiphertext)
+            | Error ce ->
+                Octets.zeroize outCiphertext
+                Error (CryptoFailed ce)
+
+    let unwrapAes256KwpInto
+        (opts: PolicyOptions)
+        (kek32: ReadOnlyView<int>)
+        (ciphertext: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimAes256Kw RoleKeyWrap with
+        | Error pe ->
+            Octets.zeroize outPlaintext
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            match AesKeyWrap.unwrapPad256Into kek32 ciphertext outPlaintext with
+            | Ok ptLen -> mkOk adm ptLen
+            | Error ce ->
+                Octets.zeroize outPlaintext
+                Error (CryptoFailed ce)
+
+    // =========================================================================
+    // 3. Tier Green MAC (SP 800-38B AES-256-CMAC streaming & one-shot)
+    // =========================================================================
+
+    let createAes256Cmac (opts: PolicyOptions) (key32: ReadOnlyView<int>) : Result<CmacSession, SymmetricError> =
+        match Policy.admit opts PrimAes256Cmac RoleMacOrKdf with
+        | Error pe -> Error (PolicyRejected pe)
+        | Ok adm ->
+            match AesCmac.create key32 with
+            | Ok inner -> Ok { Inner = inner; Admission = adm }
+            | Error ce -> Error (CryptoFailed ce)
+
+    let cmacSessionAdmission (session: CmacSession) : AdmissionOutcome =
+        session.Admission
+
+    // Zero-allocation streaming forwarding (policy already enforced by createAes256Cmac; SAFESSL-ADL-07).
+    let updateAes256Cmac (session: CmacSession) (input: ReadOnlyView<int>) : Result<unit, CryptoError> =
+        AesCmac.update session.Inner input
+
+    let finalizeAes256CmacInto (session: CmacSession) (outTag16: View<int>) : Result<unit, CryptoError> =
+        AesCmac.finalizeInto session.Inner outTag16
+
+    let isAes256CmacRetired (session: CmacSession) : bool =
+        AesCmac.isRetired session.Inner
+
+    let zeroizeAes256Cmac (session: CmacSession) : unit =
+        AesCmac.zeroize session.Inner
+
+    let macAes256CmacInto
+        (opts: PolicyOptions)
+        (key32: ReadOnlyView<int>)
+        (msg: ReadOnlyView<int>)
+        (outTag16: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimAes256Cmac RoleMacOrKdf with
+        | Error pe ->
+            Octets.zeroize outTag16
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            match AesCmac.macInto key32 msg outTag16 with
+            | Ok () -> mkOk adm 16
+            | Error ce ->
+                Octets.zeroize outTag16
+                Error (CryptoFailed ce)
+
+    let verifyAes256CmacLen
+        (opts: PolicyOptions)
+        (expectedLen: int)
+        (key32: ReadOnlyView<int>)
+        (msg: ReadOnlyView<int>)
+        (expectedTag: ReadOnlyView<int>) : Result<SymmetricVerifyResult, SymmetricError> =
+        match Policy.admit opts PrimAes256Cmac RoleMacOrKdf with
+        | Error pe -> Error (PolicyRejected pe)
+        | Ok adm ->
+            match AesCmac.verifyLen expectedLen key32 msg expectedTag with
+            | Ok eq ->
+                Ok {
+                    Admission = adm
+                    WarningTag = warningCodeString adm.Warning
+                    Verified = eq
+                }
+            | Error ce -> Error (CryptoFailed ce)
+
+    let verifyAes256Cmac16
+        (opts: PolicyOptions)
+        (key32: ReadOnlyView<int>)
+        (msg: ReadOnlyView<int>)
+        (expectedTag16: ReadOnlyView<int>) : Result<SymmetricVerifyResult, SymmetricError> =
+        verifyAes256CmacLen opts 16 key32 msg expectedTag16
+
+    // =========================================================================
+    // 4. Tier Amber Opt-In Symmetric Modes (SAFESSL-ADL-00, SAFESSL-ADL-10)
+    //    Fail closed without explicit opt-in, emit exact SAFESSL_WARN_* tag,
+    //    and hard-block under ProfileCnsa20, ProfilePqStrict, and ProfilePurePq.
+    //    ZERO CBC encrypt API exists anywhere in SafeSSL.
+    // =========================================================================
+
+    let sealAes128GcmInto
+        (opts: PolicyOptions)
+        (role: UsageRole)
+        (key16: ReadOnlyView<int>)
+        (iv: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (plaintext: ReadOnlyView<int>)
+        (outCiphertext: View<int>)
+        (outTag16: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimAes128Gcm role with
+        | Error pe ->
+            Octets.zeroize outCiphertext
+            Octets.zeroize outTag16
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            match AesAmberModes.sealAes128GcmInto key16 iv aad plaintext outCiphertext outTag16 with
+            | Ok () -> mkOk adm (View.length plaintext)
+            | Error ce ->
+                Octets.zeroize outCiphertext
+                Octets.zeroize outTag16
+                Error (CryptoFailed ce)
+
+    let openAes128GcmInto
+        (opts: PolicyOptions)
+        (role: UsageRole)
+        (key16: ReadOnlyView<int>)
+        (iv: ReadOnlyView<int>)
+        (aad: ReadOnlyView<int>)
+        (ciphertext: ReadOnlyView<int>)
+        (tag16: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimAes128Gcm role with
+        | Error pe ->
+            Octets.zeroize outPlaintext
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            match AesAmberModes.openAes128GcmInto key16 iv aad ciphertext tag16 outPlaintext with
+            | Ok () -> mkOk adm (View.length ciphertext)
+            | Error ce ->
+                Octets.zeroize outPlaintext
+                Error (CryptoFailed ce)
+
+    let encryptAes256XtsInto
+        (opts: PolicyOptions)
+        (key64: ReadOnlyView<int>)
+        (tweak16: ReadOnlyView<int>)
+        (plaintext: ReadOnlyView<int>)
+        (outCiphertext: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimAes256Xts RoleStorageEncryption with
+        | Error pe ->
+            Octets.zeroize outCiphertext
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            match AesAmberModes.encryptAes256XtsInto key64 tweak16 plaintext outCiphertext with
+            | Ok () -> mkOk adm (View.length plaintext)
+            | Error ce ->
+                Octets.zeroize outCiphertext
+                Error (CryptoFailed ce)
+
+    let decryptAes256XtsInto
+        (opts: PolicyOptions)
+        (key64: ReadOnlyView<int>)
+        (tweak16: ReadOnlyView<int>)
+        (ciphertext: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimAes256Xts RoleStorageEncryption with
+        | Error pe ->
+            Octets.zeroize outPlaintext
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            match AesAmberModes.decryptAes256XtsInto key64 tweak16 ciphertext outPlaintext with
+            | Ok () -> mkOk adm (View.length ciphertext)
+            | Error ce ->
+                Octets.zeroize outPlaintext
+                Error (CryptoFailed ce)
+
+    let xorAes256CtrInto
+        (opts: PolicyOptions)
+        (role: UsageRole)
+        (key32: ReadOnlyView<int>)
+        (iv16: ReadOnlyView<int>)
+        (input: ReadOnlyView<int>)
+        (output: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimAes256Ctr role with
+        | Error pe ->
+            Octets.zeroize output
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            match AesAmberModes.xorAes256CtrInto key32 iv16 input output with
+            | Ok () -> mkOk adm (View.length input)
+            | Error ce ->
+                Octets.zeroize output
+                Error (CryptoFailed ce)
+
+    let decryptAes256CbcNoPadInto
+        (opts: PolicyOptions)
+        (key32: ReadOnlyView<int>)
+        (iv16: ReadOnlyView<int>)
+        (ciphertext: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimAes256Cbc RoleLegacyDecryptMigration with
+        | Error pe ->
+            Octets.zeroize outPlaintext
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            match AesAmberModes.decryptAes256CbcNoPadInto key32 iv16 ciphertext outPlaintext with
+            | Ok () -> mkOk adm (View.length ciphertext)
+            | Error ce ->
+                Octets.zeroize outPlaintext
+                Error (CryptoFailed ce)
+
+    let decryptAes256CbcPkcs7Into
+        (opts: PolicyOptions)
+        (key32: ReadOnlyView<int>)
+        (iv16: ReadOnlyView<int>)
+        (ciphertext: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<SymmetricResult, SymmetricError> =
+        match Policy.admit opts PrimAes256Cbc RoleLegacyDecryptMigration with
+        | Error pe ->
+            Octets.zeroize outPlaintext
+            Error (PolicyRejected pe)
+        | Ok adm ->
+            match AesAmberModes.decryptAes256CbcPkcs7Into key32 iv16 ciphertext outPlaintext with
+            | Ok ptLen -> mkOk adm ptLen
+            | Error ce ->
+                Octets.zeroize outPlaintext
+                Error (CryptoFailed ce)
