@@ -1,0 +1,392 @@
+///{ SafeSSL#22 (90-test_threads): Multi-threaded POSIX pthread contention stress suite
+     for SafeSSL.CAbi hardware-atomic lock-free handle table.
+     Exercises 8 concurrent OS threads racing on:
+       1. Shared 16-slot table alloc/validate/retire/free (zero duplicate live slot ownership)
+       2. Concurrent double-free and double-retire races on identical tokens (exactly 1 winner)
+       3. Concurrent ABA generation-exhaustion race (exact total = capacity * maxGen, zero resurrection)
+       4. Concurrent process-wide createTable race saturating tableIds 1..255 (zero duplicate tableId)
+}///
+module SafeSSL.Tests.CAbiThreadTests
+
+open SafeSSL.CAbi.CAbi
+
+[<FidelityExtern("c", "pthread_create", Ret = Sint32)>]
+val c_pthread_create ([<Abi(Uint64)>] tidOut: byref<int array>) (attr: option<CHandle<unit>>) (startFn: FnPtr<int -> int>) (arg: int) : int
+    require (tidOut.Length >= 1)
+
+[<FidelityExtern("c", "pthread_join", Ret = Sint32)>]
+val c_pthread_join ([<Abi(Uint64)>] tid: int) (retvalOut: option<CHandle<unit>>) : int
+
+let literal NUM_THREADS = 8
+let literal STRESS_SLOTS = 16
+let literal STRESS_ITERS = 4000
+let literal RACE_ROUNDS = 100
+let literal ABA_SLOTS = 4
+let literal ABA_MAXGEN = 16
+
+// Shared synchronization barriers and error/metric counters in static .bss
+let barrier1 : int array = Array.zeroCreate 1
+let barrier2 : int array = Array.zeroCreate 1
+let barrier3 : int array = Array.zeroCreate 1
+let barrier4 : int array = Array.zeroCreate 1
+let roundGate : int array = Array.zeroCreate 4
+// roundGate.[0] = current round number, [1] = mode (1=free, 2=retire), [2] = token, [3] = done count
+
+let slotLive : int array = Array.zeroCreate STRESS_SLOTS
+let stressErrs : int array = Array.zeroCreate 1
+let stressOps : int array = Array.zeroCreate 1
+
+let raceOkCnt : int array = Array.zeroCreate 1
+let raceExpectedErrCnt : int array = Array.zeroCreate 1
+let raceUnexpectedErrCnt : int array = Array.zeroCreate 1
+
+let abaTotalAllocs : int array = Array.zeroCreate 1
+let abaGen1Tokens : int array = Array.zeroCreate ABA_SLOTS
+let abaErrs : int array = Array.zeroCreate 1
+
+let seenTableIds : int array = Array.zeroCreate 260
+let tableCreatedTotal : int array = Array.zeroCreate 1
+let tableFullErrs : int array = Array.zeroCreate 1
+let tableOtherErrs : int array = Array.zeroCreate 1
+
+// Shared HandleTables initialized in static arrays via main before spawning workers
+let sharedStressTbl : option<HandleTable> array = Array.create 1 None
+let sharedRaceTbl : option<HandleTable> array = Array.create 1 None
+let sharedAbaTbl : option<HandleTable> array = Array.create 1 None
+
+let spinWaitBarrier (bar: int array) (target: int) : unit =
+    let _ = Atomic.SeqCst.fetchAddAt bar 0 1
+    while Atomic.Acquire.loadAt bar 0 < target do
+        ()
+
+// Worker 1: 8 threads x 4000 concurrent alloc/validate/retire/free cycles on shared 16-slot table
+let workerStress (tidArg: int) : int =
+    spinWaitBarrier barrier1 NUM_THREADS
+    match sharedStressTbl.[0] with
+    | None ->
+        let _ = Atomic.SeqCst.fetchAddAt stressErrs 0 1
+        1
+    | Some tbl ->
+        let myTag = (tidArg &&& 7) + 1
+        let mutable it = 0
+        while it < STRESS_ITERS do
+            match CAbi.allocHandle tbl myTag with
+            | Error HandleTableFull -> ()
+            | Error _ ->
+                let _ = Atomic.SeqCst.fetchAddAt stressErrs 0 1
+                ()
+            | Ok tok ->
+                match CAbi.validateHandle tbl tok myTag with
+                | Error _ ->
+                    let _ = Atomic.SeqCst.fetchAddAt stressErrs 0 1
+                    let _ = CAbi.freeHandle tbl tok myTag
+                    ()
+                | Ok slot ->
+                    if slot < 0 || slot >= STRESS_SLOTS then
+                        let _ = Atomic.SeqCst.fetchAddAt stressErrs 0 1
+                        ()
+                    else
+                        // Prove mutual exclusivity of live slot ownership!
+                        let prevOwner = Atomic.SeqCst.fetchAddAt slotLive slot 1
+                        if prevOwner <> 0 then
+                            let _ = Atomic.SeqCst.fetchAddAt stressErrs 0 1
+                            ()
+                        // Exercise retireHandle on half the iterations
+                        if (it &&& 1) = 0 then
+                            match CAbi.retireHandle tbl tok myTag with
+                            | Ok () ->
+                                match CAbi.validateHandle tbl tok myTag with
+                                | Error HandleRetired -> ()
+                                | _ ->
+                                    let _ = Atomic.SeqCst.fetchAddAt stressErrs 0 1
+                                    ()
+                            | Error _ ->
+                                let _ = Atomic.SeqCst.fetchAddAt stressErrs 0 1
+                                ()
+                        // Release ownership counter BEFORE freeing slot so next allocator sees 0
+                        let prevBeforeFree = Atomic.SeqCst.fetchAddAt slotLive slot (-1)
+                        if prevBeforeFree <> 1 then
+                            let _ = Atomic.SeqCst.fetchAddAt stressErrs 0 1
+                            ()
+                        match CAbi.freeHandle tbl tok myTag with
+                        | Ok () ->
+                            let _ = Atomic.SeqCst.fetchAddAt stressOps 0 1
+                            ()
+                        | Error _ ->
+                            let _ = Atomic.SeqCst.fetchAddAt stressErrs 0 1
+                            ()
+            it <- it + 1
+        0
+
+// Worker 2: 8 threads racing on the exact same handle token (100 double-free + 100 double-retire rounds)
+let workerDoubleRace (_tidArg: int) : int =
+    spinWaitBarrier barrier2 NUM_THREADS
+    match sharedRaceTbl.[0] with
+    | None -> 1
+    | Some tbl ->
+        let totalRounds = RACE_ROUNDS * 2
+        let mutable r = 1
+        while r <= totalRounds do
+            while Atomic.Acquire.loadAt roundGate 0 < r do
+                ()
+            let mode = Atomic.Acquire.loadAt roundGate 1
+            let tok = Atomic.Acquire.loadAt roundGate 2
+            if mode = 0 then
+                ()
+            elif mode = 1 then
+                match CAbi.freeHandle tbl tok 7 with
+                | Ok () ->
+                    let _ = Atomic.SeqCst.fetchAddAt raceOkCnt 0 1
+                    ()
+                | Error HandleStaleGeneration ->
+                    let _ = Atomic.SeqCst.fetchAddAt raceExpectedErrCnt 0 1
+                    ()
+                | Error _ ->
+                    let _ = Atomic.SeqCst.fetchAddAt raceUnexpectedErrCnt 0 1
+                    ()
+            else
+                match CAbi.retireHandle tbl tok 7 with
+                | Ok () ->
+                    let _ = Atomic.SeqCst.fetchAddAt raceOkCnt 0 1
+                    ()
+                | Error HandleRetired ->
+                    let _ = Atomic.SeqCst.fetchAddAt raceExpectedErrCnt 0 1
+                    ()
+                | Error _ ->
+                    let _ = Atomic.SeqCst.fetchAddAt raceUnexpectedErrCnt 0 1
+                    ()
+            let _ = Atomic.SeqCst.fetchAddAt roundGate 3 1
+            r <- r + 1
+        0
+
+// Worker 3: 8 threads racing to exhaust ABA_SLOTS x ABA_MAXGEN generations
+let workerAba (_tidArg: int) : int =
+    spinWaitBarrier barrier3 NUM_THREADS
+    match sharedAbaTbl.[0] with
+    | None -> 1
+    | Some tbl ->
+        let mutable keepGoing = true
+        let mutable fullStreak = 0
+        let mutable iters = 0
+        while keepGoing && iters < 500 do
+            iters <- iters + 1
+            match CAbi.allocHandle tbl 9 with
+            | Ok tok ->
+                fullStreak <- 0
+                let _ = Atomic.SeqCst.fetchAddAt abaTotalAllocs 0 1
+                let slot = (tok >>> 8) &&& 4095
+                let gen = (tok >>> 20) &&& 16777215
+                if gen = 1 && slot >= 0 && slot < ABA_SLOTS then
+                    Atomic.Release.storeAt abaGen1Tokens slot tok
+                match CAbi.freeHandle tbl tok 9 with
+                | Ok () -> ()
+                | Error _ ->
+                    let _ = Atomic.SeqCst.fetchAddAt abaErrs 0 1
+                    ()
+            | Error HandleTableFull ->
+                fullStreak <- fullStreak + 1
+                if fullStreak >= 2000 then
+                    keepGoing <- false
+            | Error _ ->
+                let _ = Atomic.SeqCst.fetchAddAt abaErrs 0 1
+                keepGoing <- false
+        0
+
+// Worker 4: 8 threads racing createTable until process-wide maxTableId (255) exhaustion
+let workerCreateTables (_tidArg: int) : int =
+    spinWaitBarrier barrier4 NUM_THREADS
+    let mutable keepGoing = true
+    while keepGoing do
+        match CAbi.createTable 1 with
+        | Ok tbl ->
+            let tid = CAbi.tableIdentity tbl
+            if tid >= 1 && tid <= 255 then
+                let _ = Atomic.SeqCst.fetchAddAt seenTableIds tid 1
+                let _ = Atomic.SeqCst.fetchAddAt tableCreatedTotal 0 1
+                ()
+            else
+                let _ = Atomic.SeqCst.fetchAddAt tableOtherErrs 0 1
+                ()
+        | Error HandleTableFull ->
+            let _ = Atomic.SeqCst.fetchAddAt tableFullErrs 0 1
+            keepGoing <- false
+        | Error _ ->
+            let _ = Atomic.SeqCst.fetchAddAt tableOtherErrs 0 1
+            keepGoing <- false
+    0
+
+let checkTest (st: int array) (cond: bool) (name: string) : unit =
+    if cond then
+        st.[0] <- st.[0] + 1
+    else
+        st.[1] <- st.[1] + 1
+        Console.ewriteln $"FAIL: {name}"
+
+let spawnAndJoinAll (fnPtr: FnPtr<int -> int>) : bool =
+    let tids : int array = Array.zeroCreate NUM_THREADS
+    let tmpTid : int array = Array.zeroCreate 1
+    let mutable spawnOk = true
+    let mutable i = 0
+    while i < NUM_THREADS do
+        let rc = c_pthread_create tmpTid None fnPtr i
+        if rc <> 0 then
+            spawnOk <- false
+        else
+            tids.[i] <- tmpTid.[0]
+        i <- i + 1
+    let mutable j = 0
+    while j < NUM_THREADS do
+        if tids.[j] <> 0 then
+            let jrc = c_pthread_join tids.[j] None
+            if jrc <> 0 then spawnOk <- false
+        j <- j + 1
+    spawnOk
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let st : int array = Array.zeroCreate 2
+
+    // Create the 3 shared tables first (tableIds 1, 2, 3)
+    match CAbi.createTable STRESS_SLOTS, CAbi.createTable 4, CAbi.createTableBoundedGen ABA_SLOTS ABA_MAXGEN with
+    | Ok t1, Ok t2, Ok t3 ->
+        sharedStressTbl.[0] <- Some t1
+        sharedRaceTbl.[0] <- Some t2
+        sharedAbaTbl.[0] <- Some t3
+        let tid1 = CAbi.tableIdentity t1
+        let tid2 = CAbi.tableIdentity t2
+        let tid3 = CAbi.tableIdentity t3
+        checkTest st (tid1 = 1 && tid2 = 2 && tid3 = 3) "Setup creates unique initial tableIds 1, 2, 3"
+        Atomic.Release.storeAt seenTableIds tid1 1
+        Atomic.Release.storeAt seenTableIds tid2 1
+        Atomic.Release.storeAt seenTableIds tid3 1
+
+        // 1. 8-thread alloc/validate/retire/free contention stress
+        let ok1 = spawnAndJoinAll (FnPtr.ofFunction workerStress)
+        checkTest st ok1 "Test 1: 8 pthread workers spawned and joined cleanly"
+        let ops1 = Atomic.Acquire.loadAt stressOps 0
+        let errs1 = Atomic.Acquire.loadAt stressErrs 0
+        checkTest st (errs1 = 0) $"Test 1: zero duplicate slot ownership or state errors under 8-thread contention (errs={errs1})"
+        checkTest st (ops1 >= 10000) $"Test 1: high-throughput concurrent handle ops completed (ops={ops1})"
+        let mutable allZero = true
+        let mutable si = 0
+        while si < STRESS_SLOTS do
+            if Atomic.Acquire.loadAt slotLive si <> 0 then allZero <- false
+            si <- si + 1
+        checkTest st allZero "Test 1: all 16 slots returned to live-owner count 0"
+
+        // 2. 8-thread simultaneous double-free (100 rounds) and double-retire (100 rounds) races
+        let tids2 : int array = Array.zeroCreate NUM_THREADS
+        let tmpTid2 : int array = Array.zeroCreate 1
+        let mutable spawn2Ok = true
+        let mutable k = 0
+        while k < NUM_THREADS do
+            let rc = c_pthread_create tmpTid2 None (FnPtr.ofFunction workerDoubleRace) k
+            if rc <> 0 then spawn2Ok <- false else tids2.[k] <- tmpTid2.[0]
+            k <- k + 1
+        checkTest st spawn2Ok "Test 2: 8 race workers spawned cleanly"
+
+        let mutable freeRaceOk = true
+        let mutable retireRaceOk = true
+        let mutable r = 1
+        while r <= RACE_ROUNDS do
+            // Double-free round
+            match CAbi.allocHandle t2 7 with
+            | Error _ ->
+                freeRaceOk <- false
+                Atomic.Release.storeAt roundGate 3 0
+                Atomic.Release.storeAt roundGate 1 0
+                Atomic.Release.storeAt roundGate 2 0
+                Atomic.Release.storeAt roundGate 0 (r * 2 - 1)
+                while Atomic.Acquire.loadAt roundGate 3 < NUM_THREADS do ()
+            | Ok tok ->
+                Atomic.Release.storeAt raceOkCnt 0 0
+                Atomic.Release.storeAt raceExpectedErrCnt 0 0
+                Atomic.Release.storeAt raceUnexpectedErrCnt 0 0
+                Atomic.Release.storeAt roundGate 3 0
+                Atomic.Release.storeAt roundGate 1 1
+                Atomic.Release.storeAt roundGate 2 tok
+                Atomic.Release.storeAt roundGate 0 (r * 2 - 1)
+                while Atomic.Acquire.loadAt roundGate 3 < NUM_THREADS do
+                    ()
+                if Atomic.Acquire.loadAt raceOkCnt 0 <> 1 || Atomic.Acquire.loadAt raceExpectedErrCnt 0 <> (NUM_THREADS - 1) || Atomic.Acquire.loadAt raceUnexpectedErrCnt 0 <> 0 then
+                    freeRaceOk <- false
+                // Stale handle must stay stale
+                match CAbi.validateHandle t2 tok 7 with
+                | Error HandleStaleGeneration -> ()
+                | _ -> freeRaceOk <- false
+
+            // Double-retire round
+            match CAbi.allocHandle t2 7 with
+            | Error _ ->
+                retireRaceOk <- false
+                Atomic.Release.storeAt roundGate 3 0
+                Atomic.Release.storeAt roundGate 1 0
+                Atomic.Release.storeAt roundGate 2 0
+                Atomic.Release.storeAt roundGate 0 (r * 2)
+                while Atomic.Acquire.loadAt roundGate 3 < NUM_THREADS do ()
+            | Ok tok2 ->
+                Atomic.Release.storeAt raceOkCnt 0 0
+                Atomic.Release.storeAt raceExpectedErrCnt 0 0
+                Atomic.Release.storeAt raceUnexpectedErrCnt 0 0
+                Atomic.Release.storeAt roundGate 3 0
+                Atomic.Release.storeAt roundGate 1 2
+                Atomic.Release.storeAt roundGate 2 tok2
+                Atomic.Release.storeAt roundGate 0 (r * 2)
+                while Atomic.Acquire.loadAt roundGate 3 < NUM_THREADS do
+                    ()
+                if Atomic.Acquire.loadAt raceOkCnt 0 <> 1 || Atomic.Acquire.loadAt raceExpectedErrCnt 0 <> (NUM_THREADS - 1) || Atomic.Acquire.loadAt raceUnexpectedErrCnt 0 <> 0 then
+                    retireRaceOk <- false
+                match CAbi.freeHandle t2 tok2 7 with
+                | Ok () -> ()
+                | Error _ -> retireRaceOk <- false
+            r <- r + 1
+
+        let mutable j2 = 0
+        let mutable join2Ok = true
+        while j2 < NUM_THREADS do
+            if tids2.[j2] <> 0 && c_pthread_join tids2.[j2] None <> 0 then join2Ok <- false
+            j2 <- j2 + 1
+        checkTest st join2Ok "Test 2: 8 race workers joined cleanly"
+        checkTest st freeRaceOk "Test 2: 100 concurrent 8-thread double-free races yielded exactly 1 Ok + 7 HandleStaleGeneration every round"
+        checkTest st retireRaceOk "Test 2: 100 concurrent 8-thread double-retire races yielded exactly 1 Ok + 7 HandleRetired every round"
+
+        // 3. 8-thread ABA generation-exhaustion race
+        let ok3 = spawnAndJoinAll (FnPtr.ofFunction workerAba)
+        checkTest st ok3 "Test 3: 8 ABA workers spawned and joined cleanly"
+        let totAba = Atomic.Acquire.loadAt abaTotalAllocs 0
+        let errAba = Atomic.Acquire.loadAt abaErrs 0
+        checkTest st (errAba = 0 && totAba = ABA_SLOTS * ABA_MAXGEN) $"Test 3: exact {ABA_SLOTS * ABA_MAXGEN} concurrent allocations before permanent exhaustion (got {totAba}, errs={errAba})"
+        checkTest st (match CAbi.allocHandle t3 9 with | Error HandleTableFull -> true | _ -> false) "Test 3: exhausted table rejects further allocHandle"
+        let mutable noAbaResurrection = true
+        let mutable ai = 0
+        while ai < ABA_SLOTS do
+            let g1Tok = Atomic.Acquire.loadAt abaGen1Tokens ai
+            if g1Tok <= 0 then
+                noAbaResurrection <- false
+            else
+                match CAbi.validateHandle t3 g1Tok 9 with
+                | Error HandleStaleGeneration -> ()
+                | _ -> noAbaResurrection <- false
+            ai <- ai + 1
+        checkTest st noAbaResurrection "Test 3: zero ABA resurrection for any gen-1 token after concurrent maxGen exhaustion"
+
+        // 4. 8-thread concurrent createTable race saturating remaining tableIds 4..255
+        let ok4 = spawnAndJoinAll (FnPtr.ofFunction workerCreateTables)
+        checkTest st ok4 "Test 4: 8 table-creator workers spawned and joined cleanly"
+        let created4 = Atomic.Acquire.loadAt tableCreatedTotal 0
+        let full4 = Atomic.Acquire.loadAt tableFullErrs 0
+        let other4 = Atomic.Acquire.loadAt tableOtherErrs 0
+        checkTest st (created4 = 252 && full4 = NUM_THREADS && other4 = 0) $"Test 4: concurrent createTable issued exact 252 remaining IDs + 8 HandleTableFull (created={created4}, full={full4}, other={other4})"
+        let mutable allIdsUnique = true
+        let mutable idIdx = 1
+        while idIdx <= 255 do
+            if Atomic.Acquire.loadAt seenTableIds idIdx <> 1 then allIdsUnique <- false
+            idIdx <- idIdx + 1
+        checkTest st allIdsUnique "Test 4: every process-wide tableId 1..255 issued exactly once with zero duplicates"
+        checkTest st (match CAbi.createTable 1 with | Error HandleTableFull -> true | _ -> false) "Test 4: post-saturation createTable returns HandleTableFull (zero wrap)"
+    | _ ->
+        checkTest st false "Setup createTable failed"
+
+    let expected = 17
+    Console.writeln $"CAbiThreadTests (90-test_threads): {st.[0]} passed, {st.[1]} failed, expected={expected}"
+    if st.[1] = 0 && st.[0] = expected then 0 else 1

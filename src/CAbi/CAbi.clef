@@ -37,18 +37,23 @@ signature
     val freeHandle (table: HandleTable) (handleToken: int) (expectedTypeTag: int) : Result<unit, HandleError>
 end
 module CAbi : gradeZero =
+    // Each 64-bit slot word atomically packs:
+    //   bits  0..1  : state      (0=FREE, 1=ACTIVE, 2=RETIRED, 3=EXHAUSTED)
+    //   bits  2..9  : typeTag    (0..255)
+    //   bits 10..33 : generation (1..16777215)
+    // Packing all three fields into one 64-bit word lets every handle transition execute as a
+    // single hardware atomic load or compare-exchange with zero torn reads and zero ABA windows.
     type HandleTable = {
         TableId: int
         MaxGen: int
-        States: int array
-        Generations: int array
-        TypeTags: int array
+        SlotWords: int array
     }
 
     let literal STATE_FREE = 0
     let literal STATE_ACTIVE = 1
     let literal STATE_RETIRED = 2
     let literal STATE_EXHAUSTED = 3
+    let literal STATE_MASK = 3
 
     let maxCapacity : int = 4096
     let maxTypeTag : int = 255
@@ -61,9 +66,14 @@ module CAbi : gradeZero =
     let literal TABLE_MASK = 255
 
     // Process-wide monotonic, non-reusable table-ID allocator in static .bss (issued count 0..maxTableId).
-    // No public registry constructor or caller-supplied tableId exists, so no two tables
-    // in the process can ever share a tableId and table recreation can never resurrect handles.
+    // Synchronized via Atomic.SeqCst.compareExchangeAt so concurrent createTable calls can never
+    // assign duplicate tableIds or overflow maxTableId.
     let issuedTableCountBss : int array = Array.zeroCreate 1
+
+    let packSlotWord (generation: int) (typeTag: int) (state: int) : int =
+        ((generation &&& GEN_MASK) <<< 10)
+        ||| ((typeTag &&& TAG_MASK) <<< 2)
+        ||| (state &&& STATE_MASK)
 
     let packHandle (tableId: int) (slot: int) (generation: int) (typeTag: int) : int =
         ((tableId &&& TABLE_MASK) <<< 44)
@@ -71,7 +81,9 @@ module CAbi : gradeZero =
         ||| ((slot &&& SLOT_MASK) <<< 8)
         ||| (typeTag &&& TAG_MASK)
 
-    let decodeCanonical (table: HandleTable) (handleToken: int) (expectedTypeTag: int) : Result<int * int, HandleError> =
+    // Returns unboxed packed `(gen <<< 12) ||| slot` inside `Result<int, HandleError>` so
+    // `decodeCanonical` performs zero heap boxing and stays 100% lock-free across threads.
+    let decodeCanonical (table: HandleTable) (handleToken: int) (expectedTypeTag: int) : Result<int, HandleError> =
         if handleToken <= 0 || expectedTypeTag <= 0 || expectedTypeTag > maxTypeTag then
             Error HandleInvalid
         else
@@ -85,12 +97,12 @@ module CAbi : gradeZero =
                 Error HandleInvalid
             elif tid <> table.TableId then
                 Error HandleOwnerMismatch
-            elif slot < 0 || slot >= table.States.Length || slot >= table.Generations.Length || slot >= table.TypeTags.Length then
+            elif slot < 0 || slot >= table.SlotWords.Length then
                 Error HandleInvalid
             elif tag <> expectedTypeTag then
                 Error HandleTypeMismatch
             else
-                Ok (slot, gen)
+                Ok ((gen <<< 12) ||| slot)
 
     let createTableBoundedGen (capacity: int) (genLimit: int) : Result<HandleTable, HandleError> =
         if capacity <= 0 || capacity > maxCapacity then
@@ -98,25 +110,31 @@ module CAbi : gradeZero =
         elif genLimit <= 0 || genLimit > maxGeneration then
             Error HandleInvalid
         else
-            let issued = issuedTableCountBss.[0]
-            if issued < 0 || issued >= maxTableId then
+            let mutable assignedId = 0
+            let mutable exhausted = false
+            while assignedId = 0 && not exhausted do
+                let cur = Atomic.Acquire.loadAt issuedTableCountBss 0
+                if cur < 0 || cur >= maxTableId then
+                    exhausted <- true
+                else
+                    let next = cur + 1
+                    let prev = Atomic.SeqCst.compareExchangeAt issuedTableCountBss 0 cur next
+                    if prev = cur then
+                        assignedId <- next
+            if exhausted || assignedId <= 0 then
                 Error HandleTableFull
             else
-                let assignedId = issued + 1
-                issuedTableCountBss.[0] <- assignedId
-                let states : int array = Array.zeroCreate capacity
-                let gens : int array = Array.zeroCreate capacity
-                let tags : int array = Array.zeroCreate capacity
+                let slotWords : int array = Array.zeroCreate capacity
+                let initWord = packSlotWord 1 0 STATE_FREE
                 let mutable i = 0
                 while i < capacity do
-                    gens.[i] <- 1
+                    Atomic.Release.storeAt slotWords i initWord
                     i <- i + 1
+                Atomic.fenceRelease ()
                 Ok {
                     TableId = assignedId
                     MaxGen = genLimit
-                    States = states
-                    Generations = gens
-                    TypeTags = tags
+                    SlotWords = slotWords
                 }
 
     let createTable (capacity: int) : Result<HandleTable, HandleError> =
@@ -129,56 +147,100 @@ module CAbi : gradeZero =
         if typeTag <= 0 || typeTag > maxTypeTag then
             Error HandleInvalid
         else
-            let n = table.States.Length
-            let mutable found = -1
+            let n = table.SlotWords.Length
+            let mutable token = 0
             let mutable i = 0
-            while i < n && found = -1 do
-                if table.States.[i] = STATE_FREE then
-                    found <- i
-                i <- i + 1
-            if found = -1 then
+            while i < n && token = 0 do
+                let cur = Atomic.Acquire.loadAt table.SlotWords i
+                if (cur &&& STATE_MASK) = STATE_FREE then
+                    let gen = (cur >>> 10) &&& GEN_MASK
+                    let desired = packSlotWord gen typeTag STATE_ACTIVE
+                    let prev = Atomic.AcquireRelease.compareExchangeAt table.SlotWords i cur desired
+                    if prev = cur then
+                        token <- packHandle table.TableId i gen typeTag
+                    elif (prev &&& STATE_MASK) <> STATE_FREE then
+                        i <- i + 1
+                else
+                    i <- i + 1
+            if token = 0 then
                 Error HandleTableFull
             else
-                table.States.[found] <- STATE_ACTIVE
-                table.TypeTags.[found] <- typeTag
-                Ok (packHandle table.TableId found table.Generations.[found] typeTag)
+                Ok token
 
     let validateHandle (table: HandleTable) (handleToken: int) (expectedTypeTag: int) : Result<int, HandleError> =
         match decodeCanonical table handleToken expectedTypeTag with
         | Error e -> Error e
-        | Ok (slot, gen) ->
-            if table.Generations.[slot] <> gen then
+        | Ok packed ->
+            let slot = packed &&& SLOT_MASK
+            let gen = (packed >>> 12) &&& GEN_MASK
+            let w = Atomic.Acquire.loadAt table.SlotWords slot
+            let curState = w &&& STATE_MASK
+            let curTag = (w >>> 2) &&& TAG_MASK
+            let curGen = (w >>> 10) &&& GEN_MASK
+            if curGen <> gen then
                 Error HandleStaleGeneration
-            elif table.States.[slot] = STATE_RETIRED then
+            elif curState = STATE_RETIRED then
                 Error HandleRetired
-            elif table.States.[slot] <> STATE_ACTIVE then
+            elif curState <> STATE_ACTIVE then
                 Error HandleStaleGeneration
-            elif table.TypeTags.[slot] <> expectedTypeTag then
+            elif curTag <> expectedTypeTag then
                 Error HandleTypeMismatch
             else
                 Ok slot
 
     let retireHandle (table: HandleTable) (handleToken: int) (expectedTypeTag: int) : Result<unit, HandleError> =
-        match validateHandle table handleToken expectedTypeTag with
+        match decodeCanonical table handleToken expectedTypeTag with
         | Error e -> Error e
-        | Ok slot ->
-            table.States.[slot] <- STATE_RETIRED
-            Ok ()
+        | Ok packed ->
+            let slot = packed &&& SLOT_MASK
+            let gen = (packed >>> 12) &&& GEN_MASK
+            let expected = packSlotWord gen expectedTypeTag STATE_ACTIVE
+            let desired = packSlotWord gen expectedTypeTag STATE_RETIRED
+            let prev = Atomic.AcquireRelease.compareExchangeAt table.SlotWords slot expected desired
+            if prev = expected then
+                Ok ()
+            else
+                let curState = prev &&& STATE_MASK
+                let curTag = (prev >>> 2) &&& TAG_MASK
+                let curGen = (prev >>> 10) &&& GEN_MASK
+                if curGen <> gen then
+                    Error HandleStaleGeneration
+                elif curState = STATE_RETIRED then
+                    Error HandleRetired
+                elif curState <> STATE_ACTIVE then
+                    Error HandleStaleGeneration
+                elif curTag <> expectedTypeTag then
+                    Error HandleTypeMismatch
+                else
+                    Error HandleStaleGeneration
 
     let freeHandle (table: HandleTable) (handleToken: int) (expectedTypeTag: int) : Result<unit, HandleError> =
         match decodeCanonical table handleToken expectedTypeTag with
         | Error e -> Error e
-        | Ok (slot, gen) ->
-            if table.Generations.[slot] <> gen || table.States.[slot] = STATE_FREE || table.States.[slot] = STATE_EXHAUSTED then
-                Error HandleStaleGeneration
-            elif table.TypeTags.[slot] <> expectedTypeTag then
-                Error HandleTypeMismatch
-            else
-                table.TypeTags.[slot] <- 0
-                if gen >= table.MaxGen then
-                    table.States.[slot] <- STATE_EXHAUSTED
-                    table.Generations.[slot] <- table.MaxGen
+        | Ok packed ->
+            let slot = packed &&& SLOT_MASK
+            let gen = (packed >>> 12) &&& GEN_MASK
+            let mutable doneFlag = false
+            let mutable res : Result<unit, HandleError> = Error HandleStaleGeneration
+            while not doneFlag do
+                let w = Atomic.Acquire.loadAt table.SlotWords slot
+                let curState = w &&& STATE_MASK
+                let curTag = (w >>> 2) &&& TAG_MASK
+                let curGen = (w >>> 10) &&& GEN_MASK
+                if curGen <> gen || curState = STATE_FREE || curState = STATE_EXHAUSTED then
+                    res <- Error HandleStaleGeneration
+                    doneFlag <- true
+                elif curTag <> expectedTypeTag then
+                    res <- Error HandleTypeMismatch
+                    doneFlag <- true
                 else
-                    table.States.[slot] <- STATE_FREE
-                    table.Generations.[slot] <- gen + 1
-                Ok ()
+                    let desired =
+                        if gen >= table.MaxGen then
+                            packSlotWord table.MaxGen 0 STATE_EXHAUSTED
+                        else
+                            packSlotWord (gen + 1) 0 STATE_FREE
+                    let prev = Atomic.AcquireRelease.compareExchangeAt table.SlotWords slot w desired
+                    if prev = w then
+                        res <- Ok ()
+                        doneFlag <- true
+            res
