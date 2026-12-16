@@ -1,0 +1,1051 @@
+///{ SafeSSL.Tls13.RecordLayer: RFC 8446 §5 TLS 1.3 record layer (SafeSSL#8,
+     SAFESSL-ADL-00, SAFESSL-ADL-06, SAFESSL-ADL-07, SAFESSL-ADL-08, SAFESSL-ADL-10).
+     - Pure-NTU Zone A core (0 cExtern, 0 jsExtern, gradeZero, signature-sealed).
+     - Single source of cryptographic truth (SAFESSL-ADL-06): delegates all AEAD seal/open
+       operations directly to SafeSSL.Symmetric over Fidelity.Cryptography.Symmetric.
+     - Default Tier Green 256-bit AEAD suites:
+         * TLS_AES_256_GCM_SHA384 (0x1302)
+         * TLS_CHACHA20_POLY1305_SHA256 (0x1303)
+       Opt-in Tier Amber suite (SAFESSL-ADL-10):
+         * TLS_AES_128_GCM_SHA256 (0x1301): requires AllowAes128=true, emits
+           SAFESSL_WARN_REDUCED_SYMMETRIC_MARGIN, and is unconditionally blocked under
+           CNSA-2.0, PQ-STRICT, and PURE-PQ profiles.
+     - Exact unsigned 64-bit sequence-number state (SeqHi: 32b, SeqLo: 32b) with strict
+       seq < 2^64 - 1 pre-operation guard forcing key update or connection close before wrap,
+       plus iv XOR seq64_BE per-record nonce construction (RFC 8446 §5.3).
+     - Flat bounded reusable workspaces (zero per-record heap allocation in encrypt/decrypt),
+       immediate zeroization of staging slices and superseded keys on every exit and rekey,
+       and permanent error retirement on AEAD tag failure, oversize record, invalid inner
+       content type, or unexpected plaintext fragment (SAFESSL-ADL-07).
+}///
+module SafeSSL.Tls13.RecordLayer
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open SafeSSL.Policy.Policy
+open SafeSSL.Symmetric.Symmetric
+
+type TlsCipherSuite =
+    | SuiteAes256GcmSha384
+    | SuiteChaCha20Poly1305Sha256
+    | SuiteAes128GcmSha256
+
+type RecordContentType =
+    | ContentChangeCipherSpec
+    | ContentAlert
+    | ContentHandshake
+    | ContentApplicationData
+
+type RecordError =
+    | RecPolicyRejected of PolicyError
+    | RecUnknownCipherSuite
+    | RecInvalidKeyOrIvLength
+    | RecInvalidRecordVersion
+    | RecUnexpectedMessage
+    | RecBadRecordMac
+    | RecRecordOverflow
+    | RecDecodeError
+    | RecInvalidPaddingLen
+    | RecSequenceExhausted
+    | RecBufferTooSmall
+    | RecConnectionRetired
+    | RecCryptoError of CryptoError
+
+type PlaintextRecordResult = {
+    ContentType: RecordContentType
+    LegacyVersion: int
+    BytesWritten: int
+}
+
+type RecordEncryptResult = {
+    BytesWritten: int
+    Admission: AdmissionOutcome
+    WarningTag: string
+    SeqHiUsed: int
+    SeqLoUsed: int
+}
+
+type RecordDecryptResult = {
+    ContentType: RecordContentType
+    BytesWritten: int
+    PaddingBytes: int
+    Admission: AdmissionOutcome
+    WarningTag: string
+    SeqHiUsed: int
+    SeqLoUsed: int
+}
+
+type DeframeRecordInfo = {
+    RecordLength: int
+    BytesConsumed: int
+}
+
+type DeframeStep =
+    | DeframeNeedInput of int
+    | DeframeRecord of DeframeRecordInfo
+    | DeframePlaintextCcs of DeframeRecordInfo
+    | DeframeError of RecordError
+
+signature
+    type RecordLayerState
+    type RecordDeframer
+    val recordHeaderLength : int
+    val maxPlaintextLength : int
+    val maxInnerPlaintextLength : int
+    val maxCiphertextLength : int
+    val maxRecordWireLength : int
+    val aeadTagLength : int
+    val ivLength : int
+    val legacyVersionTls10 : int
+    val legacyVersionTls12 : int
+    val maxSeqWord : int
+    val cipherSuiteWireCode (suite: TlsCipherSuite) : int
+    val cipherSuiteFromWireCode (code: int) : Result<TlsCipherSuite, RecordError>
+    val cipherSuiteKeyLength (suite: TlsCipherSuite) : int
+    val contentTypeWireCode (ct: RecordContentType) : int
+    val contentTypeFromWireCode (code: int) : Result<RecordContentType, RecordError>
+    val recordAlertCode (err: RecordError) : int
+    val recordErrCode (err: RecordError) : int
+    val recordErrTag (err: RecordError) : string
+    val encodePlaintextRecordInto
+        (contentType: RecordContentType)
+        (legacyVersion: int)
+        (fragment: ReadOnlyView<int>)
+        (outRecord: View<int>) : Result<int, RecordError>
+    val decodePlaintextRecordInto
+        (wireRecord: ReadOnlyView<int>)
+        (outFragment: View<int>) : Result<PlaintextRecordResult, RecordError>
+    val createRecordState
+        (opts: PolicyOptions)
+        (suite: TlsCipherSuite)
+        (key: ReadOnlyView<int>)
+        (iv12: ReadOnlyView<int>) : Result<RecordLayerState, RecordError>
+    val createRecordStateAtSeq
+        (opts: PolicyOptions)
+        (suite: TlsCipherSuite)
+        (key: ReadOnlyView<int>)
+        (iv12: ReadOnlyView<int>)
+        (initSeqHi: int)
+        (initSeqLo: int) : Result<RecordLayerState, RecordError>
+    val rekeyRecordState
+        (st: RecordLayerState)
+        (opts: PolicyOptions)
+        (newKey: ReadOnlyView<int>)
+        (newIv12: ReadOnlyView<int>) : Result<AdmissionOutcome, RecordError>
+    val encryptRecordInto
+        (st: RecordLayerState)
+        (opts: PolicyOptions)
+        (contentType: RecordContentType)
+        (plaintext: ReadOnlyView<int>)
+        (paddingLen: int)
+        (outRecord: View<int>) : Result<RecordEncryptResult, RecordError>
+    val decryptRecordInto
+        (st: RecordLayerState)
+        (opts: PolicyOptions)
+        (wireRecord: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<RecordDecryptResult, RecordError>
+    val retireRecordState (st: RecordLayerState) : unit
+    val recordStateSuite (st: RecordLayerState) : TlsCipherSuite
+    val recordStateEpoch (st: RecordLayerState) : int
+    val recordStateSeqHi (st: RecordLayerState) : int
+    val recordStateSeqLo (st: RecordLayerState) : int
+    val recordStateIsRetired (st: RecordLayerState) : bool
+    val recordStateSecretsZeroed (st: RecordLayerState) : bool
+    val recordStateScratchZeroed (st: RecordLayerState) : bool
+    val recordStateTerminalError (st: RecordLayerState) : option<RecordError>
+    val recordStateAdmission (st: RecordLayerState) : AdmissionOutcome
+    val recordStateWarningTag (st: RecordLayerState) : string
+    val createDeframer (expectEncrypted: bool) : RecordDeframer
+    val deframerFeed (d: RecordDeframer) (chunk: ReadOnlyView<int>) (outRecord: View<int>) : DeframeStep
+    val deframerBufferedBytes (d: RecordDeframer) : int
+    val deframerIsRetired (d: RecordDeframer) : bool
+    val deframerTerminalError (d: RecordDeframer) : option<RecordError>
+    val retireDeframer (d: RecordDeframer) : unit
+end
+module RecordLayer : gradeZero =
+    let recordHeaderLength : int = 5
+    let maxPlaintextLength : int = 16384
+    let maxInnerPlaintextLength : int = 16385
+    let maxCiphertextLength : int = 16640
+    let maxRecordWireLength : int = 16645
+    let aeadTagLength : int = 16
+    let ivLength : int = 12
+    let legacyVersionTls10 : int = 0x0301
+    let legacyVersionTls12 : int = 0x0303
+    let maxSeqWord : int = 4294967295
+    let literal MAX_INNER_SCRATCH = 16624
+
+    // RFC 8446 §6 AlertDescription wire values
+    let literal ALERT_UNEXPECTED_MESSAGE = 10
+    let literal ALERT_BAD_RECORD_MAC = 20
+    let literal ALERT_RECORD_OVERFLOW = 22
+    let literal ALERT_HANDSHAKE_FAILURE = 40
+    let literal ALERT_ILLEGAL_PARAMETER = 47
+    let literal ALERT_DECODE_ERROR = 50
+    let literal ALERT_PROTOCOL_VERSION = 70
+    let literal ALERT_INSUFFICIENT_SECURITY = 71
+    let literal ALERT_INTERNAL_ERROR = 80
+
+    type RecordLayerState = {
+        Suite: TlsCipherSuite
+        KeyLen: int
+        KeyBuf: int array
+        IvBuf: int array
+        NonceBuf: int array
+        AadBuf: int array
+        InnerBuf: int array
+        CipherScratch: int array
+        TagBuf: int array
+        mutable SeqHi: int
+        mutable SeqLo: int
+        mutable Epoch: int
+        mutable Admission: AdmissionOutcome
+        mutable WarningTag: string
+        mutable Retired: bool
+        mutable TerminalError: option<RecordError>
+    }
+
+    type RecordDeframer = {
+        ExpectEncrypted: bool
+        MaxPayloadLen: int
+        Buf: int array
+        mutable Filled: int
+        mutable Retired: bool
+        mutable TerminalError: option<RecordError>
+    }
+
+    let cipherSuiteWireCode (suite: TlsCipherSuite) : int =
+        match suite with
+        | SuiteAes256GcmSha384 -> 0x1302
+        | SuiteChaCha20Poly1305Sha256 -> 0x1303
+        | SuiteAes128GcmSha256 -> 0x1301
+
+    let cipherSuiteKeyLength (suite: TlsCipherSuite) : int =
+        match suite with
+        | SuiteAes256GcmSha384 -> 32
+        | SuiteChaCha20Poly1305Sha256 -> 32
+        | SuiteAes128GcmSha256 -> 16
+
+    let primitiveOfSuite (suite: TlsCipherSuite) : CorePrimitive =
+        match suite with
+        | SuiteAes256GcmSha384 -> PrimAes256Gcm
+        | SuiteChaCha20Poly1305Sha256 -> PrimChaCha20Poly1305
+        | SuiteAes128GcmSha256 -> PrimAes128Gcm
+
+    // Retired legacy TLS <= 1.2 / SSLv3 cipher suite ranges rejected explicitly as Tier Red (SAFESSL-ADL-10).
+    let isRetiredLegacyCipherSuite (code: int) : bool =
+        (code >= 0x0001 && code <= 0x00FF)
+        || (code >= 0xC001 && code <= 0xC0FF)
+        || (code >= 0xCCA8 && code <= 0xCCAA)
+
+    let cipherSuiteFromWireCode (code: int) : Result<TlsCipherSuite, RecordError> =
+        if code = 0x1302 then Ok SuiteAes256GcmSha384
+        elif code = 0x1303 then Ok SuiteChaCha20Poly1305Sha256
+        elif code = 0x1301 then Ok SuiteAes128GcmSha256
+        elif isRetiredLegacyCipherSuite code then Error (RecPolicyRejected ErrTierRedPermanentlyExcluded)
+        else Error RecUnknownCipherSuite
+
+    let contentTypeWireCode (ct: RecordContentType) : int =
+        match ct with
+        | ContentChangeCipherSpec -> 20
+        | ContentAlert -> 21
+        | ContentHandshake -> 22
+        | ContentApplicationData -> 23
+
+    let contentTypeFromWireCode (code: int) : Result<RecordContentType, RecordError> =
+        if code = 20 then Ok ContentChangeCipherSpec
+        elif code = 21 then Ok ContentAlert
+        elif code = 22 then Ok ContentHandshake
+        elif code = 23 then Ok ContentApplicationData
+        else Error RecUnexpectedMessage
+
+    let recordAlertCode (err: RecordError) : int =
+        match err with
+        | RecPolicyRejected ErrLegacyClassicalKeyRetired -> ALERT_INSUFFICIENT_SECURITY
+        | RecPolicyRejected ErrTierRedPermanentlyExcluded -> ALERT_INSUFFICIENT_SECURITY
+        | RecPolicyRejected ErrBlockedByProfile -> ALERT_INSUFFICIENT_SECURITY
+        | RecPolicyRejected _ -> ALERT_HANDSHAKE_FAILURE
+        | RecUnknownCipherSuite -> ALERT_ILLEGAL_PARAMETER
+        | RecInvalidKeyOrIvLength -> ALERT_INTERNAL_ERROR
+        | RecInvalidRecordVersion -> ALERT_PROTOCOL_VERSION
+        | RecUnexpectedMessage -> ALERT_UNEXPECTED_MESSAGE
+        | RecBadRecordMac -> ALERT_BAD_RECORD_MAC
+        | RecRecordOverflow -> ALERT_RECORD_OVERFLOW
+        | RecDecodeError -> ALERT_DECODE_ERROR
+        | RecInvalidPaddingLen -> ALERT_INTERNAL_ERROR
+        | RecSequenceExhausted -> ALERT_INTERNAL_ERROR
+        | RecBufferTooSmall -> ALERT_INTERNAL_ERROR
+        | RecConnectionRetired -> ALERT_INTERNAL_ERROR
+        | RecCryptoError AuthenticationFailed -> ALERT_BAD_RECORD_MAC
+        | RecCryptoError _ -> ALERT_INTERNAL_ERROR
+
+    let policyErrCode (pe: PolicyError) : int =
+        match pe with
+        | ErrBlockedByProfile -> 101
+        | ErrLegacyClassicalKeyRetired -> 102
+        | ErrTierRedPermanentlyExcluded -> 103
+        | ErrAmberOptInRequired -> 104
+        | ErrProhibitedForUsageRole -> 105
+        | ErrHybridDisabledInPurePq -> 106
+
+    let policyErrTag (pe: PolicyError) : string =
+        match pe with
+        | ErrBlockedByProfile -> "POLICY_BLOCKED_BY_PROFILE"
+        | ErrLegacyClassicalKeyRetired -> "POLICY_CLASSICAL_KEY_RETIRED"
+        | ErrTierRedPermanentlyExcluded -> "POLICY_TIER_RED_EXCLUDED"
+        | ErrAmberOptInRequired -> "POLICY_AMBER_OPT_IN_REQUIRED"
+        | ErrProhibitedForUsageRole -> "POLICY_PROHIBITED_FOR_ROLE"
+        | ErrHybridDisabledInPurePq -> "POLICY_HYBRID_DISABLED_IN_PURE_PQ"
+
+    let recordErrCode (err: RecordError) : int =
+        match err with
+        | RecPolicyRejected pe -> policyErrCode pe
+        | RecUnknownCipherSuite -> 601
+        | RecInvalidKeyOrIvLength -> 602
+        | RecInvalidRecordVersion -> 603
+        | RecUnexpectedMessage -> 604
+        | RecBadRecordMac -> 605
+        | RecRecordOverflow -> 606
+        | RecDecodeError -> 607
+        | RecInvalidPaddingLen -> 608
+        | RecSequenceExhausted -> 609
+        | RecBufferTooSmall -> 610
+        | RecConnectionRetired -> 611
+        | RecCryptoError AuthenticationFailed -> 620
+        | RecCryptoError _ -> 621
+
+    let recordErrTag (err: RecordError) : string =
+        match err with
+        | RecPolicyRejected pe -> policyErrTag pe
+        | RecUnknownCipherSuite -> "REC_UNKNOWN_CIPHER_SUITE"
+        | RecInvalidKeyOrIvLength -> "REC_INVALID_KEY_OR_IV"
+        | RecInvalidRecordVersion -> "REC_INVALID_VERSION"
+        | RecUnexpectedMessage -> "REC_UNEXPECTED_MESSAGE"
+        | RecBadRecordMac -> "REC_BAD_RECORD_MAC"
+        | RecRecordOverflow -> "REC_RECORD_OVERFLOW"
+        | RecDecodeError -> "REC_DECODE_ERROR"
+        | RecInvalidPaddingLen -> "REC_INVALID_PADDING_LEN"
+        | RecSequenceExhausted -> "REC_SEQUENCE_EXHAUSTED"
+        | RecBufferTooSmall -> "REC_BUFFER_TOO_SMALL"
+        | RecConnectionRetired -> "REC_CONNECTION_RETIRED"
+        | RecCryptoError AuthenticationFailed -> "REC_CRYPTO_AUTH_FAILED"
+        | RecCryptoError _ -> "REC_CRYPTO_ERROR"
+
+    // =========================================================================
+    // RFC 8446 §5.1 TLSPlaintext Framing (Unencrypted Handshake / Alert / CCS)
+    // =========================================================================
+
+    let isRetiringAlert (level: int) (desc: int) : bool =
+        // RFC 8446 §6: only warning-level user_canceled (level=1, desc=90) is non-terminating.
+        // close_notify (desc=0) closes the write/read half; all fatal alerts (level=2) and all
+        // other alerts terminate the connection permanently.
+        not (level = 1 && desc = 90)
+
+    let isValidAlertLevel (level: int) : bool =
+        level = 1 || level = 2
+    let isValidPlaintextVersion (v: int) : bool =
+        v = legacyVersionTls12 || v = legacyVersionTls10
+
+    let encodePlaintextRecordInto
+        (contentType: RecordContentType)
+        (legacyVersion: int)
+        (fragment: ReadOnlyView<int>)
+        (outRecord: View<int>) : Result<int, RecordError> =
+        let fragLen = View.length fragment
+        if not (isValidPlaintextVersion legacyVersion) then
+            Octets.zeroize outRecord
+            Error RecInvalidRecordVersion
+        elif fragLen > maxPlaintextLength then
+            Octets.zeroize outRecord
+            Error RecRecordOverflow
+        elif not (Octets.allOctetsValid fragment) then
+            Octets.zeroize outRecord
+            Error RecDecodeError
+        else
+            let shapeErr : option<RecordError> =
+                match contentType with
+                | ContentApplicationData -> Some RecUnexpectedMessage
+                | ContentHandshake ->
+                    if fragLen = 0 then Some RecUnexpectedMessage else None
+                | ContentAlert ->
+                    if fragLen <> 2 then Some RecUnexpectedMessage
+                    elif not (isValidAlertLevel fragment.[0]) then Some RecDecodeError
+                    else None
+                | ContentChangeCipherSpec ->
+                    if legacyVersion <> legacyVersionTls12 then Some RecInvalidRecordVersion
+                    elif fragLen <> 1 || fragment.[0] <> 1 then Some RecUnexpectedMessage
+                    else None
+            match shapeErr with
+            | Some e ->
+                Octets.zeroize outRecord
+                Error e
+            | None ->
+                let totalLen = recordHeaderLength + fragLen
+                if View.length outRecord < totalLen then
+                    Octets.zeroize outRecord
+                    Error RecBufferTooSmall
+                else
+                    outRecord.[0] <- contentTypeWireCode contentType
+                    outRecord.[1] <- (legacyVersion >>> 8) &&& 255
+                    outRecord.[2] <- legacyVersion &&& 255
+                    outRecord.[3] <- (fragLen >>> 8) &&& 255
+                    outRecord.[4] <- fragLen &&& 255
+                    let mutable i = 0
+                    while i < fragLen do
+                        outRecord.[recordHeaderLength + i] <- fragment.[i] &&& 255
+                        i <- i + 1
+                    Ok totalLen
+
+    let decodePlaintextRecordInto
+        (wireRecord: ReadOnlyView<int>)
+        (outFragment: View<int>) : Result<PlaintextRecordResult, RecordError> =
+        let wireLen = View.length wireRecord
+        if wireLen < recordHeaderLength then
+            Octets.zeroize outFragment
+            Error RecDecodeError
+        elif not (Octets.allOctetsValid wireRecord) then
+            Octets.zeroize outFragment
+            Error RecDecodeError
+        else
+            let ctCode = wireRecord.[0]
+            let ver = (wireRecord.[1] <<< 8) ||| wireRecord.[2]
+            let fragLen = (wireRecord.[3] <<< 8) ||| wireRecord.[4]
+            if not (isValidPlaintextVersion ver) then
+                Octets.zeroize outFragment
+                Error RecInvalidRecordVersion
+            elif fragLen > maxPlaintextLength then
+                Octets.zeroize outFragment
+                Error RecRecordOverflow
+            elif wireLen <> recordHeaderLength + fragLen then
+                Octets.zeroize outFragment
+                Error RecDecodeError
+            else
+                match contentTypeFromWireCode ctCode with
+                | Error e ->
+                    Octets.zeroize outFragment
+                    Error e
+                | Ok ct ->
+                    let shapeErr : option<RecordError> =
+                        match ct with
+                        | ContentApplicationData -> Some RecUnexpectedMessage
+                        | ContentHandshake ->
+                            if fragLen = 0 then Some RecUnexpectedMessage else None
+                        | ContentAlert ->
+                            if fragLen <> 2 then Some RecUnexpectedMessage
+                            elif not (isValidAlertLevel wireRecord.[recordHeaderLength]) then Some RecDecodeError
+                            else None
+                        | ContentChangeCipherSpec ->
+                            if ver <> legacyVersionTls12 then Some RecInvalidRecordVersion
+                            elif fragLen <> 1 || wireRecord.[recordHeaderLength] <> 1 then Some RecUnexpectedMessage
+                            else None
+                    match shapeErr with
+                    | Some e ->
+                        Octets.zeroize outFragment
+                        Error e
+                    | None ->
+                        if View.length outFragment < fragLen then
+                            Octets.zeroize outFragment
+                            Error RecBufferTooSmall
+                        else
+                            let mutable i = 0
+                            while i < fragLen do
+                                outFragment.[i] <- wireRecord.[recordHeaderLength + i] &&& 255
+                                i <- i + 1
+                            Ok {
+                                ContentType = ct
+                                LegacyVersion = ver
+                                BytesWritten = fragLen
+                            }
+
+    // =========================================================================
+    // RFC 8446 §§5.2-5.4 Encrypted TLSCiphertext State & Operations
+    // =========================================================================
+
+    let zeroizeScratch (st: RecordLayerState) : unit =
+        Octets.zeroize (View.ofArray st.NonceBuf)
+        Octets.zeroize (View.ofArray st.AadBuf)
+        Octets.zeroize (View.ofArray st.InnerBuf)
+        Octets.zeroize (View.ofArray st.CipherScratch)
+        Octets.zeroize (View.ofArray st.TagBuf)
+
+    let zeroizeAllState (st: RecordLayerState) : unit =
+        Octets.zeroize (View.ofArray st.KeyBuf)
+        Octets.zeroize (View.ofArray st.IvBuf)
+        zeroizeScratch st
+
+    let retireRecordState (st: RecordLayerState) : unit =
+        st.Retired <- true
+        zeroizeAllState st
+
+    let retireWithTerminalError (st: RecordLayerState) (err: RecordError) : unit =
+        st.Retired <- true
+        st.TerminalError <- Some err
+        zeroizeAllState st
+
+    // RFC 8446 §5.3: 64-bit unsigned sequence number is big-endian XORed into the right-most 8 bytes of the 12-byte IV.
+    let buildRecordNonceInto (ivBuf: int array) (seqHi: int) (seqLo: int) (nonceBuf: int array) : unit =
+        nonceBuf.[0] <- ivBuf.[0] &&& 255
+        nonceBuf.[1] <- ivBuf.[1] &&& 255
+        nonceBuf.[2] <- ivBuf.[2] &&& 255
+        nonceBuf.[3] <- ivBuf.[3] &&& 255
+        nonceBuf.[4] <- (ivBuf.[4] ^^^ ((seqHi >>> 24) &&& 255)) &&& 255
+        nonceBuf.[5] <- (ivBuf.[5] ^^^ ((seqHi >>> 16) &&& 255)) &&& 255
+        nonceBuf.[6] <- (ivBuf.[6] ^^^ ((seqHi >>> 8) &&& 255)) &&& 255
+        nonceBuf.[7] <- (ivBuf.[7] ^^^ (seqHi &&& 255)) &&& 255
+        nonceBuf.[8] <- (ivBuf.[8] ^^^ ((seqLo >>> 24) &&& 255)) &&& 255
+        nonceBuf.[9] <- (ivBuf.[9] ^^^ ((seqLo >>> 16) &&& 255)) &&& 255
+        nonceBuf.[10] <- (ivBuf.[10] ^^^ ((seqLo >>> 8) &&& 255)) &&& 255
+        nonceBuf.[11] <- (ivBuf.[11] ^^^ (seqLo &&& 255)) &&& 255
+
+    let isSequenceAtWrapLimit (st: RecordLayerState) : bool =
+        st.SeqHi = maxSeqWord && st.SeqLo = maxSeqWord
+
+    // Precondition: not (isSequenceAtWrapLimit st), so incrementing cannot wrap 2^64 - 1 -> 0.
+    let incrementSequence (st: RecordLayerState) : unit =
+        if st.SeqLo = maxSeqWord then
+            st.SeqLo <- 0
+            st.SeqHi <- st.SeqHi + 1
+        else
+            st.SeqLo <- st.SeqLo + 1
+
+    let createRecordStateAtSeq
+        (opts: PolicyOptions)
+        (suite: TlsCipherSuite)
+        (key: ReadOnlyView<int>)
+        (iv12: ReadOnlyView<int>)
+        (initSeqHi: int)
+        (initSeqLo: int) : Result<RecordLayerState, RecordError> =
+        let prim = primitiveOfSuite suite
+        match Policy.admit opts prim RoleTlsCipherSuite with
+        | Error pe -> Error (RecPolicyRejected pe)
+        | Ok adm ->
+            let expectedKeyLen = cipherSuiteKeyLength suite
+            if View.length key <> expectedKeyLen || View.length iv12 <> ivLength then
+                Error RecInvalidKeyOrIvLength
+            elif not (Octets.allOctetsValid key) || not (Octets.allOctetsValid iv12) then
+                Error RecInvalidKeyOrIvLength
+            elif initSeqHi < 0 || initSeqHi > maxSeqWord || initSeqLo < 0 || initSeqLo > maxSeqWord then
+                Error RecSequenceExhausted
+            else
+                let keyBuf : int array = Array.zeroCreate 32
+                let ivBuf : int array = Array.zeroCreate ivLength
+                let mutable i = 0
+                while i < expectedKeyLen do
+                    keyBuf.[i] <- key.[i] &&& 255
+                    i <- i + 1
+                i <- 0
+                while i < ivLength do
+                    ivBuf.[i] <- iv12.[i] &&& 255
+                    i <- i + 1
+                Ok {
+                    Suite = suite
+                    KeyLen = expectedKeyLen
+                    KeyBuf = keyBuf
+                    IvBuf = ivBuf
+                    NonceBuf = Array.zeroCreate ivLength
+                    AadBuf = Array.zeroCreate recordHeaderLength
+                    InnerBuf = Array.zeroCreate MAX_INNER_SCRATCH
+                    CipherScratch = Array.zeroCreate MAX_INNER_SCRATCH
+                    TagBuf = Array.zeroCreate aeadTagLength
+                    SeqHi = initSeqHi
+                    SeqLo = initSeqLo
+                    Epoch = 0
+                    Admission = adm
+                    WarningTag = Symmetric.warningCodeString adm.Warning
+                    Retired = false
+                    TerminalError = None
+                }
+
+    let createRecordState
+        (opts: PolicyOptions)
+        (suite: TlsCipherSuite)
+        (key: ReadOnlyView<int>)
+        (iv12: ReadOnlyView<int>) : Result<RecordLayerState, RecordError> =
+        createRecordStateAtSeq opts suite key iv12 0 0
+
+    // RFC 8446 §4.6.3 / §5.3 KeyUpdate transition:
+    // Validates policy and inputs, erases superseded KeyBuf/IvBuf, installs new keys, resets seq to (0, 0).
+    // Permanently retired connections cannot be resurrected by rekeying.
+    let rekeyRecordState
+        (st: RecordLayerState)
+        (opts: PolicyOptions)
+        (newKey: ReadOnlyView<int>)
+        (newIv12: ReadOnlyView<int>) : Result<AdmissionOutcome, RecordError> =
+        if st.Retired then
+            Error RecConnectionRetired
+        else
+            let prim = primitiveOfSuite st.Suite
+            match Policy.admit opts prim RoleTlsCipherSuite with
+            | Error pe ->
+                retireWithTerminalError st (RecPolicyRejected pe)
+                Error (RecPolicyRejected pe)
+            | Ok adm ->
+                if View.length newKey <> st.KeyLen || View.length newIv12 <> ivLength then
+                    retireWithTerminalError st RecInvalidKeyOrIvLength
+                    Error RecInvalidKeyOrIvLength
+                elif not (Octets.allOctetsValid newKey) || not (Octets.allOctetsValid newIv12) then
+                    retireWithTerminalError st RecInvalidKeyOrIvLength
+                    Error RecInvalidKeyOrIvLength
+                else
+                    // Zeroize superseded traffic keys & IV before writing new generation (SAFESSL-ADL-08).
+                    Octets.zeroize (View.ofArray st.KeyBuf)
+                    Octets.zeroize (View.ofArray st.IvBuf)
+                    zeroizeScratch st
+                    let mutable i = 0
+                    while i < st.KeyLen do
+                        st.KeyBuf.[i] <- newKey.[i] &&& 255
+                        i <- i + 1
+                    i <- 0
+                    while i < ivLength do
+                        st.IvBuf.[i] <- newIv12.[i] &&& 255
+                        i <- i + 1
+                    st.SeqHi <- 0
+                    st.SeqLo <- 0
+                    st.Epoch <- st.Epoch + 1
+                    st.Admission <- adm
+                    st.WarningTag <- Symmetric.warningCodeString adm.Warning
+                    Ok adm
+
+    let sealWithSuite
+        (st: RecordLayerState)
+        (opts: PolicyOptions)
+        (innerLen: int) : Result<SymmetricResult, SymmetricError> =
+        let keyRo = View.slice 0 (st.KeyLen - 1) (View.asReadOnly (View.ofArray st.KeyBuf))
+        let nonceRo = View.asReadOnly (View.ofArray st.NonceBuf)
+        let aadRo = View.asReadOnly (View.ofArray st.AadBuf)
+        let innerRo = View.slice 0 (innerLen - 1) (View.asReadOnly (View.ofArray st.InnerBuf))
+        let ctView = View.slice 0 (innerLen - 1) (View.ofArray st.CipherScratch)
+        let tagView = View.ofArray st.TagBuf
+        match st.Suite with
+        | SuiteAes256GcmSha384 ->
+            Symmetric.sealAes256GcmInto opts RoleTlsCipherSuite keyRo nonceRo aadRo innerRo ctView tagView
+        | SuiteChaCha20Poly1305Sha256 ->
+            Symmetric.sealChaCha20Poly1305Into opts RoleTlsCipherSuite keyRo nonceRo aadRo innerRo ctView tagView
+        | SuiteAes128GcmSha256 ->
+            Symmetric.sealAes128GcmInto opts RoleTlsCipherSuite keyRo nonceRo aadRo innerRo ctView tagView
+
+    let openWithSuite
+        (st: RecordLayerState)
+        (opts: PolicyOptions)
+        (ctPayload: ReadOnlyView<int>)
+        (tag16: ReadOnlyView<int>)
+        (innerLen: int) : Result<SymmetricResult, SymmetricError> =
+        let keyRo = View.slice 0 (st.KeyLen - 1) (View.asReadOnly (View.ofArray st.KeyBuf))
+        let nonceRo = View.asReadOnly (View.ofArray st.NonceBuf)
+        let aadRo = View.asReadOnly (View.ofArray st.AadBuf)
+        let outInner = View.slice 0 (innerLen - 1) (View.ofArray st.InnerBuf)
+        match st.Suite with
+        | SuiteAes256GcmSha384 ->
+            Symmetric.openAes256GcmInto opts RoleTlsCipherSuite keyRo nonceRo aadRo ctPayload tag16 outInner
+        | SuiteChaCha20Poly1305Sha256 ->
+            Symmetric.openChaCha20Poly1305Into opts RoleTlsCipherSuite keyRo nonceRo aadRo ctPayload tag16 outInner
+        | SuiteAes128GcmSha256 ->
+            Symmetric.openAes128GcmInto opts RoleTlsCipherSuite keyRo nonceRo aadRo ctPayload tag16 outInner
+
+    let encryptRecordInto
+        (st: RecordLayerState)
+        (opts: PolicyOptions)
+        (contentType: RecordContentType)
+        (plaintext: ReadOnlyView<int>)
+        (paddingLen: int)
+        (outRecord: View<int>) : Result<RecordEncryptResult, RecordError> =
+        if st.Retired then
+            Octets.zeroize outRecord
+            Error RecConnectionRetired
+        else
+            let ptLen = View.length plaintext
+            let shapeErr : option<RecordError> =
+                match contentType with
+                | ContentChangeCipherSpec -> Some RecUnexpectedMessage
+                | ContentHandshake ->
+                    if ptLen = 0 then Some RecUnexpectedMessage else None
+                | ContentAlert ->
+                    if ptLen <> 2 then Some RecUnexpectedMessage
+                    elif not (isValidAlertLevel plaintext.[0]) then Some RecDecodeError
+                    else None
+                | ContentApplicationData -> None
+            match shapeErr with
+            | Some e ->
+                retireWithTerminalError st e
+                Octets.zeroize outRecord
+                Error e
+            | None ->
+                if ptLen > maxPlaintextLength then
+                    retireWithTerminalError st RecRecordOverflow
+                    Octets.zeroize outRecord
+                    Error RecRecordOverflow
+                elif not (Octets.allOctetsValid plaintext) then
+                    retireWithTerminalError st RecDecodeError
+                    Octets.zeroize outRecord
+                    Error RecDecodeError
+                else
+                    // RFC 8446 §5.4: TLSInnerPlaintext (content + 1B type + padding) MUST NOT exceed 2^14 + 1 = 16385.
+                    // Bound paddingLen BEFORE addition so Int64.MaxValue cannot overflow ptLen + 1 + paddingLen.
+                    let maxAllowedPad = maxPlaintextLength - ptLen
+                    if paddingLen < 0 || paddingLen > maxAllowedPad then
+                        retireWithTerminalError st RecInvalidPaddingLen
+                        Octets.zeroize outRecord
+                        Error RecInvalidPaddingLen
+                    else
+                        let innerLen = ptLen + 1 + paddingLen
+                        let encryptedLen = innerLen + aeadTagLength
+                        let wireLen = recordHeaderLength + encryptedLen
+                        if View.length outRecord < wireLen then
+                            retireWithTerminalError st RecBufferTooSmall
+                            Octets.zeroize outRecord
+                            Error RecBufferTooSmall
+                        elif isSequenceAtWrapLimit st then
+                            // RFC 8446 §5.3 strict pre-encryption non-wrap guard: caller must rekey or close.
+                            Octets.zeroize outRecord
+                            Error RecSequenceExhausted
+                        else
+                            // Assemble TLSInnerPlaintext = content || ContentType || zeros[paddingLen]
+                            let mutable i = 0
+                            while i < ptLen do
+                                st.InnerBuf.[i] <- plaintext.[i] &&& 255
+                                i <- i + 1
+                            st.InnerBuf.[ptLen] <- contentTypeWireCode contentType
+                            i <- 0
+                            while i < paddingLen do
+                                st.InnerBuf.[ptLen + 1 + i] <- 0
+                                i <- i + 1
+                            // Assemble 5-byte TLSCiphertext header (RFC 8446 §5.2 AAD)
+                            st.AadBuf.[0] <- 23
+                            st.AadBuf.[1] <- 3
+                            st.AadBuf.[2] <- 3
+                            st.AadBuf.[3] <- (encryptedLen >>> 8) &&& 255
+                            st.AadBuf.[4] <- encryptedLen &&& 255
+                            let usedHi = st.SeqHi
+                            let usedLo = st.SeqLo
+                            buildRecordNonceInto st.IvBuf usedHi usedLo st.NonceBuf
+                            match sealWithSuite st opts innerLen with
+                            | Error (PolicyRejected pe) ->
+                                retireWithTerminalError st (RecPolicyRejected pe)
+                                Octets.zeroize outRecord
+                                Error (RecPolicyRejected pe)
+                            | Error (CryptoFailed ce) ->
+                                retireWithTerminalError st (RecCryptoError ce)
+                                Octets.zeroize outRecord
+                                Error (RecCryptoError ce)
+                            | Ok sr ->
+                                outRecord.[0] <- st.AadBuf.[0]
+                                outRecord.[1] <- st.AadBuf.[1]
+                                outRecord.[2] <- st.AadBuf.[2]
+                                outRecord.[3] <- st.AadBuf.[3]
+                                outRecord.[4] <- st.AadBuf.[4]
+                                i <- 0
+                                while i < innerLen do
+                                    outRecord.[recordHeaderLength + i] <- st.CipherScratch.[i] &&& 255
+                                    i <- i + 1
+                                i <- 0
+                                while i < aeadTagLength do
+                                    outRecord.[recordHeaderLength + innerLen + i] <- st.TagBuf.[i] &&& 255
+                                    i <- i + 1
+                                incrementSequence st
+                                st.Admission <- sr.Admission
+                                st.WarningTag <- sr.WarningTag
+                                // RFC 8446 §6: sending close_notify or any fatal alert retires the write half permanently.
+                                let retireAfterAlert =
+                                    match contentType with
+                                    | ContentAlert -> isRetiringAlert plaintext.[0] plaintext.[1]
+                                    | _ -> false
+                                if retireAfterAlert then
+                                    retireRecordState st
+                                else
+                                    zeroizeScratch st
+                                Ok {
+                                    BytesWritten = wireLen
+                                    Admission = sr.Admission
+                                    WarningTag = sr.WarningTag
+                                    SeqHiUsed = usedHi
+                                    SeqLoUsed = usedLo
+                                }
+
+    let decryptRecordInto
+        (st: RecordLayerState)
+        (opts: PolicyOptions)
+        (wireRecord: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<RecordDecryptResult, RecordError> =
+        if st.Retired then
+            Octets.zeroize outPlaintext
+            Error RecConnectionRetired
+        else
+            let wireLen = View.length wireRecord
+            if wireLen < recordHeaderLength || not (Octets.allOctetsValid wireRecord) then
+                retireWithTerminalError st RecDecodeError
+                Octets.zeroize outPlaintext
+                Error RecDecodeError
+            else
+                let outerType = wireRecord.[0]
+                let outerVer = (wireRecord.[1] <<< 8) ||| wireRecord.[2]
+                let recLen = (wireRecord.[3] <<< 8) ||| wireRecord.[4]
+                if outerType <> 23 then
+                    retireWithTerminalError st RecUnexpectedMessage
+                    Octets.zeroize outPlaintext
+                    Error RecUnexpectedMessage
+                elif outerVer <> legacyVersionTls12 then
+                    retireWithTerminalError st RecInvalidRecordVersion
+                    Octets.zeroize outPlaintext
+                    Error RecInvalidRecordVersion
+                elif recLen > maxCiphertextLength then
+                    retireWithTerminalError st RecRecordOverflow
+                    Octets.zeroize outPlaintext
+                    Error RecRecordOverflow
+                elif wireLen <> recordHeaderLength + recLen then
+                    retireWithTerminalError st RecDecodeError
+                    Octets.zeroize outPlaintext
+                    Error RecDecodeError
+                elif recLen < aeadTagLength + 1 then
+                    retireWithTerminalError st RecDecodeError
+                    Octets.zeroize outPlaintext
+                    Error RecDecodeError
+                elif isSequenceAtWrapLimit st then
+                    // RFC 8446 §5.3 pre-decryption non-wrap guard: caller must rekey or close.
+                    Octets.zeroize outPlaintext
+                    Error RecSequenceExhausted
+                else
+                    let innerLen = recLen - aeadTagLength
+                    st.AadBuf.[0] <- wireRecord.[0]
+                    st.AadBuf.[1] <- wireRecord.[1]
+                    st.AadBuf.[2] <- wireRecord.[2]
+                    st.AadBuf.[3] <- wireRecord.[3]
+                    st.AadBuf.[4] <- wireRecord.[4]
+                    let usedHi = st.SeqHi
+                    let usedLo = st.SeqLo
+                    buildRecordNonceInto st.IvBuf usedHi usedLo st.NonceBuf
+                    let ctRo = View.slice recordHeaderLength (recordHeaderLength + innerLen - 1) wireRecord
+                    let tagRo = View.slice (recordHeaderLength + innerLen) (wireLen - 1) wireRecord
+                    match openWithSuite st opts ctRo tagRo innerLen with
+                    | Error (PolicyRejected pe) ->
+                        retireWithTerminalError st (RecPolicyRejected pe)
+                        Octets.zeroize outPlaintext
+                        Error (RecPolicyRejected pe)
+                    | Error (CryptoFailed _) ->
+                        retireWithTerminalError st RecBadRecordMac
+                        Octets.zeroize outPlaintext
+                        Error RecBadRecordMac
+                    | Ok sr ->
+                        // RFC 8446 §5.4: TLSInnerPlaintext (content + 1B type + zero padding) MUST NOT exceed 2^14 + 1 = 16385.
+                        if innerLen > maxInnerPlaintextLength then
+                            retireWithTerminalError st RecRecordOverflow
+                            Octets.zeroize outPlaintext
+                            Error RecRecordOverflow
+                        else
+                            // RFC 8446 §5.4: strip trailing 0x00 padding from authenticated TLSInnerPlaintext
+                            // to locate the inner ContentType byte.
+                            let mutable idx = innerLen - 1
+                            while idx >= 0 && st.InnerBuf.[idx] = 0 do
+                                idx <- idx - 1
+                            if idx < 0 then
+                                retireWithTerminalError st RecUnexpectedMessage
+                                Octets.zeroize outPlaintext
+                                Error RecUnexpectedMessage
+                            else
+                                let innerTypeByte = st.InnerBuf.[idx]
+                                let contentLen = idx
+                                let paddingLen = (innerLen - 1) - idx
+                                match contentTypeFromWireCode innerTypeByte with
+                                | Error _ ->
+                                    retireWithTerminalError st RecUnexpectedMessage
+                                    Octets.zeroize outPlaintext
+                                    Error RecUnexpectedMessage
+                                | Ok ContentChangeCipherSpec ->
+                                    // RFC 8446 §5: ChangeCipherSpec is forbidden inside encrypted records.
+                                    retireWithTerminalError st RecUnexpectedMessage
+                                    Octets.zeroize outPlaintext
+                                    Error RecUnexpectedMessage
+                                | Ok innerCt ->
+                                    let innerShapeBad =
+                                        match innerCt with
+                                        | ContentHandshake -> contentLen = 0
+                                        | ContentAlert -> contentLen <> 2
+                                        | ContentApplicationData -> false
+                                        | ContentChangeCipherSpec -> true
+                                    if innerShapeBad then
+                                        retireWithTerminalError st RecUnexpectedMessage
+                                        Octets.zeroize outPlaintext
+                                        Error RecUnexpectedMessage
+                                    elif innerCt = ContentAlert && not (isValidAlertLevel st.InnerBuf.[0]) then
+                                        retireWithTerminalError st RecDecodeError
+                                        Octets.zeroize outPlaintext
+                                        Error RecDecodeError
+                                    else
+                                        let retireAfterAlert =
+                                            match innerCt with
+                                            | ContentAlert -> isRetiringAlert st.InnerBuf.[0] st.InnerBuf.[1]
+                                            | _ -> false
+                                        if View.length outPlaintext < contentLen then
+                                            // Always retire on buffer-size failure (including terminating alerts).
+                                            retireWithTerminalError st RecBufferTooSmall
+                                            Octets.zeroize outPlaintext
+                                            Error RecBufferTooSmall
+                                        else
+                                            let mutable i = 0
+                                            while i < contentLen do
+                                                outPlaintext.[i] <- st.InnerBuf.[i] &&& 255
+                                                i <- i + 1
+                                            incrementSequence st
+                                            st.Admission <- sr.Admission
+                                            st.WarningTag <- sr.WarningTag
+                                            if retireAfterAlert then
+                                                retireRecordState st
+                                            else
+                                                zeroizeScratch st
+                                            Ok {
+                                                ContentType = innerCt
+                                                BytesWritten = contentLen
+                                                PaddingBytes = paddingLen
+                                                Admission = sr.Admission
+                                                WarningTag = sr.WarningTag
+                                                SeqHiUsed = usedHi
+                                                SeqLoUsed = usedLo
+                                            }
+
+    let arrayAllZero (arr: int array) : bool =
+        let mutable i = 0
+        let mutable acc = 0
+        while i < arr.Length do
+            acc <- acc ||| arr.[i]
+            i <- i + 1
+        acc = 0
+
+    let recordStateSuite (st: RecordLayerState) : TlsCipherSuite = st.Suite
+    let recordStateEpoch (st: RecordLayerState) : int = st.Epoch
+    let recordStateSeqHi (st: RecordLayerState) : int = st.SeqHi
+    let recordStateSeqLo (st: RecordLayerState) : int = st.SeqLo
+    let recordStateIsRetired (st: RecordLayerState) : bool = st.Retired
+    let recordStateSecretsZeroed (st: RecordLayerState) : bool =
+        arrayAllZero st.KeyBuf && arrayAllZero st.IvBuf
+    let recordStateScratchZeroed (st: RecordLayerState) : bool =
+        arrayAllZero st.NonceBuf
+        && arrayAllZero st.AadBuf
+        && arrayAllZero st.InnerBuf
+        && arrayAllZero st.CipherScratch
+        && arrayAllZero st.TagBuf
+    let recordStateTerminalError (st: RecordLayerState) : option<RecordError> = st.TerminalError
+    let recordStateAdmission (st: RecordLayerState) : AdmissionOutcome = st.Admission
+    let recordStateWarningTag (st: RecordLayerState) : string = st.WarningTag
+
+    // =========================================================================
+    // Flat Bounded Streaming Record Deframer (SAFESSL-ADL-07)
+    // Preserves 0 <= Filled <= maxRecordWireLength on NeedInput, rejects
+    // oversize record headers immediately on the 5th byte, and retires on error.
+    // =========================================================================
+
+    let createDeframer (expectEncrypted: bool) : RecordDeframer = {
+        ExpectEncrypted = expectEncrypted
+        MaxPayloadLen = if expectEncrypted then maxCiphertextLength else maxPlaintextLength
+        Buf = Array.zeroCreate maxRecordWireLength
+        Filled = 0
+        Retired = false
+        TerminalError = None
+    }
+
+    let retireDeframer (d: RecordDeframer) : unit =
+        d.Retired <- true
+        d.Filled <- 0
+        Octets.zeroize (View.ofArray d.Buf)
+
+    let failDeframer (d: RecordDeframer) (err: RecordError) (outRecord: View<int>) : DeframeStep =
+        d.Retired <- true
+        d.TerminalError <- Some err
+        d.Filled <- 0
+        Octets.zeroize (View.ofArray d.Buf)
+        Octets.zeroize outRecord
+        DeframeError err
+
+    let validateDeframerHeader (d: RecordDeframer) : option<RecordError> =
+        let outerType = d.Buf.[0]
+        let ver = (d.Buf.[1] <<< 8) ||| d.Buf.[2]
+        let payloadLen = (d.Buf.[3] <<< 8) ||| d.Buf.[4]
+        if d.ExpectEncrypted then
+            if outerType = 23 then
+                if ver <> legacyVersionTls12 then Some RecInvalidRecordVersion
+                elif payloadLen > maxCiphertextLength then Some RecRecordOverflow
+                elif payloadLen < aeadTagLength + 1 then Some RecDecodeError
+                else None
+            elif outerType = 20 then
+                // RFC 8446 §5 middlebox-compatibility plaintext CCS (14 03 03 00 01 01).
+                if ver <> legacyVersionTls12 then Some RecInvalidRecordVersion
+                elif payloadLen <> 1 then Some RecUnexpectedMessage
+                else None
+            else
+                Some RecUnexpectedMessage
+        else
+            if outerType <> 20 && outerType <> 21 && outerType <> 22 then Some RecUnexpectedMessage
+            elif not (isValidPlaintextVersion ver) then Some RecInvalidRecordVersion
+            elif payloadLen > maxPlaintextLength then Some RecRecordOverflow
+            elif outerType = 20 && (ver <> legacyVersionTls12 || payloadLen <> 1) then
+                if ver <> legacyVersionTls12 then Some RecInvalidRecordVersion else Some RecUnexpectedMessage
+            elif outerType = 21 && payloadLen <> 2 then Some RecUnexpectedMessage
+            elif outerType = 22 && payloadLen = 0 then Some RecUnexpectedMessage
+            else None
+
+    let deframerFeed (d: RecordDeframer) (chunk: ReadOnlyView<int>) (outRecord: View<int>) : DeframeStep =
+        if d.Retired then
+            Octets.zeroize outRecord
+            DeframeError RecConnectionRetired
+        elif not (Octets.allOctetsValid chunk) then
+            failDeframer d RecDecodeError outRecord
+        else
+            let chunkLen = View.length chunk
+            let mutable consumed = 0
+            // Phase 1: fill the 5-byte TLS record header
+            if d.Filled < recordHeaderLength then
+                let needHdr = recordHeaderLength - d.Filled
+                let takeHdr = if chunkLen < needHdr then chunkLen else needHdr
+                let mutable i = 0
+                while i < takeHdr do
+                    d.Buf.[d.Filled + i] <- chunk.[i] &&& 255
+                    i <- i + 1
+                d.Filled <- d.Filled + takeHdr
+                consumed <- takeHdr
+            if d.Filled < recordHeaderLength then
+                DeframeNeedInput consumed
+            else
+                // Validate 5-byte header immediately before buffering payload (blocks record-overflow DoS!)
+                match validateDeframerHeader d with
+                | Some herr -> failDeframer d herr outRecord
+                | None ->
+                    let outerType = d.Buf.[0]
+                    let payloadLen = (d.Buf.[3] <<< 8) ||| d.Buf.[4]
+                    let totalWireLen = recordHeaderLength + payloadLen
+                    let remChunk = chunkLen - consumed
+                    let needBody = totalWireLen - d.Filled
+                    let takeBody = if remChunk < needBody then remChunk else needBody
+                    let mutable i = 0
+                    while i < takeBody do
+                        d.Buf.[d.Filled + i] <- chunk.[consumed + i] &&& 255
+                        i <- i + 1
+                    d.Filled <- d.Filled + takeBody
+                    consumed <- consumed + takeBody
+                    if d.Filled < totalWireLen then
+                        DeframeNeedInput consumed
+                    elif outerType = 20 && d.Buf.[recordHeaderLength] <> 1 then
+                        // RFC 8446 §5: CCS payload MUST be strictly the single byte 0x01.
+                        failDeframer d RecUnexpectedMessage outRecord
+                    elif not d.ExpectEncrypted && outerType = 21 && not (isValidAlertLevel d.Buf.[recordHeaderLength]) then
+                        failDeframer d RecDecodeError outRecord
+                    elif View.length outRecord < totalWireLen then
+                        failDeframer d RecBufferTooSmall outRecord
+                    else
+                        let mutable k = 0
+                        while k < totalWireLen do
+                            outRecord.[k] <- d.Buf.[k] &&& 255
+                            k <- k + 1
+                        Octets.zeroize (View.ofArray d.Buf)
+                        d.Filled <- 0
+                        if d.ExpectEncrypted && outerType = 20 then
+                            DeframePlaintextCcs {
+                                RecordLength = totalWireLen
+                                BytesConsumed = consumed
+                            }
+                        else
+                            DeframeRecord {
+                                RecordLength = totalWireLen
+                                BytesConsumed = consumed
+                            }
+
+    let deframerBufferedBytes (d: RecordDeframer) : int = d.Filled
+    let deframerIsRetired (d: RecordDeframer) : bool = d.Retired
+    let deframerTerminalError (d: RecordDeframer) : option<RecordError> = d.TerminalError
