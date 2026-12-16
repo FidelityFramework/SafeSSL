@@ -1,0 +1,1390 @@
+///{ SafeSSL#36 Pure-NTU Clef unit tests and live OpenSSL 4.1.1 CLI oracle bridge for
+     SafeSSL.Tls13.HandshakeCodec and KeySchedule PSK binder derivation.
+}///
+module SafeSSL.Tls13HandshakeCodecTests
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Sha384
+open Fidelity.Cryptography.Random.Drbg
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.MlDsa
+open Fidelity.Cryptography.Signature.SlhDsa
+open Fidelity.Cryptography.Signature.FnDsaFixedPoint
+open SafeSSL.Policy.Policy
+open SafeSSL.Pkix.PkixOids
+open SafeSSL.Tls13.Tls13
+open SafeSSL.Tls13.RecordLayer
+open SafeSSL.Tls13.KeySchedule
+open SafeSSL.Tls13.HandshakeCodec
+
+let counts : int array = Array.zeroCreate 2
+
+let expect (name: string) (cond: bool) : unit =
+    if cond then
+        counts.[0] <- counts.[0] + 1
+    else
+        counts.[1] <- counts.[1] + 1
+        Console.writeln $"FAIL: {name}"
+
+let toRo (a: int array) : ReadOnlyView<int> =
+    View.asReadOnly (View.ofArray a)
+
+let emptyArr : int array = Array.zeroCreate 0
+
+let hexNibble (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 97 && c <= 102 then c - 87
+    elif c >= 65 && c <= 70 then c - 55
+    else -1
+
+let decodeHexStrict (s: string) : option<int array> =
+    let n = String.length s
+    if n = 0 || (n &&& 1) <> 0 then None
+    else
+        let outLen = n >>> 1
+        let out : int array = Array.zeroCreate outLen
+        let mutable ok = true
+        let mutable i = 0
+        while i < outLen && ok do
+            let hi = hexNibble (int s.[i * 2])
+            let lo = hexNibble (int s.[i * 2 + 1])
+            if hi < 0 || lo < 0 then ok <- false
+            else out.[i] <- (hi <<< 4) ||| lo
+            i <- i + 1
+        if ok then Some out else None
+
+let decodeHexOrEmpty (s: string) : option<int array> =
+    if s = "EMPTY" || String.length s = 0 then Some (Array.zeroCreate 0)
+    else decodeHexStrict s
+
+let hexChar (v: int) : string =
+    if v = 0 then "0" elif v = 1 then "1" elif v = 2 then "2" elif v = 3 then "3"
+    elif v = 4 then "4" elif v = 5 then "5" elif v = 6 then "6" elif v = 7 then "7"
+    elif v = 8 then "8" elif v = 9 then "9" elif v = 10 then "a" elif v = 11 then "b"
+    elif v = 12 then "c" elif v = 13 then "d" elif v = 14 then "e" else "f"
+
+let encodeHexSlice (buf: int array) (off: int) (len: int) : string =
+    let mutable acc = ""
+    let mutable i = 0
+    while i < len do
+        let b = buf.[off + i] &&& 255
+        acc <- acc + hexChar (b >>> 4) + hexChar (b &&& 15)
+        i <- i + 1
+    acc
+
+let makePattern (seed: int) (len: int) : int array =
+    let out : int array = Array.zeroCreate len
+    let mutable i = 0
+    while i < len do
+        out.[i] <- ((seed * 31) + (i * 17) + 13) &&& 255
+        i <- i + 1
+    out
+
+let asciiBytes (s: string) : int array =
+    let n = String.length s
+    let out : int array = Array.zeroCreate n
+    let mutable i = 0
+    while i < n do
+        out.[i] <- int s.[i] &&& 255
+        i <- i + 1
+    out
+
+let fillPoison (buf: int array) : unit =
+    let mutable i = 0
+    while i < buf.Length do
+        buf.[i] <- 0xA5
+        i <- i + 1
+
+let isAllZero (buf: int array) : bool =
+    let mutable acc = 0
+    let mutable i = 0
+    while i < buf.Length do
+        acc <- acc ||| buf.[i]
+        i <- i + 1
+    acc = 0
+
+let arraysEqual (a: int array) (b: int array) (len: int) : bool =
+    if a.Length < len || b.Length < len then false
+    else
+        let mutable diff = 0
+        let mutable i = 0
+        while i < len do
+            diff <- diff ||| (a.[i] ^^^ b.[i])
+            i <- i + 1
+        diff = 0
+
+let cloneFlipByte (src: int array) (idx: int) : int array =
+    let out : int array = Array.zeroCreate src.Length
+    let mutable i = 0
+    while i < src.Length do
+        out.[i] <- if i = idx then (src.[i] ^^^ 1) &&& 255 else src.[i]
+        i <- i + 1
+    out
+
+let amberAes128Opts : PolicyOptions = {
+    Profile = ProfileDefaultPq
+    AllowAes128 = true
+    AllowUnauthenticatedModes = false
+    AllowLegacyCbcDecrypt = false
+    AllowNonCryptoChecksums = false
+}
+
+let purePqOpts : PolicyOptions = {
+    Profile = ProfilePurePq
+    AllowAes128 = false
+    AllowUnauthenticatedModes = false
+    AllowLegacyCbcDecrypt = false
+    AllowNonCryptoChecksums = false
+}
+
+let expectHsErr (name: string) (wantCode: int) (wantAlert: int) (res: Result<'a, HandshakeCodecError>) : unit =
+    match res with
+    | Error e ->
+        expect name (HandshakeCodec.hsErrCode e = wantCode && HandshakeCodec.hsAlertCode e = wantAlert)
+    | Ok _ ->
+        expect name false
+
+// =========================================================================
+// 1. KeySchedule PSK Resumption Binder Tests (RFC 8446 §7.1 / §4.2.11.2)
+// =========================================================================
+
+let runPskBinderTests () : unit =
+    let cnsaOpts = Policy.cnsa20Options
+    let defOpts = Policy.defaultOptions
+    let psk48 = makePattern 11 48
+    let pch48 = makePattern 12 48
+    match KeySchedule.createKeySchedule cnsaOpts SuiteAes256GcmSha384 with
+    | Ok ks ->
+        let _ = KeySchedule.advanceToEarlySecret ks (toRo psk48)
+        let earlySec : int array = Array.zeroCreate 48
+        let _ = KeySchedule.copyEarlySecretInto ks (View.ofArray earlySec)
+        let emptyHash48 : int array = Array.zeroCreate 48
+        let _ = Sha384.sha384Into (toRo emptyArr) (View.ofArray emptyHash48)
+        let wantBk : int array = Array.zeroCreate 48
+        let _ = KeySchedule.deriveSecretWithHashInto cnsaOpts SuiteAes256GcmSha384 (toRo earlySec) (toRo (asciiBytes "res binder")) (toRo emptyHash48) (View.ofArray wantBk)
+        let bk : int array = Array.zeroCreate 48
+        let binder : int array = Array.zeroCreate 48
+        let rBk = KeySchedule.deriveResumptionBinderKeyInto ks (View.ofArray bk)
+        let rComp = KeySchedule.computePskBinderInto ks (toRo pch48) (View.ofArray binder)
+        let scratchZeroAfterComp = KeySchedule.ksScratchZeroed ks
+        let rVer = KeySchedule.verifyPskBinder ks (toRo pch48) (toRo binder)
+        expect "binder.sha384DeriveComputeVerify" (
+            (match rBk, rComp, rVer with | Ok 48, Ok 48, Ok () -> true | _ -> false)
+            && arraysEqual bk wantBk 48
+            && not (isAllZero binder)
+            && scratchZeroAfterComp
+            && KeySchedule.ksScratchZeroed ks)
+        let badBinder = cloneFlipByte binder 0
+        let rBad = KeySchedule.verifyPskBinder ks (toRo pch48) (toRo badBinder)
+        expect "binder.sha384TamperedBinderRetires" (
+            (match rBad with | Error KsFinishedVerifyFailed -> true | _ -> false)
+            && KeySchedule.ksIsRetired ks
+            && KeySchedule.ksAllSecretsZeroed ks)
+    | Error _ ->
+        expect "binder.sha384DeriveComputeVerify" false
+        expect "binder.sha384TamperedBinderRetires" false
+
+    let psk32 = makePattern 13 32
+    let pch32 = makePattern 14 32
+    match KeySchedule.createKeySchedule defOpts SuiteChaCha20Poly1305Sha256 with
+    | Ok ks ->
+        let _ = KeySchedule.advanceToEarlySecret ks (toRo psk32)
+        let binder : int array = Array.zeroCreate 32
+        let rComp = KeySchedule.computePskBinderInto ks (toRo pch32) (View.ofArray binder)
+        let rVer = KeySchedule.verifyPskBinder ks (toRo pch32) (toRo binder)
+        expect "binder.sha256ComputeVerify" (
+            (match rComp, rVer with | Ok 32, Ok () -> true | _ -> false)
+            && KeySchedule.ksScratchZeroed ks)
+        // Wrong epoch (EpochHandshake) must fail & retire!
+        let _ = KeySchedule.advanceToHandshakeSecret ks (toRo (makePattern 15 32))
+        let bk2 : int array = Array.zeroCreate 32
+        fillPoison bk2
+        let rWrongEpoch = KeySchedule.deriveResumptionBinderKeyInto ks (View.ofArray bk2)
+        expect "binder.wrongEpochRetiresAndZeroizes" (
+            (match rWrongEpoch with | Error KsInvalidStateTransition -> true | _ -> false)
+            && isAllZero bk2
+            && KeySchedule.ksIsRetired ks
+            && KeySchedule.ksAllSecretsZeroed ks)
+    | Error _ ->
+        expect "binder.sha256ComputeVerify" false
+        expect "binder.wrongEpochRetiresAndZeroizes" false
+
+    // Empty-PSK Early Secret MUST refuse binder derivation, computation, AND verification and retire (RFC 8446 §7.1 / SAFESSL-ADL-07)
+    match KeySchedule.createKeySchedule defOpts SuiteChaCha20Poly1305Sha256 with
+    | Ok ksNoPsk ->
+        let _ = KeySchedule.advanceToEarlySecret ksNoPsk (toRo emptyArr)
+        let bkNoPsk : int array = Array.zeroCreate 32
+        fillPoison bkNoPsk
+        let rNoPsk = KeySchedule.deriveResumptionBinderKeyInto ksNoPsk (View.ofArray bkNoPsk)
+        let okDerive = (match rNoPsk with | Error KsInvalidStateTransition -> true | _ -> false) && isAllZero bkNoPsk && KeySchedule.ksIsRetired ksNoPsk
+        let okCompute =
+            match KeySchedule.createKeySchedule defOpts SuiteChaCha20Poly1305Sha256 with
+            | Ok ksNoPskComp ->
+                let _ = KeySchedule.advanceToEarlySecret ksNoPskComp (toRo emptyArr)
+                let bindOut : int array = Array.zeroCreate 32
+                fillPoison bindOut
+                let rc = KeySchedule.computePskBinderInto ksNoPskComp (toRo pch32) (View.ofArray bindOut)
+                (match rc with | Error KsInvalidStateTransition -> true | _ -> false) && isAllZero bindOut && KeySchedule.ksIsRetired ksNoPskComp
+            | Error _ -> false
+        let okVerify =
+            match KeySchedule.createKeySchedule defOpts SuiteChaCha20Poly1305Sha256 with
+            | Ok ksNoPsk2 ->
+                let _ = KeySchedule.advanceToEarlySecret ksNoPsk2 (toRo emptyArr)
+                let rv = KeySchedule.verifyPskBinder ksNoPsk2 (toRo pch32) (toRo (makePattern 16 32))
+                (match rv with | Error KsInvalidStateTransition -> true | _ -> false) && KeySchedule.ksIsRetired ksNoPsk2
+            | Error _ -> false
+        expect "binder.emptyPskRefusedAndRetires" (okDerive && okCompute && okVerify)
+    | Error _ ->
+        expect "binder.emptyPskRefusedAndRetires" false
+
+// =========================================================================
+// 2. RFC 10024 X25519MLKEM768 + Pure ML-KEM-1024 / ML-KEM-768 Key-Share Tests
+// =========================================================================
+
+let testKeyShareGroupRoundTrip (label: string) (opts: PolicyOptions) (groupCode: int) (wantCliLen: int) (wantSrvLen: int) (wantSsLen: int) (cliEntLen: int) (srvEntLen: int) : unit =
+    let cliEnt = makePattern (groupCode &&& 255) cliEntLen
+    let srvEnt = makePattern ((groupCode + 7) &&& 255) srvEntLen
+    let cliShare : int array = Array.zeroCreate wantCliLen
+    let srvShare : int array = Array.zeroCreate wantSrvLen
+    let ssServer : int array = Array.zeroCreate wantSsLen
+    let ssClient : int array = Array.zeroCreate wantSsLen
+    match HandshakeCodec.generateClientKeyShare opts groupCode (View.ofArray cliEnt) (View.ofArray cliShare) with
+    | Error _ ->
+        expect (label + ".roundTrip") false
+        expect (label + ".oneShotErased") false
+    | Ok ksSec ->
+        let cliEntZeroed = isAllZero cliEnt
+        let nonZeroBefore = not (HandshakeCodec.keyShareSecretZeroed ksSec)
+        let encRes = HandshakeCodec.encapsulateServerKeyShare opts groupCode (toRo cliShare) (View.ofArray srvEnt) (View.ofArray srvShare) (View.ofArray ssServer)
+        let srvEntZeroed = isAllZero srvEnt
+        let decRes = HandshakeCodec.decapsulateClientKeyShare ksSec (toRo srvShare) (View.ofArray ssClient)
+        expect (label + ".roundTrip") (
+            nonZeroBefore
+            && cliEntZeroed
+            && srvEntZeroed
+            && (match encRes, decRes with | Ok _, Ok n -> n = wantSsLen | _ -> false)
+            && arraysEqual ssServer ssClient wantSsLen
+            && not (isAllZero ssClient))
+        // Immediately retired and zeroed after one-shot decapsulation; second decaps fails with HsKeyShareRetired!
+        let ssAgain : int array = Array.zeroCreate wantSsLen
+        fillPoison ssAgain
+        let decAgain = HandshakeCodec.decapsulateClientKeyShare ksSec (toRo srvShare) (View.ofArray ssAgain)
+        expect (label + ".oneShotErased") (
+            HandshakeCodec.keyShareSecretIsRetired ksSec
+            && HandshakeCodec.keyShareSecretZeroed ksSec
+            && (match decAgain with | Error HsKeyShareRetired -> HandshakeCodec.hsErrCode HsKeyShareRetired = 815 | _ -> false)
+            && isAllZero ssAgain)
+
+let runPqKeyShareTests () : unit =
+    let defOpts = Policy.defaultOptions
+    let cnsaOpts = Policy.cnsa20Options
+
+    // Positive round-trips for all 3 admitted PQ groups (also verifying caller entropy erasure!)
+    testKeyShareGroupRoundTrip "kex.x25519MlKem768" defOpts Tls13.groupX25519MlKem768 1216 1120 64 96 64
+    testKeyShareGroupRoundTrip "kex.mlKem1024" cnsaOpts Tls13.groupMlKem1024 1568 1568 32 64 32
+    testKeyShareGroupRoundTrip "kex.mlKem768" defOpts Tls13.groupMlKem768 1184 1088 32 64 32
+
+    // Explicit retireKeyShareSecret erases ephemeral secret before decapsulation
+    let cliEnt = makePattern 41 96
+    let cliShare : int array = Array.zeroCreate 1216
+    match HandshakeCodec.generateClientKeyShare defOpts Tls13.groupX25519MlKem768 (View.ofArray cliEnt) (View.ofArray cliShare) with
+    | Ok ksSec ->
+        let beforeNonZero = not (HandshakeCodec.keyShareSecretZeroed ksSec)
+        HandshakeCodec.retireKeyShareSecret ksSec
+        expect "kex.explicitRetireZeroizes" (
+            isAllZero cliEnt
+            && beforeNonZero
+            && HandshakeCodec.keyShareSecretIsRetired ksSec
+            && HandshakeCodec.keyShareSecretZeroed ksSec)
+    | Error _ -> expect "kex.explicitRetireZeroizes" false
+
+    // Policy & classical-group rejection controls (also verifying caller entropy is erased on rejection paths!)
+    let dummyShare : int array = Array.zeroCreate 1216
+    let rejEntPure = makePattern 43 96
+    let rRejPure = HandshakeCodec.generateClientKeyShare purePqOpts Tls13.groupX25519MlKem768 (View.ofArray rejEntPure) (View.ofArray dummyShare)
+    expectHsErr "kex.purePqBlocksHybrid" 106 71 rRejPure
+    expectHsErr "kex.cnsaBlocksHybrid" 101 71 (HandshakeCodec.generateClientKeyShare cnsaOpts Tls13.groupX25519MlKem768 (View.ofArray (makePattern 43 96)) (View.ofArray dummyShare))
+    expectHsErr "kex.cnsaBlocksMlKem768" 101 71 (HandshakeCodec.generateClientKeyShare cnsaOpts Tls13.groupMlKem768 (View.ofArray (makePattern 42 64)) (View.ofArray dummyShare))
+    let rejEntRet = makePattern 44 96
+    let rRejRet = HandshakeCodec.generateClientKeyShare defOpts 0x11EB (View.ofArray rejEntRet) (View.ofArray dummyShare)
+    expectHsErr "kex.rejectSecP256r1MlKem768" 809 71 rRejRet
+    expect "kex.rejectionPathsEraseCallerEntropy" (isAllZero rejEntPure && isAllZero rejEntRet)
+    expectHsErr "kex.rejectSecP384r1MlKem1024" 809 71 (HandshakeCodec.generateClientKeyShare defOpts 0x11ED (View.ofArray (makePattern 43 96)) (View.ofArray dummyShare))
+    expectHsErr "kex.rejectMlKem512" 809 71 (HandshakeCodec.generateClientKeyShare defOpts 0x0200 (View.ofArray (makePattern 42 64)) (View.ofArray dummyShare))
+    expectHsErr "kex.rejectX25519Classical" 809 71 (HandshakeCodec.generateClientKeyShare defOpts 0x001D (View.ofArray (makePattern 42 64)) (View.ofArray dummyShare))
+    expectHsErr "kex.rejectSecP256r1Classical" 809 71 (HandshakeCodec.generateClientKeyShare defOpts 0x0017 (View.ofArray (makePattern 42 64)) (View.ofArray dummyShare))
+
+    // Malformed ML-KEM ek (all 0xFF => coefficients >= q=3329) & low-order all-zero X25519 share rejected AND erase entropy!
+    let badEk : int array = Array.zeroCreate 1216
+    let mutable i = 0
+    while i < 1184 do
+        badEk.[i] <- 0xFF
+        i <- i + 1
+    badEk.[1184] <- 9
+    let srvOut : int array = Array.zeroCreate 1120
+    let ssOut : int array = Array.zeroCreate 64
+    let badEkEnt = makePattern 42 64
+    fillPoison srvOut
+    fillPoison ssOut
+    let rBadEk = HandshakeCodec.encapsulateServerKeyShare defOpts Tls13.groupX25519MlKem768 (toRo badEk) (View.ofArray badEkEnt) (View.ofArray srvOut) (View.ofArray ssOut)
+    expect "kex.malformedMlKemEkRejectedZeroizes" (
+        (match rBadEk with | Error HsInvalidKeyShare -> HandshakeCodec.hsErrCode HsInvalidKeyShare = 814 && HandshakeCodec.hsAlertCode HsInvalidKeyShare = 47 | _ -> false)
+        && isAllZero srvOut && isAllZero ssOut && isAllZero badEkEnt)
+
+    // Valid ML-KEM-768 ek paired with all-zero low-order X25519 peer public key must fail contributory check!
+    let zeroXShare : int array = Array.zeroCreate 1216
+    match HandshakeCodec.generateClientKeyShare defOpts Tls13.groupX25519MlKem768 (View.ofArray (makePattern 43 96)) (View.ofArray zeroXShare) with
+    | Ok ksTmp ->
+        HandshakeCodec.retireKeyShareSecret ksTmp
+        let mutable j = 1184
+        while j < 1216 do
+            zeroXShare.[j] <- 0
+            j <- j + 1
+        let zeroXEnt = makePattern 44 64
+        fillPoison srvOut
+        fillPoison ssOut
+        let rZeroX = HandshakeCodec.encapsulateServerKeyShare defOpts Tls13.groupX25519MlKem768 (toRo zeroXShare) (View.ofArray zeroXEnt) (View.ofArray srvOut) (View.ofArray ssOut)
+        expect "kex.lowOrderX25519ShareRejectedZeroizes" (
+            (match rZeroX with | Error HsInvalidKeyShare -> true | _ -> false)
+            && isAllZero srvOut && isAllZero ssOut && isAllZero zeroXEnt)
+    | Error _ -> expect "kex.lowOrderX25519ShareRejectedZeroizes" false
+
+    // Wrong key-share length rejected (oversized 1220B share avoids out-of-bounds if length guard is mutated)
+    let overShare : int array = Array.zeroCreate 1220
+    let mutable oi = 0
+    while oi < 1216 do
+        overShare.[oi] <- cliShare.[oi]
+        oi <- oi + 1
+    expectHsErr "kex.wrongClientShareLen" 813 50 (HandshakeCodec.encapsulateServerKeyShare defOpts Tls13.groupX25519MlKem768 (toRo overShare) (View.ofArray (makePattern 45 64)) (View.ofArray srvOut) (View.ofArray ssOut))
+
+    // First-use client decapsulation failure (bad server-share length) MUST retire, erase ksSec, and zeroize outSharedSecret!
+    let f1Ent = makePattern 46 96
+    let f1Share : int array = Array.zeroCreate 1216
+    match HandshakeCodec.generateClientKeyShare defOpts Tls13.groupX25519MlKem768 (View.ofArray f1Ent) (View.ofArray f1Share) with
+    | Ok ks1 ->
+        let badSrvLen : int array = Array.zeroCreate 100
+        let ssFail1 : int array = Array.zeroCreate 64
+        fillPoison ssFail1
+        let rFail1 = HandshakeCodec.decapsulateClientKeyShare ks1 (toRo badSrvLen) (View.ofArray ssFail1)
+        expect "kex.firstUseDecapsBadLenRetiresAndZeroizes" (
+            (match rFail1 with | Error HsInvalidKeyShareLength -> HandshakeCodec.hsErrCode HsInvalidKeyShareLength = 813 | _ -> false)
+            && HandshakeCodec.keyShareSecretIsRetired ks1
+            && HandshakeCodec.keyShareSecretZeroed ks1
+            && isAllZero ssFail1)
+    | Error _ -> expect "kex.firstUseDecapsBadLenRetiresAndZeroizes" false
+
+    // First-use client decapsulation failure (low-order all-zero X25519 server share) MUST retire, erase ksSec, and zeroize outSharedSecret!
+    let f2Ent = makePattern 47 96
+    let f2Share : int array = Array.zeroCreate 1216
+    match HandshakeCodec.generateClientKeyShare defOpts Tls13.groupX25519MlKem768 (View.ofArray f2Ent) (View.ofArray f2Share) with
+    | Ok ks2 ->
+        let badSrvLowX : int array = Array.zeroCreate 1120
+        let mutable ki = 0
+        while ki < 1088 do
+            badSrvLowX.[ki] <- (ki * 13 + 7) &&& 255
+            ki <- ki + 1
+        // Bytes 1088..1119 remain 0x00 -> low-order X25519 peer share
+        let ssFail2 : int array = Array.zeroCreate 64
+        fillPoison ssFail2
+        let rFail2 = HandshakeCodec.decapsulateClientKeyShare ks2 (toRo badSrvLowX) (View.ofArray ssFail2)
+        expect "kex.firstUseDecapsLowOrderX25519RetiresAndZeroizes" (
+            (match rFail2 with | Error HsInvalidKeyShare -> HandshakeCodec.hsErrCode HsInvalidKeyShare = 814 | _ -> false)
+            && HandshakeCodec.keyShareSecretIsRetired ks2
+            && HandshakeCodec.keyShareSecretZeroed ks2
+            && isAllZero ssFail2)
+    | Error _ -> expect "kex.firstUseDecapsLowOrderX25519RetiresAndZeroizes" false
+
+// =========================================================================
+// 3. RFC 8446 §4.4.3 PQ CertificateVerify Signing & Verification Tests
+// =========================================================================
+
+let runCertVerifyTests () : unit =
+    let defOpts = Policy.defaultOptions
+    let cnsaOpts = Policy.cnsa20Options
+
+    // 1. Exact RFC 8446 §4.4.3 signing input format (64 spaces + 33B ctx + 0x00 + hash)
+    let th48 = makePattern 51 48
+    let th32 = makePattern 52 32
+    let inBuf : int array = Array.zeroCreate 146
+    let rSrvIn = HandshakeCodec.buildCertVerifySigningInputInto RoleServer (toRo th48) (View.ofArray inBuf)
+    let mutable spacesOk = true
+    let mutable si = 0
+    while si < 64 do
+        if inBuf.[si] <> 0x20 then spacesOk <- false
+        si <- si + 1
+    let srvLabel = asciiBytes "TLS 1.3, server CertificateVerify"
+    let mutable lblOk = true
+    let mutable li = 0
+    while li < 33 do
+        if inBuf.[64 + li] <> srvLabel.[li] then lblOk <- false
+        li <- li + 1
+    let mutable hashOk = true
+    let mutable hi = 0
+    while hi < 48 do
+        if inBuf.[98 + hi] <> th48.[hi] then hashOk <- false
+        hi <- hi + 1
+    expect "cv.rfc8446SigningInputExact146" (
+        (match rSrvIn with | Ok 146 -> true | _ -> false)
+        && spacesOk && lblOk && inBuf.[97] = 0 && hashOk)
+
+    let inBuf32 : int array = Array.zeroCreate 130
+    let rCliIn = HandshakeCodec.buildCertVerifySigningInputInto RoleClient (toRo th32) (View.ofArray inBuf32)
+    let cliLabel = asciiBytes "TLS 1.3, client CertificateVerify"
+    let mutable cliLblOk = true
+    let mutable cliI = 0
+    while cliI < 33 do
+        if inBuf32.[64 + cliI] <> cliLabel.[cliI] then cliLblOk <- false
+        cliI <- cliI + 1
+    expect "cv.rfc8446ClientSigningInputExact130" (
+        (match rCliIn with | Ok 130 -> true | _ -> false)
+        && cliLblOk && inBuf32.[97] = 0)
+
+    // 2. ML-DSA-65 sign/verify + runtime inputScratch146 erasure + cross-role + 1-bit flip + wrong hash
+    let seed32 = makePattern 53 32
+    let rnd32 = makePattern 54 32
+    let pk65 : int array = Array.zeroCreate 1952
+    let sk65 : int array = Array.zeroCreate 4032
+    let sig65 : int array = Array.zeroCreate 3309
+    let cvScratch : int array = Array.zeroCreate 146
+    let kg65 = MlDsa.keygenInternal MlDsa65Param (toRo seed32) (View.ofArray pk65) (View.ofArray sk65)
+    fillPoison cvScratch
+    let s65 = HandshakeCodec.signCertificateVerifyPqInto defOpts AlgMlDsa65 RoleServer (toRo sk65) (toRo th48) (toRo rnd32) (View.ofArray cvScratch) (View.ofArray sig65)
+    let signScratchZeroed = isAllZero cvScratch
+    fillPoison cvScratch
+    let v65 = HandshakeCodec.verifyCertificateVerifyPq defOpts AlgMlDsa65 RoleServer (toRo pk65) (toRo th48) (toRo sig65) (View.ofArray cvScratch)
+    let verScratchZeroed = isAllZero cvScratch
+    expect "cv.mlDsa65SignAndVerify" (
+        (match kg65, s65, v65 with | Ok (), Ok 3309, Ok () -> true | _ -> false)
+        && signScratchZeroed && verScratchZeroed)
+    expectHsErr "cv.mlDsa65CrossRoleRejected" 816 51 (HandshakeCodec.verifyCertificateVerifyPq defOpts AlgMlDsa65 RoleClient (toRo pk65) (toRo th48) (toRo sig65) (View.ofArray cvScratch))
+    let badSig65 = cloneFlipByte sig65 100
+    expectHsErr "cv.mlDsa65BitFlipRejected" 816 51 (HandshakeCodec.verifyCertificateVerifyPq defOpts AlgMlDsa65 RoleServer (toRo pk65) (toRo th48) (toRo badSig65) (View.ofArray cvScratch))
+    let badTh48 = cloneFlipByte th48 0
+    expectHsErr "cv.mlDsa65WrongHashRejected" 816 51 (HandshakeCodec.verifyCertificateVerifyPq defOpts AlgMlDsa65 RoleServer (toRo pk65) (toRo badTh48) (toRo sig65) (View.ofArray cvScratch))
+
+    // 3. ML-DSA-87 under CNSA-2.0 (admitted) + ML-DSA-44 under CNSA-2.0 (blocked)
+    let pk87 : int array = Array.zeroCreate 2592
+    let sk87 : int array = Array.zeroCreate 4896
+    let sig87 : int array = Array.zeroCreate 4627
+    let kg87 = MlDsa.keygenInternal MlDsa87Param (toRo (makePattern 55 32)) (View.ofArray pk87) (View.ofArray sk87)
+    let s87 = HandshakeCodec.signCertificateVerifyPqInto cnsaOpts AlgMlDsa87 RoleServer (toRo sk87) (toRo th48) (toRo rnd32) (View.ofArray cvScratch) (View.ofArray sig87)
+    let v87 = HandshakeCodec.verifyCertificateVerifyPq cnsaOpts AlgMlDsa87 RoleServer (toRo pk87) (toRo th48) (toRo sig87) (View.ofArray cvScratch)
+    expect "cv.mlDsa87Cnsa20SignAndVerify" (match kg87, s87, v87 with | Ok (), Ok 4627, Ok () -> true | _ -> false)
+
+    // CNSA-2.0 MUST reject 32-byte SHA-256 transcript hashes even with ML-DSA-87 (SAFESSL-ADL-10) AND erase scratch on error!
+    fillPoison cvScratch
+    let rCnsaSign32 = HandshakeCodec.signCertificateVerifyPqInto cnsaOpts AlgMlDsa87 RoleServer (toRo sk87) (toRo th32) (toRo rnd32) (View.ofArray cvScratch) (View.ofArray sig87)
+    let errSignScrZero = isAllZero cvScratch
+    fillPoison cvScratch
+    let rCnsaVer32 = HandshakeCodec.verifyCertificateVerifyPq cnsaOpts AlgMlDsa87 RoleServer (toRo pk87) (toRo th32) (toRo sig87) (View.ofArray cvScratch)
+    let errVerScrZero = isAllZero cvScratch
+    expect "cv.cnsa20RejectsSha256TranscriptSignAndVerify" (
+        (match rCnsaSign32 with | Error e -> HandshakeCodec.hsErrCode e = 101 && HandshakeCodec.hsAlertCode e = 71 | Ok _ -> false)
+        && (match rCnsaVer32 with | Error e -> HandshakeCodec.hsErrCode e = 101 && HandshakeCodec.hsAlertCode e = 71 | Ok _ -> false)
+        && errSignScrZero && errVerScrZero)
+
+    let dummySig44 : int array = Array.zeroCreate 2420
+    expectHsErr "cv.cnsaBlocksMlDsa44" 101 71 (HandshakeCodec.signCertificateVerifyPqInto cnsaOpts AlgMlDsa44 RoleServer (toRo sk65) (toRo th48) (toRo rnd32) (View.ofArray cvScratch) (View.ofArray dummySig44))
+
+    // 4. SLH-DSA-SHA2-128f sign/verify round-trip
+    let pkSlh : int array = Array.zeroCreate 32
+    let skSlh : int array = Array.zeroCreate 64
+    let sigSlh : int array = Array.zeroCreate 17088
+    let kgSlh = SlhDsa.keygenInternal SlhDsaSha2_128f (toRo (makePattern 56 16)) (toRo (makePattern 57 16)) (toRo (makePattern 58 16)) (View.ofArray pkSlh) (View.ofArray skSlh)
+    let sSlh = HandshakeCodec.signCertificateVerifyPqInto defOpts AlgSlhDsaSha2_128f RoleServer (toRo skSlh) (toRo th32) (toRo emptyArr) (View.ofArray cvScratch) (View.ofArray sigSlh)
+    let vSlh = HandshakeCodec.verifyCertificateVerifyPq defOpts AlgSlhDsaSha2_128f RoleServer (toRo pkSlh) (toRo th32) (toRo sigSlh) (View.ofArray cvScratch)
+    expect "cv.slhDsaSha2_128fSignAndVerify" (match kgSlh, sSlh, vSlh with | Ok (), Ok 17088, Ok () -> true | _ -> false)
+
+    // 5. Classical TLS signature schemes rejected at wire mapping
+    expectHsErr "cv.rejectEcdsaP256Scheme" 811 71 (HandshakeCodec.signatureSchemeFromWireCode defOpts 0x0403)
+    expectHsErr "cv.rejectRsaPssScheme" 811 71 (HandshakeCodec.signatureSchemeFromWireCode defOpts 0x0804)
+    expectHsErr "cv.rejectEd25519Scheme" 811 71 (HandshakeCodec.signatureSchemeFromWireCode defOpts 0x0807)
+
+// =========================================================================
+// 4. RFC 8446 §4 Handshake Wire Codec Positive & Negative Controls
+// =========================================================================
+
+let writeU16Arr (arr: int array) (off: int) (v: int) : unit =
+    arr.[off] <- (v >>> 8) &&& 255
+    arr.[off + 1] <- v &&& 255
+
+let writeU24Arr (arr: int array) (off: int) (v: int) : unit =
+    arr.[off] <- (v >>> 16) &&& 255
+    arr.[off + 1] <- (v >>> 8) &&& 255
+    arr.[off + 2] <- v &&& 255
+
+let runClientAndServerHelloCodecTests () : unit =
+    let defOpts = Policy.defaultOptions
+    let cnsaOpts = Policy.cnsa20Options
+
+    let rand32 = makePattern 61 32
+    let sid32 = makePattern 62 32
+    let ks1216 = makePattern 63 1216
+    let sni = asciiBytes "pq.safessl.example"
+    let alpn = asciiBytes "h2"
+    let pskId = makePattern 64 24
+    let pskBinder = makePattern 65 48
+    // Strictly admitted PQ outbound ClientHello (SAFESSL-ADL-04, SAFESSL-ADL-10)
+    let suitesPq : int array = [ 0x1303; 0x1302 ]
+    let groupsPq : int array = [ Tls13.groupMlKem768; Tls13.groupX25519MlKem768 ]
+    let sigsPq : int array = [ 0x0905; 0x0906 ]
+
+    let chParams : ClientHelloBuildParams = {
+        Random32 = toRo rand32
+        SessionId = toRo sid32
+        CipherSuites = toRo suitesPq
+        SupportedGroups = toRo groupsPq
+        SignatureAlgorithms = toRo sigsPq
+        KeyShareGroup = Tls13.groupX25519MlKem768
+        KeySharePayload = toRo ks1216
+        SniHost = toRo sni
+        AlpnProtocol = toRo alpn
+        IncludePskDheKe = true
+        PskIdentity = toRo pskId
+        PskObfuscatedAge = 0x12345678
+        PskBinder = toRo pskBinder
+    }
+    let chBuf : int array = Array.zeroCreate 4096
+    match HandshakeCodec.encodeClientHelloInto defOpts chParams (View.ofArray chBuf) with
+    | Error _ -> expect "ch.encodeAndParseFullWithScsvPsk" false
+    | Ok chEnc ->
+        let chLen = chEnc.BytesWritten
+        let chView = View.slice 0 (chLen - 1) (toRo chBuf)
+        match HandshakeCodec.parseClientHello defOpts chView with
+        | Error _ -> expect "ch.encodeAndParseFullWithScsvPsk" false
+        | Ok pch ->
+            expect "ch.encodeAndParseFullWithScsvPsk" (
+                chEnc.Admission.Tier = TierGreen && chEnc.WarningTag = ""
+                && pch.SelectedSuite = SuiteAes256GcmSha384
+                && pch.SuiteAdmission.Tier = TierGreen
+                && pch.SelectedGroup = Tls13.groupX25519MlKem768
+                && pch.HasMatchingKeyShare
+                && pch.KeyShareLength = 1216
+                && pch.SelectedSigAlg = AlgMlDsa65
+                && pch.HasSni && pch.SniLength = sni.Length
+                && pch.HasAlpn && pch.AlpnListLength = 1 + alpn.Length
+                && pch.HasPskDheKeMode
+                && pch.HasPreSharedKey
+                && pch.PskIdentityLength = 24
+                && pch.PskObfuscatedTicketAge = 0x12345678
+                && pch.PskBinderLength = 48
+                && pch.PskTruncatedChLength = chLen - (2 + 1 + 48))
+
+        // Trailing garbage byte rejected
+        let chTrail : int array = Array.zeroCreate (chLen + 1)
+        let mutable ti = 0
+        while ti < chLen do
+            chTrail.[ti] <- chBuf.[ti]
+            ti <- ti + 1
+        expectHsErr "ch.trailingByteRejected" 801 50 (HandshakeCodec.parseClientHello defOpts (toRo chTrail))
+
+        // Non-zero compression method rejected
+        let chBadComp = cloneFlipByte chBuf (4 + 2 + 32 + 1 + 32 + 2 + 4 + 1)
+        expectHsErr "ch.nonZeroCompressionRejected" 802 47 (HandshakeCodec.parseClientHello defOpts (View.slice 0 (chLen - 1) (toRo chBadComp)))
+
+    // Outbound ClientHello strict per-item policy admission (never emit classical suites/groups/sigs!)
+    let chBadSuiteParams = { chParams with CipherSuites = toRo [ 0x1302; 0x002F ] }
+    expectHsErr "ch.encodeRejectsClassicalSuite" 103 71 (HandshakeCodec.encodeClientHelloInto defOpts chBadSuiteParams (View.ofArray chBuf))
+    let chBadGrpParams = { chParams with SupportedGroups = toRo [ Tls13.groupX25519MlKem768; 0x001D ] }
+    expectHsErr "ch.encodeRejectsClassicalGroup" 809 71 (HandshakeCodec.encodeClientHelloInto defOpts chBadGrpParams (View.ofArray chBuf))
+    let chBadSigParams = { chParams with SignatureAlgorithms = toRo [ 0x0905; 0x0403 ] }
+    expectHsErr "ch.encodeRejectsClassicalSigScheme" 811 71 (HandshakeCodec.encodeClientHelloInto defOpts chBadSigParams (View.ofArray chBuf))
+    // RFC 8446 §4.2.8: ClientHello key_share group MUST appear in supported_groups
+    let chKsMismatchParams = { chParams with SupportedGroups = toRo [ Tls13.groupMlKem768 ]; KeyShareGroup = Tls13.groupX25519MlKem768 }
+    expectHsErr "ch.encodeKeyShareNotInGroupsRejected" 802 47 (HandshakeCodec.encodeClientHelloInto defOpts chKsMismatchParams (View.ofArray chBuf))
+
+    // Inbound peer ClientHello with SCSV 0x00FF + classical suite/group/sig alongside admitted PQ: succeeds!
+    // exts: sv(7) + groups(10: 0x001D,0x11EC) + sigs(10: 0x0403,0x0905) + empty key_share(6) = 33
+    let chPeerScsv : int array = Array.zeroCreate (4 + 2 + 32 + 1 + 2 + 6 + 2 + 2 + 33)
+    chPeerScsv.[0] <- 1; writeU24Arr chPeerScsv 1 (chPeerScsv.Length - 4); writeU16Arr chPeerScsv 4 0x0303
+    chPeerScsv.[38] <- 0; writeU16Arr chPeerScsv 39 6
+    writeU16Arr chPeerScsv 41 0x00FF; writeU16Arr chPeerScsv 43 0xC02F; writeU16Arr chPeerScsv 45 0x1302
+    chPeerScsv.[47] <- 1; chPeerScsv.[48] <- 0; writeU16Arr chPeerScsv 49 33
+    // supported_versions = [0x0304] (7B at 51)
+    writeU16Arr chPeerScsv 51 0x002B; writeU16Arr chPeerScsv 53 3; chPeerScsv.[55] <- 2; writeU16Arr chPeerScsv 56 0x0304
+    // supported_groups = [0x001D, 0x11EC] (10B at 58)
+    writeU16Arr chPeerScsv 58 0x000A; writeU16Arr chPeerScsv 60 6; writeU16Arr chPeerScsv 62 4; writeU16Arr chPeerScsv 64 0x001D; writeU16Arr chPeerScsv 66 0x11EC
+    // signature_algorithms = [0x0403, 0x0905] (10B at 68)
+    writeU16Arr chPeerScsv 68 0x000D; writeU16Arr chPeerScsv 70 6; writeU16Arr chPeerScsv 72 4; writeU16Arr chPeerScsv 74 0x0403; writeU16Arr chPeerScsv 76 0x0905
+    // key_share = [] (6B at 78)
+    writeU16Arr chPeerScsv 78 0x0033; writeU16Arr chPeerScsv 80 2; writeU16Arr chPeerScsv 82 0
+    match HandshakeCodec.parseClientHello defOpts (toRo chPeerScsv) with
+    | Ok pch -> expect "ch.parsePeerWithScsvAndClassicalAlongsidePq" (pch.SelectedSuite = SuiteAes256GcmSha384 && pch.SelectedGroup = Tls13.groupX25519MlKem768 && pch.SelectedSigAlg = AlgMlDsa65)
+    | Error _ -> expect "ch.parsePeerWithScsvAndClassicalAlongsidePq" false
+
+    // Inbound peer ClientHello offering ONLY SCSV 0x00FF + legacy/unrecognized suites -> MUST fail closed (808 / alert 40)!
+    let chOnlyScsv : int array = Array.zeroCreate chPeerScsv.Length
+    let mutable si2 = 0
+    while si2 < chPeerScsv.Length do
+        chOnlyScsv.[si2] <- chPeerScsv.[si2]
+        si2 <- si2 + 1
+    writeU16Arr chOnlyScsv 45 0xC030 // replace 0x1302 with unrecognized TLS 1.2 suite
+    expectHsErr "ch.parsePeerOnlyScsvAndLegacyRejected" 808 40 (HandshakeCodec.parseClientHello defOpts (toRo chOnlyScsv))
+
+    // HRR trigger: client offers [X25519MLKEM768; MLKEM768] in supported_groups, sends MLKEM768 share only -> HasMatchingKeyShare=false!
+    let ks1184 = makePattern 66 1184
+    let chHrrParams : ClientHelloBuildParams = {
+        Random32 = toRo rand32
+        SessionId = toRo emptyArr
+        CipherSuites = toRo [ 0x1301 ]
+        SupportedGroups = toRo [ Tls13.groupX25519MlKem768; Tls13.groupMlKem768 ]
+        SignatureAlgorithms = toRo [ 0x0905 ]
+        KeyShareGroup = Tls13.groupMlKem768
+        KeySharePayload = toRo ks1184
+        SniHost = toRo emptyArr
+        AlpnProtocol = toRo emptyArr
+        IncludePskDheKe = false
+        PskIdentity = toRo emptyArr
+        PskObfuscatedAge = 0
+        PskBinder = toRo emptyArr
+    }
+    match HandshakeCodec.encodeClientHelloInto amberAes128Opts chHrrParams (View.ofArray chBuf) with
+    | Ok chEnc ->
+        let chLen = chEnc.BytesWritten
+        let chV = View.slice 0 (chLen - 1) (toRo chBuf)
+        // DefaultPq rejects Amber AES-128 ClientHello with 104/40; Amber opt-in accepts with BOTH outbound & parsed warning + HRR signal!
+        expectHsErr "ch.defaultRejectsAmberAes128Only" 104 40 (HandshakeCodec.parseClientHello defOpts chV)
+        match HandshakeCodec.parseClientHello amberAes128Opts chV with
+        | Ok pch ->
+            expect "ch.amberWarningAndHrrSignal" (
+                chEnc.Admission.Tier = TierAmber
+                && chEnc.WarningTag = "SAFESSL_WARN_REDUCED_SYMMETRIC_MARGIN"
+                && pch.SelectedSuite = SuiteAes128GcmSha256
+                && pch.SuiteAdmission.Tier = TierAmber
+                && pch.SuiteWarningTag = "SAFESSL_WARN_REDUCED_SYMMETRIC_MARGIN"
+                && pch.SelectedGroup = Tls13.groupX25519MlKem768
+                && not pch.HasMatchingKeyShare)
+        | Error _ -> expect "ch.amberWarningAndHrrSignal" false
+    | Error _ ->
+        expect "ch.defaultRejectsAmberAes128Only" false
+        expect "ch.amberWarningAndHrrSignal" false
+
+    // Synthetic TLS 1.2 ClientHello (no supported_versions extension) -> HsProtocolVersionRejected (803 / alert 70)
+    let chTls12 : int array = Array.zeroCreate 47
+    chTls12.[0] <- 1
+    writeU24Arr chTls12 1 43
+    writeU16Arr chTls12 4 0x0303
+    chTls12.[38] <- 0 // sid len 0
+    writeU16Arr chTls12 39 2
+    writeU16Arr chTls12 41 0x1302
+    chTls12.[43] <- 1; chTls12.[44] <- 0
+    writeU16Arr chTls12 45 0
+    expectHsErr "ch.tls12NoSupportedVersionsRejected" 803 70 (HandshakeCodec.parseClientHello defOpts (toRo chTls12))
+
+    // Synthetic ClientHello with supported_versions PRESENT containing ONLY TLS 1.2 (0x0303, no 0x0304) -> MUST reject (803/70)!
+    let chSvNo13 : int array = Array.zeroCreate (47 + 7 + 8 + 8 + 6)
+    chSvNo13.[0] <- 1; writeU24Arr chSvNo13 1 (chSvNo13.Length - 4); writeU16Arr chSvNo13 4 0x0303
+    chSvNo13.[38] <- 0; writeU16Arr chSvNo13 39 2; writeU16Arr chSvNo13 41 0x1302
+    chSvNo13.[43] <- 1; chSvNo13.[44] <- 0; writeU16Arr chSvNo13 45 (7 + 8 + 8 + 6)
+    writeU16Arr chSvNo13 47 0x002B; writeU16Arr chSvNo13 49 3; chSvNo13.[51] <- 2; writeU16Arr chSvNo13 52 0x0303
+    writeU16Arr chSvNo13 54 0x000A; writeU16Arr chSvNo13 56 4; writeU16Arr chSvNo13 58 2; writeU16Arr chSvNo13 60 0x11EC
+    writeU16Arr chSvNo13 62 0x000D; writeU16Arr chSvNo13 64 4; writeU16Arr chSvNo13 66 2; writeU16Arr chSvNo13 68 0x0905
+    writeU16Arr chSvNo13 70 0x0033; writeU16Arr chSvNo13 72 2; writeU16Arr chSvNo13 74 0
+    expectHsErr "ch.supportedVersionsWithout13Rejected" 803 70 (HandshakeCodec.parseClientHello defOpts (toRo chSvNo13))
+
+    // Synthetic ClientHello with duplicate supported_versions extension -> HsDuplicateExtension (805 / alert 47)
+    let chDupExt : int array = Array.zeroCreate 61
+    chDupExt.[0] <- 1; writeU24Arr chDupExt 1 57; writeU16Arr chDupExt 4 0x0303
+    chDupExt.[38] <- 0; writeU16Arr chDupExt 39 2; writeU16Arr chDupExt 41 0x1302
+    chDupExt.[43] <- 1; chDupExt.[44] <- 0; writeU16Arr chDupExt 45 14
+    writeU16Arr chDupExt 47 0x002B; writeU16Arr chDupExt 49 3; chDupExt.[51] <- 2; writeU16Arr chDupExt 52 0x0304
+    writeU16Arr chDupExt 54 0x002B; writeU16Arr chDupExt 56 3; chDupExt.[58] <- 2; writeU16Arr chDupExt 59 0x0304
+    expectHsErr "ch.duplicateExtensionRejected" 805 47 (HandshakeCodec.parseClientHello defOpts (toRo chDupExt))
+
+    // Synthetic ClientHello with 33 distinct unknown extensions -> MUST fail closed on extension tracking table overflow (802 / alert 47)!
+    let chManyExts : int array = Array.zeroCreate (47 + 33 * 4)
+    chManyExts.[0] <- 1; writeU24Arr chManyExts 1 (43 + 33 * 4); writeU16Arr chManyExts 4 0x0303
+    chManyExts.[38] <- 0; writeU16Arr chManyExts 39 2; writeU16Arr chManyExts 41 0x1302
+    chManyExts.[43] <- 1; chManyExts.[44] <- 0; writeU16Arr chManyExts 45 (33 * 4)
+    let mutable ei = 0
+    while ei < 33 do
+        writeU16Arr chManyExts (47 + ei * 4) (0x4000 + ei)
+        writeU16Arr chManyExts (47 + ei * 4 + 2) 0
+        ei <- ei + 1
+    expectHsErr "ch.tooManyExtensionsRejected" 802 47 (HandshakeCodec.parseClientHello defOpts (toRo chManyExts))
+
+    // Synthetic ClientHello with pre_shared_key NOT last -> HsIllegalParameter (802 / alert 47)
+    let chPskNotLast : int array = Array.zeroCreate 66
+    chPskNotLast.[0] <- 1; writeU24Arr chPskNotLast 1 62; writeU16Arr chPskNotLast 4 0x0303
+    chPskNotLast.[38] <- 0; writeU16Arr chPskNotLast 39 2; writeU16Arr chPskNotLast 41 0x1302
+    chPskNotLast.[43] <- 1; chPskNotLast.[44] <- 0; writeU16Arr chPskNotLast 45 19
+    // pre_shared_key (4B header + 8B dummy) followed by supported_versions (7B)
+    writeU16Arr chPskNotLast 47 0x0029; writeU16Arr chPskNotLast 49 8
+    writeU16Arr chPskNotLast 59 0x002B; writeU16Arr chPskNotLast 61 3; chPskNotLast.[63] <- 2; writeU16Arr chPskNotLast 64 0x0304
+    expectHsErr "ch.pskNotLastExtensionRejected" 802 47 (HandshakeCodec.parseClientHello defOpts (toRo chPskNotLast))
+
+    // Synthetic ClientHello with pre_shared_key and NO psk_key_exchange_modes -> MUST reject (802 / alert 47)!
+    // Base exts: sv(7) + groups(8: 0x11EC) + sigs(8: 0x0905) + empty key_share(6) + psk(4 + pskExtPayload)
+    let pskExtPayload = 2 + (2 + 4 + 4) + 2 + (1 + 48)
+    let chPskNoModes : int array = Array.zeroCreate (47 + 7 + 8 + 8 + 6 + 4 + pskExtPayload)
+    chPskNoModes.[0] <- 1; writeU24Arr chPskNoModes 1 (chPskNoModes.Length - 4); writeU16Arr chPskNoModes 4 0x0303
+    chPskNoModes.[38] <- 0; writeU16Arr chPskNoModes 39 2; writeU16Arr chPskNoModes 41 0x1302
+    chPskNoModes.[43] <- 1; chPskNoModes.[44] <- 0; writeU16Arr chPskNoModes 45 (7 + 8 + 8 + 6 + 4 + pskExtPayload)
+    writeU16Arr chPskNoModes 47 0x002B; writeU16Arr chPskNoModes 49 3; chPskNoModes.[51] <- 2; writeU16Arr chPskNoModes 52 0x0304
+    writeU16Arr chPskNoModes 54 0x000A; writeU16Arr chPskNoModes 56 4; writeU16Arr chPskNoModes 58 2; writeU16Arr chPskNoModes 60 0x11EC
+    writeU16Arr chPskNoModes 62 0x000D; writeU16Arr chPskNoModes 64 4; writeU16Arr chPskNoModes 66 2; writeU16Arr chPskNoModes 68 0x0905
+    writeU16Arr chPskNoModes 70 0x0033; writeU16Arr chPskNoModes 72 2; writeU16Arr chPskNoModes 74 0
+    // pre_shared_key (last ext at offset 76)
+    writeU16Arr chPskNoModes 76 0x0029; writeU16Arr chPskNoModes 78 pskExtPayload
+    writeU16Arr chPskNoModes 80 10; writeU16Arr chPskNoModes 82 4; chPskNoModes.[84] <- 1; chPskNoModes.[85] <- 2; chPskNoModes.[86] <- 3; chPskNoModes.[87] <- 4
+    writeU16Arr chPskNoModes 92 49; chPskNoModes.[94] <- 48
+    expectHsErr "ch.pskWithoutModesExtRejected" 802 47 (HandshakeCodec.parseClientHello defOpts (toRo chPskNoModes))
+
+    // Synthetic ClientHello with pre_shared_key and psk_ke-only mode (0x00, no psk_dhe_ke=0x01) -> MUST reject (802 / alert 47)!
+    let chPskKeOnly : int array = Array.zeroCreate (47 + 7 + 8 + 8 + 6 + 6 + 4 + pskExtPayload)
+    chPskKeOnly.[0] <- 1; writeU24Arr chPskKeOnly 1 (chPskKeOnly.Length - 4); writeU16Arr chPskKeOnly 4 0x0303
+    chPskKeOnly.[38] <- 0; writeU16Arr chPskKeOnly 39 2; writeU16Arr chPskKeOnly 41 0x1302
+    chPskKeOnly.[43] <- 1; chPskKeOnly.[44] <- 0; writeU16Arr chPskKeOnly 45 (7 + 8 + 8 + 6 + 6 + 4 + pskExtPayload)
+    writeU16Arr chPskKeOnly 47 0x002B; writeU16Arr chPskKeOnly 49 3; chPskKeOnly.[51] <- 2; writeU16Arr chPskKeOnly 52 0x0304
+    writeU16Arr chPskKeOnly 54 0x000A; writeU16Arr chPskKeOnly 56 4; writeU16Arr chPskKeOnly 58 2; writeU16Arr chPskKeOnly 60 0x11EC
+    writeU16Arr chPskKeOnly 62 0x000D; writeU16Arr chPskKeOnly 64 4; writeU16Arr chPskKeOnly 66 2; writeU16Arr chPskKeOnly 68 0x0905
+    writeU16Arr chPskKeOnly 70 0x0033; writeU16Arr chPskKeOnly 72 2; writeU16Arr chPskKeOnly 74 0
+    // psk_key_exchange_modes = [0x00 (psk_ke only)] (6B at 76)
+    writeU16Arr chPskKeOnly 76 0x002D; writeU16Arr chPskKeOnly 78 2; chPskKeOnly.[80] <- 1; chPskKeOnly.[81] <- 0
+    // pre_shared_key (last ext at 82)
+    writeU16Arr chPskKeOnly 82 0x0029; writeU16Arr chPskKeOnly 84 pskExtPayload
+    writeU16Arr chPskKeOnly 86 10; writeU16Arr chPskKeOnly 88 4; chPskKeOnly.[90] <- 1; chPskKeOnly.[91] <- 2; chPskKeOnly.[92] <- 3; chPskKeOnly.[93] <- 4
+    writeU16Arr chPskKeOnly 98 49; chPskKeOnly.[100] <- 48
+    expectHsErr "ch.pskWithPskKeOnlyModeRejected" 802 47 (HandshakeCodec.parseClientHello defOpts (toRo chPskKeOnly))
+
+    // HRR wire-length soundness: cookieLen = 65518 overflows 16-bit extTotalLen (18 + 65518 = 65536 > 65535) -> rejected!
+    let hugeCookie : int array = Array.zeroCreate 65518
+    let hrrBigBuf : int array = Array.zeroCreate 70000
+    expectHsErr "hrr.cookieOver65517Rejected" 802 47 (HandshakeCodec.encodeHelloRetryRequestInto defOpts (toRo emptyArr) SuiteAes256GcmSha384 Tls13.groupX25519MlKem768 (toRo hugeCookie) (View.ofArray hrrBigBuf))
+
+    // ServerHello & HelloRetryRequest round-trips + downgrade sentinel negative controls
+    let srvKs1120 = makePattern 67 1120
+    let shBuf : int array = Array.zeroCreate 2048
+    // ServerHello PSK identity bounds (0..65535): negative and >65535 rejected with HsIllegalParameter (802/47)
+    let shNegPsk = HandshakeCodec.encodeServerHelloInto defOpts (toRo rand32) (toRo sid32) SuiteAes256GcmSha384 Tls13.groupX25519MlKem768 (toRo srvKs1120) (Some (-1)) (View.ofArray shBuf)
+    let shOverPsk = HandshakeCodec.encodeServerHelloInto defOpts (toRo rand32) (toRo sid32) SuiteAes256GcmSha384 Tls13.groupX25519MlKem768 (toRo srvKs1120) (Some 65536) (View.ofArray shBuf)
+    expect "sh.encodePskIdOutOfRangeRejected" (
+        (match shNegPsk with | Error HsIllegalParameter -> true | _ -> false)
+        && (match shOverPsk with | Error HsIllegalParameter -> true | _ -> false))
+    match HandshakeCodec.encodeServerHelloInto defOpts (toRo rand32) (toRo sid32) SuiteAes256GcmSha384 Tls13.groupX25519MlKem768 (toRo srvKs1120) (Some 0) (View.ofArray shBuf) with
+    | Ok shEnc ->
+        let shLen = shEnc.BytesWritten
+        let shV = View.slice 0 (shLen - 1) (toRo shBuf)
+        match HandshakeCodec.parseServerHello defOpts shV with
+        | Ok psh ->
+            expect "sh.encodeAndParseNormal" (
+                shEnc.Admission.Tier = TierGreen && shEnc.WarningTag = ""
+                && not psh.IsHelloRetryRequest
+                && psh.SelectedSuite = SuiteAes256GcmSha384
+                && psh.SelectedGroup = Tls13.groupX25519MlKem768
+                && psh.KeyShareLength = 1120
+                && psh.HasPreSharedKey
+                && psh.SelectedPskIdentity = 0)
+        | Error _ -> expect "sh.encodeAndParseNormal" false
+
+        // Inject RFC 8446 §4.1.3 TLS 1.2 downgrade sentinel ("DOWNGRD\x01") into random[24..31]!
+        let shDg12 : int array = Array.zeroCreate shLen
+        let mutable k = 0
+        while k < shLen do
+            shDg12.[k] <- shBuf.[k]
+            k <- k + 1
+        let dg12 : int array = [ 0x44; 0x4F; 0x57; 0x4E; 0x47; 0x52; 0x44; 0x01 ]
+        let mutable d = 0
+        while d < 8 do
+            shDg12.[6 + 24 + d] <- dg12.[d]
+            d <- d + 1
+        expectHsErr "sh.tls12DowngradeSentinelRejected" 804 47 (HandshakeCodec.parseServerHello defOpts (toRo shDg12))
+        shDg12.[6 + 31] <- 0x00
+        expectHsErr "sh.tls11DowngradeSentinelRejected" 804 47 (HandshakeCodec.parseServerHello defOpts (toRo shDg12))
+
+        // Real extensionless 38-byte TLS 1.2 ServerHello (empty sid, no extensions) with DOWNGRD\x01 -> MUST return 804/47!
+        let shExtless12 : int array = Array.zeroCreate 42
+        shExtless12.[0] <- 2; writeU24Arr shExtless12 1 38; writeU16Arr shExtless12 4 0x0303
+        shExtless12.[30] <- 0x44; shExtless12.[31] <- 0x4F; shExtless12.[32] <- 0x57; shExtless12.[33] <- 0x4E
+        shExtless12.[34] <- 0x47; shExtless12.[35] <- 0x52; shExtless12.[36] <- 0x44; shExtless12.[37] <- 0x01
+        shExtless12.[38] <- 0; writeU16Arr shExtless12 39 0xC02F; shExtless12.[41] <- 0
+        expectHsErr "sh.extensionlessTls12DowngradeSentinelRejected" 804 47 (HandshakeCodec.parseServerHello defOpts (toRo shExtless12))
+
+        // Real TLS 1.1 ServerHello (legacy_version = 0x0302) with DOWNGRD\x00 -> MUST return 804/47 BEFORE protocol_version!
+        let shLeg11 : int array = Array.zeroCreate 42
+        let mutable li = 0
+        while li < 42 do
+            shLeg11.[li] <- shExtless12.[li]
+            li <- li + 1
+        writeU16Arr shLeg11 4 0x0302
+        shLeg11.[37] <- 0x00
+        expectHsErr "sh.tls11LegacyVersionDowngradeSentinelRejected" 804 47 (HandshakeCodec.parseServerHello defOpts (toRo shLeg11))
+        // Append a cookie extension (0x002C) to a valid non-HRR ServerHello -> MUST fail with HsUnsupportedExtension (807 / alert 110)!
+        let shCookie : int array = Array.zeroCreate (shLen + 8)
+        let mutable ck = 0
+        while ck < shLen do
+            shCookie.[ck] <- shBuf.[ck]
+            ck <- ck + 1
+        // Update 24-bit handshake body length (+8) and 16-bit extensions total length (+8)
+        let oldBody = ((shCookie.[1] &&& 255) <<< 16) ||| ((shCookie.[2] &&& 255) <<< 8) ||| (shCookie.[3] &&& 255)
+        writeU24Arr shCookie 1 (oldBody + 8)
+        let extLenOff = 39 + sid32.Length + 3
+        let oldExt = ((shCookie.[extLenOff] &&& 255) <<< 8) ||| (shCookie.[extLenOff + 1] &&& 255)
+        writeU16Arr shCookie extLenOff (oldExt + 8)
+        writeU16Arr shCookie shLen 0x002C
+        writeU16Arr shCookie (shLen + 2) 4
+        writeU16Arr shCookie (shLen + 4) 2
+        shCookie.[shLen + 6] <- 0xAA
+        shCookie.[shLen + 7] <- 0xBB
+        expectHsErr "sh.cookieInNonHrrRejected" 807 110 (HandshakeCodec.parseServerHello defOpts (toRo shCookie))
+    | Error _ ->
+        expect "sh.encodeAndParseNormal" false
+        expect "sh.tls12DowngradeSentinelRejected" false
+        expect "sh.tls11DowngradeSentinelRejected" false
+        expect "sh.cookieInNonHrrRejected" false
+
+    // Encoder itself refuses to emit a downgrade sentinel random!
+    let dgRand = makePattern 68 32
+    let dg8 : int array = [ 0x44; 0x4F; 0x57; 0x4E; 0x47; 0x52; 0x44; 0x01 ]
+    let mutable di = 0
+    while di < 8 do
+        dgRand.[24 + di] <- dg8.[di]
+        di <- di + 1
+    expectHsErr "sh.encodeRefusesDowngradeRandom" 802 47 (HandshakeCodec.encodeServerHelloInto defOpts (toRo dgRand) (toRo emptyArr) SuiteAes256GcmSha384 Tls13.groupX25519MlKem768 (toRo srvKs1120) None (View.ofArray shBuf))
+
+    // Outbound ServerHello Amber AES-128 warning propagation (SAFESSL-ADL-10)
+    match HandshakeCodec.encodeServerHelloInto amberAes128Opts (toRo rand32) (toRo sid32) SuiteAes128GcmSha256 Tls13.groupX25519MlKem768 (toRo srvKs1120) None (View.ofArray shBuf) with
+    | Ok shAmber ->
+        expect "sh.amberOutboundWarningPropagated" (
+            shAmber.BytesWritten > 0
+            && shAmber.Admission.Tier = TierAmber
+            && shAmber.WarningTag = "SAFESSL_WARN_REDUCED_SYMMETRIC_MARGIN")
+    | Error _ -> expect "sh.amberOutboundWarningPropagated" false
+
+    // HelloRetryRequest with cookie round-trip + independent SHA-256("HelloRetryRequest") vector check
+    let cookie = makePattern 69 16
+    let wantHrrMagic : int array = [
+        0xCF; 0x21; 0xAD; 0x74; 0xE5; 0x9A; 0x61; 0x11
+        0xBE; 0x1D; 0x8C; 0x02; 0x1E; 0x65; 0xB8; 0x91
+        0xC2; 0xA2; 0x11; 0x16; 0x7A; 0xBB; 0x8C; 0x5E
+        0x07; 0x9E; 0x09; 0xE2; 0xC8; 0xA8; 0x33; 0x9C
+    ]
+    match HandshakeCodec.encodeHelloRetryRequestInto cnsaOpts (toRo sid32) SuiteAes256GcmSha384 Tls13.groupMlKem1024 (toRo cookie) (View.ofArray shBuf) with
+    | Ok hrrEnc ->
+        let hrrLen = hrrEnc.BytesWritten
+        let mutable hrrMagicOk = true
+        let mutable mi = 0
+        while mi < 32 do
+            if shBuf.[6 + mi] <> wantHrrMagic.[mi] then hrrMagicOk <- false
+            mi <- mi + 1
+        let hrrV = View.slice 0 (hrrLen - 1) (toRo shBuf)
+        match HandshakeCodec.parseServerHello cnsaOpts hrrV with
+        | Ok phrr ->
+            expect "hrr.encodeAndParseWithCookie" (
+                hrrEnc.Admission.Tier = TierGreen && hrrEnc.WarningTag = ""
+                && hrrMagicOk
+                && phrr.IsHelloRetryRequest
+                && phrr.SelectedSuite = SuiteAes256GcmSha384
+                && phrr.SelectedGroup = Tls13.groupMlKem1024
+                && phrr.HasCookie && phrr.CookieLength = 16)
+        | Error _ -> expect "hrr.encodeAndParseWithCookie" false
+    | Error _ ->
+        expect "hrr.encodeAndParseWithCookie" false
+
+    // Outbound HelloRetryRequest Amber AES-128 warning propagation (SAFESSL-ADL-10)
+    match HandshakeCodec.encodeHelloRetryRequestInto amberAes128Opts (toRo sid32) SuiteAes128GcmSha256 Tls13.groupX25519MlKem768 (toRo cookie) (View.ofArray shBuf) with
+    | Ok hrrAmber ->
+        expect "hrr.amberOutboundWarningPropagated" (
+            hrrAmber.BytesWritten > 0
+            && hrrAmber.Admission.Tier = TierAmber
+            && hrrAmber.WarningTag = "SAFESSL_WARN_REDUCED_SYMMETRIC_MARGIN")
+    | Error _ -> expect "hrr.amberOutboundWarningPropagated" false
+
+    // Inbound ServerHello & HelloRetryRequest policy & version downgrade negative controls (SAFESSL-ADL-04, SAFESSL-ADL-10):
+    // 1. Incoming SH selecting Amber AES-128 (0x1301) under DefaultPq -> 104/40
+    match HandshakeCodec.encodeServerHelloInto amberAes128Opts (toRo rand32) (toRo emptyArr) SuiteAes128GcmSha256 Tls13.groupX25519MlKem768 (toRo srvKs1120) None (View.ofArray shBuf) with
+    | Ok enc -> expectHsErr "sh.defaultRejectsAmberAes128" 104 40 (HandshakeCodec.parseServerHello defOpts (View.slice 0 (enc.BytesWritten - 1) (toRo shBuf)))
+    | Error _ -> expect "sh.defaultRejectsAmberAes128" false
+
+    // 2. Incoming SH selecting ChaCha20 (0x1303) under CNSA-2.0 -> 101/71
+    match HandshakeCodec.encodeServerHelloInto defOpts (toRo rand32) (toRo emptyArr) SuiteChaCha20Poly1305Sha256 Tls13.groupMlKem1024 (toRo (makePattern 83 1568)) None (View.ofArray shBuf) with
+    | Ok enc -> expectHsErr "sh.cnsaRejectsChaCha20" 101 71 (HandshakeCodec.parseServerHello cnsaOpts (View.slice 0 (enc.BytesWritten - 1) (toRo shBuf)))
+    | Error _ -> expect "sh.cnsaRejectsChaCha20" false
+
+    // 3. Incoming SH selecting hybrid X25519MLKEM768 (0x11EC) under PurePq -> 106/71
+    match HandshakeCodec.encodeServerHelloInto defOpts (toRo rand32) (toRo emptyArr) SuiteAes256GcmSha384 Tls13.groupX25519MlKem768 (toRo srvKs1120) None (View.ofArray shBuf) with
+    | Ok enc ->
+        expectHsErr "sh.purePqRejectsHybridGroup" 106 71 (HandshakeCodec.parseServerHello purePqOpts (View.slice 0 (enc.BytesWritten - 1) (toRo shBuf)))
+        // 4. Incoming SH with supported_versions = 0x0303 (TLS 1.2) -> 803/70 (offset 44+4 = 48 in sidLen=0 SH)
+        let shSv12 : int array = Array.zeroCreate enc.BytesWritten
+        let mutable svi = 0
+        while svi < enc.BytesWritten do
+            shSv12.[svi] <- shBuf.[svi]
+            svi <- svi + 1
+        // sidLen=0 -> ext start at 44: [00 2B 00 02 03 04] -> version is at 48..49
+        writeU16Arr shSv12 48 0x0303
+        expectHsErr "sh.supportedVersionsTls12Rejected" 803 70 (HandshakeCodec.parseServerHello defOpts (toRo shSv12))
+    | Error _ ->
+        expect "sh.purePqRejectsHybridGroup" false
+        expect "sh.supportedVersionsTls12Rejected" false
+
+    // 5. Incoming SH selecting classical X25519 (0x001D, 32B share) -> 809/71
+    let shClassX : int array = Array.zeroCreate (44 + 6 + 40)
+    shClassX.[0] <- 2; writeU24Arr shClassX 1 (shClassX.Length - 4); writeU16Arr shClassX 4 0x0303
+    let mutable ri = 0
+    while ri < 32 do
+        shClassX.[6 + ri] <- rand32.[ri]
+        ri <- ri + 1
+    shClassX.[38] <- 0; writeU16Arr shClassX 39 0x1302; shClassX.[41] <- 0; writeU16Arr shClassX 42 46
+    writeU16Arr shClassX 44 0x002B; writeU16Arr shClassX 46 2; writeU16Arr shClassX 48 0x0304
+    writeU16Arr shClassX 50 0x0033; writeU16Arr shClassX 52 36; writeU16Arr shClassX 54 0x001D; writeU16Arr shClassX 56 32
+    expectHsErr "sh.rejectsClassicalX25519Group" 809 71 (HandshakeCodec.parseServerHello defOpts (toRo shClassX))
+
+    // 6. Incoming HRR requesting classical X25519 (0x001D) -> 809/71
+    let hrrClassX : int array = Array.zeroCreate (44 + 6 + 6)
+    hrrClassX.[0] <- 2; writeU24Arr hrrClassX 1 (hrrClassX.Length - 4); writeU16Arr hrrClassX 4 0x0303
+    ri <- 0
+    while ri < 32 do
+        hrrClassX.[6 + ri] <- wantHrrMagic.[ri]
+        ri <- ri + 1
+    hrrClassX.[38] <- 0; writeU16Arr hrrClassX 39 0x1302; hrrClassX.[41] <- 0; writeU16Arr hrrClassX 42 12
+    writeU16Arr hrrClassX 44 0x002B; writeU16Arr hrrClassX 46 2; writeU16Arr hrrClassX 48 0x0304
+    writeU16Arr hrrClassX 50 0x0033; writeU16Arr hrrClassX 52 2; writeU16Arr hrrClassX 54 0x001D
+    expectHsErr "hrr.rejectsClassicalX25519Group" 809 71 (HandshakeCodec.parseServerHello defOpts (toRo hrrClassX))
+
+let runRemainingHandshakeMessageCodecTests () : unit =
+    let defOpts = Policy.defaultOptions
+    let buf : int array = Array.zeroCreate 8192
+
+    // 1. EncryptedExtensions
+    let alpn = asciiBytes "h2"
+    match HandshakeCodec.encodeEncryptedExtensionsInto (toRo alpn) true (View.ofArray buf) with
+    | Ok n ->
+        match HandshakeCodec.parseEncryptedExtensions (View.slice 0 (n - 1) (toRo buf)) with
+        | Ok pee -> expect "ee.encodeAndParseAlpnSni" (pee.HasAlpn && pee.AlpnProtocolLength = 2 && pee.HasServerNameAck)
+        | Error _ -> expect "ee.encodeAndParseAlpnSni" false
+    | Error _ -> expect "ee.encodeAndParseAlpnSni" false
+
+    // Disallowed key_share & signature_algorithms extensions inside EncryptedExtensions rejected (802/47),
+    // and unsolicited/unknown extension rejected with unsupported_extension (807/110) per RFC 8446 §§4.2, 4.3.1!
+    let badEe : int array = [ 8; 0; 0; 8; 0; 6; 0; 0x33; 0; 2; 0x11; 0xEC ]
+    expectHsErr "ee.disallowedKeyShareRejected" 802 47 (HandshakeCodec.parseEncryptedExtensions (toRo badEe))
+    let badEeSig : int array = [ 8; 0; 0; 10; 0; 8; 0; 0x0D; 0; 4; 0; 2; 0x09; 0x05 ]
+    expectHsErr "ee.disallowedSigAlgsRejected" 802 47 (HandshakeCodec.parseEncryptedExtensions (toRo badEeSig))
+    let badEeUnknown : int array = [ 8; 0; 0; 6; 0; 4; 0x00; 0x2A; 0; 0 ]
+    expectHsErr "ee.unsolicitedUnknownExtRejected" 807 110 (HandshakeCodec.parseEncryptedExtensions (toRo badEeUnknown))
+
+    // 2. CertificateRequest
+    let crCtx = makePattern 71 8
+    let crSigs : int array = [ 0x0905; 0x0906 ]
+    match HandshakeCodec.encodeCertificateRequestInto defOpts (toRo crCtx) (toRo crSigs) (View.ofArray buf) with
+    | Ok n ->
+        match HandshakeCodec.parseCertificateRequest defOpts (View.slice 0 (n - 1) (toRo buf)) with
+        | Ok pcr -> expect "cr.encodeAndParse" (pcr.ContextLength = 8 && pcr.SelectedSigAlg = AlgMlDsa65)
+        | Error _ -> expect "cr.encodeAndParse" false
+    | Error _ -> expect "cr.encodeAndParse" false
+    let crNoSig : int array = [ 13; 0; 0; 3; 0; 0; 0 ]
+    expectHsErr "cr.missingSigAlgsRejected" 806 109 (HandshakeCodec.parseCertificateRequest defOpts (toRo crNoSig))
+    // Prohibited key_share extension inside CertificateRequest rejected (RFC 8446 §4.2 -> 802/47)
+    let crBadKs : int array = [ 13; 0; 0; 17; 0; 0; 14; 0; 0x0D; 0; 4; 0; 2; 0x09; 0x05; 0; 0x33; 0; 2; 0; 0 ]
+    expectHsErr "cr.disallowedKeyShareRejected" 802 47 (HandshakeCodec.parseCertificateRequest defOpts (toRo crBadKs))
+    // Outbound CertificateRequest rejects any classical scheme even alongside PQ schemes + caps 16-bit extTotal
+    let crMixedSigs : int array = [ 0x0905; 0x0403 ]
+    expectHsErr "cr.encodeRejectsClassicalSigScheme" 811 71 (HandshakeCodec.encodeCertificateRequestInto defOpts (toRo crCtx) (toRo crMixedSigs) (View.ofArray buf))
+    let crTooManySigs : int array = Array.zeroCreate 32765
+    expectHsErr "cr.tooManySigAlgsRejected" 802 47 (HandshakeCodec.encodeCertificateRequestInto defOpts (toRo crCtx) (toRo crTooManySigs) (View.ofArray buf))
+
+    // 3. Certificate (RFC 8446 §4.4.2: server non-empty required, client empty list permitted when declining mTLS)
+    let c1 = makePattern 72 64
+    let c2 = makePattern 73 48
+    let entries : ReadOnlyView<int> array = [ toRo c1; toRo c2 ]
+    let emptyEntries : ReadOnlyView<int> array = Array.zeroCreate 0
+    match HandshakeCodec.encodeCertificateInto false (toRo emptyArr) entries (View.ofArray buf) with
+    | Ok n ->
+        match HandshakeCodec.parseCertificate false (View.slice 0 (n - 1) (toRo buf)) with
+        | Ok pc -> expect "cert.encodeAndParseTwoEntries" (pc.EntryCount = 2 && pc.EntryLengths.[0] = 64 && pc.EntryLengths.[1] = 48)
+        | Error _ -> expect "cert.encodeAndParseTwoEntries" false
+    | Error _ -> expect "cert.encodeAndParseTwoEntries" false
+    let emptyCert : int array = [ 11; 0; 0; 4; 0; 0; 0; 0 ]
+    expectHsErr "cert.emptyListRejected" 801 50 (HandshakeCodec.parseCertificate false (toRo emptyCert))
+    expectHsErr "cert.encodeEmptyServerListRejected" 802 47 (HandshakeCodec.encodeCertificateInto false (toRo emptyArr) emptyEntries (View.ofArray buf))
+    match HandshakeCodec.encodeCertificateInto true (toRo crCtx) emptyEntries (View.ofArray buf) with
+    | Ok n ->
+        match HandshakeCodec.parseCertificate true (View.slice 0 (n - 1) (toRo buf)) with
+        | Ok pc -> expect "cert.emptyClientListAccepted" (pc.EntryCount = 0 && pc.ContextLength = 8)
+        | Error _ -> expect "cert.emptyClientListAccepted" false
+    | Error _ -> expect "cert.emptyClientListAccepted" false
+    // Certificate entry with valid framed extension (ext_type=0x0005 status_request, ext_len=2, data=0xAA 0xBB)
+    let certValidExt : int array = [ 11; 0; 0; 17; 0; 0; 0; 13; 0; 0; 2; 0x30; 0x00; 0; 6; 0; 5; 0; 2; 0xAA; 0xBB ]
+    match HandshakeCodec.parseCertificate false (toRo certValidExt) with
+    | Ok pc -> expect "cert.entryValidExtensionAccepted" (pc.EntryCount = 1 && pc.EntryLengths.[0] = 2)
+    | Error _ -> expect "cert.entryValidExtensionAccepted" false
+    // Certificate entry with truncated inner extension (ext_len=6 declares 6B, inner ext claims len=9) -> HsDecodeError (801/50)
+    let certTruncExtOk : int array = [ 11; 0; 0; 17; 0; 0; 0; 13; 0; 0; 2; 0x30; 0x00; 0; 6; 0; 5; 0; 9; 0xAA; 0xBB ]
+    expectHsErr "cert.entryTruncatedExtensionRejected" 801 50 (HandshakeCodec.parseCertificate false (toRo certTruncExtOk))
+    // Certificate entry with duplicate extension (0x0005 twice) -> HsDuplicateExtension (805/47)
+    let certDupExt : int array = [ 11; 0; 0; 19; 0; 0; 0; 15; 0; 0; 2; 0x30; 0x00; 0; 8; 0; 5; 0; 0; 0; 5; 0; 0 ]
+    expectHsErr "cert.entryDuplicateExtensionRejected" 805 47 (HandshakeCodec.parseCertificate false (toRo certDupExt))
+    // Certificate entry with prohibited key_share extension (0x0033) -> HsIllegalParameter (802/47) per RFC 8446 §4.2
+    let certProhibExt : int array = [ 11; 0; 0; 17; 0; 0; 0; 13; 0; 0; 2; 0x30; 0x00; 0; 6; 0; 0x33; 0; 2; 0; 0 ]
+    expectHsErr "cert.entryProhibitedKeyShareRejected" 802 47 (HandshakeCodec.parseCertificate false (toRo certProhibExt))
+
+    // 4. CertificateVerify wire codec
+    let fakeSig44 = makePattern 74 2420
+    match HandshakeCodec.encodeCertificateVerifyInto defOpts AlgMlDsa44 (toRo fakeSig44) (View.ofArray buf) with
+    | Ok n ->
+        match HandshakeCodec.parseCertificateVerify defOpts (View.slice 0 (n - 1) (toRo buf)) with
+        | Ok pcv -> expect "cvWire.encodeAndParseMlDsa44" (pcv.Algorithm = AlgMlDsa44 && pcv.WireSchemeCode = 0x0904 && pcv.SigLength = 2420)
+        | Error _ -> expect "cvWire.encodeAndParseMlDsa44" false
+    | Error _ -> expect "cvWire.encodeAndParseMlDsa44" false
+    let badCvClassical : int array = [ 15; 0; 0; 8; 0x04; 0x03; 0; 4; 1; 2; 3; 4 ]
+    expectHsErr "cvWire.classicalSchemeRejected" 811 71 (HandshakeCodec.parseCertificateVerify defOpts (toRo badCvClassical))
+
+    // FN-DSA-512 & FN-DSA-1024 CertificateVerify wire codec round-trip + CNSA-2.0 refusal
+    let fakeFn512 = makePattern 78 666
+    let fakeFn1024 = makePattern 79 1280
+    let okFn512 =
+        match HandshakeCodec.encodeCertificateVerifyInto defOpts AlgFnDsa512 (toRo fakeFn512) (View.ofArray buf) with
+        | Ok n ->
+            match HandshakeCodec.parseCertificateVerify defOpts (View.slice 0 (n - 1) (toRo buf)) with
+            | Ok pcv -> pcv.Algorithm = AlgFnDsa512 && pcv.WireSchemeCode = 0xFE01 && pcv.SigLength = 666
+            | Error _ -> false
+        | Error _ -> false
+    let okFn1024 =
+        match HandshakeCodec.encodeCertificateVerifyInto defOpts AlgFnDsa1024 (toRo fakeFn1024) (View.ofArray buf) with
+        | Ok n ->
+            match HandshakeCodec.parseCertificateVerify defOpts (View.slice 0 (n - 1) (toRo buf)) with
+            | Ok pcv -> pcv.Algorithm = AlgFnDsa1024 && pcv.WireSchemeCode = 0xFE02 && pcv.SigLength = 1280
+            | Error _ -> false
+        | Error _ -> false
+    let cnsaRejectFn =
+        match HandshakeCodec.encodeCertificateVerifyInto Policy.cnsa20Options AlgFnDsa512 (toRo fakeFn512) (View.ofArray buf) with
+        | Error e -> HandshakeCodec.hsErrCode e = 101 && HandshakeCodec.hsAlertCode e = 71
+        | Ok _ -> false
+    expect "cvWire.fnDsa512And1024SchemeRoundTrip" (okFn512 && okFn1024 && cnsaRejectFn)
+
+    // All 12 SLH-DSA IANA wire codes (0x0911..0x091C) map bijectively under DefaultPq
+    let slhAlgs : PqSignatureAlg array = [
+        AlgSlhDsaSha2_128s; AlgSlhDsaSha2_128f; AlgSlhDsaSha2_192s; AlgSlhDsaSha2_192f; AlgSlhDsaSha2_256s; AlgSlhDsaSha2_256f
+        AlgSlhDsaShake_128s; AlgSlhDsaShake_128f; AlgSlhDsaShake_192s; AlgSlhDsaShake_192f; AlgSlhDsaShake_256s; AlgSlhDsaShake_256f
+    ]
+    let slhCodes : int array = [ 0x0911; 0x0912; 0x0913; 0x0914; 0x0915; 0x0916; 0x0917; 0x0918; 0x0919; 0x091A; 0x091B; 0x091C ]
+    let mutable allSlhOk = true
+    let mutable slhIdx = 0
+    while slhIdx < 12 do
+        let codeOut = HandshakeCodec.signatureSchemeToWireCode slhAlgs.[slhIdx]
+        let backOk =
+            match HandshakeCodec.signatureSchemeFromWireCode defOpts slhCodes.[slhIdx] with
+            | Ok (a, _) -> a = slhAlgs.[slhIdx]
+            | Error _ -> false
+        if codeOut <> slhCodes.[slhIdx] || not backOk then allSlhOk <- false
+        slhIdx <- slhIdx + 1
+    expect "cvWire.allTwelveSlhDsaWireCodesRoundTrip" allSlhOk
+
+    // 5. Finished wire codec (verifies framing, length, AND exact verify_data bytes!)
+    let vd48 = makePattern 75 48
+    match HandshakeCodec.encodeFinishedInto (toRo vd48) (View.ofArray buf) with
+    | Ok n ->
+        match HandshakeCodec.parseFinished 48 (View.slice 0 (n - 1) (toRo buf)) with
+        | Ok (off, len) ->
+            let mutable vdEq = (n = 52 && off = 4 && len = 48)
+            let mutable vi = 0
+            while vi < 48 && vdEq do
+                if buf.[off + vi] <> vd48.[vi] then vdEq <- false
+                vi <- vi + 1
+            expect "finWire.encodeAndParse48" vdEq
+        | Error _ -> expect "finWire.encodeAndParse48" false
+        expectHsErr "finWire.wrongHashLenRejected" 801 50 (HandshakeCodec.parseFinished 32 (View.slice 0 (n - 1) (toRo buf)))
+    | Error _ ->
+        expect "finWire.encodeAndParse48" false
+        expect "finWire.wrongHashLenRejected" false
+
+    // 6. NewSessionTicket wire codec
+    let nonce = makePattern 76 8
+    let ticket = makePattern 77 40
+    match HandshakeCodec.encodeNewSessionTicketInto 3600 0x01020304 (toRo nonce) (toRo ticket) (View.ofArray buf) with
+    | Ok n ->
+        match HandshakeCodec.parseNewSessionTicket (View.slice 0 (n - 1) (toRo buf)) with
+        | Ok pnst -> expect "nst.encodeAndParse" (pnst.LifetimeSeconds = 3600 && pnst.AgeAdd = 0x01020304 && pnst.NonceLength = 8 && pnst.TicketLength = 40)
+        | Error _ -> expect "nst.encodeAndParse" false
+    | Error _ -> expect "nst.encodeAndParse" false
+    expectHsErr "nst.lifetimeOver7DaysRejected" 802 47 (HandshakeCodec.encodeNewSessionTicketInto 604801 1 (toRo nonce) (toRo ticket) (View.ofArray buf))
+    // RFC 8446 §4.6.1: ticket_lifetime == 0 is valid on wire (client discards ticket)
+    let nstZeroLife : int array = [ 4; 0; 0; 17; 0; 0; 0; 0; 0; 0; 0; 1; 1; 0xAA; 0; 3; 1; 2; 3; 0; 0 ]
+    match HandshakeCodec.parseNewSessionTicket (toRo nstZeroLife) with
+    | Ok pnst -> expect "nst.zeroLifetimeAcceptedPerRfc8446" (pnst.LifetimeSeconds = 0 && pnst.TicketLength = 3)
+    | Error _ -> expect "nst.zeroLifetimeAcceptedPerRfc8446" false
+    // NewSessionTicket with prohibited key_share extension (0x0033) -> HsIllegalParameter (802/47) per RFC 8446 §4.2
+    let nstProhibExt : int array = [ 4; 0; 0; 23; 0; 0; 14; 16; 0; 0; 0; 1; 1; 0xAA; 0; 3; 1; 2; 3; 0; 6; 0; 0x33; 0; 2; 0; 0 ]
+    expectHsErr "nst.prohibitedKeyShareRejected" 802 47 (HandshakeCodec.parseNewSessionTicket (toRo nstProhibExt))
+
+    // 7. KeyUpdate wire codec
+    match HandshakeCodec.encodeKeyUpdateInto KeyUpdateRequested (View.ofArray buf) with
+    | Ok n ->
+        match HandshakeCodec.parseKeyUpdate (View.slice 0 (n - 1) (toRo buf)) with
+        | Ok KeyUpdateRequested -> expect "ku.encodeAndParseRequested" (n = 5)
+        | _ -> expect "ku.encodeAndParseRequested" false
+    | Error _ -> expect "ku.encodeAndParseRequested" false
+    let badKu : int array = [ 24; 0; 0; 1; 2 ]
+    expectHsErr "ku.invalidValue2Rejected" 802 47 (HandshakeCodec.parseKeyUpdate (toRo badKu))
+
+// =========================================================================
+// 5. CLI Oracle Mode (Live OpenSSL 4.1.1 Cross-Interop Bridge)
+// =========================================================================
+
+let parseGroupArg (s: string) : option<int> =
+    if s = "x25519mlkem768" then Some Tls13.groupX25519MlKem768
+    elif s = "mlkem1024" then Some Tls13.groupMlKem1024
+    elif s = "mlkem768" then Some Tls13.groupMlKem768
+    else None
+
+let parseAlgArg (s: string) : option<PqSignatureAlg> =
+    if s = "mldsa44" then Some AlgMlDsa44
+    elif s = "mldsa65" then Some AlgMlDsa65
+    elif s = "mldsa87" then Some AlgMlDsa87
+    elif s = "slhdsa_sha2_128f" then Some AlgSlhDsaSha2_128f
+    elif s = "slhdsa_shake_128f" then Some AlgSlhDsaShake_128f
+    else None
+
+let parseRoleArg (s: string) : option<TrafficRole> =
+    if s = "server" then Some RoleServer
+    elif s = "client" then Some RoleClient
+    else None
+
+let parseProfileArg (s: string) : option<PolicyOptions> =
+    if s = "default" then Some Policy.defaultOptions
+    elif s = "cnsa20" then Some Policy.cnsa20Options
+    elif s = "purepq" then Some purePqOpts
+    elif s = "amber128" then Some amberAes128Opts
+    else None
+
+let decodeSignedPoly (hex: string) : option<int array> =
+    match decodeHexStrict hex with
+    | None -> None
+    | Some raw ->
+        let out : int array = Array.zeroCreate raw.Length
+        let mutable i = 0
+        while i < raw.Length do
+            let b = raw.[i]
+            out.[i] <- if b >= 128 then b - 256 else b
+            i <- i + 1
+        Some out
+
+let runFnDsaCvE2E (is1024: bool) (fHex: string) (gHex: string) (bigFHex: string) (bigGHex: string) : int =
+    match decodeSignedPoly fHex, decodeSignedPoly gHex, decodeSignedPoly bigFHex, decodeSignedPoly bigGHex with
+    | Some fP, Some gP, Some bigFP, Some bigGP ->
+        let param = if is1024 then FnDsa1024Param else FnDsa512Param
+        let alg = if is1024 then AlgFnDsa1024 else AlgFnDsa512
+        let pFn = fnDsaParamsOf param
+        let pkFn : int array = Array.zeroCreate pFn.PublicKeyBytes
+        let sigFn : int array = Array.zeroCreate pFn.SignatureBytes
+        let th48 = makePattern (if is1024 then 92 else 91) 48
+        let ent48 = makePattern 81 48
+        let nonce16 = makePattern 82 16
+        match FnDsaFixedPoint.expandAdmittedSecretKey param (toRo fP) (toRo gP) (toRo bigFP) (toRo bigGP) with
+        | Error _ ->
+            Console.writeln "FNDSA_CV_EXPAND_ERR"
+            1
+        | Ok ek ->
+            let expOk =
+                match FnDsaFixedPoint.exportPublicKeyInto ek FnDsaIpdV1 (View.ofArray pkFn) with
+                | Ok () -> true
+                | Error _ -> false
+            let sc = FnDsaFixedPoint.createSignScratch param
+            let fnInputScratch : int array = Array.zeroCreate 146
+            fillPoison fnInputScratch
+            let signRes =
+                if not expOk then Error HsIllegalParameter
+                else
+                    match Drbg.ctrDrbgInstantiate true (toRo ent48) (toRo nonce16) (toRo emptyArr) 1024 4096 with
+                    | Error _ -> Error (HsCryptoError DeviceFault)
+                    | Ok drbg ->
+                        let sr = HandshakeCodec.signCertificateVerifyFnDsaInto Policy.defaultOptions alg RoleServer ek drbg sc (toRo th48) (View.ofArray fnInputScratch) (View.ofArray sigFn)
+                        Drbg.ctrDrbgZeroize drbg
+                        sr
+            let fnSignScratchZeroed = isAllZero fnInputScratch
+            FnDsaFixedPoint.zeroizeSignScratch sc
+            FnDsaFixedPoint.zeroizeExpandedKey ek
+            match signRes with
+            | Error e ->
+                Console.writeln $"HS_ERR {HandshakeCodec.hsErrCode e} {HandshakeCodec.hsAlertCode e} {HandshakeCodec.hsErrTag e}"
+                1
+            | Ok sigLen ->
+                fillPoison fnInputScratch
+                let okSrv = match HandshakeCodec.verifyCertificateVerifyPq Policy.defaultOptions alg RoleServer (toRo pkFn) (toRo th48) (toRo sigFn) (View.ofArray fnInputScratch) with | Ok () -> true | Error _ -> false
+                let fnVerScratchZeroed = isAllZero fnInputScratch
+                let badRoleCode = match HandshakeCodec.verifyCertificateVerifyPq Policy.defaultOptions alg RoleClient (toRo pkFn) (toRo th48) (toRo sigFn) (View.ofArray fnInputScratch) with | Error e -> HandshakeCodec.hsErrCode e | Ok _ -> 0
+                let flipped = cloneFlipByte sigFn 10
+                let badTamperCode = match HandshakeCodec.verifyCertificateVerifyPq Policy.defaultOptions alg RoleServer (toRo pkFn) (toRo th48) (toRo flipped) (View.ofArray fnInputScratch) with | Error e -> HandshakeCodec.hsErrCode e | Ok _ -> 0
+                let cnsaCode = match HandshakeCodec.verifyCertificateVerifyPq Policy.cnsa20Options alg RoleServer (toRo pkFn) (toRo th48) (toRo sigFn) (View.ofArray fnInputScratch) with | Error e -> HandshakeCodec.hsErrCode e | Ok _ -> 0
+                let wireBuf : int array = Array.zeroCreate (8 + sigLen)
+                let wireOk =
+                    match HandshakeCodec.encodeCertificateVerifyInto Policy.defaultOptions alg (toRo sigFn) (View.ofArray wireBuf) with
+                    | Ok wn ->
+                        match HandshakeCodec.parseCertificateVerify Policy.defaultOptions (View.slice 0 (wn - 1) (toRo wireBuf)) with
+                        | Ok pcv -> pcv.Algorithm = alg && pcv.SigLength = sigLen
+                        | Error _ -> false
+                    | Error _ -> false
+                let bits = if is1024 then 1024 else 512
+                if okSrv && fnSignScratchZeroed && fnVerScratchZeroed && wireOk && badRoleCode = 816 && badTamperCode = 816 && cnsaCode = 101 then
+                    Console.writeln $"FNDSA_CV_E2E_OK alg={bits} sigLen={sigLen} role={badRoleCode} tamper={badTamperCode} cnsa={cnsaCode}"
+                    0
+                else
+                    Console.writeln $"FNDSA_CV_E2E_FAIL alg={bits} okSrv={okSrv} signZ={fnSignScratchZeroed} verZ={fnVerScratchZeroed} wireOk={wireOk} role={badRoleCode} tamper={badTamperCode} cnsa={cnsaCode}"
+                    1
+    | _ ->
+        Console.writeln "CLI_USAGE_ERR"
+        1
+
+let runCliMode (args: string array) : int =
+    let cmd = args.[0]
+    let defOpts = Policy.defaultOptions
+    if cmd = "--kem-client-share" && args.Length = 3 then
+        match parseGroupArg args.[1], decodeHexStrict args.[2] with
+        | Some g, Some ent ->
+            match HandshakeCodec.keyShareClientLength g with
+            | Error e ->
+                Console.writeln $"HS_ERR {HandshakeCodec.hsErrCode e} {HandshakeCodec.hsAlertCode e} {HandshakeCodec.hsErrTag e}"
+                1
+            | Ok clen ->
+                let outShare : int array = Array.zeroCreate clen
+                match HandshakeCodec.generateClientKeyShare defOpts g (View.ofArray ent) (View.ofArray outShare) with
+                | Error e ->
+                    Console.writeln $"HS_ERR {HandshakeCodec.hsErrCode e} {HandshakeCodec.hsAlertCode e} {HandshakeCodec.hsErrTag e}"
+                    1
+                | Ok ksSec ->
+                    HandshakeCodec.retireKeyShareSecret ksSec
+                    if HandshakeCodec.keyShareSecretZeroed ksSec && isAllZero ent then
+                        Console.writeln $"CLIENT_SHARE={encodeHexSlice outShare 0 clen}"
+                        0
+                    else
+                        Console.writeln "HS_ERR 820 80 RETIRE_FAILED"
+                        1
+        | _ ->
+            Console.writeln "CLI_USAGE_ERR"
+            1
+    elif cmd = "--kem-client-decaps" && args.Length = 4 then
+        match parseGroupArg args.[1], decodeHexStrict args.[2], decodeHexStrict args.[3] with
+        | Some g, Some ent, Some srvShare ->
+            match HandshakeCodec.keyShareClientLength g, HandshakeCodec.keyShareSecretLength g with
+            | Ok clen, Ok sslen ->
+                let tmpShare : int array = Array.zeroCreate clen
+                match HandshakeCodec.generateClientKeyShare defOpts g (View.ofArray ent) (View.ofArray tmpShare) with
+                | Error e ->
+                    Console.writeln $"HS_ERR {HandshakeCodec.hsErrCode e} {HandshakeCodec.hsAlertCode e} {HandshakeCodec.hsErrTag e}"
+                    1
+                | Ok ksSec ->
+                    let ssOut : int array = Array.zeroCreate sslen
+                    match HandshakeCodec.decapsulateClientKeyShare ksSec (toRo srvShare) (View.ofArray ssOut) with
+                    | Error e ->
+                        Console.writeln $"HS_ERR {HandshakeCodec.hsErrCode e} {HandshakeCodec.hsAlertCode e} {HandshakeCodec.hsErrTag e}"
+                        1
+                    | Ok n ->
+                        if HandshakeCodec.keyShareSecretIsRetired ksSec && HandshakeCodec.keyShareSecretZeroed ksSec && isAllZero ent then
+                            Console.writeln $"SHARED_SECRET={encodeHexSlice ssOut 0 n}"
+                            0
+                        else
+                            Console.writeln "HS_ERR 820 80 ERASURE_FAILED"
+                            1
+            | _ ->
+                Console.writeln "CLI_USAGE_ERR"
+                1
+        | _ ->
+            Console.writeln "CLI_USAGE_ERR"
+            1
+    elif cmd = "--kem-server-encaps" && args.Length = 4 then
+        match parseGroupArg args.[1], decodeHexStrict args.[2], decodeHexStrict args.[3] with
+        | Some g, Some cliShare, Some ent ->
+            match HandshakeCodec.keyShareServerLength g, HandshakeCodec.keyShareSecretLength g with
+            | Ok slen, Ok sslen ->
+                let srvOut : int array = Array.zeroCreate slen
+                let ssOut : int array = Array.zeroCreate sslen
+                match HandshakeCodec.encapsulateServerKeyShare defOpts g (toRo cliShare) (View.ofArray ent) (View.ofArray srvOut) (View.ofArray ssOut) with
+                | Error e ->
+                    Console.writeln $"HS_ERR {HandshakeCodec.hsErrCode e} {HandshakeCodec.hsAlertCode e} {HandshakeCodec.hsErrTag e}"
+                    1
+                | Ok _ ->
+                    if isAllZero ent then
+                        Console.writeln $"SERVER_SHARE={encodeHexSlice srvOut 0 slen}"
+                        Console.writeln $"SHARED_SECRET={encodeHexSlice ssOut 0 sslen}"
+                        0
+                    else
+                        Console.writeln "HS_ERR 820 80 ENTROPY_NOT_ZEROED"
+                        1
+            | _ ->
+                Console.writeln "CLI_USAGE_ERR"
+                1
+        | _ ->
+            Console.writeln "CLI_USAGE_ERR"
+            1
+    elif cmd = "--cv-fndsa-e2e" && args.Length = 6 then
+        if args.[1] = "512" then runFnDsaCvE2E false args.[2] args.[3] args.[4] args.[5]
+        elif args.[1] = "1024" then runFnDsaCvE2E true args.[2] args.[3] args.[4] args.[5]
+        else
+            Console.writeln "CLI_USAGE_ERR"
+            1
+    elif cmd = "--cv-sign" && args.Length = 6 then
+        match parseAlgArg args.[1], parseRoleArg args.[2], decodeHexStrict args.[3], decodeHexStrict args.[4], decodeHexOrEmpty args.[5] with
+        | Some alg, Some role, Some sk, Some th, Some rnd ->
+            let slen = PkixOids.expectedSignatureBytes alg
+            let sigOut : int array = Array.zeroCreate slen
+            let cliScr : int array = Array.zeroCreate 146
+            fillPoison cliScr
+            match HandshakeCodec.signCertificateVerifyPqInto defOpts alg role (toRo sk) (toRo th) (toRo rnd) (View.ofArray cliScr) (View.ofArray sigOut) with
+            | Error e ->
+                Console.writeln $"HS_ERR {HandshakeCodec.hsErrCode e} {HandshakeCodec.hsAlertCode e} {HandshakeCodec.hsErrTag e}"
+                1
+            | Ok n ->
+                if isAllZero cliScr then
+                    Console.writeln $"SIG={encodeHexSlice sigOut 0 n}"
+                    0
+                else
+                    Console.writeln "HS_ERR 820 80 SCRATCH_NOT_ZEROED"
+                    1
+        | _ ->
+            Console.writeln "CLI_USAGE_ERR"
+            1
+    elif cmd = "--cv-verify" && args.Length = 6 then
+        match parseAlgArg args.[1], parseRoleArg args.[2], decodeHexStrict args.[3], decodeHexStrict args.[4], decodeHexStrict args.[5] with
+        | Some alg, Some role, Some pk, Some th, Some sigB ->
+            let cliScr : int array = Array.zeroCreate 146
+            fillPoison cliScr
+            match HandshakeCodec.verifyCertificateVerifyPq defOpts alg role (toRo pk) (toRo th) (toRo sigB) (View.ofArray cliScr) with
+            | Ok () ->
+                if isAllZero cliScr then
+                    Console.writeln "VERIFY_OK"
+                    0
+                else
+                    Console.writeln "HS_ERR 820 80 SCRATCH_NOT_ZEROED"
+                    1
+            | Error e ->
+                Console.writeln $"HS_ERR {HandshakeCodec.hsErrCode e} {HandshakeCodec.hsAlertCode e} {HandshakeCodec.hsErrTag e}"
+                1
+        | _ ->
+            Console.writeln "CLI_USAGE_ERR"
+            1
+    elif cmd = "--parse-ch" && args.Length = 3 then
+        match parseProfileArg args.[1], decodeHexStrict args.[2] with
+        | Some opts, Some chBytes ->
+            match HandshakeCodec.parseClientHello opts (toRo chBytes) with
+            | Error e ->
+                Console.writeln $"HS_ERR {HandshakeCodec.hsErrCode e} {HandshakeCodec.hsAlertCode e} {HandshakeCodec.hsErrTag e}"
+                1
+            | Ok pch ->
+                let sCode = RecordLayer.cipherSuiteWireCode pch.SelectedSuite
+                let hasKs = if pch.HasMatchingKeyShare then 1 else 0
+                let sniHex = if pch.HasSni then encodeHexSlice chBytes pch.SniOffset pch.SniLength else "NONE"
+                Console.writeln $"CH_OK suite={sCode} group={pch.SelectedGroup} has_ks={hasKs} ks_len={pch.KeyShareLength} sig={pch.SelectedSigWireCode} sni={sniHex}"
+                0
+        | _ ->
+            Console.writeln "CLI_USAGE_ERR"
+            1
+    else
+        Console.writeln "CLI_USAGE_ERR"
+        1
+
+[<EntryPoint>]
+let main (args: string array) : int =
+    if args.Length > 0 then
+        runCliMode args
+    else
+        runPskBinderTests ()
+        runPqKeyShareTests ()
+        runCertVerifyTests ()
+        runClientAndServerHelloCodecTests ()
+        runRemainingHandshakeMessageCodecTests ()
+        let expected = 104
+        let p = counts.[0]
+        let f = counts.[1]
+        Console.writeln $"Tls13HandshakeCodecTests: {p} passed, {f} failed, expected={expected}"
+        if f = 0 && p = expected then 0 else 1

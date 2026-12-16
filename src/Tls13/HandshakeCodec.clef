@@ -1,0 +1,2948 @@
+///{ SafeSSL.Tls13.HandshakeCodec: RFC 8446 §4 TLS 1.3 handshake wire codec,
+     RFC 10024 X25519MLKEM768 + pure ML-KEM-768/1024 post-quantum key-share engine,
+     and RFC 8446 §4.4.3 post-quantum CertificateVerify signing and verification
+     (SafeSSL#36, SafeSSL#10, SAFESSL-ADL-00, SAFESSL-ADL-04, SAFESSL-ADL-06,
+      SAFESSL-ADL-07, SAFESSL-ADL-08, SAFESSL-ADL-10).
+     - Zero duplicated cryptography: delegates ML-KEM, X25519, ML-DSA, SLH-DSA, and FN-DSA
+       strictly to Fidelity.Cryptography.{Kem,Signature} and SafeSSL.Pkix.X509Verify.
+     - Note on FN-DSA TLS SignatureScheme identifiers: IETF draft-ietf-tls-fndsa has not
+       yet received permanent IANA assignments, so 0xFE01 (FN-DSA-512) and 0xFE02
+       (FN-DSA-1024) are explicitly scoped private-use SafeSSL wire identifiers pending IANA.
+     - Zero fallbacks: strict bounds checking, zero trailing bytes, duplicate-extension
+       rejection, SCSV 0x00FF / unrecognized suite skip without relaxing TLS 1.3 admission,
+       RFC 8446 §4.1.3 downgrade sentinel rejection, and one-shot ephemeral key-share
+       erasure on decapsulation or retirement.
+     Signature-sealed, gradeZero.
+}///
+module SafeSSL.Tls13.HandshakeCodec
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Random.Drbg
+open Fidelity.Cryptography.Kem.Contracts
+open Fidelity.Cryptography.Kem.MlKem
+open Fidelity.Cryptography.Kem.X25519
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.SignContracts
+open Fidelity.Cryptography.Signature.MlDsa
+open Fidelity.Cryptography.Signature.SlhDsa
+open Fidelity.Cryptography.Signature.FnDsaFixedPoint
+open SafeSSL.Policy.Policy
+open SafeSSL.Symmetric.Symmetric
+open SafeSSL.Pkix.Pkix
+open SafeSSL.Pkix.PkixOids
+open SafeSSL.Pkix.X509Verify
+open SafeSSL.Tls13.Tls13
+open SafeSSL.Tls13.RecordLayer
+open SafeSSL.Tls13.KeySchedule
+
+type HandshakeMsgType =
+    | HsMsgClientHello
+    | HsMsgServerHello
+    | HsMsgNewSessionTicket
+    | HsMsgEncryptedExtensions
+    | HsMsgCertificate
+    | HsMsgCertificateRequest
+    | HsMsgCertificateVerify
+    | HsMsgFinished
+    | HsMsgKeyUpdate
+
+type HandshakeCodecError =
+    | HsPolicyRejected of PolicyError
+    | HsDecodeError
+    | HsIllegalParameter
+    | HsProtocolVersionRejected
+    | HsDowngradeDetected
+    | HsDuplicateExtension
+    | HsMissingExtension
+    | HsUnsupportedExtension
+    | HsNoMutualCipherSuite
+    | HsClassicalGroupRejected
+    | HsNoMutualGroup
+    | HsClassicalSignatureRejected
+    | HsNoMutualSignatureScheme
+    | HsInvalidKeyShareLength
+    | HsInvalidKeyShare
+    | HsKeyShareRetired
+    | HsSignatureVerifyFailed
+    | HsBufferTooSmall
+    | HsInvalidOctet
+    | HsCryptoError of CryptoError
+
+type ParsedHandshakeHeader = {
+    MsgType: HandshakeMsgType
+    WireTypeCode: int
+    BodyOffset: int
+    BodyLength: int
+}
+
+type ParsedClientHello = {
+    RandomOffset: int
+    SessionIdOffset: int
+    SessionIdLength: int
+    SelectedSuite: TlsCipherSuite
+    SuiteAdmission: AdmissionOutcome
+    SuiteWarningTag: string
+    SelectedGroup: int
+    GroupAdmission: AdmissionOutcome
+    HasMatchingKeyShare: bool
+    KeyShareOffset: int
+    KeyShareLength: int
+    SelectedSigAlg: PqSignatureAlg
+    SelectedSigWireCode: int
+    HasSni: bool
+    SniOffset: int
+    SniLength: int
+    HasAlpn: bool
+    AlpnListOffset: int
+    AlpnListLength: int
+    HasPskDheKeMode: bool
+    HasPreSharedKey: bool
+    PskIdentityOffset: int
+    PskIdentityLength: int
+    PskObfuscatedTicketAge: int
+    PskBinderOffset: int
+    PskBinderLength: int
+    PskTruncatedChLength: int
+}
+
+type ParsedServerHello = {
+    IsHelloRetryRequest: bool
+    RandomOffset: int
+    SessionIdOffset: int
+    SessionIdLength: int
+    SelectedSuite: TlsCipherSuite
+    SuiteAdmission: AdmissionOutcome
+    SuiteWarningTag: string
+    SelectedGroup: int
+    GroupAdmission: AdmissionOutcome
+    KeyShareOffset: int
+    KeyShareLength: int
+    HasCookie: bool
+    CookieOffset: int
+    CookieLength: int
+    HasPreSharedKey: bool
+    SelectedPskIdentity: int
+}
+
+type ParsedEncryptedExtensions = {
+    HasAlpn: bool
+    AlpnProtocolOffset: int
+    AlpnProtocolLength: int
+    HasServerNameAck: bool
+}
+
+type ParsedCertificateRequest = {
+    ContextOffset: int
+    ContextLength: int
+    SelectedSigAlg: PqSignatureAlg
+    SelectedSigWireCode: int
+}
+
+type ParsedCertificateMessage = {
+    ContextOffset: int
+    ContextLength: int
+    EntryCount: int
+    EntryOffsets: int array
+    EntryLengths: int array
+}
+
+type ParsedCertificateVerify = {
+    Algorithm: PqSignatureAlg
+    WireSchemeCode: int
+    SigOffset: int
+    SigLength: int
+}
+
+type ParsedNewSessionTicket = {
+    LifetimeSeconds: int
+    AgeAdd: int
+    NonceOffset: int
+    NonceLength: int
+    TicketOffset: int
+    TicketLength: int
+}
+
+type KeyUpdateMode =
+    | KeyUpdateNotRequested
+    | KeyUpdateRequested
+
+type EncodedHelloResult = {
+    BytesWritten: int
+    Admission: AdmissionOutcome
+    WarningTag: string
+}
+
+type ClientHelloBuildParams = {
+    Random32: ReadOnlyView<int>
+    SessionId: ReadOnlyView<int>
+    CipherSuites: ReadOnlyView<int>
+    SupportedGroups: ReadOnlyView<int>
+    SignatureAlgorithms: ReadOnlyView<int>
+    KeyShareGroup: int
+    KeySharePayload: ReadOnlyView<int>
+    SniHost: ReadOnlyView<int>
+    AlpnProtocol: ReadOnlyView<int>
+    IncludePskDheKe: bool
+    PskIdentity: ReadOnlyView<int>
+    PskObfuscatedAge: int
+    PskBinder: ReadOnlyView<int>
+}
+
+signature
+    type PqKeyShareSecret
+
+    val hsErrCode (err: HandshakeCodecError) : int
+    val hsErrTag (err: HandshakeCodecError) : string
+    val hsAlertCode (err: HandshakeCodecError) : int
+    val hsMsgTypeWireCode (t: HandshakeMsgType) : int
+
+    // IANA TLS PQ SignatureScheme wire codes & policy check
+    val signatureSchemeToWireCode (alg: PqSignatureAlg) : int
+    val signatureSchemeFromWireCode (opts: PolicyOptions) (wireCode: int) : Result<PqSignatureAlg * AdmissionOutcome, HandshakeCodecError>
+
+    // RFC 8446 §4.1.3 HRR magic random & TLS 1.2/1.1 downgrade sentinels
+    val copyHrrMagicRandomInto (out32: View<int>) : Result<unit, HandshakeCodecError>
+    val isHrrMagicRandom (random32: ReadOnlyView<int>) : bool
+    val hasDowngradeSentinel (random32: ReadOnlyView<int>) : bool
+
+    // RFC 10024 X25519MLKEM768 + pure ML-KEM-768/1024 key-share engine (over Fidelity.Cryptography.Kem)
+    val keyShareClientLength (groupCode: int) : Result<int, HandshakeCodecError>
+    val keyShareServerLength (groupCode: int) : Result<int, HandshakeCodecError>
+    val keyShareSecretLength (groupCode: int) : Result<int, HandshakeCodecError>
+    val keyShareClientEntropyLength (groupCode: int) : Result<int, HandshakeCodecError>
+    val keyShareServerEntropyLength (groupCode: int) : Result<int, HandshakeCodecError>
+
+    val generateClientKeyShare
+        (opts: PolicyOptions)
+        (groupCode: int)
+        (entropy: View<int>)
+        (outClientShare: View<int>) : Result<PqKeyShareSecret, HandshakeCodecError>
+
+    val encapsulateServerKeyShare
+        (opts: PolicyOptions)
+        (groupCode: int)
+        (clientShare: ReadOnlyView<int>)
+        (entropy: View<int>)
+        (outServerShare: View<int>)
+        (outSharedSecret: View<int>) : Result<AdmissionOutcome, HandshakeCodecError>
+
+    val decapsulateClientKeyShare
+        (ksSec: PqKeyShareSecret)
+        (serverShare: ReadOnlyView<int>)
+        (outSharedSecret: View<int>) : Result<int, HandshakeCodecError>
+
+    val keyShareSecretGroup (ksSec: PqKeyShareSecret) : int
+    val keyShareSecretAdmission (ksSec: PqKeyShareSecret) : AdmissionOutcome
+    val keyShareSecretIsRetired (ksSec: PqKeyShareSecret) : bool
+    val keyShareSecretZeroed (ksSec: PqKeyShareSecret) : bool
+    val retireKeyShareSecret (ksSec: PqKeyShareSecret) : unit
+
+    // RFC 8446 §4.4.3 PQ CertificateVerify signing & verification (over Fidelity.Cryptography.Signature & SafeSSL.Pkix)
+    val buildCertVerifySigningInputInto
+        (role: TrafficRole)
+        (transcriptHash: ReadOnlyView<int>)
+        (outInput: View<int>) : Result<int, HandshakeCodecError>
+
+    val signCertificateVerifyPqInto
+        (opts: PolicyOptions)
+        (alg: PqSignatureAlg)
+        (role: TrafficRole)
+        (sk: ReadOnlyView<int>)
+        (transcriptHash: ReadOnlyView<int>)
+        (randOpt: ReadOnlyView<int>)
+        (inputScratch146: View<int>)
+        (outSig: View<int>) : Result<int, HandshakeCodecError>
+
+    val signCertificateVerifyFnDsaInto
+        (opts: PolicyOptions)
+        (alg: PqSignatureAlg)
+        (role: TrafficRole)
+        (ek: FnDsaExpandedKey)
+        (drbg: CtrDrbgState)
+        (scratch: FnDsaSignScratch)
+        (transcriptHash: ReadOnlyView<int>)
+        (inputScratch146: View<int>)
+        (outSig: View<int>) : Result<int, HandshakeCodecError>
+
+    val verifyCertificateVerifyPq
+        (opts: PolicyOptions)
+        (alg: PqSignatureAlg)
+        (role: TrafficRole)
+        (pk: ReadOnlyView<int>)
+        (transcriptHash: ReadOnlyView<int>)
+        (sigBytes: ReadOnlyView<int>)
+        (inputScratch146: View<int>) : Result<unit, HandshakeCodecError>
+
+    // RFC 8446 §4 Handshake message framing & codecs
+    val parseHandshakeHeader (msg: ReadOnlyView<int>) : Result<ParsedHandshakeHeader, HandshakeCodecError>
+
+    val encodeClientHelloInto
+        (opts: PolicyOptions)
+        (p: ClientHelloBuildParams)
+        (outMsg: View<int>) : Result<EncodedHelloResult, HandshakeCodecError>
+    val parseClientHello (opts: PolicyOptions) (msg: ReadOnlyView<int>) : Result<ParsedClientHello, HandshakeCodecError>
+
+    val encodeServerHelloInto
+        (opts: PolicyOptions)
+        (random32: ReadOnlyView<int>)
+        (sessionIdEcho: ReadOnlyView<int>)
+        (suite: TlsCipherSuite)
+        (groupCode: int)
+        (serverKeyShare: ReadOnlyView<int>)
+        (selectedPskIdentityOpt: option<int>)
+        (outMsg: View<int>) : Result<EncodedHelloResult, HandshakeCodecError>
+
+    val encodeHelloRetryRequestInto
+        (opts: PolicyOptions)
+        (sessionIdEcho: ReadOnlyView<int>)
+        (suite: TlsCipherSuite)
+        (selectedGroup: int)
+        (cookieOpt: ReadOnlyView<int>)
+        (outMsg: View<int>) : Result<EncodedHelloResult, HandshakeCodecError>
+
+    val parseServerHello (opts: PolicyOptions) (msg: ReadOnlyView<int>) : Result<ParsedServerHello, HandshakeCodecError>
+
+    val encodeEncryptedExtensionsInto
+        (alpnProtocol: ReadOnlyView<int>)
+        (ackServerName: bool)
+        (outMsg: View<int>) : Result<int, HandshakeCodecError>
+    val parseEncryptedExtensions (msg: ReadOnlyView<int>) : Result<ParsedEncryptedExtensions, HandshakeCodecError>
+
+    val encodeCertificateRequestInto
+        (opts: PolicyOptions)
+        (context: ReadOnlyView<int>)
+        (sigAlgs: ReadOnlyView<int>)
+        (outMsg: View<int>) : Result<int, HandshakeCodecError>
+    val parseCertificateRequest (opts: PolicyOptions) (msg: ReadOnlyView<int>) : Result<ParsedCertificateRequest, HandshakeCodecError>
+
+    val encodeCertificateInto
+        (allowEmptyList: bool)
+        (context: ReadOnlyView<int>)
+        (certEntries: ReadOnlyView<int> array)
+        (outMsg: View<int>) : Result<int, HandshakeCodecError>
+    val parseCertificate (allowEmptyList: bool) (msg: ReadOnlyView<int>) : Result<ParsedCertificateMessage, HandshakeCodecError>
+
+    val encodeCertificateVerifyInto
+        (opts: PolicyOptions)
+        (alg: PqSignatureAlg)
+        (sigBytes: ReadOnlyView<int>)
+        (outMsg: View<int>) : Result<int, HandshakeCodecError>
+    val parseCertificateVerify (opts: PolicyOptions) (msg: ReadOnlyView<int>) : Result<ParsedCertificateVerify, HandshakeCodecError>
+
+    val encodeFinishedInto (verifyData: ReadOnlyView<int>) (outMsg: View<int>) : Result<int, HandshakeCodecError>
+    val parseFinished (expectedHashLen: int) (msg: ReadOnlyView<int>) : Result<int * int, HandshakeCodecError>
+
+    val encodeNewSessionTicketInto
+        (lifetimeSeconds: int)
+        (ageAdd: int)
+        (nonce: ReadOnlyView<int>)
+        (ticket: ReadOnlyView<int>)
+        (outMsg: View<int>) : Result<int, HandshakeCodecError>
+    val parseNewSessionTicket (msg: ReadOnlyView<int>) : Result<ParsedNewSessionTicket, HandshakeCodecError>
+
+    val encodeKeyUpdateInto (mode: KeyUpdateMode) (outMsg: View<int>) : Result<int, HandshakeCodecError>
+    val parseKeyUpdate (msg: ReadOnlyView<int>) : Result<KeyUpdateMode, HandshakeCodecError>
+end
+module HandshakeCodec : gradeZero =
+    // Shared cached empty buffer (zero per-call malloc(0) in hot paths).
+    let emptyOctetBuf : int array = Array.zeroCreate 0
+    let emptyOctets () : ReadOnlyView<int> = View.asReadOnly (View.ofArray emptyOctetBuf)
+
+    // RFC 8446 §6 AlertDescription wire values
+    let literal ALERT_HANDSHAKE_FAILURE = 40
+    let literal ALERT_ILLEGAL_PARAMETER = 47
+    let literal ALERT_DECODE_ERROR = 50
+    let literal ALERT_DECRYPT_ERROR = 51
+    let literal ALERT_PROTOCOL_VERSION = 70
+    let literal ALERT_INSUFFICIENT_SECURITY = 71
+    let literal ALERT_INTERNAL_ERROR = 80
+    let literal ALERT_MISSING_EXTENSION = 109
+    let literal ALERT_UNSUPPORTED_EXTENSION = 110
+
+    // HandshakeType wire codes
+    let literal HS_CLIENT_HELLO = 1
+    let literal HS_SERVER_HELLO = 2
+    let literal HS_NEW_SESSION_TICKET = 4
+    let literal HS_ENCRYPTED_EXTENSIONS = 8
+    let literal HS_CERTIFICATE = 11
+    let literal HS_CERTIFICATE_REQUEST = 13
+    let literal HS_CERTIFICATE_VERIFY = 15
+    let literal HS_FINISHED = 20
+    let literal HS_KEY_UPDATE = 24
+
+    // ExtensionType wire codes
+    let literal EXT_SERVER_NAME = 0x0000
+    let literal EXT_SUPPORTED_GROUPS = 0x000A
+    let literal EXT_SIGNATURE_ALGORITHMS = 0x000D
+    let literal EXT_ALPN = 0x0010
+    let literal EXT_PRE_SHARED_KEY = 0x0029
+    let literal EXT_SUPPORTED_VERSIONS = 0x002B
+    let literal EXT_COOKIE = 0x002C
+    let literal EXT_PSK_KEY_EXCHANGE_MODES = 0x002D
+    let literal EXT_KEY_SHARE = 0x0033
+
+    let literal TLS_LEGACY_VERSION = 0x0303
+    let literal TLS_VERSION_13 = 0x0304
+    let literal MAX_TICKET_LIFETIME = 604800
+    let literal MAX_CERT_ENTRIES = 8
+    let literal MAX_EXTENSIONS = 32
+    let literal MAX_MLKEM_DK_LEN = 3168
+
+    // Retired / non-admitted NamedGroup wire codes
+    let literal GROUP_SECP256R1 = 0x0017
+    let literal GROUP_SECP384R1 = 0x0018
+    let literal GROUP_SECP521R1 = 0x0019
+    let literal GROUP_X25519 = 0x001D
+    let literal GROUP_X448 = 0x001E
+    let literal GROUP_MLKEM512 = 0x0200
+    let literal GROUP_SECP256R1_MLKEM768 = 0x11EB
+    let literal GROUP_SECP384R1_MLKEM1024 = 0x11ED
+
+    // IANA TLS PQ SignatureScheme wire codes (draft-ietf-tls-mldsa, draft-ietf-tls-slhdsa, draft-ietf-tls-fndsa)
+    let literal SIG_MLDSA44 = 0x0904
+    let literal SIG_MLDSA65 = 0x0905
+    let literal SIG_MLDSA87 = 0x0906
+    let literal SIG_SLHDSA_SHA2_128S = 0x0911
+    let literal SIG_SLHDSA_SHA2_128F = 0x0912
+    let literal SIG_SLHDSA_SHA2_192S = 0x0913
+    let literal SIG_SLHDSA_SHA2_192F = 0x0914
+    let literal SIG_SLHDSA_SHA2_256S = 0x0915
+    let literal SIG_SLHDSA_SHA2_256F = 0x0916
+    let literal SIG_SLHDSA_SHAKE_128S = 0x0917
+    let literal SIG_SLHDSA_SHAKE_128F = 0x0918
+    let literal SIG_SLHDSA_SHAKE_192S = 0x0919
+    let literal SIG_SLHDSA_SHAKE_192F = 0x091A
+    let literal SIG_SLHDSA_SHAKE_256S = 0x091B
+    let literal SIG_SLHDSA_SHAKE_256F = 0x091C
+    let literal SIG_FNDSA512 = 0xFE01
+    let literal SIG_FNDSA1024 = 0xFE02
+
+    // RFC 8446 §4.1.3 HelloRetryRequest special 32-byte random = SHA-256("HelloRetryRequest")
+    let hrrMagicRandom : int array =
+        [ 0xCF; 0x21; 0xAD; 0x74; 0xE5; 0x9A; 0x61; 0x11
+          0xBE; 0x1D; 0x8C; 0x02; 0x1E; 0x65; 0xB8; 0x91
+          0xC2; 0xA2; 0x11; 0x16; 0x7A; 0xBB; 0x8C; 0x5E
+          0x07; 0x9E; 0x09; 0xE2; 0xC8; 0xA8; 0x33; 0x9C ]
+
+    // RFC 8446 §4.1.3 downgrade sentinels: "DOWNGRD\x01" (TLS 1.2) and "DOWNGRD\x00" (TLS 1.1/1.0)
+    let downgradePrefix : int array = [ 0x44; 0x4F; 0x57; 0x4E; 0x47; 0x52; 0x44 ]
+
+    // RFC 8446 §4.4.3 CertificateVerify context strings (33 bytes each)
+    let serverCertVerifyCtx : int array =
+        [ 84; 76; 83; 32; 49; 46; 51; 44; 32; 115; 101; 114; 118; 101; 114; 32
+          67; 101; 114; 116; 105; 102; 105; 99; 97; 116; 101; 86; 101; 114; 105; 102; 121 ]
+    let clientCertVerifyCtx : int array =
+        [ 84; 76; 83; 32; 49; 46; 51; 44; 32; 99; 108; 105; 101; 110; 116; 32
+          67; 101; 114; 116; 105; 102; 105; 99; 97; 116; 101; 86; 101; 114; 105; 102; 121 ]
+
+    type PqKeyShareSecret = {
+        GroupCode: int
+        Admission: AdmissionOutcome
+        MlKemDk: int array
+        X25519Sk: int array
+        mutable Retired: bool
+    }
+
+    let policyErrCode (pe: PolicyError) : int =
+        match pe with
+        | ErrBlockedByProfile -> 101
+        | ErrLegacyClassicalKeyRetired -> 102
+        | ErrTierRedPermanentlyExcluded -> 103
+        | ErrAmberOptInRequired -> 104
+        | ErrProhibitedForUsageRole -> 105
+        | ErrHybridDisabledInPurePq -> 106
+
+    let policyErrTag (pe: PolicyError) : string =
+        match pe with
+        | ErrBlockedByProfile -> "POLICY_BLOCKED_BY_PROFILE"
+        | ErrLegacyClassicalKeyRetired -> "POLICY_CLASSICAL_KEY_RETIRED"
+        | ErrTierRedPermanentlyExcluded -> "POLICY_TIER_RED_EXCLUDED"
+        | ErrAmberOptInRequired -> "POLICY_AMBER_OPT_IN_REQUIRED"
+        | ErrProhibitedForUsageRole -> "POLICY_PROHIBITED_FOR_ROLE"
+        | ErrHybridDisabledInPurePq -> "POLICY_HYBRID_DISABLED_IN_PURE_PQ"
+
+    let hsErrCode (err: HandshakeCodecError) : int =
+        match err with
+        | HsPolicyRejected pe -> policyErrCode pe
+        | HsDecodeError -> 801
+        | HsIllegalParameter -> 802
+        | HsProtocolVersionRejected -> 803
+        | HsDowngradeDetected -> 804
+        | HsDuplicateExtension -> 805
+        | HsMissingExtension -> 806
+        | HsUnsupportedExtension -> 807
+        | HsNoMutualCipherSuite -> 808
+        | HsClassicalGroupRejected -> 809
+        | HsNoMutualGroup -> 810
+        | HsClassicalSignatureRejected -> 811
+        | HsNoMutualSignatureScheme -> 812
+        | HsInvalidKeyShareLength -> 813
+        | HsInvalidKeyShare -> 814
+        | HsKeyShareRetired -> 815
+        | HsSignatureVerifyFailed -> 816
+        | HsBufferTooSmall -> 817
+        | HsInvalidOctet -> 818
+        | HsCryptoError _ -> 820
+
+    let hsErrTag (err: HandshakeCodecError) : string =
+        match err with
+        | HsPolicyRejected pe -> policyErrTag pe
+        | HsDecodeError -> "HS_DECODE_ERROR"
+        | HsIllegalParameter -> "HS_ILLEGAL_PARAMETER"
+        | HsProtocolVersionRejected -> "HS_PROTOCOL_VERSION_REJECTED"
+        | HsDowngradeDetected -> "HS_DOWNGRADE_DETECTED"
+        | HsDuplicateExtension -> "HS_DUPLICATE_EXTENSION"
+        | HsMissingExtension -> "HS_MISSING_EXTENSION"
+        | HsUnsupportedExtension -> "HS_UNSUPPORTED_EXTENSION"
+        | HsNoMutualCipherSuite -> "HS_NO_MUTUAL_CIPHER_SUITE"
+        | HsClassicalGroupRejected -> "HS_CLASSICAL_GROUP_REJECTED"
+        | HsNoMutualGroup -> "HS_NO_MUTUAL_GROUP"
+        | HsClassicalSignatureRejected -> "HS_CLASSICAL_SIGNATURE_REJECTED"
+        | HsNoMutualSignatureScheme -> "HS_NO_MUTUAL_SIGNATURE_SCHEME"
+        | HsInvalidKeyShareLength -> "HS_INVALID_KEY_SHARE_LENGTH"
+        | HsInvalidKeyShare -> "HS_INVALID_KEY_SHARE"
+        | HsKeyShareRetired -> "HS_KEY_SHARE_RETIRED"
+        | HsSignatureVerifyFailed -> "HS_SIGNATURE_VERIFY_FAILED"
+        | HsBufferTooSmall -> "HS_BUFFER_TOO_SMALL"
+        | HsInvalidOctet -> "HS_INVALID_OCTET"
+        | HsCryptoError _ -> "HS_CRYPTO_ERROR"
+
+    let hsAlertCode (err: HandshakeCodecError) : int =
+        match err with
+        | HsPolicyRejected ErrAmberOptInRequired -> ALERT_HANDSHAKE_FAILURE
+        | HsPolicyRejected _ -> ALERT_INSUFFICIENT_SECURITY
+        | HsDecodeError -> ALERT_DECODE_ERROR
+        | HsIllegalParameter -> ALERT_ILLEGAL_PARAMETER
+        | HsProtocolVersionRejected -> ALERT_PROTOCOL_VERSION
+        | HsDowngradeDetected -> ALERT_ILLEGAL_PARAMETER
+        | HsDuplicateExtension -> ALERT_ILLEGAL_PARAMETER
+        | HsMissingExtension -> ALERT_MISSING_EXTENSION
+        | HsUnsupportedExtension -> ALERT_UNSUPPORTED_EXTENSION
+        | HsNoMutualCipherSuite -> ALERT_HANDSHAKE_FAILURE
+        | HsClassicalGroupRejected -> ALERT_INSUFFICIENT_SECURITY
+        | HsNoMutualGroup -> ALERT_HANDSHAKE_FAILURE
+        | HsClassicalSignatureRejected -> ALERT_INSUFFICIENT_SECURITY
+        | HsNoMutualSignatureScheme -> ALERT_HANDSHAKE_FAILURE
+        | HsInvalidKeyShareLength -> ALERT_DECODE_ERROR
+        | HsInvalidKeyShare -> ALERT_ILLEGAL_PARAMETER
+        | HsKeyShareRetired -> ALERT_INTERNAL_ERROR
+        | HsSignatureVerifyFailed -> ALERT_DECRYPT_ERROR
+        | HsBufferTooSmall -> ALERT_INTERNAL_ERROR
+        | HsInvalidOctet -> ALERT_DECODE_ERROR
+        | HsCryptoError _ -> ALERT_INTERNAL_ERROR
+
+    let hsMsgTypeWireCode (t: HandshakeMsgType) : int =
+        match t with
+        | HsMsgClientHello -> HS_CLIENT_HELLO
+        | HsMsgServerHello -> HS_SERVER_HELLO
+        | HsMsgNewSessionTicket -> HS_NEW_SESSION_TICKET
+        | HsMsgEncryptedExtensions -> HS_ENCRYPTED_EXTENSIONS
+        | HsMsgCertificate -> HS_CERTIFICATE
+        | HsMsgCertificateRequest -> HS_CERTIFICATE_REQUEST
+        | HsMsgCertificateVerify -> HS_CERTIFICATE_VERIFY
+        | HsMsgFinished -> HS_FINISHED
+        | HsMsgKeyUpdate -> HS_KEY_UPDATE
+
+    let parseMsgType (code: int) : option<HandshakeMsgType> =
+        if code = HS_CLIENT_HELLO then Some HsMsgClientHello
+        elif code = HS_SERVER_HELLO then Some HsMsgServerHello
+        elif code = HS_NEW_SESSION_TICKET then Some HsMsgNewSessionTicket
+        elif code = HS_ENCRYPTED_EXTENSIONS then Some HsMsgEncryptedExtensions
+        elif code = HS_CERTIFICATE then Some HsMsgCertificate
+        elif code = HS_CERTIFICATE_REQUEST then Some HsMsgCertificateRequest
+        elif code = HS_CERTIFICATE_VERIFY then Some HsMsgCertificateVerify
+        elif code = HS_FINISHED then Some HsMsgFinished
+        elif code = HS_KEY_UPDATE then Some HsMsgKeyUpdate
+        else None
+
+    // Byte read/write helpers
+    let readU16BE (buf: ReadOnlyView<int>) (off: int) : int =
+        ((buf.[off] &&& 255) <<< 8) ||| (buf.[off + 1] &&& 255)
+
+    let readU24BE (buf: ReadOnlyView<int>) (off: int) : int =
+        ((buf.[off] &&& 255) <<< 16) ||| ((buf.[off + 1] &&& 255) <<< 8) ||| (buf.[off + 2] &&& 255)
+
+    let readU32BE (buf: ReadOnlyView<int>) (off: int) : int =
+        ((buf.[off] &&& 255) <<< 24)
+        ||| ((buf.[off + 1] &&& 255) <<< 16)
+        ||| ((buf.[off + 2] &&& 255) <<< 8)
+        ||| (buf.[off + 3] &&& 255)
+
+    let writeU16BE (dst: View<int>) (off: int) (v: int) : unit =
+        dst.[off] <- (v >>> 8) &&& 255
+        dst.[off + 1] <- v &&& 255
+
+    let writeU24BE (dst: View<int>) (off: int) (v: int) : unit =
+        dst.[off] <- (v >>> 16) &&& 255
+        dst.[off + 1] <- (v >>> 8) &&& 255
+        dst.[off + 2] <- v &&& 255
+
+    let writeU32BE (dst: View<int>) (off: int) (v: int) : unit =
+        dst.[off] <- (v >>> 24) &&& 255
+        dst.[off + 1] <- (v >>> 16) &&& 255
+        dst.[off + 2] <- (v >>> 8) &&& 255
+        dst.[off + 3] <- v &&& 255
+
+    let copyViewInto (src: ReadOnlyView<int>) (dst: View<int>) (dstOff: int) : unit =
+        let n = View.length src
+        let mutable i = 0
+        while i < n do
+            dst.[dstOff + i] <- src.[i] &&& 255
+            i <- i + 1
+
+    let copyArrIntoView (src: int array) (dst: View<int>) (dstOff: int) (len: int) : unit =
+        let mutable i = 0
+        while i < len do
+            dst.[dstOff + i] <- src.[i] &&& 255
+            i <- i + 1
+
+    let copyViewRangeToArr (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (len: int) : unit =
+        let mutable i = 0
+        while i < len do
+            dst.[i] <- src.[srcOff + i] &&& 255
+            i <- i + 1
+
+    let arrayAllZero (arr: int array) : bool =
+        let mutable acc = 0
+        let mutable i = 0
+        while i < arr.Length do
+            acc <- acc ||| arr.[i]
+            i <- i + 1
+        acc = 0
+
+    let isClassicalWireSigScheme (code: int) : bool =
+        code = 0x0401 || code = 0x0501 || code = 0x0601
+        || code = 0x0403 || code = 0x0503 || code = 0x0603
+        || code = 0x0804 || code = 0x0805 || code = 0x0806
+        || code = 0x0807 || code = 0x0808
+        || code = 0x0809 || code = 0x080A || code = 0x080B
+        || code = 0x0201 || code = 0x0203
+
+    let signatureSchemeToWireCode (alg: PqSignatureAlg) : int =
+        match alg with
+        | AlgMlDsa44 -> SIG_MLDSA44
+        | AlgMlDsa65 -> SIG_MLDSA65
+        | AlgMlDsa87 -> SIG_MLDSA87
+        | AlgSlhDsaSha2_128s -> SIG_SLHDSA_SHA2_128S
+        | AlgSlhDsaSha2_128f -> SIG_SLHDSA_SHA2_128F
+        | AlgSlhDsaSha2_192s -> SIG_SLHDSA_SHA2_192S
+        | AlgSlhDsaSha2_192f -> SIG_SLHDSA_SHA2_192F
+        | AlgSlhDsaSha2_256s -> SIG_SLHDSA_SHA2_256S
+        | AlgSlhDsaSha2_256f -> SIG_SLHDSA_SHA2_256F
+        | AlgSlhDsaShake_128s -> SIG_SLHDSA_SHAKE_128S
+        | AlgSlhDsaShake_128f -> SIG_SLHDSA_SHAKE_128F
+        | AlgSlhDsaShake_192s -> SIG_SLHDSA_SHAKE_192S
+        | AlgSlhDsaShake_192f -> SIG_SLHDSA_SHAKE_192F
+        | AlgSlhDsaShake_256s -> SIG_SLHDSA_SHAKE_256S
+        | AlgSlhDsaShake_256f -> SIG_SLHDSA_SHAKE_256F
+        | AlgFnDsa512 -> SIG_FNDSA512
+        | AlgFnDsa1024 -> SIG_FNDSA1024
+
+    let mapWireCodeToPqAlg (wireCode: int) : option<PqSignatureAlg> =
+        if wireCode = SIG_MLDSA44 then Some AlgMlDsa44
+        elif wireCode = SIG_MLDSA65 then Some AlgMlDsa65
+        elif wireCode = SIG_MLDSA87 then Some AlgMlDsa87
+        elif wireCode = SIG_SLHDSA_SHA2_128S then Some AlgSlhDsaSha2_128s
+        elif wireCode = SIG_SLHDSA_SHA2_128F then Some AlgSlhDsaSha2_128f
+        elif wireCode = SIG_SLHDSA_SHA2_192S then Some AlgSlhDsaSha2_192s
+        elif wireCode = SIG_SLHDSA_SHA2_192F then Some AlgSlhDsaSha2_192f
+        elif wireCode = SIG_SLHDSA_SHA2_256S then Some AlgSlhDsaSha2_256s
+        elif wireCode = SIG_SLHDSA_SHA2_256F then Some AlgSlhDsaSha2_256f
+        elif wireCode = SIG_SLHDSA_SHAKE_128S then Some AlgSlhDsaShake_128s
+        elif wireCode = SIG_SLHDSA_SHAKE_128F then Some AlgSlhDsaShake_128f
+        elif wireCode = SIG_SLHDSA_SHAKE_192S then Some AlgSlhDsaShake_192s
+        elif wireCode = SIG_SLHDSA_SHAKE_192F then Some AlgSlhDsaShake_192f
+        elif wireCode = SIG_SLHDSA_SHAKE_256S then Some AlgSlhDsaShake_256s
+        elif wireCode = SIG_SLHDSA_SHAKE_256F then Some AlgSlhDsaShake_256f
+        elif wireCode = SIG_FNDSA512 then Some AlgFnDsa512
+        elif wireCode = SIG_FNDSA1024 then Some AlgFnDsa1024
+        else None
+
+    let admitPqSigAlg (opts: PolicyOptions) (alg: PqSignatureAlg) : Result<AdmissionOutcome, HandshakeCodecError> =
+        let prim = PkixOids.corePrimitiveOf alg
+        match Policy.admit opts prim RoleCertificateSignature with
+        | Ok adm -> Ok adm
+        | Error pe -> Error (HsPolicyRejected pe)
+
+    let signatureSchemeFromWireCode (opts: PolicyOptions) (wireCode: int) : Result<PqSignatureAlg * AdmissionOutcome, HandshakeCodecError> =
+        match mapWireCodeToPqAlg wireCode with
+        | Some alg ->
+            match admitPqSigAlg opts alg with
+            | Ok adm -> Ok (alg, adm)
+            | Error e -> Error e
+        | None ->
+            if isClassicalWireSigScheme wireCode then
+                Error HsClassicalSignatureRejected
+            else
+                Error HsNoMutualSignatureScheme
+
+    // RFC 8446 §4.1.3 HRR magic random & downgrade sentinels
+    let copyHrrMagicRandomInto (out32: View<int>) : Result<unit, HandshakeCodecError> =
+        if View.length out32 < 32 then
+            Octets.zeroize out32
+            Error HsBufferTooSmall
+        else
+            copyArrIntoView hrrMagicRandom out32 0 32
+            Ok ()
+
+    let isHrrMagicRandom (random32: ReadOnlyView<int>) : bool =
+        if View.length random32 <> 32 then
+            false
+        else
+            Octets.constantTimeEqual random32 (View.asReadOnly (View.ofArray hrrMagicRandom))
+
+    let hasDowngradeSentinel (random32: ReadOnlyView<int>) : bool =
+        if View.length random32 <> 32 then
+            false
+        else
+            let tail7 = View.slice 24 30 random32
+            let lastByte = random32.[31] &&& 255
+            Octets.constantTimeEqual tail7 (View.asReadOnly (View.ofArray downgradePrefix))
+            && (lastByte = 1 || lastByte = 0)
+
+    // =========================================================================
+    // RFC 10024 X25519MLKEM768 + Pure ML-KEM-768/1024 Key-Share Engine
+    // =========================================================================
+
+    let isRetiredNonPqGroup (g: int) : bool =
+        g = GROUP_SECP256R1 || g = GROUP_SECP384R1 || g = GROUP_SECP521R1
+        || g = GROUP_X25519 || g = GROUP_X448
+        || g = GROUP_MLKEM512 || g = GROUP_SECP256R1_MLKEM768 || g = GROUP_SECP384R1_MLKEM1024
+
+    let admitNamedGroup (opts: PolicyOptions) (groupCode: int) : Result<AdmissionOutcome, HandshakeCodecError> =
+        if isRetiredNonPqGroup groupCode then
+            Error HsClassicalGroupRejected
+        else
+            match Tls13.checkNamedGroup opts groupCode with
+            | Ok adm -> Ok adm
+            | Error (TlsPolicyRejected ErrLegacyClassicalKeyRetired) -> Error HsClassicalGroupRejected
+            | Error (TlsPolicyRejected pe) -> Error (HsPolicyRejected pe)
+            | Error _ -> Error HsNoMutualGroup
+
+    let keyShareClientLength (groupCode: int) : Result<int, HandshakeCodecError> =
+        if groupCode = Tls13.groupX25519MlKem768 then Ok 1216
+        elif groupCode = Tls13.groupMlKem1024 then Ok 1568
+        elif groupCode = Tls13.groupMlKem768 then Ok 1184
+        elif isRetiredNonPqGroup groupCode then Error HsClassicalGroupRejected
+        else Error HsNoMutualGroup
+
+    let keyShareServerLength (groupCode: int) : Result<int, HandshakeCodecError> =
+        if groupCode = Tls13.groupX25519MlKem768 then Ok 1120
+        elif groupCode = Tls13.groupMlKem1024 then Ok 1568
+        elif groupCode = Tls13.groupMlKem768 then Ok 1088
+        elif isRetiredNonPqGroup groupCode then Error HsClassicalGroupRejected
+        else Error HsNoMutualGroup
+
+    let keyShareSecretLength (groupCode: int) : Result<int, HandshakeCodecError> =
+        if groupCode = Tls13.groupX25519MlKem768 then Ok 64
+        elif groupCode = Tls13.groupMlKem1024 then Ok 32
+        elif groupCode = Tls13.groupMlKem768 then Ok 32
+        elif isRetiredNonPqGroup groupCode then Error HsClassicalGroupRejected
+        else Error HsNoMutualGroup
+
+    let keyShareClientEntropyLength (groupCode: int) : Result<int, HandshakeCodecError> =
+        if groupCode = Tls13.groupX25519MlKem768 then Ok 96
+        elif groupCode = Tls13.groupMlKem1024 then Ok 64
+        elif groupCode = Tls13.groupMlKem768 then Ok 64
+        elif isRetiredNonPqGroup groupCode then Error HsClassicalGroupRejected
+        else Error HsNoMutualGroup
+
+    let keyShareServerEntropyLength (groupCode: int) : Result<int, HandshakeCodecError> =
+        if groupCode = Tls13.groupX25519MlKem768 then Ok 64
+        elif groupCode = Tls13.groupMlKem1024 then Ok 32
+        elif groupCode = Tls13.groupMlKem768 then Ok 32
+        elif isRetiredNonPqGroup groupCode then Error HsClassicalGroupRejected
+        else Error HsNoMutualGroup
+
+    let retireKeyShareSecret (ksSec: PqKeyShareSecret) : unit =
+        ksSec.Retired <- true
+        Octets.zeroize (View.ofArray ksSec.MlKemDk)
+        Octets.zeroize (View.ofArray ksSec.X25519Sk)
+
+    let keyShareSecretGroup (ksSec: PqKeyShareSecret) : int = ksSec.GroupCode
+    let keyShareSecretAdmission (ksSec: PqKeyShareSecret) : AdmissionOutcome = ksSec.Admission
+    let keyShareSecretIsRetired (ksSec: PqKeyShareSecret) : bool = ksSec.Retired
+    let keyShareSecretZeroed (ksSec: PqKeyShareSecret) : bool =
+        arrayAllZero ksSec.MlKemDk && arrayAllZero ksSec.X25519Sk
+
+    let generateClientKeyShareCore
+        (opts: PolicyOptions)
+        (groupCode: int)
+        (entropy: ReadOnlyView<int>)
+        (outClientShare: View<int>) : Result<PqKeyShareSecret, HandshakeCodecError> =
+        match admitNamedGroup opts groupCode with
+        | Error e ->
+            Octets.zeroize outClientShare
+            Error e
+        | Ok adm ->
+            if not (Octets.allOctetsValid entropy) then
+                Octets.zeroize outClientShare
+                Error HsInvalidOctet
+            elif groupCode = Tls13.groupX25519MlKem768 then
+                // RFC 10024: client_share = ML-KEM-768 ek[1184] || X25519 pk[32] (1216 bytes)
+                if View.length entropy <> 96 || View.length outClientShare < 1216 then
+                    Octets.zeroize outClientShare
+                    Error HsBufferTooSmall
+                else
+                    let dkArr : int array = Array.zeroCreate MAX_MLKEM_DK_LEN
+                    let xSkArr : int array = Array.zeroCreate 32
+                    let d32 = View.slice 0 31 entropy
+                    let z32 = View.slice 32 63 entropy
+                    let x32 = View.slice 64 95 entropy
+                    copyViewRangeToArr x32 0 xSkArr 32
+                    let ekView = View.slice 0 1183 outClientShare
+                    let dkView = View.slice 0 2399 (View.ofArray dkArr)
+                    let xPkView = View.slice 1184 1215 outClientShare
+                    match MlKem.keygenInternal MlKem768Param d32 z32 ekView dkView with
+                    | Error _ ->
+                        Octets.zeroize (View.ofArray dkArr)
+                        Octets.zeroize (View.ofArray xSkArr)
+                        Octets.zeroize outClientShare
+                        Error (HsCryptoError DeviceFault)
+                    | Ok () ->
+                        match X25519.publicKeyInto (View.asReadOnly (View.ofArray xSkArr)) xPkView with
+                        | Error ce ->
+                            Octets.zeroize (View.ofArray dkArr)
+                            Octets.zeroize (View.ofArray xSkArr)
+                            Octets.zeroize outClientShare
+                            Error (HsCryptoError ce)
+                        | Ok () ->
+                            Ok {
+                                GroupCode = groupCode
+                                Admission = adm
+                                MlKemDk = dkArr
+                                X25519Sk = xSkArr
+                                Retired = false
+                            }
+            elif groupCode = Tls13.groupMlKem1024 then
+                if View.length entropy <> 64 || View.length outClientShare < 1568 then
+                    Octets.zeroize outClientShare
+                    Error HsBufferTooSmall
+                else
+                    let dkArr : int array = Array.zeroCreate MAX_MLKEM_DK_LEN
+                    let xSkArr : int array = Array.zeroCreate 32
+                    let d32 = View.slice 0 31 entropy
+                    let z32 = View.slice 32 63 entropy
+                    let ekView = View.slice 0 1567 outClientShare
+                    match MlKem.keygenInternal MlKem1024Param d32 z32 ekView (View.ofArray dkArr) with
+                    | Error _ ->
+                        Octets.zeroize (View.ofArray dkArr)
+                        Octets.zeroize outClientShare
+                        Error (HsCryptoError DeviceFault)
+                    | Ok () ->
+                        Ok {
+                            GroupCode = groupCode
+                            Admission = adm
+                            MlKemDk = dkArr
+                            X25519Sk = xSkArr
+                            Retired = false
+                        }
+            elif groupCode = Tls13.groupMlKem768 then
+                if View.length entropy <> 64 || View.length outClientShare < 1184 then
+                    Octets.zeroize outClientShare
+                    Error HsBufferTooSmall
+                else
+                    let dkArr : int array = Array.zeroCreate MAX_MLKEM_DK_LEN
+                    let xSkArr : int array = Array.zeroCreate 32
+                    let d32 = View.slice 0 31 entropy
+                    let z32 = View.slice 32 63 entropy
+                    let ekView = View.slice 0 1183 outClientShare
+                    let dkView = View.slice 0 2399 (View.ofArray dkArr)
+                    match MlKem.keygenInternal MlKem768Param d32 z32 ekView dkView with
+                    | Error _ ->
+                        Octets.zeroize (View.ofArray dkArr)
+                        Octets.zeroize outClientShare
+                        Error (HsCryptoError DeviceFault)
+                    | Ok () ->
+                        Ok {
+                            GroupCode = groupCode
+                            Admission = adm
+                            MlKemDk = dkArr
+                            X25519Sk = xSkArr
+                            Retired = false
+                        }
+            else
+                Octets.zeroize outClientShare
+                Error HsNoMutualGroup
+
+    // Immediately erases caller ephemeral entropy (d || z || xSk) on EVERY exit path (SAFESSL-ADL-07/08).
+    let generateClientKeyShare
+        (opts: PolicyOptions)
+        (groupCode: int)
+        (entropy: View<int>)
+        (outClientShare: View<int>) : Result<PqKeyShareSecret, HandshakeCodecError> =
+        let res = generateClientKeyShareCore opts groupCode (View.asReadOnly entropy) outClientShare
+        Octets.zeroize entropy
+        res
+
+    let encapsulateServerKeyShareCore
+        (opts: PolicyOptions)
+        (groupCode: int)
+        (clientShare: ReadOnlyView<int>)
+        (entropy: ReadOnlyView<int>)
+        (outServerShare: View<int>)
+        (outSharedSecret: View<int>) : Result<AdmissionOutcome, HandshakeCodecError> =
+        match admitNamedGroup opts groupCode with
+        | Error e ->
+            Octets.zeroize outServerShare
+            Octets.zeroize outSharedSecret
+            Error e
+        | Ok adm ->
+            if not (Octets.allOctetsValid clientShare) || not (Octets.allOctetsValid entropy) then
+                Octets.zeroize outServerShare
+                Octets.zeroize outSharedSecret
+                Error HsInvalidOctet
+            elif groupCode = Tls13.groupX25519MlKem768 then
+                if View.length clientShare <> 1216 then
+                    Octets.zeroize outServerShare
+                    Octets.zeroize outSharedSecret
+                    Error HsInvalidKeyShareLength
+                elif View.length entropy <> 64 || View.length outServerShare < 1120 || View.length outSharedSecret < 64 then
+                    Octets.zeroize outServerShare
+                    Octets.zeroize outSharedSecret
+                    Error HsBufferTooSmall
+                else
+                    let ekRo = View.slice 0 1183 clientShare
+                    let peerXRo = View.slice 1184 1215 clientShare
+                    match MlKem.checkEncapsulationKey MlKem768Param ekRo with
+                    | Error _ ->
+                        Octets.zeroize outServerShare
+                        Octets.zeroize outSharedSecret
+                        Error HsInvalidKeyShare
+                    | Ok () ->
+                        let m32 = View.slice 0 31 entropy
+                        let xSk32 = View.slice 32 63 entropy
+                        let ctView = View.slice 0 1087 outServerShare
+                        let srvXView = View.slice 1088 1119 outServerShare
+                        let ssKemView = View.slice 0 31 outSharedSecret
+                        let ssXView = View.slice 32 63 outSharedSecret
+                        match MlKem.encapsInternal MlKem768Param ekRo m32 ctView ssKemView with
+                        | Error _ ->
+                            Octets.zeroize outServerShare
+                            Octets.zeroize outSharedSecret
+                            Error HsInvalidKeyShare
+                        | Ok () ->
+                            match X25519.publicKeyInto xSk32 srvXView with
+                            | Error ce ->
+                                Octets.zeroize outServerShare
+                                Octets.zeroize outSharedSecret
+                                Error (HsCryptoError ce)
+                            | Ok () ->
+                                match X25519.scalarMultInto xSk32 peerXRo ssXView with
+                                | Error _ ->
+                                    Octets.zeroize outServerShare
+                                    Octets.zeroize outSharedSecret
+                                    Error HsInvalidKeyShare
+                                | Ok () -> Ok adm
+            elif groupCode = Tls13.groupMlKem1024 then
+                if View.length clientShare <> 1568 then
+                    Octets.zeroize outServerShare
+                    Octets.zeroize outSharedSecret
+                    Error HsInvalidKeyShareLength
+                elif View.length entropy <> 32 || View.length outServerShare < 1568 || View.length outSharedSecret < 32 then
+                    Octets.zeroize outServerShare
+                    Octets.zeroize outSharedSecret
+                    Error HsBufferTooSmall
+                else
+                    match MlKem.checkEncapsulationKey MlKem1024Param clientShare with
+                    | Error _ ->
+                        Octets.zeroize outServerShare
+                        Octets.zeroize outSharedSecret
+                        Error HsInvalidKeyShare
+                    | Ok () ->
+                        match MlKem.encapsInternal MlKem1024Param clientShare entropy (View.slice 0 1567 outServerShare) (View.slice 0 31 outSharedSecret) with
+                        | Error _ ->
+                            Octets.zeroize outServerShare
+                            Octets.zeroize outSharedSecret
+                            Error HsInvalidKeyShare
+                        | Ok () -> Ok adm
+            elif groupCode = Tls13.groupMlKem768 then
+                if View.length clientShare <> 1184 then
+                    Octets.zeroize outServerShare
+                    Octets.zeroize outSharedSecret
+                    Error HsInvalidKeyShareLength
+                elif View.length entropy <> 32 || View.length outServerShare < 1088 || View.length outSharedSecret < 32 then
+                    Octets.zeroize outServerShare
+                    Octets.zeroize outSharedSecret
+                    Error HsBufferTooSmall
+                else
+                    match MlKem.checkEncapsulationKey MlKem768Param clientShare with
+                    | Error _ ->
+                        Octets.zeroize outServerShare
+                        Octets.zeroize outSharedSecret
+                        Error HsInvalidKeyShare
+                    | Ok () ->
+                        match MlKem.encapsInternal MlKem768Param clientShare entropy (View.slice 0 1087 outServerShare) (View.slice 0 31 outSharedSecret) with
+                        | Error _ ->
+                            Octets.zeroize outServerShare
+                            Octets.zeroize outSharedSecret
+                            Error HsInvalidKeyShare
+                        | Ok () -> Ok adm
+            else
+                Octets.zeroize outServerShare
+                Octets.zeroize outSharedSecret
+                Error HsNoMutualGroup
+
+    // Immediately erases caller ephemeral entropy (m || xSk) on EVERY exit path (SAFESSL-ADL-07/08).
+    let encapsulateServerKeyShare
+        (opts: PolicyOptions)
+        (groupCode: int)
+        (clientShare: ReadOnlyView<int>)
+        (entropy: View<int>)
+        (outServerShare: View<int>)
+        (outSharedSecret: View<int>) : Result<AdmissionOutcome, HandshakeCodecError> =
+        let res = encapsulateServerKeyShareCore opts groupCode clientShare (View.asReadOnly entropy) outServerShare outSharedSecret
+        Octets.zeroize entropy
+        res
+
+    let decapsHybridCore
+        (ksSec: PqKeyShareSecret)
+        (serverShare: ReadOnlyView<int>)
+        (outSharedSecret: View<int>) : Result<int, HandshakeCodecError> =
+        let ctRo = View.slice 0 1087 serverShare
+        let srvXRo = View.slice 1088 1119 serverShare
+        let dkRo = View.slice 0 2399 (View.asReadOnly (View.ofArray ksSec.MlKemDk))
+        let xSkRo = View.asReadOnly (View.ofArray ksSec.X25519Sk)
+        let ssKemView = View.slice 0 31 outSharedSecret
+        let ssXView = View.slice 32 63 outSharedSecret
+        match MlKem.decapsInternal MlKem768Param dkRo ctRo ssKemView with
+        | Error _ -> Error HsInvalidKeyShare
+        | Ok () ->
+            match X25519.scalarMultInto xSkRo srvXRo ssXView with
+            | Error _ -> Error HsInvalidKeyShare
+            | Ok () -> Ok 64
+
+    let decapsPureMlKemCore
+        (param: MlKemParameterSet)
+        (dkLen: int)
+        (ksSec: PqKeyShareSecret)
+        (serverShare: ReadOnlyView<int>)
+        (outSharedSecret: View<int>) : Result<int, HandshakeCodecError> =
+        let dkRo = View.slice 0 (dkLen - 1) (View.asReadOnly (View.ofArray ksSec.MlKemDk))
+        match MlKem.decapsInternal param dkRo serverShare (View.slice 0 31 outSharedSecret) with
+        | Error _ -> Error HsInvalidKeyShare
+        | Ok () -> Ok 32
+
+    // One-shot client decapsulation: immediately retires and erases ephemeral decapsulation keys
+    // on BOTH success and error (SAFESSL-ADL-07, SAFESSL-ADL-08).
+    let decapsulateClientKeyShare
+        (ksSec: PqKeyShareSecret)
+        (serverShare: ReadOnlyView<int>)
+        (outSharedSecret: View<int>) : Result<int, HandshakeCodecError> =
+        if ksSec.Retired then
+            Octets.zeroize outSharedSecret
+            Error HsKeyShareRetired
+        elif not (Octets.allOctetsValid serverShare) then
+            retireKeyShareSecret ksSec
+            Octets.zeroize outSharedSecret
+            Error HsInvalidOctet
+        elif ksSec.GroupCode = Tls13.groupX25519MlKem768 then
+            if View.length serverShare <> 1120 then
+                retireKeyShareSecret ksSec
+                Octets.zeroize outSharedSecret
+                Error HsInvalidKeyShareLength
+            elif View.length outSharedSecret < 64 then
+                retireKeyShareSecret ksSec
+                Octets.zeroize outSharedSecret
+                Error HsBufferTooSmall
+            else
+                let res = decapsHybridCore ksSec serverShare outSharedSecret
+                retireKeyShareSecret ksSec
+                match res with
+                | Ok n -> Ok n
+                | Error e ->
+                    Octets.zeroize outSharedSecret
+                    Error e
+        elif ksSec.GroupCode = Tls13.groupMlKem1024 then
+            if View.length serverShare <> 1568 then
+                retireKeyShareSecret ksSec
+                Octets.zeroize outSharedSecret
+                Error HsInvalidKeyShareLength
+            elif View.length outSharedSecret < 32 then
+                retireKeyShareSecret ksSec
+                Octets.zeroize outSharedSecret
+                Error HsBufferTooSmall
+            else
+                let res = decapsPureMlKemCore MlKem1024Param 3168 ksSec serverShare outSharedSecret
+                retireKeyShareSecret ksSec
+                match res with
+                | Ok n -> Ok n
+                | Error e ->
+                    Octets.zeroize outSharedSecret
+                    Error e
+        elif ksSec.GroupCode = Tls13.groupMlKem768 then
+            if View.length serverShare <> 1088 then
+                retireKeyShareSecret ksSec
+                Octets.zeroize outSharedSecret
+                Error HsInvalidKeyShareLength
+            elif View.length outSharedSecret < 32 then
+                retireKeyShareSecret ksSec
+                Octets.zeroize outSharedSecret
+                Error HsBufferTooSmall
+            else
+                let res = decapsPureMlKemCore MlKem768Param 2400 ksSec serverShare outSharedSecret
+                retireKeyShareSecret ksSec
+                match res with
+                | Ok n -> Ok n
+                | Error e ->
+                    Octets.zeroize outSharedSecret
+                    Error e
+        else
+            retireKeyShareSecret ksSec
+            Octets.zeroize outSharedSecret
+            Error HsNoMutualGroup
+
+    // =========================================================================
+    // RFC 8446 §4.4.3 Post-Quantum CertificateVerify Signing & Verification
+    // =========================================================================
+
+    let buildCertVerifySigningInputInto
+        (role: TrafficRole)
+        (transcriptHash: ReadOnlyView<int>)
+        (outInput: View<int>) : Result<int, HandshakeCodecError> =
+        let hlen = View.length transcriptHash
+        if hlen <> 32 && hlen <> 48 then
+            Octets.zeroize outInput
+            Error HsIllegalParameter
+        elif not (Octets.allOctetsValid transcriptHash) then
+            Octets.zeroize outInput
+            Error HsInvalidOctet
+        else
+            let totalLen = 64 + 33 + 1 + hlen
+            if View.length outInput < totalLen then
+                Octets.zeroize outInput
+                Error HsBufferTooSmall
+            else
+                let mutable i = 0
+                while i < 64 do
+                    outInput.[i] <- 0x20
+                    i <- i + 1
+                let ctxArr =
+                    match role with
+                    | RoleServer -> serverCertVerifyCtx
+                    | RoleClient -> clientCertVerifyCtx
+                copyArrIntoView ctxArr outInput 64 33
+                outInput.[97] <- 0
+                copyViewInto transcriptHash outInput 98
+                Ok totalLen
+
+    let signSlhDsaInternal
+        (param: SlhDsaParameterSet)
+        (sk: ReadOnlyView<int>)
+        (msg: ReadOnlyView<int>)
+        (randOpt: ReadOnlyView<int>)
+        (outSig: View<int>) : Result<unit, SignError> =
+        let optR = if View.length randOpt = 0 then None else Some randOpt
+        SlhDsa.signPureInternal param sk msg (emptyOctets ()) optR outSig
+
+    let signPqRawCore
+        (alg: PqSignatureAlg)
+        (sk: ReadOnlyView<int>)
+        (msg: ReadOnlyView<int>)
+        (randOpt: ReadOnlyView<int>)
+        (outSig: View<int>) : Result<int, HandshakeCodecError> =
+        let sigLen = PkixOids.expectedSignatureBytes alg
+        if View.length outSig < sigLen then
+            Error HsBufferTooSmall
+        elif alg = AlgFnDsa512 || alg = AlgFnDsa1024 then
+            Error HsIllegalParameter
+        else
+            let dst = View.slice 0 (sigLen - 1) outSig
+            let ctx = emptyOctets ()
+            let r =
+                match alg with
+                | AlgMlDsa44 -> MlDsa.signPureInternal MlDsa44Param sk msg ctx randOpt dst
+                | AlgMlDsa65 -> MlDsa.signPureInternal MlDsa65Param sk msg ctx randOpt dst
+                | AlgMlDsa87 -> MlDsa.signPureInternal MlDsa87Param sk msg ctx randOpt dst
+                | AlgSlhDsaSha2_128s -> signSlhDsaInternal SlhDsaSha2_128s sk msg randOpt dst
+                | AlgSlhDsaSha2_128f -> signSlhDsaInternal SlhDsaSha2_128f sk msg randOpt dst
+                | AlgSlhDsaSha2_192s -> signSlhDsaInternal SlhDsaSha2_192s sk msg randOpt dst
+                | AlgSlhDsaSha2_192f -> signSlhDsaInternal SlhDsaSha2_192f sk msg randOpt dst
+                | AlgSlhDsaSha2_256s -> signSlhDsaInternal SlhDsaSha2_256s sk msg randOpt dst
+                | AlgSlhDsaSha2_256f -> signSlhDsaInternal SlhDsaSha2_256f sk msg randOpt dst
+                | AlgSlhDsaShake_128s -> signSlhDsaInternal SlhDsaShake_128s sk msg randOpt dst
+                | AlgSlhDsaShake_128f -> signSlhDsaInternal SlhDsaShake_128f sk msg randOpt dst
+                | AlgSlhDsaShake_192s -> signSlhDsaInternal SlhDsaShake_192s sk msg randOpt dst
+                | AlgSlhDsaShake_192f -> signSlhDsaInternal SlhDsaShake_192f sk msg randOpt dst
+                | AlgSlhDsaShake_256s -> signSlhDsaInternal SlhDsaShake_256s sk msg randOpt dst
+                | AlgSlhDsaShake_256f -> signSlhDsaInternal SlhDsaShake_256f sk msg randOpt dst
+                | _ -> Error SignUnavailable
+            match r with
+            | Ok () -> Ok sigLen
+            | Error _ -> Error (HsCryptoError DeviceFault)
+
+    let admitCertVerifyParams (opts: PolicyOptions) (alg: PqSignatureAlg) (thLen: int) : Result<AdmissionOutcome, HandshakeCodecError> =
+        match admitPqSigAlg opts alg with
+        | Error e -> Error e
+        | Ok adm ->
+            if thLen = 32 then
+                match Policy.admit opts PrimSha256 RoleGeneralDigest with
+                | Ok _ -> Ok adm
+                | Error pe -> Error (HsPolicyRejected pe)
+            elif thLen = 48 then
+                match Policy.admit opts PrimSha384 RoleGeneralDigest with
+                | Ok _ -> Ok adm
+                | Error pe -> Error (HsPolicyRejected pe)
+            else
+                Error HsIllegalParameter
+
+    let signCertificateVerifyPqCore
+        (opts: PolicyOptions)
+        (alg: PqSignatureAlg)
+        (role: TrafficRole)
+        (sk: ReadOnlyView<int>)
+        (transcriptHash: ReadOnlyView<int>)
+        (randOpt: ReadOnlyView<int>)
+        (inputScratch146: View<int>)
+        (outSig: View<int>) : Result<int, HandshakeCodecError> =
+        if View.length inputScratch146 < 146 then
+            Octets.zeroize outSig
+            Error HsBufferTooSmall
+        else
+            match admitCertVerifyParams opts alg (View.length transcriptHash) with
+            | Error e ->
+                Octets.zeroize outSig
+                Error e
+            | Ok _ ->
+                if not (Octets.allOctetsValid sk) || not (Octets.allOctetsValid randOpt) then
+                    Octets.zeroize outSig
+                    Error HsInvalidOctet
+                else
+                    match buildCertVerifySigningInputInto role transcriptHash inputScratch146 with
+                    | Error e ->
+                        Octets.zeroize outSig
+                        Error e
+                    | Ok inLen ->
+                        let msgRo = View.slice 0 (inLen - 1) (View.asReadOnly inputScratch146)
+                        match signPqRawCore alg sk msgRo randOpt outSig with
+                        | Ok n -> Ok n
+                        | Error e ->
+                            Octets.zeroize outSig
+                            Error e
+
+    let signCertificateVerifyPqInto
+        (opts: PolicyOptions)
+        (alg: PqSignatureAlg)
+        (role: TrafficRole)
+        (sk: ReadOnlyView<int>)
+        (transcriptHash: ReadOnlyView<int>)
+        (randOpt: ReadOnlyView<int>)
+        (inputScratch146: View<int>)
+        (outSig: View<int>) : Result<int, HandshakeCodecError> =
+        let res = signCertificateVerifyPqCore opts alg role sk transcriptHash randOpt inputScratch146 outSig
+        Octets.zeroize inputScratch146
+        res
+
+    let signCertificateVerifyFnDsaCore
+        (opts: PolicyOptions)
+        (alg: PqSignatureAlg)
+        (role: TrafficRole)
+        (ek: FnDsaExpandedKey)
+        (drbg: CtrDrbgState)
+        (scratch: FnDsaSignScratch)
+        (transcriptHash: ReadOnlyView<int>)
+        (inputScratch146: View<int>)
+        (outSig: View<int>) : Result<int, HandshakeCodecError> =
+        if View.length inputScratch146 < 146 then
+            Octets.zeroize outSig
+            Error HsBufferTooSmall
+        else
+            match admitCertVerifyParams opts alg (View.length transcriptHash) with
+            | Error e ->
+                Octets.zeroize outSig
+                Error e
+            | Ok _ ->
+                let expectedParamOk =
+                    match alg, FnDsaFixedPoint.expandedKeyParam ek with
+                    | AlgFnDsa512, FnDsa512Param -> true
+                    | AlgFnDsa1024, FnDsa1024Param -> true
+                    | _ -> false
+                let sigLen = PkixOids.expectedSignatureBytes alg
+                if not expectedParamOk then
+                    Octets.zeroize outSig
+                    Error HsIllegalParameter
+                elif View.length outSig < sigLen then
+                    Octets.zeroize outSig
+                    Error HsBufferTooSmall
+                else
+                    match buildCertVerifySigningInputInto role transcriptHash inputScratch146 with
+                    | Error e ->
+                        Octets.zeroize outSig
+                        Error e
+                    | Ok inLen ->
+                        let msgRo = View.slice 0 (inLen - 1) (View.asReadOnly inputScratch146)
+                        let dst = View.slice 0 (sigLen - 1) outSig
+                        match FnDsaFixedPoint.signWithDrbgInto ek FnDsaIpdV1 drbg msgRo (emptyOctets ()) scratch dst with
+                        | Ok () -> Ok sigLen
+                        | Error _ ->
+                            Octets.zeroize outSig
+                            Error (HsCryptoError DeviceFault)
+
+    let signCertificateVerifyFnDsaInto
+        (opts: PolicyOptions)
+        (alg: PqSignatureAlg)
+        (role: TrafficRole)
+        (ek: FnDsaExpandedKey)
+        (drbg: CtrDrbgState)
+        (scratch: FnDsaSignScratch)
+        (transcriptHash: ReadOnlyView<int>)
+        (inputScratch146: View<int>)
+        (outSig: View<int>) : Result<int, HandshakeCodecError> =
+        let res = signCertificateVerifyFnDsaCore opts alg role ek drbg scratch transcriptHash inputScratch146 outSig
+        Octets.zeroize inputScratch146
+        res
+
+    let verifyCertificateVerifyPqCore
+        (opts: PolicyOptions)
+        (alg: PqSignatureAlg)
+        (role: TrafficRole)
+        (pk: ReadOnlyView<int>)
+        (transcriptHash: ReadOnlyView<int>)
+        (sigBytes: ReadOnlyView<int>)
+        (inputScratch146: View<int>) : Result<unit, HandshakeCodecError> =
+        if View.length inputScratch146 < 146 then
+            Error HsBufferTooSmall
+        else
+            match admitCertVerifyParams opts alg (View.length transcriptHash) with
+            | Error e -> Error e
+            | Ok _ ->
+                match buildCertVerifySigningInputInto role transcriptHash inputScratch146 with
+                | Error e -> Error e
+                | Ok inLen ->
+                    let msgRo = View.slice 0 (inLen - 1) (View.asReadOnly inputScratch146)
+                    match X509Verify.verifyRawPqSignature opts alg pk msgRo sigBytes with
+                    | Ok () -> Ok ()
+                    | Error (PkixPolicyRejected pe) -> Error (HsPolicyRejected pe)
+                    | Error _ -> Error HsSignatureVerifyFailed
+
+    let verifyCertificateVerifyPq
+        (opts: PolicyOptions)
+        (alg: PqSignatureAlg)
+        (role: TrafficRole)
+        (pk: ReadOnlyView<int>)
+        (transcriptHash: ReadOnlyView<int>)
+        (sigBytes: ReadOnlyView<int>)
+        (inputScratch146: View<int>) : Result<unit, HandshakeCodecError> =
+        let res = verifyCertificateVerifyPqCore opts alg role pk transcriptHash sigBytes inputScratch146
+        Octets.zeroize inputScratch146
+        res
+
+    // =========================================================================
+    // RFC 8446 §4 Handshake Framing & Extension Helpers
+    // =========================================================================
+
+    let parseHandshakeHeader (msg: ReadOnlyView<int>) : Result<ParsedHandshakeHeader, HandshakeCodecError> =
+        let total = View.length msg
+        if total < 4 then
+            Error HsDecodeError
+        elif not (Octets.allOctetsValid msg) then
+            Error HsInvalidOctet
+        else
+            let wireType = msg.[0] &&& 255
+            let bodyLen = readU24BE msg 1
+            if 4 + bodyLen <> total then
+                Error HsDecodeError
+            else
+                match parseMsgType wireType with
+                | None -> Error HsIllegalParameter
+                | Some mt ->
+                    Ok {
+                        MsgType = mt
+                        WireTypeCode = wireType
+                        BodyOffset = 4
+                        BodyLength = bodyLen
+                    }
+
+    let seenContains (arr: int array) (count: int) (code: int) : bool =
+        let mutable found = false
+        let mutable i = 0
+        while i < count && not found do
+            if arr.[i] = code then found <- true
+            i <- i + 1
+        found
+
+    let suitePreferenceRank (suite: TlsCipherSuite) : int =
+        match suite with
+        | SuiteAes256GcmSha384 -> 3
+        | SuiteChaCha20Poly1305Sha256 -> 2
+        | SuiteAes128GcmSha256 -> 1
+
+    let admitSuiteCode (opts: PolicyOptions) (code: int) : Result<TlsCipherSuite * AdmissionOutcome, HandshakeCodecError> =
+        match RecordLayer.cipherSuiteFromWireCode code with
+        | Error (RecPolicyRejected pe) -> Error (HsPolicyRejected pe)
+        | Error _ -> Error HsNoMutualCipherSuite
+        | Ok suite ->
+            let prim =
+                match suite with
+                | SuiteAes256GcmSha384 -> PrimAes256Gcm
+                | SuiteChaCha20Poly1305Sha256 -> PrimChaCha20Poly1305
+                | SuiteAes128GcmSha256 -> PrimAes128Gcm
+            match Policy.admit opts prim RoleTlsCipherSuite with
+            | Ok adm -> Ok (suite, adm)
+            | Error pe -> Error (HsPolicyRejected pe)
+
+    // =========================================================================
+    // RFC 8446 §4.1.2 ClientHello Encoder & Strict Parser
+    // =========================================================================
+
+    let encodeClientHelloInto
+        (opts: PolicyOptions)
+        (p: ClientHelloBuildParams)
+        (outMsg: View<int>) : Result<EncodedHelloResult, HandshakeCodecError> =
+        let sidLen = View.length p.SessionId
+        let csCount = View.length p.CipherSuites
+        let grpCount = View.length p.SupportedGroups
+        let sigCount = View.length p.SignatureAlgorithms
+        let ksLen = View.length p.KeySharePayload
+        let sniLen = View.length p.SniHost
+        let alpnLen = View.length p.AlpnProtocol
+        let pskIdLen = View.length p.PskIdentity
+        let pskBindLen = View.length p.PskBinder
+        if View.length p.Random32 <> 32 || sidLen > 32 || csCount <= 0 || grpCount <= 0 || sigCount <= 0 then
+            Octets.zeroize outMsg
+            Error HsIllegalParameter
+        elif not (Octets.allOctetsValid p.Random32) || not (Octets.allOctetsValid p.SessionId)
+             || not (Octets.allOctetsValid p.KeySharePayload) || not (Octets.allOctetsValid p.SniHost)
+             || not (Octets.allOctetsValid p.AlpnProtocol) || not (Octets.allOctetsValid p.PskIdentity)
+             || not (Octets.allOctetsValid p.PskBinder) then
+            Octets.zeroize outMsg
+            Error HsInvalidOctet
+        elif sniLen > 255 || alpnLen > 255 || (pskIdLen > 0 && (pskBindLen <> 32 && pskBindLen <> 48))
+             || csCount > 32767 || grpCount > 32766 || sigCount > 32766 || pskIdLen > 65500 then
+            Octets.zeroize outMsg
+            Error HsIllegalParameter
+        else
+            match admitNamedGroup opts p.KeyShareGroup, keyShareClientLength p.KeyShareGroup with
+            | Error e, _ ->
+                Octets.zeroize outMsg
+                Error e
+            | _, Error e ->
+                Octets.zeroize outMsg
+                Error e
+            | Ok _, Ok expKsLen ->
+                if ksLen <> expKsLen then
+                    Octets.zeroize outMsg
+                    Error HsInvalidKeyShareLength
+                else
+                    // Outbound strict per-item policy admission (SAFESSL-ADL-04, SAFESSL-ADL-10):
+                    // SafeSSL never emits classical or policy-rejected suites, groups, or signature schemes,
+                    // and propagates any Tier Amber warning outcome to the caller.
+                    let mutable outboundErr : option<HandshakeCodecError> = None
+                    let mutable aggAdm : AdmissionOutcome = { Tier = TierGreen; Warning = WarnNone }
+                    let mutable ci = 0
+                    while ci < csCount && (match outboundErr with | None -> true | Some _ -> false) do
+                        match admitSuiteCode opts p.CipherSuites.[ci] with
+                        | Ok (_, adm) ->
+                            if adm.Tier = TierAmber then aggAdm <- adm
+                        | Error e -> outboundErr <- Some e
+                        ci <- ci + 1
+                    let mutable gi = 0
+                    let mutable ksGroupAdvertised = false
+                    while gi < grpCount && (match outboundErr with | None -> true | Some _ -> false) do
+                        let g = p.SupportedGroups.[gi]
+                        if g = p.KeyShareGroup then ksGroupAdvertised <- true
+                        match admitNamedGroup opts g with
+                        | Ok _ -> ()
+                        | Error e -> outboundErr <- Some e
+                        gi <- gi + 1
+                    if not ksGroupAdvertised && (match outboundErr with | None -> true | Some _ -> false) then
+                        // RFC 8446 §4.2.8: every offered key_share group MUST appear in supported_groups
+                        outboundErr <- Some HsIllegalParameter
+                    let mutable si = 0
+                    while si < sigCount && (match outboundErr with | None -> true | Some _ -> false) do
+                        match signatureSchemeFromWireCode opts p.SignatureAlgorithms.[si] with
+                        | Ok _ -> ()
+                        | Error e -> outboundErr <- Some e
+                        si <- si + 1
+                    match outboundErr with
+                    | Some e ->
+                        Octets.zeroize outMsg
+                        Error e
+                    | None ->
+                        let extSvSize = 4 + 3
+                        let extGrpSize = 4 + 2 + (grpCount * 2)
+                        let extSigSize = 4 + 2 + (sigCount * 2)
+                        let extKsSize = 4 + 2 + 4 + ksLen
+                        let extSniSize = if sniLen > 0 then 4 + 2 + 3 + sniLen else 0
+                        let extAlpnSize = if alpnLen > 0 then 4 + 2 + 1 + alpnLen else 0
+                        let extPskModeSize = if p.IncludePskDheKe || pskIdLen > 0 then 4 + 2 else 0
+                        let extPskPayload = if pskIdLen > 0 then 2 + (2 + pskIdLen + 4) + 2 + (1 + pskBindLen) else 0
+                        let extPskSize = if pskIdLen > 0 then 4 + extPskPayload else 0
+                        let extTotalLen = extSvSize + extGrpSize + extSigSize + extKsSize + extSniSize + extAlpnSize + extPskModeSize + extPskSize
+                        let bodyLen = 2 + 32 + 1 + sidLen + 2 + (csCount * 2) + 2 + 2 + extTotalLen
+                        let totalLen = 4 + bodyLen
+                        if extPskPayload > 65535 || extTotalLen > 65535 || bodyLen > 16777215 then
+                            Octets.zeroize outMsg
+                            Error HsIllegalParameter
+                        elif View.length outMsg < totalLen then
+                            Octets.zeroize outMsg
+                            Error HsBufferTooSmall
+                        else
+                            outMsg.[0] <- HS_CLIENT_HELLO
+                            writeU24BE outMsg 1 bodyLen
+                            let mutable pos = 4
+                            writeU16BE outMsg pos TLS_LEGACY_VERSION
+                            pos <- pos + 2
+                            copyViewInto p.Random32 outMsg pos
+                            pos <- pos + 32
+                            outMsg.[pos] <- sidLen
+                            pos <- pos + 1
+                            copyViewInto p.SessionId outMsg pos
+                            pos <- pos + sidLen
+                            writeU16BE outMsg pos (csCount * 2)
+                            pos <- pos + 2
+                            let mutable i = 0
+                            while i < csCount do
+                                writeU16BE outMsg pos p.CipherSuites.[i]
+                                pos <- pos + 2
+                                i <- i + 1
+                            // legacy_compression_methods = [0x00]
+                            outMsg.[pos] <- 1
+                            outMsg.[pos + 1] <- 0
+                            pos <- pos + 2
+                            // extensions
+                            writeU16BE outMsg pos extTotalLen
+                            pos <- pos + 2
+                            // 1. supported_versions = [0x0304]
+                            writeU16BE outMsg pos EXT_SUPPORTED_VERSIONS
+                            writeU16BE outMsg (pos + 2) 3
+                            outMsg.[pos + 4] <- 2
+                            writeU16BE outMsg (pos + 5) TLS_VERSION_13
+                            pos <- pos + 7
+                            // 2. supported_groups
+                            writeU16BE outMsg pos EXT_SUPPORTED_GROUPS
+                            writeU16BE outMsg (pos + 2) (2 + grpCount * 2)
+                            writeU16BE outMsg (pos + 4) (grpCount * 2)
+                            pos <- pos + 6
+                            i <- 0
+                            while i < grpCount do
+                                writeU16BE outMsg pos p.SupportedGroups.[i]
+                                pos <- pos + 2
+                                i <- i + 1
+                            // 3. signature_algorithms
+                            writeU16BE outMsg pos EXT_SIGNATURE_ALGORITHMS
+                            writeU16BE outMsg (pos + 2) (2 + sigCount * 2)
+                            writeU16BE outMsg (pos + 4) (sigCount * 2)
+                            pos <- pos + 6
+                            i <- 0
+                            while i < sigCount do
+                                writeU16BE outMsg pos p.SignatureAlgorithms.[i]
+                                pos <- pos + 2
+                                i <- i + 1
+                            // 4. key_share
+                            writeU16BE outMsg pos EXT_KEY_SHARE
+                            writeU16BE outMsg (pos + 2) (2 + 4 + ksLen)
+                            writeU16BE outMsg (pos + 4) (4 + ksLen)
+                            writeU16BE outMsg (pos + 6) p.KeyShareGroup
+                            writeU16BE outMsg (pos + 8) ksLen
+                            pos <- pos + 10
+                            copyViewInto p.KeySharePayload outMsg pos
+                            pos <- pos + ksLen
+                            // 5. optional server_name (SNI)
+                            if sniLen > 0 then
+                                writeU16BE outMsg pos EXT_SERVER_NAME
+                                writeU16BE outMsg (pos + 2) (2 + 3 + sniLen)
+                                writeU16BE outMsg (pos + 4) (3 + sniLen)
+                                outMsg.[pos + 6] <- 0
+                                writeU16BE outMsg (pos + 7) sniLen
+                                pos <- pos + 9
+                                copyViewInto p.SniHost outMsg pos
+                                pos <- pos + sniLen
+                            // 6. optional ALPN
+                            if alpnLen > 0 then
+                                writeU16BE outMsg pos EXT_ALPN
+                                writeU16BE outMsg (pos + 2) (2 + 1 + alpnLen)
+                                writeU16BE outMsg (pos + 4) (1 + alpnLen)
+                                outMsg.[pos + 6] <- alpnLen
+                                pos <- pos + 7
+                                copyViewInto p.AlpnProtocol outMsg pos
+                                pos <- pos + alpnLen
+                            // 7. optional psk_key_exchange_modes = [psk_dhe_ke (1)]
+                            if p.IncludePskDheKe || pskIdLen > 0 then
+                                writeU16BE outMsg pos EXT_PSK_KEY_EXCHANGE_MODES
+                                writeU16BE outMsg (pos + 2) 2
+                                outMsg.[pos + 4] <- 1
+                                outMsg.[pos + 5] <- 1
+                                pos <- pos + 6
+                            // 8. optional pre_shared_key (MUST be LAST extension per RFC 8446 §4.2.11)
+                            if pskIdLen > 0 then
+                                let idsLen = 2 + pskIdLen + 4
+                                let bindersLen = 1 + pskBindLen
+                                writeU16BE outMsg pos EXT_PRE_SHARED_KEY
+                                writeU16BE outMsg (pos + 2) (2 + idsLen + 2 + bindersLen)
+                                writeU16BE outMsg (pos + 4) idsLen
+                                writeU16BE outMsg (pos + 6) pskIdLen
+                                pos <- pos + 8
+                                copyViewInto p.PskIdentity outMsg pos
+                                pos <- pos + pskIdLen
+                                writeU32BE outMsg pos p.PskObfuscatedAge
+                                pos <- pos + 4
+                                writeU16BE outMsg pos bindersLen
+                                outMsg.[pos + 2] <- pskBindLen
+                                pos <- pos + 3
+                                copyViewInto p.PskBinder outMsg pos
+                                pos <- pos + pskBindLen
+                            Ok {
+                                BytesWritten = pos
+                                Admission = aggAdm
+                                WarningTag = Symmetric.warningCodeString aggAdm.Warning
+                            }
+
+    // Helper: parse ClientHello cipher_suites list skipping unrecognized / SCSV 0x00FF codes
+    // while preferring highest-tier admitted TLS 1.3 suite (SafeSSL#10 note 14870).
+    let negotiateClientHelloSuite
+        (opts: PolicyOptions)
+        (msg: ReadOnlyView<int>)
+        (off: int)
+        (lenBytes: int) : Result<TlsCipherSuite * AdmissionOutcome, HandshakeCodecError> =
+        if lenBytes < 2 || (lenBytes &&& 1) <> 0 then
+            Error HsDecodeError
+        else
+            let mutable bestFound = false
+            let mutable bestRank = 0
+            let mutable bestSuite = SuiteAes256GcmSha384
+            let mutable bestAdm : AdmissionOutcome = { Tier = TierGreen; Warning = WarnNone }
+            let mutable policyErrOpt : option<PolicyError> = None
+            let mutable p = off
+            let endOff = off + lenBytes
+            while p < endOff do
+                let code = readU16BE msg p
+                // Skip TLS_EMPTY_RENEGOTIATION_INFO_SCSV (0x00FF) and non-0x13xx suites during negotiation
+                if code = 0x1301 || code = 0x1302 || code = 0x1303 then
+                    match admitSuiteCode opts code with
+                    | Ok (s, adm) ->
+                        let r = suitePreferenceRank s
+                        if not bestFound || r > bestRank then
+                            bestFound <- true
+                            bestRank <- r
+                            bestSuite <- s
+                            bestAdm <- adm
+                    | Error (HsPolicyRejected pe) ->
+                        match policyErrOpt with
+                        | None -> policyErrOpt <- Some pe
+                        | Some _ -> ()
+                    | Error _ -> ()
+                p <- p + 2
+            if bestFound then
+                Ok (bestSuite, bestAdm)
+            else
+                match policyErrOpt with
+                | Some pe -> Error (HsPolicyRejected pe)
+                | None -> Error HsNoMutualCipherSuite
+
+    // Helper: parse ClientHello supported_groups extension & select preferred PQ group
+    let parseSupportedGroupsExt
+        (opts: PolicyOptions)
+        (msg: ReadOnlyView<int>)
+        (extOff: int)
+        (extLen: int) : Result<int * AdmissionOutcome, HandshakeCodecError> =
+        if extLen < 4 then
+            Error HsDecodeError
+        else
+            let listLen = readU16BE msg extOff
+            if listLen < 2 || (listLen &&& 1) <> 0 || 2 + listLen <> extLen then
+                Error HsDecodeError
+            else
+                let count = listLen >>> 1
+                let arr : int array = Array.zeroCreate count
+                let mutable i = 0
+                let mutable anyRetired = false
+                while i < count do
+                    let g = readU16BE msg (extOff + 2 + i * 2)
+                    arr.[i] <- g
+                    if isRetiredNonPqGroup g then anyRetired <- true
+                    i <- i + 1
+                match Tls13.selectPreferredGroup opts (View.asReadOnly (View.ofArray arr)) with
+                | Ok sel -> Ok (sel.GroupCode, sel.Outcome)
+                | Error (TlsPolicyRejected ErrLegacyClassicalKeyRetired) -> Error HsClassicalGroupRejected
+                | Error (TlsPolicyRejected pe) -> Error (HsPolicyRejected pe)
+                | Error _ ->
+                    if anyRetired then Error HsClassicalGroupRejected
+                    else Error HsNoMutualGroup
+
+    // Helper: parse signature_algorithms extension (RFC 8446 §4.2.3) & pick first admitted PQ scheme
+    let parseSigAlgsExt
+        (opts: PolicyOptions)
+        (msg: ReadOnlyView<int>)
+        (extOff: int)
+        (extLen: int) : Result<PqSignatureAlg * int, HandshakeCodecError> =
+        if extLen < 4 then
+            Error HsDecodeError
+        else
+            let listLen = readU16BE msg extOff
+            if listLen < 2 || (listLen &&& 1) <> 0 || 2 + listLen <> extLen then
+                Error HsDecodeError
+            else
+                let mutable found = false
+                let mutable bestAlg = AlgMlDsa65
+                let mutable bestCode = SIG_MLDSA65
+                let mutable anyClassical = false
+                let mutable polErr : option<PolicyError> = None
+                let mutable p = extOff + 2
+                let endOff = extOff + extLen
+                while p < endOff do
+                    let code = readU16BE msg p
+                    if not found then
+                        match signatureSchemeFromWireCode opts code with
+                        | Ok (alg, _) ->
+                            found <- true
+                            bestAlg <- alg
+                            bestCode <- code
+                        | Error HsClassicalSignatureRejected -> anyClassical <- true
+                        | Error (HsPolicyRejected pe) ->
+                            match polErr with
+                            | None -> polErr <- Some pe
+                            | Some _ -> ()
+                        | Error _ -> ()
+                    p <- p + 2
+                if found then
+                    Ok (bestAlg, bestCode)
+                else
+                    match polErr with
+                    | Some pe -> Error (HsPolicyRejected pe)
+                    | None ->
+                        if anyClassical then Error HsClassicalSignatureRejected
+                        else Error HsNoMutualSignatureScheme
+
+    // Helper: validate ClientHello key_share list (reject duplicate groups!) and locate matching group slice
+    let parseClientKeySharesExt
+        (msg: ReadOnlyView<int>)
+        (extOff: int)
+        (extLen: int)
+        (targetGroup: int) : Result<bool * int * int, HandshakeCodecError> =
+        if extLen < 2 then
+            Error HsDecodeError
+        else
+            let entriesLen = readU16BE msg extOff
+            if 2 + entriesLen <> extLen then
+                Error HsDecodeError
+            else
+                let seenGroups : int array = Array.zeroCreate 32
+                let mutable seenCount = 0
+                let mutable found = false
+                let mutable matchOff = 0
+                let mutable matchLen = 0
+                let mutable err : option<HandshakeCodecError> = None
+                let mutable p = extOff + 2
+                let endOff = extOff + extLen
+                while p < endOff && (match err with | None -> true | Some _ -> false) do
+                    if p + 4 > endOff then
+                        err <- Some HsDecodeError
+                    else
+                        let g = readU16BE msg p
+                        let keLen = readU16BE msg (p + 2)
+                        if keLen <= 0 || p + 4 + keLen > endOff then
+                            err <- Some HsDecodeError
+                        elif seenContains seenGroups seenCount g || seenCount >= 32 then
+                            err <- Some HsIllegalParameter
+                        else
+                            seenGroups.[seenCount] <- g
+                            seenCount <- seenCount + 1
+                            if g = targetGroup then
+                                match keyShareClientLength g with
+                                | Error e -> err <- Some e
+                                | Ok expLen ->
+                                    if keLen <> expLen then
+                                        err <- Some HsInvalidKeyShareLength
+                                    else
+                                        found <- true
+                                        matchOff <- p + 4
+                                        matchLen <- keLen
+                            p <- p + 4 + keLen
+                match err with
+                | Some e -> Error e
+                | None -> Ok (found, matchOff, matchLen)
+
+    // Helper: parse ClientHello server_name extension (RFC 6066 §3)
+    let parseSniExt (msg: ReadOnlyView<int>) (extOff: int) (extLen: int) : Result<int * int, HandshakeCodecError> =
+        if extLen < 6 then
+            Error HsDecodeError
+        else
+            let listLen = readU16BE msg extOff
+            if 2 + listLen <> extLen then
+                Error HsDecodeError
+            else
+                let nameType = msg.[extOff + 2] &&& 255
+                let nameLen = readU16BE msg (extOff + 3)
+                if nameType <> 0 || nameLen <= 0 || 5 + nameLen <> extLen then
+                    Error HsDecodeError
+                else
+                    Ok (extOff + 5, nameLen)
+
+    // Helper: validate ClientHello ALPN protocol_name_list (RFC 7301 §3.1)
+    let parseAlpnListExt (msg: ReadOnlyView<int>) (extOff: int) (extLen: int) : Result<int * int, HandshakeCodecError> =
+        if extLen < 4 then
+            Error HsDecodeError
+        else
+            let listLen = readU16BE msg extOff
+            if listLen < 2 || 2 + listLen <> extLen then
+                Error HsDecodeError
+            else
+                let mutable p = extOff + 2
+                let endOff = extOff + extLen
+                let mutable ok = true
+                while p < endOff && ok do
+                    let pl = msg.[p] &&& 255
+                    if pl <= 0 || p + 1 + pl > endOff then
+                        ok <- false
+                    else
+                        p <- p + 1 + pl
+                if ok && p = endOff then Ok (extOff + 2, listLen)
+                else Error HsDecodeError
+
+    // Helper: parse ClientHello pre_shared_key extension (RFC 8446 §4.2.11)
+    let parseClientPskExt
+        (msg: ReadOnlyView<int>)
+        (extOff: int)
+        (extLen: int) : Result<int * int * int * int * int * int, HandshakeCodecError> =
+        if extLen < 12 then
+            Error HsDecodeError
+        else
+            let idsLen = readU16BE msg extOff
+            if idsLen < 7 || 2 + idsLen + 2 > extLen then
+                Error HsDecodeError
+            else
+                let mutable p = extOff + 2
+                let idsEnd = extOff + 2 + idsLen
+                let mutable idCount = 0
+                let mutable firstIdOff = 0
+                let mutable firstIdLen = 0
+                let mutable firstAge = 0
+                let mutable ok = true
+                while p < idsEnd && ok do
+                    if p + 2 > idsEnd then ok <- false
+                    else
+                        let il = readU16BE msg p
+                        if il <= 0 || p + 2 + il + 4 > idsEnd then ok <- false
+                        else
+                            if idCount = 0 then
+                                firstIdOff <- p + 2
+                                firstIdLen <- il
+                                firstAge <- readU32BE msg (p + 2 + il)
+                            idCount <- idCount + 1
+                            p <- p + 2 + il + 4
+                if not ok || p <> idsEnd || idCount <= 0 then
+                    Error HsDecodeError
+                else
+                    let bindersLenOff = idsEnd
+                    let bindersLen = readU16BE msg bindersLenOff
+                    if bindersLen < 33 || bindersLenOff + 2 + bindersLen <> extOff + extLen then
+                        Error HsDecodeError
+                    else
+                        let mutable bp = bindersLenOff + 2
+                        let bindersEnd = bindersLenOff + 2 + bindersLen
+                        let mutable bCount = 0
+                        let mutable firstBOff = 0
+                        let mutable firstBLen = 0
+                        while bp < bindersEnd && ok do
+                            let bl = msg.[bp] &&& 255
+                            if (bl <> 32 && bl <> 48) || bp + 1 + bl > bindersEnd then ok <- false
+                            else
+                                if bCount = 0 then
+                                    firstBOff <- bp + 1
+                                    firstBLen <- bl
+                                bCount <- bCount + 1
+                                bp <- bp + 1 + bl
+                        if not ok || bp <> bindersEnd || bCount <> idCount then
+                            Error HsIllegalParameter
+                        else
+                            Ok (firstIdOff, firstIdLen, firstAge, firstBOff, firstBLen, bindersLenOff)
+
+    let parseClientHello (opts: PolicyOptions) (msg: ReadOnlyView<int>) : Result<ParsedClientHello, HandshakeCodecError> =
+        match parseHandshakeHeader msg with
+        | Error e -> Error e
+        | Ok hdr ->
+            if hdr.MsgType <> HsMsgClientHello then
+                Error HsIllegalParameter
+            elif hdr.BodyLength < 41 then
+                Error HsDecodeError
+            else
+                let endMsg = 4 + hdr.BodyLength
+                let legVer = readU16BE msg 4
+                if legVer <> TLS_LEGACY_VERSION then
+                    Error HsProtocolVersionRejected
+                else
+                    let randOff = 6
+                    let sidLen = msg.[38] &&& 255
+                    if sidLen > 32 || 39 + sidLen + 2 > endMsg then
+                        Error HsDecodeError
+                    else
+                        let sidOff = 39
+                        let csLenOff = sidOff + sidLen
+                        let csLen = readU16BE msg csLenOff
+                        let compOff = csLenOff + 2 + csLen
+                        if csLen < 2 || (csLen &&& 1) <> 0 || compOff + 2 > endMsg then
+                            Error HsDecodeError
+                        else
+                            let compLen = msg.[compOff] &&& 255
+                            if compLen <> 1 || (msg.[compOff + 1] &&& 255) <> 0 then
+                                Error HsIllegalParameter
+                            elif compOff + 2 = endMsg then
+                                Error HsProtocolVersionRejected
+                            elif compOff + 4 > endMsg then
+                                Error HsDecodeError
+                            else
+                                let extLenOff = compOff + 2
+                                let extTotalLen = readU16BE msg extLenOff
+                                if extLenOff + 2 + extTotalLen <> endMsg then
+                                    Error HsDecodeError
+                                else
+                                    // Scan extensions: reject duplicates, enforce pre_shared_key last, locate required spans
+                                    let seenExts : int array = Array.zeroCreate MAX_EXTENSIONS
+                                    let mutable seenCount = 0
+                                    let mutable p = extLenOff + 2
+                                    let mutable err : option<HandshakeCodecError> = None
+                                    let mutable hasSv13 = false
+                                    let mutable hasSvExt = false
+                                    let mutable grpOff = -1
+                                    let mutable grpLen = 0
+                                    let mutable sigOff = -1
+                                    let mutable sigLen = 0
+                                    let mutable ksOff = -1
+                                    let mutable ksLen = 0
+                                    let mutable sniOff = -1
+                                    let mutable sniLen = 0
+                                    let mutable alpnOff = -1
+                                    let mutable alpnLen = 0
+                                    let mutable hasPskDheKe = false
+                                    let mutable pskOff = -1
+                                    let mutable pskLen = 0
+                                    while p < endMsg && (match err with | None -> true | Some _ -> false) do
+                                        if p + 4 > endMsg then
+                                            err <- Some HsDecodeError
+                                        else
+                                            let et = readU16BE msg p
+                                            let el = readU16BE msg (p + 2)
+                                            let dataOff = p + 4
+                                            if dataOff + el > endMsg then
+                                                err <- Some HsDecodeError
+                                            elif seenContains seenExts seenCount et then
+                                                err <- Some HsDuplicateExtension
+                                            elif pskOff >= 0 then
+                                                // RFC 8446 §4.2.11: pre_shared_key MUST be the LAST extension
+                                                err <- Some HsIllegalParameter
+                                            elif seenCount >= MAX_EXTENSIONS then
+                                                err <- Some HsIllegalParameter
+                                            else
+                                                seenExts.[seenCount] <- et
+                                                seenCount <- seenCount + 1
+                                                if et = EXT_SUPPORTED_VERSIONS then
+                                                    hasSvExt <- true
+                                                    if el < 3 then
+                                                        err <- Some HsDecodeError
+                                                    else
+                                                        let svListLen = msg.[dataOff] &&& 255
+                                                        if svListLen < 2 || (svListLen &&& 1) <> 0 || 1 + svListLen <> el then
+                                                            err <- Some HsDecodeError
+                                                        else
+                                                            let mutable sp = dataOff + 1
+                                                            while sp < dataOff + el do
+                                                                if readU16BE msg sp = TLS_VERSION_13 then hasSv13 <- true
+                                                                sp <- sp + 2
+                                                elif et = EXT_SUPPORTED_GROUPS then
+                                                    grpOff <- dataOff
+                                                    grpLen <- el
+                                                elif et = EXT_SIGNATURE_ALGORITHMS then
+                                                    sigOff <- dataOff
+                                                    sigLen <- el
+                                                elif et = EXT_KEY_SHARE then
+                                                    ksOff <- dataOff
+                                                    ksLen <- el
+                                                elif et = EXT_SERVER_NAME then
+                                                    sniOff <- dataOff
+                                                    sniLen <- el
+                                                elif et = EXT_ALPN then
+                                                    alpnOff <- dataOff
+                                                    alpnLen <- el
+                                                elif et = EXT_PSK_KEY_EXCHANGE_MODES then
+                                                    if el < 2 then err <- Some HsDecodeError
+                                                    else
+                                                        let ml = msg.[dataOff] &&& 255
+                                                        if ml <= 0 || 1 + ml <> el then err <- Some HsDecodeError
+                                                        else
+                                                            let mutable mp = dataOff + 1
+                                                            while mp < dataOff + el do
+                                                                if (msg.[mp] &&& 255) = 1 then hasPskDheKe <- true
+                                                                mp <- mp + 1
+                                                elif et = EXT_PRE_SHARED_KEY then
+                                                    pskOff <- dataOff
+                                                    pskLen <- el
+                                                p <- dataOff + el
+                                    match err with
+                                    | Some e -> Error e
+                                    | None ->
+                                        if not hasSvExt || not hasSv13 then
+                                            Error HsProtocolVersionRejected
+                                        elif grpOff < 0 || sigOff < 0 || ksOff < 0 then
+                                            Error HsMissingExtension
+                                        elif pskOff >= 0 && not hasPskDheKe then
+                                            Error HsIllegalParameter
+                                        else
+                                            match negotiateClientHelloSuite opts msg (csLenOff + 2) csLen,
+                                                  parseSupportedGroupsExt opts msg grpOff grpLen,
+                                                  parseSigAlgsExt opts msg sigOff sigLen with
+                                            | Error e, _, _ -> Error e
+                                            | _, Error e, _ -> Error e
+                                            | _, _, Error e -> Error e
+                                            | Ok (selSuite, suiteAdm), Ok (selGroup, grpAdm), Ok (selSigAlg, selSigCode) ->
+                                                match parseClientKeySharesExt msg ksOff ksLen selGroup with
+                                                | Error e -> Error e
+                                                | Ok (hasKs, ksMatchOff, ksMatchLen) ->
+                                                    let sniRes : Result<bool * int * int, HandshakeCodecError> =
+                                                        if sniOff >= 0 then
+                                                            match parseSniExt msg sniOff sniLen with
+                                                            | Ok (o, l) -> Ok (true, o, l)
+                                                            | Error e -> Error e
+                                                        else Ok (false, 0, 0)
+                                                    let alpnRes : Result<bool * int * int, HandshakeCodecError> =
+                                                        if alpnOff >= 0 then
+                                                            match parseAlpnListExt msg alpnOff alpnLen with
+                                                            | Ok (o, l) -> Ok (true, o, l)
+                                                            | Error e -> Error e
+                                                        else Ok (false, 0, 0)
+                                                    let pskRes : Result<bool * int * int * int * int * int * int, HandshakeCodecError> =
+                                                        if pskOff >= 0 then
+                                                            match parseClientPskExt msg pskOff pskLen with
+                                                            | Ok (io, il, age, bo, bl, truncLen) -> Ok (true, io, il, age, bo, bl, truncLen)
+                                                            | Error e -> Error e
+                                                        else Ok (false, 0, 0, 0, 0, 0, 0)
+                                                    match sniRes, alpnRes, pskRes with
+                                                    | Error e, _, _ -> Error e
+                                                    | _, Error e, _ -> Error e
+                                                    | _, _, Error e -> Error e
+                                                    | Ok (hasSni, so, sl), Ok (hasAlpn, ao, al), Ok (hasPsk, pio, pil, page, pbo, pbl, ptrunc) ->
+                                                        Ok {
+                                                            RandomOffset = randOff
+                                                            SessionIdOffset = sidOff
+                                                            SessionIdLength = sidLen
+                                                            SelectedSuite = selSuite
+                                                            SuiteAdmission = suiteAdm
+                                                            SuiteWarningTag = Symmetric.warningCodeString suiteAdm.Warning
+                                                            SelectedGroup = selGroup
+                                                            GroupAdmission = grpAdm
+                                                            HasMatchingKeyShare = hasKs
+                                                            KeyShareOffset = ksMatchOff
+                                                            KeyShareLength = ksMatchLen
+                                                            SelectedSigAlg = selSigAlg
+                                                            SelectedSigWireCode = selSigCode
+                                                            HasSni = hasSni
+                                                            SniOffset = so
+                                                            SniLength = sl
+                                                            HasAlpn = hasAlpn
+                                                            AlpnListOffset = ao
+                                                            AlpnListLength = al
+                                                            HasPskDheKeMode = hasPskDheKe
+                                                            HasPreSharedKey = hasPsk
+                                                            PskIdentityOffset = pio
+                                                            PskIdentityLength = pil
+                                                            PskObfuscatedTicketAge = page
+                                                            PskBinderOffset = pbo
+                                                            PskBinderLength = pbl
+                                                            PskTruncatedChLength = ptrunc
+                                                        }
+
+    // =========================================================================
+    // RFC 8446 §4.1.3 ServerHello & HelloRetryRequest Codecs
+    // =========================================================================
+
+    let encodeServerHelloInto
+        (opts: PolicyOptions)
+        (random32: ReadOnlyView<int>)
+        (sessionIdEcho: ReadOnlyView<int>)
+        (suite: TlsCipherSuite)
+        (groupCode: int)
+        (serverKeyShare: ReadOnlyView<int>)
+        (selectedPskIdentityOpt: option<int>)
+        (outMsg: View<int>) : Result<EncodedHelloResult, HandshakeCodecError> =
+        let sidLen = View.length sessionIdEcho
+        let ksLen = View.length serverKeyShare
+        let pskIdRangeOk =
+            match selectedPskIdentityOpt with
+            | Some selId -> selId >= 0 && selId <= 65535
+            | None -> true
+        if View.length random32 <> 32 || sidLen > 32 || not pskIdRangeOk then
+            Octets.zeroize outMsg
+            Error HsIllegalParameter
+        elif not (Octets.allOctetsValid random32) || not (Octets.allOctetsValid sessionIdEcho) || not (Octets.allOctetsValid serverKeyShare) then
+            Octets.zeroize outMsg
+            Error HsInvalidOctet
+        elif isHrrMagicRandom random32 || hasDowngradeSentinel random32 then
+            Octets.zeroize outMsg
+            Error HsIllegalParameter
+        else
+            let suiteCode = RecordLayer.cipherSuiteWireCode suite
+            match admitSuiteCode opts suiteCode, admitNamedGroup opts groupCode, keyShareServerLength groupCode with
+            | Error e, _, _ ->
+                Octets.zeroize outMsg
+                Error e
+            | _, Error e, _ ->
+                Octets.zeroize outMsg
+                Error e
+            | _, _, Error e ->
+                Octets.zeroize outMsg
+                Error e
+            | Ok (_, suiteAdm), Ok _, Ok expKsLen ->
+                if ksLen <> expKsLen then
+                    Octets.zeroize outMsg
+                    Error HsInvalidKeyShareLength
+                else
+                    let pskExtSize = match selectedPskIdentityOpt with | Some _ -> 6 | None -> 0
+                    let extTotalLen = (4 + 2) + (4 + 4 + ksLen) + pskExtSize
+                    let bodyLen = 2 + 32 + 1 + sidLen + 2 + 1 + 2 + extTotalLen
+                    let totalLen = 4 + bodyLen
+                    if View.length outMsg < totalLen then
+                        Octets.zeroize outMsg
+                        Error HsBufferTooSmall
+                    else
+                        outMsg.[0] <- HS_SERVER_HELLO
+                        writeU24BE outMsg 1 bodyLen
+                        let mutable pos = 4
+                        writeU16BE outMsg pos TLS_LEGACY_VERSION
+                        pos <- pos + 2
+                        copyViewInto random32 outMsg pos
+                        pos <- pos + 32
+                        outMsg.[pos] <- sidLen
+                        pos <- pos + 1
+                        copyViewInto sessionIdEcho outMsg pos
+                        pos <- pos + sidLen
+                        writeU16BE outMsg pos suiteCode
+                        pos <- pos + 2
+                        outMsg.[pos] <- 0
+                        pos <- pos + 1
+                        writeU16BE outMsg pos extTotalLen
+                        pos <- pos + 2
+                        // supported_versions = 0x0304
+                        writeU16BE outMsg pos EXT_SUPPORTED_VERSIONS
+                        writeU16BE outMsg (pos + 2) 2
+                        writeU16BE outMsg (pos + 4) TLS_VERSION_13
+                        pos <- pos + 6
+                        // key_share = group || u16 len || serverKeyShare
+                        writeU16BE outMsg pos EXT_KEY_SHARE
+                        writeU16BE outMsg (pos + 2) (4 + ksLen)
+                        writeU16BE outMsg (pos + 4) groupCode
+                        writeU16BE outMsg (pos + 6) ksLen
+                        pos <- pos + 8
+                        copyViewInto serverKeyShare outMsg pos
+                        pos <- pos + ksLen
+                        match selectedPskIdentityOpt with
+                        | Some selId ->
+                            writeU16BE outMsg pos EXT_PRE_SHARED_KEY
+                            writeU16BE outMsg (pos + 2) 2
+                            writeU16BE outMsg (pos + 4) selId
+                            pos <- pos + 6
+                        | None -> ()
+                        Ok {
+                            BytesWritten = pos
+                            Admission = suiteAdm
+                            WarningTag = Symmetric.warningCodeString suiteAdm.Warning
+                        }
+
+    let encodeHelloRetryRequestInto
+        (opts: PolicyOptions)
+        (sessionIdEcho: ReadOnlyView<int>)
+        (suite: TlsCipherSuite)
+        (selectedGroup: int)
+        (cookieOpt: ReadOnlyView<int>)
+        (outMsg: View<int>) : Result<EncodedHelloResult, HandshakeCodecError> =
+        let sidLen = View.length sessionIdEcho
+        let ckLen = View.length cookieOpt
+        if sidLen > 32 then
+            Octets.zeroize outMsg
+            Error HsIllegalParameter
+        elif not (Octets.allOctetsValid sessionIdEcho) || not (Octets.allOctetsValid cookieOpt) then
+            Octets.zeroize outMsg
+            Error HsInvalidOctet
+        else
+            let suiteCode = RecordLayer.cipherSuiteWireCode suite
+            match admitSuiteCode opts suiteCode, admitNamedGroup opts selectedGroup with
+            | Error e, _ ->
+                Octets.zeroize outMsg
+                Error e
+            | _, Error e ->
+                Octets.zeroize outMsg
+                Error e
+            | Ok (_, suiteAdm), Ok _ ->
+                let cookieExtSize = if ckLen > 0 then 4 + 2 + ckLen else 0
+                let extTotalLen = (4 + 2) + (4 + 2) + cookieExtSize
+                let bodyLen = 2 + 32 + 1 + sidLen + 2 + 1 + 2 + extTotalLen
+                let totalLen = 4 + bodyLen
+                if extTotalLen > 65535 || bodyLen > 16777215 then
+                    Octets.zeroize outMsg
+                    Error HsIllegalParameter
+                elif View.length outMsg < totalLen then
+                    Octets.zeroize outMsg
+                    Error HsBufferTooSmall
+                else
+                    outMsg.[0] <- HS_SERVER_HELLO
+                    writeU24BE outMsg 1 bodyLen
+                    let mutable pos = 4
+                    writeU16BE outMsg pos TLS_LEGACY_VERSION
+                    pos <- pos + 2
+                    copyArrIntoView hrrMagicRandom outMsg pos 32
+                    pos <- pos + 32
+                    outMsg.[pos] <- sidLen
+                    pos <- pos + 1
+                    copyViewInto sessionIdEcho outMsg pos
+                    pos <- pos + sidLen
+                    writeU16BE outMsg pos suiteCode
+                    pos <- pos + 2
+                    outMsg.[pos] <- 0
+                    pos <- pos + 1
+                    writeU16BE outMsg pos extTotalLen
+                    pos <- pos + 2
+                    writeU16BE outMsg pos EXT_SUPPORTED_VERSIONS
+                    writeU16BE outMsg (pos + 2) 2
+                    writeU16BE outMsg (pos + 4) TLS_VERSION_13
+                    pos <- pos + 6
+                    writeU16BE outMsg pos EXT_KEY_SHARE
+                    writeU16BE outMsg (pos + 2) 2
+                    writeU16BE outMsg (pos + 4) selectedGroup
+                    pos <- pos + 6
+                    if ckLen > 0 then
+                        writeU16BE outMsg pos EXT_COOKIE
+                        writeU16BE outMsg (pos + 2) (2 + ckLen)
+                        writeU16BE outMsg (pos + 4) ckLen
+                        pos <- pos + 6
+                        copyViewInto cookieOpt outMsg pos
+                        pos <- pos + ckLen
+                    Ok {
+                        BytesWritten = pos
+                        Admission = suiteAdm
+                        WarningTag = Symmetric.warningCodeString suiteAdm.Warning
+                    }
+
+    let parseServerHello (opts: PolicyOptions) (msg: ReadOnlyView<int>) : Result<ParsedServerHello, HandshakeCodecError> =
+        match parseHandshakeHeader msg with
+        | Error e -> Error e
+        | Ok hdr ->
+            if hdr.MsgType <> HsMsgServerHello then
+                Error HsIllegalParameter
+            elif hdr.BodyLength < 34 then
+                Error HsDecodeError
+            else
+                // RFC 8446 §4.1.3: check mandatory downgrade sentinels in random[24..31] BEFORE
+                // rejecting legacy TLS <= 1.2 versions or extensionless ServerHello framing!
+                let randOff = 6
+                let randView = View.slice 6 37 msg
+                let isHrr = isHrrMagicRandom randView
+                if not isHrr && hasDowngradeSentinel randView then
+                    Error HsDowngradeDetected
+                elif hdr.BodyLength < 40 then
+                    Error HsDecodeError
+                else
+                    let endMsg = 4 + hdr.BodyLength
+                    let legVer = readU16BE msg 4
+                    if legVer <> TLS_LEGACY_VERSION then
+                        Error HsProtocolVersionRejected
+                    else
+                        let sidLen = msg.[38] &&& 255
+                        if sidLen > 32 || 39 + sidLen + 5 > endMsg then
+                            Error HsDecodeError
+                        else
+                            let sidOff = 39
+                            let suiteOff = sidOff + sidLen
+                            let suiteCode = readU16BE msg suiteOff
+                            let compByte = msg.[suiteOff + 2] &&& 255
+                            if compByte <> 0 then
+                                Error HsIllegalParameter
+                            else
+                                let extLenOff = suiteOff + 3
+                                let extTotalLen = readU16BE msg extLenOff
+                                if extLenOff + 2 + extTotalLen <> endMsg then
+                                    Error HsDecodeError
+                                else
+                                    match admitSuiteCode opts suiteCode with
+                                    | Error e -> Error e
+                                    | Ok (selSuite, suiteAdm) ->
+                                        let seenExts : int array = Array.zeroCreate 16
+                                        let mutable seenCount = 0
+                                        let mutable p = extLenOff + 2
+                                        let mutable err : option<HandshakeCodecError> = None
+                                        let mutable hasSv13 = false
+                                        let mutable hasKs = false
+                                        let mutable selGroup = 0
+                                        let mutable ksOff = 0
+                                        let mutable ksLen = 0
+                                        let mutable hasCookie = false
+                                        let mutable ckOff = 0
+                                        let mutable ckLen = 0
+                                        let mutable hasPsk = false
+                                        let mutable selPskId = 0
+                                        while p < endMsg && (match err with | None -> true | Some _ -> false) do
+                                            if p + 4 > endMsg then
+                                                err <- Some HsDecodeError
+                                            else
+                                                let et = readU16BE msg p
+                                                let el = readU16BE msg (p + 2)
+                                                let dataOff = p + 4
+                                                if dataOff + el > endMsg then
+                                                    err <- Some HsDecodeError
+                                                elif seenContains seenExts seenCount et then
+                                                    err <- Some HsDuplicateExtension
+                                                elif seenCount >= 16 then
+                                                    err <- Some HsIllegalParameter
+                                                else
+                                                    seenExts.[seenCount] <- et
+                                                    seenCount <- seenCount + 1
+                                                    if et = EXT_SUPPORTED_VERSIONS then
+                                                        if el <> 2 then err <- Some HsDecodeError
+                                                        elif readU16BE msg dataOff <> TLS_VERSION_13 then err <- Some HsProtocolVersionRejected
+                                                        else hasSv13 <- true
+                                                    elif et = EXT_KEY_SHARE then
+                                                        hasKs <- true
+                                                        if isHrr then
+                                                            if el <> 2 then err <- Some HsDecodeError
+                                                            else selGroup <- readU16BE msg dataOff
+                                                        else
+                                                            if el < 4 then err <- Some HsDecodeError
+                                                            else
+                                                                let g = readU16BE msg dataOff
+                                                                let kl = readU16BE msg (dataOff + 2)
+                                                                if 4 + kl <> el then err <- Some HsDecodeError
+                                                                else
+                                                                    selGroup <- g
+                                                                    ksOff <- dataOff + 4
+                                                                    ksLen <- kl
+                                                    elif et = EXT_COOKIE then
+                                                        if not isHrr then err <- Some HsUnsupportedExtension
+                                                        elif el < 3 then err <- Some HsDecodeError
+                                                        else
+                                                            let cl = readU16BE msg dataOff
+                                                            if cl <= 0 || 2 + cl <> el then err <- Some HsDecodeError
+                                                            else
+                                                                hasCookie <- true
+                                                                ckOff <- dataOff + 2
+                                                                ckLen <- cl
+                                                    elif et = EXT_PRE_SHARED_KEY then
+                                                        if isHrr || el <> 2 then err <- Some HsIllegalParameter
+                                                        else
+                                                            hasPsk <- true
+                                                            selPskId <- readU16BE msg dataOff
+                                                    else
+                                                        // RFC 8446 §4.1.3: ServerHello MUST NOT carry unsolicited extensions
+                                                        err <- Some HsUnsupportedExtension
+                                                    p <- dataOff + el
+                                        match err with
+                                        | Some e -> Error e
+                                        | None ->
+                                            if not hasSv13 then
+                                                Error HsProtocolVersionRejected
+                                            elif not hasKs then
+                                                Error HsMissingExtension
+                                            else
+                                                match admitNamedGroup opts selGroup, keyShareServerLength selGroup with
+                                                | Error e, _ -> Error e
+                                                | _, Error e -> Error e
+                                                | Ok grpAdm, Ok expSrvLen ->
+                                                    if not isHrr && ksLen <> expSrvLen then
+                                                        Error HsInvalidKeyShareLength
+                                                    else
+                                                        Ok {
+                                                            IsHelloRetryRequest = isHrr
+                                                            RandomOffset = randOff
+                                                            SessionIdOffset = sidOff
+                                                            SessionIdLength = sidLen
+                                                            SelectedSuite = selSuite
+                                                            SuiteAdmission = suiteAdm
+                                                            SuiteWarningTag = Symmetric.warningCodeString suiteAdm.Warning
+                                                            SelectedGroup = selGroup
+                                                            GroupAdmission = grpAdm
+                                                            KeyShareOffset = ksOff
+                                                            KeyShareLength = ksLen
+                                                            HasCookie = hasCookie
+                                                            CookieOffset = ckOff
+                                                            CookieLength = ckLen
+                                                            HasPreSharedKey = hasPsk
+                                                            SelectedPskIdentity = selPskId
+                                                        }
+
+    // =========================================================================
+    // RFC 8446 §4.3.1 EncryptedExtensions & §4.3.2 CertificateRequest
+    // =========================================================================
+
+    let encodeEncryptedExtensionsInto
+        (alpnProtocol: ReadOnlyView<int>)
+        (ackServerName: bool)
+        (outMsg: View<int>) : Result<int, HandshakeCodecError> =
+        let alpnLen = View.length alpnProtocol
+        if alpnLen > 255 then
+            Octets.zeroize outMsg
+            Error HsIllegalParameter
+        elif not (Octets.allOctetsValid alpnProtocol) then
+            Octets.zeroize outMsg
+            Error HsInvalidOctet
+        else
+            let sniSize = if ackServerName then 4 else 0
+            let alpnSize = if alpnLen > 0 then 4 + 2 + 1 + alpnLen else 0
+            let extTotal = sniSize + alpnSize
+            let totalLen = 4 + 2 + extTotal
+            if View.length outMsg < totalLen then
+                Octets.zeroize outMsg
+                Error HsBufferTooSmall
+            else
+                outMsg.[0] <- HS_ENCRYPTED_EXTENSIONS
+                writeU24BE outMsg 1 (2 + extTotal)
+                writeU16BE outMsg 4 extTotal
+                let mutable pos = 6
+                if ackServerName then
+                    writeU16BE outMsg pos EXT_SERVER_NAME
+                    writeU16BE outMsg (pos + 2) 0
+                    pos <- pos + 4
+                if alpnLen > 0 then
+                    writeU16BE outMsg pos EXT_ALPN
+                    writeU16BE outMsg (pos + 2) (3 + alpnLen)
+                    writeU16BE outMsg (pos + 4) (1 + alpnLen)
+                    outMsg.[pos + 6] <- alpnLen
+                    copyViewInto alpnProtocol outMsg (pos + 7)
+                    pos <- pos + 7 + alpnLen
+                Ok pos
+
+    let parseEncryptedExtensions (msg: ReadOnlyView<int>) : Result<ParsedEncryptedExtensions, HandshakeCodecError> =
+        match parseHandshakeHeader msg with
+        | Error e -> Error e
+        | Ok hdr ->
+            if hdr.MsgType <> HsMsgEncryptedExtensions then
+                Error HsIllegalParameter
+            elif hdr.BodyLength < 2 then
+                Error HsDecodeError
+            else
+                let endMsg = 4 + hdr.BodyLength
+                let extTotal = readU16BE msg 4
+                if 6 + extTotal <> endMsg then
+                    Error HsDecodeError
+                else
+                    let seenExts : int array = Array.zeroCreate 16
+                    let mutable seenCount = 0
+                    let mutable p = 6
+                    let mutable err : option<HandshakeCodecError> = None
+                    let mutable hasAlpn = false
+                    let mutable alpnOff = 0
+                    let mutable alpnLen = 0
+                    let mutable hasSniAck = false
+                    while p < endMsg && (match err with | None -> true | Some _ -> false) do
+                        if p + 4 > endMsg then err <- Some HsDecodeError
+                        else
+                            let et = readU16BE msg p
+                            let el = readU16BE msg (p + 2)
+                            let dataOff = p + 4
+                            if dataOff + el > endMsg then err <- Some HsDecodeError
+                            elif seenContains seenExts seenCount et then err <- Some HsDuplicateExtension
+                            elif seenCount >= 16 then err <- Some HsIllegalParameter
+                            else
+                                seenExts.[seenCount] <- et
+                                seenCount <- seenCount + 1
+                                if et = EXT_SERVER_NAME then
+                                    if el <> 0 then err <- Some HsDecodeError
+                                    else hasSniAck <- true
+                                elif et = EXT_ALPN then
+                                    if el < 4 then err <- Some HsDecodeError
+                                    else
+                                        let ll = readU16BE msg dataOff
+                                        let pl = msg.[dataOff + 2] &&& 255
+                                        if pl <= 0 || 2 + ll <> el || 1 + pl <> ll then
+                                            err <- Some HsDecodeError
+                                        else
+                                            hasAlpn <- true
+                                            alpnOff <- dataOff + 3
+                                            alpnLen <- pl
+                                elif et = EXT_SUPPORTED_GROUPS then
+                                    // RFC 8446 §4.2.7: server MAY send supported_groups in EncryptedExtensions
+                                    if el < 4 then err <- Some HsDecodeError
+                                    else
+                                        let gl = readU16BE msg dataOff
+                                        if gl < 2 || (gl &&& 1) <> 0 || 2 + gl <> el then
+                                            err <- Some HsDecodeError
+                                elif et = EXT_SUPPORTED_VERSIONS || et = EXT_KEY_SHARE || et = EXT_PRE_SHARED_KEY
+                                     || et = EXT_COOKIE || et = EXT_SIGNATURE_ALGORITHMS || et = EXT_PSK_KEY_EXCHANGE_MODES
+                                     || et = 0x0005 || et = 0x002F || et = 0x0032 then
+                                    // RFC 8446 §4.2: recognized extension prohibited in EncryptedExtensions
+                                    err <- Some HsIllegalParameter
+                                else
+                                    // RFC 8446 §4.2 / §4.3.1: unsolicited or unrecognized extension in EncryptedExtensions
+                                    err <- Some HsUnsupportedExtension
+                                p <- dataOff + el
+                    match err with
+                    | Some e -> Error e
+                    | None ->
+                        Ok {
+                            HasAlpn = hasAlpn
+                            AlpnProtocolOffset = alpnOff
+                            AlpnProtocolLength = alpnLen
+                            HasServerNameAck = hasSniAck
+                        }
+
+    let encodeCertificateRequestInto
+        (opts: PolicyOptions)
+        (context: ReadOnlyView<int>)
+        (sigAlgs: ReadOnlyView<int>)
+        (outMsg: View<int>) : Result<int, HandshakeCodecError> =
+        let ctxLen = View.length context
+        let sigCount = View.length sigAlgs
+        // sig_algs extension overhead is 6 bytes, so extTotal = 6 + sigCount * 2 <= 65535 -> sigCount <= 32764
+        if ctxLen > 255 || sigCount <= 0 || sigCount > 32764 then
+            Octets.zeroize outMsg
+            Error HsIllegalParameter
+        elif not (Octets.allOctetsValid context) then
+            Octets.zeroize outMsg
+            Error HsInvalidOctet
+        else
+            // Outbound strict per-item admission (SAFESSL-ADL-04, SAFESSL-ADL-10)
+            let mutable sigErr : option<HandshakeCodecError> = None
+            let mutable i = 0
+            while i < sigCount && (match sigErr with | None -> true | Some _ -> false) do
+                match signatureSchemeFromWireCode opts sigAlgs.[i] with
+                | Ok _ -> ()
+                | Error e -> sigErr <- Some e
+                i <- i + 1
+            match sigErr with
+            | Some e ->
+                Octets.zeroize outMsg
+                Error e
+            | None ->
+                let extTotal = 4 + 2 + sigCount * 2
+                let bodyLen = 1 + ctxLen + 2 + extTotal
+                let totalLen = 4 + bodyLen
+                if extTotal > 65535 || bodyLen > 16777215 then
+                    Octets.zeroize outMsg
+                    Error HsIllegalParameter
+                elif View.length outMsg < totalLen then
+                    Octets.zeroize outMsg
+                    Error HsBufferTooSmall
+                else
+                    outMsg.[0] <- HS_CERTIFICATE_REQUEST
+                    writeU24BE outMsg 1 bodyLen
+                    outMsg.[4] <- ctxLen
+                    copyViewInto context outMsg 5
+                    let mutable pos = 5 + ctxLen
+                    writeU16BE outMsg pos extTotal
+                    pos <- pos + 2
+                    writeU16BE outMsg pos EXT_SIGNATURE_ALGORITHMS
+                    writeU16BE outMsg (pos + 2) (2 + sigCount * 2)
+                    writeU16BE outMsg (pos + 4) (sigCount * 2)
+                    pos <- pos + 6
+                    i <- 0
+                    while i < sigCount do
+                        writeU16BE outMsg pos sigAlgs.[i]
+                        pos <- pos + 2
+                        i <- i + 1
+                    Ok pos
+
+    let parseCertificateRequest (opts: PolicyOptions) (msg: ReadOnlyView<int>) : Result<ParsedCertificateRequest, HandshakeCodecError> =
+        match parseHandshakeHeader msg with
+        | Error e -> Error e
+        | Ok hdr ->
+            if hdr.MsgType <> HsMsgCertificateRequest then
+                Error HsIllegalParameter
+            elif hdr.BodyLength < 3 then
+                Error HsDecodeError
+            else
+                let endMsg = 4 + hdr.BodyLength
+                let ctxLen = msg.[4] &&& 255
+                let extLenOff = 5 + ctxLen
+                if extLenOff + 2 > endMsg then
+                    Error HsDecodeError
+                else
+                    let extTotal = readU16BE msg extLenOff
+                    if extLenOff + 2 + extTotal <> endMsg then
+                        Error HsDecodeError
+                    else
+                        let seenExts : int array = Array.zeroCreate 16
+                        let mutable seenCount = 0
+                        let mutable p = extLenOff + 2
+                        let mutable sigOff = -1
+                        let mutable sigLen = 0
+                        let mutable err : option<HandshakeCodecError> = None
+                        while p < endMsg && (match err with | None -> true | Some _ -> false) do
+                            if p + 4 > endMsg then err <- Some HsDecodeError
+                            else
+                                let et = readU16BE msg p
+                                let el = readU16BE msg (p + 2)
+                                let dataOff = p + 4
+                                if dataOff + el > endMsg then err <- Some HsDecodeError
+                                elif seenContains seenExts seenCount et then err <- Some HsDuplicateExtension
+                                elif seenCount >= 16 then err <- Some HsIllegalParameter
+                                else
+                                    seenExts.[seenCount] <- et
+                                    seenCount <- seenCount + 1
+                                    if et = EXT_SIGNATURE_ALGORITHMS then
+                                        sigOff <- dataOff
+                                        sigLen <- el
+                                    elif et = EXT_SUPPORTED_VERSIONS || et = EXT_KEY_SHARE || et = EXT_PRE_SHARED_KEY
+                                         || et = EXT_COOKIE || et = EXT_SERVER_NAME || et = EXT_ALPN
+                                         || et = EXT_SUPPORTED_GROUPS || et = EXT_PSK_KEY_EXCHANGE_MODES then
+                                        // RFC 8446 §4.2: recognized extension prohibited in CertificateRequest
+                                        err <- Some HsIllegalParameter
+                                    p <- dataOff + el
+                        match err with
+                        | Some e -> Error e
+                        | None ->
+                            if sigOff < 0 then Error HsMissingExtension
+                            else
+                                match parseSigAlgsExt opts msg sigOff sigLen with
+                                | Error e -> Error e
+                                | Ok (alg, code) ->
+                                    Ok {
+                                        ContextOffset = 5
+                                        ContextLength = ctxLen
+                                        SelectedSigAlg = alg
+                                        SelectedSigWireCode = code
+                                    }
+
+    // =========================================================================
+    // RFC 8446 §4.4.2 Certificate, §4.4.3 CertificateVerify, §4.4.4 Finished,
+    // §4.6.1 NewSessionTicket, §4.6.3 KeyUpdate
+    // =========================================================================
+
+    let encodeCertificateInto
+        (allowEmptyList: bool)
+        (context: ReadOnlyView<int>)
+        (certEntries: ReadOnlyView<int> array)
+        (outMsg: View<int>) : Result<int, HandshakeCodecError> =
+        let ctxLen = View.length context
+        let n = certEntries.Length
+        if ctxLen > 255 || (not allowEmptyList && n <= 0) || n > MAX_CERT_ENTRIES then
+            Octets.zeroize outMsg
+            Error HsIllegalParameter
+        elif not (Octets.allOctetsValid context) then
+            Octets.zeroize outMsg
+            Error HsInvalidOctet
+        else
+            let mutable listBytes = 0
+            let mutable valid = true
+            let mutable i = 0
+            while i < n && valid do
+                let cl = View.length certEntries.[i]
+                if cl <= 0 || cl > 65535 || not (Octets.allOctetsValid certEntries.[i]) then
+                    valid <- false
+                else
+                    listBytes <- listBytes + 3 + cl + 2
+                i <- i + 1
+            if not valid then
+                Octets.zeroize outMsg
+                Error HsIllegalParameter
+            else
+                let bodyLen = 1 + ctxLen + 3 + listBytes
+                let totalLen = 4 + bodyLen
+                if View.length outMsg < totalLen then
+                    Octets.zeroize outMsg
+                    Error HsBufferTooSmall
+                else
+                    outMsg.[0] <- HS_CERTIFICATE
+                    writeU24BE outMsg 1 bodyLen
+                    outMsg.[4] <- ctxLen
+                    copyViewInto context outMsg 5
+                    let mutable pos = 5 + ctxLen
+                    writeU24BE outMsg pos listBytes
+                    pos <- pos + 3
+                    i <- 0
+                    while i < n do
+                        let entry = certEntries.[i]
+                        let cl = View.length entry
+                        writeU24BE outMsg pos cl
+                        pos <- pos + 3
+                        copyViewInto entry outMsg pos
+                        pos <- pos + cl
+                        // empty entry extensions
+                        writeU16BE outMsg pos 0
+                        pos <- pos + 2
+                        i <- i + 1
+                    Ok pos
+
+    let parseCertificate (allowEmptyList: bool) (msg: ReadOnlyView<int>) : Result<ParsedCertificateMessage, HandshakeCodecError> =
+        match parseHandshakeHeader msg with
+        | Error e -> Error e
+        | Ok hdr ->
+            if hdr.MsgType <> HsMsgCertificate then
+                Error HsIllegalParameter
+            elif hdr.BodyLength < 4 then
+                Error HsDecodeError
+            else
+                let endMsg = 4 + hdr.BodyLength
+                let ctxLen = msg.[4] &&& 255
+                let listLenOff = 5 + ctxLen
+                if listLenOff + 3 > endMsg then
+                    Error HsDecodeError
+                else
+                    let listLen = readU24BE msg listLenOff
+                    if listLenOff + 3 + listLen <> endMsg then
+                        Error HsDecodeError
+                    else
+                        let offs : int array = Array.zeroCreate MAX_CERT_ENTRIES
+                        let lens : int array = Array.zeroCreate MAX_CERT_ENTRIES
+                        let mutable count = 0
+                        let mutable p = listLenOff + 3
+                        let mutable err : option<HandshakeCodecError> = None
+                        while p < endMsg && (match err with | None -> true | Some _ -> false) do
+                            if p + 3 > endMsg then err <- Some HsDecodeError
+                            else
+                                let cl = readU24BE msg p
+                                if cl <= 0 || p + 3 + cl + 2 > endMsg then
+                                    err <- Some HsDecodeError
+                                else
+                                    let extLen = readU16BE msg (p + 3 + cl)
+                                    let extStart = p + 3 + cl + 2
+                                    let extEnd = extStart + extLen
+                                    if extEnd > endMsg then
+                                        err <- Some HsDecodeError
+                                    elif count >= MAX_CERT_ENTRIES then
+                                        err <- Some HsIllegalParameter
+                                    else
+                                        // RFC 8446 §4.4.2: strictly validate certificate entry extension framing & duplicates
+                                        let seenEntryExts : int array = Array.zeroCreate 16
+                                        let mutable seenEntryCount = 0
+                                        let mutable ep = extStart
+                                        while ep < extEnd && (match err with | None -> true | Some _ -> false) do
+                                            if ep + 4 > extEnd then err <- Some HsDecodeError
+                                            else
+                                                let et = readU16BE msg ep
+                                                let el = readU16BE msg (ep + 2)
+                                                if ep + 4 + el > extEnd then err <- Some HsDecodeError
+                                                elif seenContains seenEntryExts seenEntryCount et then err <- Some HsDuplicateExtension
+                                                elif seenEntryCount >= 16 then err <- Some HsIllegalParameter
+                                                elif et = EXT_SUPPORTED_VERSIONS || et = EXT_KEY_SHARE || et = EXT_PRE_SHARED_KEY
+                                                     || et = EXT_COOKIE || et = EXT_SERVER_NAME || et = EXT_ALPN
+                                                     || et = EXT_SUPPORTED_GROUPS || et = EXT_SIGNATURE_ALGORITHMS
+                                                     || et = EXT_PSK_KEY_EXCHANGE_MODES || et = 0x002F || et = 0x0030 || et = 0x0032 then
+                                                    // RFC 8446 §4.2: recognized extension prohibited in Certificate entry
+                                                    err <- Some HsIllegalParameter
+                                                else
+                                                    seenEntryExts.[seenEntryCount] <- et
+                                                    seenEntryCount <- seenEntryCount + 1
+                                                    ep <- ep + 4 + el
+                                        match err with
+                                        | Some _ -> ()
+                                        | None ->
+                                            if ep <> extEnd then
+                                                err <- Some HsDecodeError
+                                            else
+                                                offs.[count] <- p + 3
+                                                lens.[count] <- cl
+                                                count <- count + 1
+                                                p <- extEnd
+                        match err with
+                        | Some e -> Error e
+                        | None ->
+                            if (not allowEmptyList && count <= 0) || p <> endMsg then Error HsDecodeError
+                            else
+                                Ok {
+                                    ContextOffset = 5
+                                    ContextLength = ctxLen
+                                    EntryCount = count
+                                    EntryOffsets = offs
+                                    EntryLengths = lens
+                                }
+
+    let encodeCertificateVerifyInto
+        (opts: PolicyOptions)
+        (alg: PqSignatureAlg)
+        (sigBytes: ReadOnlyView<int>)
+        (outMsg: View<int>) : Result<int, HandshakeCodecError> =
+        match admitPqSigAlg opts alg with
+        | Error e ->
+            Octets.zeroize outMsg
+            Error e
+        | Ok _ ->
+            let sl = View.length sigBytes
+            let expSl = PkixOids.expectedSignatureBytes alg
+            if sl <> expSl then
+                Octets.zeroize outMsg
+                Error HsIllegalParameter
+            elif not (Octets.allOctetsValid sigBytes) then
+                Octets.zeroize outMsg
+                Error HsInvalidOctet
+            else
+                let bodyLen = 4 + sl
+                let totalLen = 4 + bodyLen
+                if View.length outMsg < totalLen then
+                    Octets.zeroize outMsg
+                    Error HsBufferTooSmall
+                else
+                    outMsg.[0] <- HS_CERTIFICATE_VERIFY
+                    writeU24BE outMsg 1 bodyLen
+                    writeU16BE outMsg 4 (signatureSchemeToWireCode alg)
+                    writeU16BE outMsg 6 sl
+                    copyViewInto sigBytes outMsg 8
+                    Ok totalLen
+
+    let parseCertificateVerify (opts: PolicyOptions) (msg: ReadOnlyView<int>) : Result<ParsedCertificateVerify, HandshakeCodecError> =
+        match parseHandshakeHeader msg with
+        | Error e -> Error e
+        | Ok hdr ->
+            if hdr.MsgType <> HsMsgCertificateVerify then
+                Error HsIllegalParameter
+            elif hdr.BodyLength < 4 then
+                Error HsDecodeError
+            else
+                let schemeCode = readU16BE msg 4
+                let sigLen = readU16BE msg 6
+                if 4 + sigLen <> hdr.BodyLength then
+                    Error HsDecodeError
+                else
+                    match signatureSchemeFromWireCode opts schemeCode with
+                    | Error e -> Error e
+                    | Ok (alg, _) ->
+                        if sigLen <> PkixOids.expectedSignatureBytes alg then
+                            Error HsIllegalParameter
+                        else
+                            Ok {
+                                Algorithm = alg
+                                WireSchemeCode = schemeCode
+                                SigOffset = 8
+                                SigLength = sigLen
+                            }
+
+    let encodeFinishedInto (verifyData: ReadOnlyView<int>) (outMsg: View<int>) : Result<int, HandshakeCodecError> =
+        let n = View.length verifyData
+        if n <> 32 && n <> 48 then
+            Octets.zeroize outMsg
+            Error HsIllegalParameter
+        elif not (Octets.allOctetsValid verifyData) then
+            Octets.zeroize outMsg
+            Error HsInvalidOctet
+        elif View.length outMsg < 4 + n then
+            Octets.zeroize outMsg
+            Error HsBufferTooSmall
+        else
+            outMsg.[0] <- HS_FINISHED
+            writeU24BE outMsg 1 n
+            copyViewInto verifyData outMsg 4
+            Ok (4 + n)
+
+    let parseFinished (expectedHashLen: int) (msg: ReadOnlyView<int>) : Result<int * int, HandshakeCodecError> =
+        if expectedHashLen <> 32 && expectedHashLen <> 48 then
+            Error HsIllegalParameter
+        else
+            match parseHandshakeHeader msg with
+            | Error e -> Error e
+            | Ok hdr ->
+                if hdr.MsgType <> HsMsgFinished then
+                    Error HsIllegalParameter
+                elif hdr.BodyLength <> expectedHashLen then
+                    Error HsDecodeError
+                else
+                    Ok (4, expectedHashLen)
+
+    let encodeNewSessionTicketInto
+        (lifetimeSeconds: int)
+        (ageAdd: int)
+        (nonce: ReadOnlyView<int>)
+        (ticket: ReadOnlyView<int>)
+        (outMsg: View<int>) : Result<int, HandshakeCodecError> =
+        let nLen = View.length nonce
+        let tLen = View.length ticket
+        if lifetimeSeconds <= 0 || lifetimeSeconds > MAX_TICKET_LIFETIME || nLen > 255 || tLen <= 0 || tLen > 65535 then
+            Octets.zeroize outMsg
+            Error HsIllegalParameter
+        elif not (Octets.allOctetsValid nonce) || not (Octets.allOctetsValid ticket) then
+            Octets.zeroize outMsg
+            Error HsInvalidOctet
+        else
+            let bodyLen = 4 + 4 + 1 + nLen + 2 + tLen + 2
+            let totalLen = 4 + bodyLen
+            if View.length outMsg < totalLen then
+                Octets.zeroize outMsg
+                Error HsBufferTooSmall
+            else
+                outMsg.[0] <- HS_NEW_SESSION_TICKET
+                writeU24BE outMsg 1 bodyLen
+                writeU32BE outMsg 4 lifetimeSeconds
+                writeU32BE outMsg 8 ageAdd
+                outMsg.[12] <- nLen
+                copyViewInto nonce outMsg 13
+                let mutable pos = 13 + nLen
+                writeU16BE outMsg pos tLen
+                pos <- pos + 2
+                copyViewInto ticket outMsg pos
+                pos <- pos + tLen
+                // empty extensions (no early_data / 0-RTT replay!)
+                writeU16BE outMsg pos 0
+                Ok (pos + 2)
+
+    let parseNewSessionTicket (msg: ReadOnlyView<int>) : Result<ParsedNewSessionTicket, HandshakeCodecError> =
+        match parseHandshakeHeader msg with
+        | Error e -> Error e
+        | Ok hdr ->
+            if hdr.MsgType <> HsMsgNewSessionTicket then
+                Error HsIllegalParameter
+            elif hdr.BodyLength < 13 then
+                Error HsDecodeError
+            else
+                let endMsg = 4 + hdr.BodyLength
+                let lifetime = readU32BE msg 4
+                let ageAdd = readU32BE msg 8
+                let nLen = msg.[12] &&& 255
+                let tLenOff = 13 + nLen
+                // RFC 8446 §4.6.1: ticket_lifetime == 0 is valid (means discard ticket); > 7 days (604800s) is illegal
+                if lifetime < 0 || lifetime > MAX_TICKET_LIFETIME then
+                    Error HsIllegalParameter
+                elif tLenOff + 2 > endMsg then
+                    Error HsDecodeError
+                else
+                    let tLen = readU16BE msg tLenOff
+                    let extLenOff = tLenOff + 2 + tLen
+                    if tLen <= 0 || extLenOff + 2 > endMsg then
+                        Error HsDecodeError
+                    else
+                        let extLen = readU16BE msg extLenOff
+                        if extLenOff + 2 + extLen <> endMsg then
+                            Error HsDecodeError
+                        else
+                            let seenExts : int array = Array.zeroCreate 16
+                            let mutable seenCount = 0
+                            let mutable ep = extLenOff + 2
+                            let mutable extErr : option<HandshakeCodecError> = None
+                            while ep < endMsg && (match extErr with | None -> true | Some _ -> false) do
+                                if ep + 4 > endMsg then extErr <- Some HsDecodeError
+                                else
+                                    let et = readU16BE msg ep
+                                    let el = readU16BE msg (ep + 2)
+                                    if ep + 4 + el > endMsg then extErr <- Some HsDecodeError
+                                    elif seenContains seenExts seenCount et then extErr <- Some HsDuplicateExtension
+                                    elif seenCount >= 16 then extErr <- Some HsIllegalParameter
+                                    elif et = EXT_SUPPORTED_VERSIONS || et = EXT_KEY_SHARE || et = EXT_PRE_SHARED_KEY
+                                         || et = EXT_COOKIE || et = EXT_SERVER_NAME || et = EXT_ALPN
+                                         || et = EXT_SUPPORTED_GROUPS || et = EXT_SIGNATURE_ALGORITHMS
+                                         || et = EXT_PSK_KEY_EXCHANGE_MODES || et = 0x0005 || et = 0x0012
+                                         || et = 0x002F || et = 0x0030 || et = 0x0032 then
+                                        // RFC 8446 §4.2: recognized extension prohibited in NewSessionTicket
+                                        extErr <- Some HsIllegalParameter
+                                    else
+                                        seenExts.[seenCount] <- et
+                                        seenCount <- seenCount + 1
+                                        ep <- ep + 4 + el
+                            match extErr with
+                            | Some e -> Error e
+                            | None ->
+                                Ok {
+                                    LifetimeSeconds = lifetime
+                                    AgeAdd = ageAdd
+                                    NonceOffset = 13
+                                    NonceLength = nLen
+                                    TicketOffset = tLenOff + 2
+                                    TicketLength = tLen
+                                }
+
+    let encodeKeyUpdateInto (mode: KeyUpdateMode) (outMsg: View<int>) : Result<int, HandshakeCodecError> =
+        if View.length outMsg < 5 then
+            Octets.zeroize outMsg
+            Error HsBufferTooSmall
+        else
+            outMsg.[0] <- HS_KEY_UPDATE
+            writeU24BE outMsg 1 1
+            outMsg.[4] <- match mode with | KeyUpdateNotRequested -> 0 | KeyUpdateRequested -> 1
+            Ok 5
+
+    let parseKeyUpdate (msg: ReadOnlyView<int>) : Result<KeyUpdateMode, HandshakeCodecError> =
+        match parseHandshakeHeader msg with
+        | Error e -> Error e
+        | Ok hdr ->
+            if hdr.MsgType <> HsMsgKeyUpdate then
+                Error HsIllegalParameter
+            elif hdr.BodyLength <> 1 then
+                Error HsDecodeError
+            else
+                let v = msg.[4] &&& 255
+                if v = 0 then Ok KeyUpdateNotRequested
+                elif v = 1 then Ok KeyUpdateRequested
+                else Error HsIllegalParameter

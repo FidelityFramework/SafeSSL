@@ -171,6 +171,9 @@ signature
     val verifyHandshakeFinished (ks: KeyScheduleState) (role: TrafficRole) (transcriptHash: ReadOnlyView<int>) (peerVerifyData: ReadOnlyView<int>) : Result<unit, KeyScheduleError>
     val deriveExporterInto (ks: KeyScheduleState) (label: ReadOnlyView<int>) (context: ReadOnlyView<int>) (outBuf: View<int>) : Result<int, KeyScheduleError>
     val deriveResumptionPskInto (ks: KeyScheduleState) (ticketNonce: ReadOnlyView<int>) (outPsk: View<int>) : Result<int, KeyScheduleError>
+    val deriveResumptionBinderKeyInto (ks: KeyScheduleState) (outBinderKey: View<int>) : Result<int, KeyScheduleError>
+    val computePskBinderInto (ks: KeyScheduleState) (partialChHash: ReadOnlyView<int>) (outBinder: View<int>) : Result<int, KeyScheduleError>
+    val verifyPskBinder (ks: KeyScheduleState) (partialChHash: ReadOnlyView<int>) (peerBinder: ReadOnlyView<int>) : Result<unit, KeyScheduleError>
 
     // Retirement & read-only zeroization checks (without leaking secret values)
     val retireKeySchedule (ks: KeyScheduleState) : unit
@@ -212,6 +215,7 @@ module KeySchedule : gradeZero =
     let lblIv : int array = [ 105; 118 ]
     let lblExporter : int array = [ 101; 120; 112; 111; 114; 116; 101; 114 ]
     let lblResumption : int array = [ 114; 101; 115; 117; 109; 112; 116; 105; 111; 110 ]
+    let lblResBinder : int array = [ 114; 101; 115; 32; 98; 105; 110; 100; 101; 114 ]
 
     type TranscriptState = {
         Suite: TlsCipherSuite
@@ -248,6 +252,7 @@ module KeySchedule : gradeZero =
         ScratchB: int array
         ZeroHashBuf: int array
         mutable Epoch: KeyScheduleEpoch
+        mutable HasPsk: bool
         mutable HsTrafficDerived: bool
         mutable AppTrafficDerived: bool
         mutable ResMasterDerived: bool
@@ -850,6 +855,7 @@ module KeySchedule : gradeZero =
 
     let retireKeySchedule (ks: KeyScheduleState) : unit =
         ks.Epoch <- EpochRetired
+        ks.HasPsk <- false
         ks.HsTrafficDerived <- false
         ks.AppTrafficDerived <- false
         ks.ResMasterDerived <- false
@@ -857,6 +863,7 @@ module KeySchedule : gradeZero =
 
     let retireWithError (ks: KeyScheduleState) (err: KeyScheduleError) : unit =
         ks.Epoch <- EpochRetired
+        ks.HasPsk <- false
         ks.HsTrafficDerived <- false
         ks.AppTrafficDerived <- false
         ks.ResMasterDerived <- false
@@ -892,6 +899,7 @@ module KeySchedule : gradeZero =
                 ScratchB = Array.zeroCreate MAX_HASH_LEN
                 ZeroHashBuf = Array.zeroCreate MAX_HASH_LEN
                 Epoch = EpochInitial
+                HasPsk = false
                 HsTrafficDerived = false
                 AppTrafficDerived = false
                 ResMasterDerived = false
@@ -986,6 +994,7 @@ module KeySchedule : gradeZero =
                     Error e
                 | Ok _ ->
                     ks.Epoch <- EpochEarly
+                    ks.HasPsk <- (pskLen > 0)
                     zeroizeScratch ks
                     Ok ()
         | _ ->
@@ -1453,3 +1462,113 @@ module KeySchedule : gradeZero =
             | Error e ->
                 retireWithError ks e
                 Error e
+
+    // RFC 8446 §7.1 Resumption PSK binder_key = Derive-Secret(Early Secret, "res binder", "")
+    let deriveResumptionBinderKeyInternal (ks: KeyScheduleState) (outBinderKey: View<int>) : Result<int, KeyScheduleError> =
+        let hlen = ks.HashLen
+        let earlyRo = View.slice 0 (hlen - 1) (View.asReadOnly (View.ofArray ks.EarlySecret))
+        let lblRo = View.asReadOnly (View.ofArray lblResBinder)
+        let emptyRo = emptyOctets ()
+        let dstView = View.slice 0 (hlen - 1) outBinderKey
+        let res =
+            if ks.IsSha384 then
+                Tls13Hkdf.deriveSecretSha384Into earlyRo lblRo emptyRo dstView
+            else
+                Tls13Hkdf.deriveSecretSha256Into earlyRo lblRo emptyRo dstView
+        match res with
+        | Ok () -> Ok hlen
+        | Error ce ->
+            Octets.zeroize outBinderKey
+            Error (mapCryptoErr ce)
+
+    let deriveResumptionBinderKeyInto (ks: KeyScheduleState) (outBinderKey: View<int>) : Result<int, KeyScheduleError> =
+        if ksIsRetired ks then
+            Octets.zeroize outBinderKey
+            Error KsScheduleRetired
+        elif (match ks.Epoch with | EpochEarly -> false | _ -> true) || not ks.HasPsk then
+            retireWithError ks KsInvalidStateTransition
+            Octets.zeroize outBinderKey
+            Error KsInvalidStateTransition
+        elif View.length outBinderKey < ks.HashLen then
+            retireWithError ks KsBufferTooSmall
+            Octets.zeroize outBinderKey
+            Error KsBufferTooSmall
+        else
+            match deriveResumptionBinderKeyInternal ks outBinderKey with
+            | Ok n -> Ok n
+            | Error e ->
+                retireWithError ks e
+                Error e
+
+    // RFC 8446 §4.2.11.2 PSK binder = HMAC(HKDF-Expand-Label(binder_key, "finished", "", H), Truncated-CH-Hash)
+    let computePskBinderInto
+        (ks: KeyScheduleState)
+        (partialChHash: ReadOnlyView<int>)
+        (outBinder: View<int>) : Result<int, KeyScheduleError> =
+        if ksIsRetired ks then
+            Octets.zeroize outBinder
+            Error KsScheduleRetired
+        elif (match ks.Epoch with | EpochEarly -> false | _ -> true) || not ks.HasPsk then
+            retireWithError ks KsInvalidStateTransition
+            Octets.zeroize outBinder
+            Error KsInvalidStateTransition
+        elif View.length partialChHash <> ks.HashLen then
+            retireWithError ks KsInvalidHashLength
+            Octets.zeroize outBinder
+            Error KsInvalidHashLength
+        elif View.length outBinder < ks.HashLen then
+            retireWithError ks KsBufferTooSmall
+            Octets.zeroize outBinder
+            Error KsBufferTooSmall
+        elif not (Octets.allOctetsValid partialChHash) then
+            retireWithError ks KsInvalidOctet
+            Octets.zeroize outBinder
+            Error KsInvalidOctet
+        else
+            let bkView = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ScratchA)
+            match deriveResumptionBinderKeyInternal ks bkView with
+            | Error e ->
+                retireWithError ks e
+                Octets.zeroize outBinder
+                Error e
+            | Ok _ ->
+                let bkRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchA))
+                let res = computeFinishedVerifyDataInternal ks.Suite bkRo partialChHash outBinder
+                zeroizeScratch ks
+                match res with
+                | Ok n -> Ok n
+                | Error e ->
+                    retireWithError ks e
+                    Octets.zeroize outBinder
+                    Error e
+
+    let verifyPskBinder
+        (ks: KeyScheduleState)
+        (partialChHash: ReadOnlyView<int>)
+        (peerBinder: ReadOnlyView<int>) : Result<unit, KeyScheduleError> =
+        if ksIsRetired ks then
+            Error KsScheduleRetired
+        elif (match ks.Epoch with | EpochEarly -> false | _ -> true) || not ks.HasPsk then
+            retireWithError ks KsInvalidStateTransition
+            Error KsInvalidStateTransition
+        elif View.length partialChHash <> ks.HashLen then
+            retireWithError ks KsInvalidHashLength
+            Error KsInvalidHashLength
+        elif not (Octets.allOctetsValid partialChHash) then
+            retireWithError ks KsInvalidOctet
+            Error KsInvalidOctet
+        else
+            let bkView = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ScratchA)
+            match deriveResumptionBinderKeyInternal ks bkView with
+            | Error e ->
+                retireWithError ks e
+                Error e
+            | Ok _ ->
+                let bkRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchA))
+                let res = verifyFinishedVerifyDataInternal ks.Suite bkRo partialChHash peerBinder
+                zeroizeScratch ks
+                match res with
+                | Ok () -> Ok ()
+                | Error e ->
+                    retireWithError ks e
+                    Error e
