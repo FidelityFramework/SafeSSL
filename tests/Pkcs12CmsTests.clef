@@ -1,0 +1,2006 @@
+///{ SafeSSL.Pkcs12CmsTests: Modern post-quantum PKCS#12 (AES-256-GCM + PBKDF2-SHA384/512/scrypt +
+     RFC 9579 PBMAC1) and RFC 5652/5083/9629 PQ CMS (SignedData + AuthEnvelopedData/KEMRecipientInfo)
+     self-contained controls and live OpenSSL 4.1.1 bidirectional CLI oracle driver (SafeSSL#28).
+     All helpers are module top-level (avoiding clef#234 nested closures) and bounded <= 16 direct
+     dynamic arrays per lexical block (Alex#78), with zero discards or permissive CLI fallbacks.
+}///
+module SafeSSL.Pkcs12CmsTests
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Mac.HmacSha384
+open Fidelity.Cryptography.Kem.Contracts
+open Fidelity.Cryptography.Kem.MlKem
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.MlDsa
+open Fidelity.Cryptography.Signature.SlhDsa
+open SafeSSL.Policy.Policy
+open SafeSSL.Asn1.Asn1
+open SafeSSL.Asn1.DerCodec
+open SafeSSL.Symmetric.Symmetric
+open SafeSSL.Kdf.Kdf
+open SafeSSL.Pkix.Pkix
+open SafeSSL.Pkix.PkixOids
+open SafeSSL.Pkix.X509Parser
+open SafeSSL.Pkcs.Pkcs
+open SafeSSL.Pkcs.Pkcs8
+open SafeSSL.Pkcs.Pkcs12
+open SafeSSL.Pkcs.Cms
+
+let toRo (a: int array) : ReadOnlyView<int> =
+    View.asReadOnly (View.ofArray a)
+
+let slicePrefix (a: int array) (len: int) : ReadOnlyView<int> =
+    if len > 0 && len <= a.Length then View.slice 0 (len - 1) (toRo a)
+    else
+        let emptySlice : int array = Array.zeroCreate 0
+        View.asReadOnly (View.ofArray emptySlice)
+
+let makeDetBytes (tag: int) (n: int) : int array =
+    let out : int array = Array.zeroCreate n
+    let mutable i = 0
+    while i < n do
+        out.[i] <- (tag * 41 + i * 23 + 13) &&& 255
+        i <- i + 1
+    out
+
+let isAllZero (a: int array) : bool =
+    let mutable acc = 0
+    let mutable i = 0
+    while i < a.Length do
+        acc <- acc ||| a.[i]
+        i <- i + 1
+    acc = 0
+
+let fillPoison (a: int array) : unit =
+    let mutable i = 0
+    while i < a.Length do
+        a.[i] <- 0xAA
+        i <- i + 1
+
+let cloneArr (a: int array) : int array =
+    let out : int array = Array.zeroCreate a.Length
+    let mutable i = 0
+    while i < a.Length do
+        out.[i] <- a.[i]
+        i <- i + 1
+    out
+
+let appendByte (a: int array) (b: int) : int array =
+    let out : int array = Array.zeroCreate (a.Length + 1)
+    let mutable i = 0
+    while i < a.Length do
+        out.[i] <- a.[i]
+        i <- i + 1
+    out.[a.Length] <- b
+    out
+
+let concatTwo (a: int array) (b: int array) : int array =
+    let out : int array = Array.zeroCreate (a.Length + b.Length)
+    let mutable i = 0
+    while i < a.Length do
+        out.[i] <- a.[i]
+        i <- i + 1
+    let mutable j = 0
+    while j < b.Length do
+        out.[a.Length + j] <- b.[j]
+        j <- j + 1
+    out
+
+let hexNibble (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 65 && c <= 70 then c - 55
+    elif c >= 97 && c <= 102 then c - 87
+    else -1
+
+let hexDecode (s: string) : Option<int array> =
+    let n = s.Length
+    if n = 0 || (n % 2) <> 0 then None
+    else
+        let out : int array = Array.zeroCreate (n / 2)
+        let mutable ok = true
+        let mutable i = 0
+        while i < n && ok do
+            let hi = hexNibble (int s.[i])
+            let lo = hexNibble (int s.[i + 1])
+            if hi < 0 || lo < 0 then ok <- false
+            else out.[i / 2] <- (hi <<< 4) ||| lo
+            i <- i + 2
+        if ok then Some out
+        else
+            Octets.zeroize (View.ofArray out)
+            None
+
+let hexNib (v: int) : string =
+    match v with
+    | 0 -> "0" | 1 -> "1" | 2 -> "2" | 3 -> "3"
+    | 4 -> "4" | 5 -> "5" | 6 -> "6" | 7 -> "7"
+    | 8 -> "8" | 9 -> "9" | 10 -> "a" | 11 -> "b"
+    | 12 -> "c" | 13 -> "d" | 14 -> "e" | _ -> "f"
+
+let writeHex (a: int array) (len: int) : unit =
+    let mutable i = 0
+    while i < len do
+        let b = a.[i] &&& 255
+        Console.write (hexNib (b >>> 4))
+        Console.write (hexNib (b &&& 15))
+        i <- i + 1
+
+let writeHexLine (a: int array) (len: int) : unit =
+    writeHex a len
+    Console.writeln ""
+
+let asciiBytes (s: string) : int array =
+    let n = s.Length
+    let out : int array = Array.zeroCreate n
+    let mutable i = 0
+    while i < n do
+        out.[i] <- (int s.[i]) &&& 255
+        i <- i + 1
+    out
+
+let zeroizeOpt (opt: Option<int array>) : unit =
+    match opt with
+    | Some a -> Octets.zeroize (View.ofArray a)
+    | None -> ()
+
+// --- Minimal DER X.509v3 certificate builder for self-contained unit controls ---
+let wrapDerTag (tag: int) (body: int array) : int array =
+    let len = body.Length
+    let hdr : int array =
+        if len < 0x80 then [ tag; len ]
+        elif len <= 0xFF then [ tag; 0x81; len ]
+        elif len <= 0xFFFF then [ tag; 0x82; (len >>> 8) &&& 255; len &&& 255 ]
+        else [ tag; 0x83; (len >>> 16) &&& 255; (len >>> 8) &&& 255; len &&& 255 ]
+    concatTwo hdr body
+
+let wrapDerSeq (body: int array) : int array = wrapDerTag 0x30 body
+let wrapDerSet (body: int array) : int array = wrapDerTag 0x31 body
+let wrapDerOctet (body: int array) : int array = wrapDerTag 0x04 body
+let wrapDerOid (oidBytes: int array) : int array = wrapDerTag 0x06 oidBytes
+let wrapDerBitString (bits: int array) : int array = wrapDerTag 0x03 (concatTwo [ 0x00 ] bits)
+let wrapDerCtxExp (tagNum: int) (inner: int array) : int array = wrapDerTag (0xA0 + tagNum) inner
+let wrapDerCtxImpPrim (tagNum: int) (body: int array) : int array = wrapDerTag (0x80 + tagNum) body
+
+let makeSimpleNameDer (cn: string) : int array =
+    let atv = wrapDerSeq (concatTwo (wrapDerOid [ 0x55; 0x04; 0x03 ]) (wrapDerTag 0x0C (asciiBytes cn)))
+    wrapDerSeq (wrapDerSet atv)
+
+let makeValidityDer () : int array =
+    let nb = wrapDerTag 0x17 (asciiBytes "260101000000Z")
+    let na = wrapDerTag 0x17 (asciiBytes "291231235959Z")
+    wrapDerSeq (concatTwo nb na)
+
+let makeMinimalX509Der (serialByte: int) (cn: string) (spkiAlgOid: int array) (spkiPk: int array) (sigAlgOid: int array) (sigBytes: int array) : int array =
+    let ver = wrapDerCtxExp 0 [ 0x02; 0x01; 0x02 ] // v3
+    let ser : int array = [ 0x02; 0x01; serialByte ]
+    let sigAlg = wrapDerSeq (wrapDerOid sigAlgOid)
+    let nameDer = makeSimpleNameDer cn
+    let validity = makeValidityDer ()
+    let spki = wrapDerSeq (concatTwo (wrapDerSeq (wrapDerOid spkiAlgOid)) (wrapDerBitString spkiPk))
+    let tbs1 = concatTwo (concatTwo ver ser) (concatTwo sigAlg nameDer)
+    let tbs2 = concatTwo (concatTwo validity nameDer) spki
+    let tbs = wrapDerSeq (concatTwo tbs1 tbs2)
+    wrapDerSeq (concatTwo (concatTwo tbs sigAlg) (wrapDerBitString sigBytes))
+
+let signMlDsaSelfCert (param: MlDsaParameterSet) (serialByte: int) (cn: string) (pk: int array) (sk: int array) : int array =
+    let alg = match param with | MlDsa44Param -> AlgMlDsa44 | MlDsa65Param -> AlgMlDsa65 | MlDsa87Param -> AlgMlDsa87
+    let oidBuf : int array = Array.zeroCreate 16
+    let oidLen = match Pkcs.writeAlgOidBytesInto (KeySignature alg) (View.ofArray oidBuf) with | Ok n -> n | Error _ -> 0
+    let oidArr : int array = Array.zeroCreate oidLen
+    let mutable oi = 0
+    while oi < oidLen do oidArr.[oi] <- oidBuf.[oi]; oi <- oi + 1
+    let ver = wrapDerCtxExp 0 [ 0x02; 0x01; 0x02 ]
+    let ser : int array = [ 0x02; 0x01; serialByte ]
+    let sigAlg = wrapDerSeq (wrapDerOid oidArr)
+    let nameDer = makeSimpleNameDer cn
+    let validity = makeValidityDer ()
+    let spki = wrapDerSeq (concatTwo sigAlg (wrapDerBitString pk))
+    let tbs = wrapDerSeq (concatTwo (concatTwo (concatTwo ver ser) (concatTwo sigAlg nameDer)) (concatTwo (concatTwo validity nameDer) spki))
+    let p = mlDsaParamsOf param
+    let sigBuf : int array = Array.zeroCreate p.SignatureBytes
+    let rnd32 = makeDetBytes (70 + serialByte) 32
+    let emptyCtx : int array = Array.zeroCreate 0
+    let signOk = match MlDsa.signPureInternal param (toRo sk) (toRo tbs) (toRo emptyCtx) (toRo rnd32) (View.ofArray sigBuf) with | Ok () -> true | Error _ -> false
+    Octets.zeroize (View.ofArray rnd32)
+    if signOk then wrapDerSeq (concatTwo (concatTwo tbs sigAlg) (wrapDerBitString sigBuf))
+    else Array.zeroCreate 0
+
+let signSlhDsaSelfCert (alg: PqSignatureAlg) (serialByte: int) (cn: string) (pk: int array) (sk: int array) : int array =
+    match Pkcs.mapSlhDsaParam alg with
+    | None -> Array.zeroCreate 0
+    | Some param ->
+        let oidBuf : int array = Array.zeroCreate 16
+        let oidLen = match Pkcs.writeAlgOidBytesInto (KeySignature alg) (View.ofArray oidBuf) with | Ok n -> n | Error _ -> 0
+        let oidArr : int array = Array.zeroCreate oidLen
+        let mutable oi = 0
+        while oi < oidLen do oidArr.[oi] <- oidBuf.[oi]; oi <- oi + 1
+        let ver = wrapDerCtxExp 0 [ 0x02; 0x01; 0x02 ]
+        let ser : int array = [ 0x02; 0x01; serialByte ]
+        let sigAlg = wrapDerSeq (wrapDerOid oidArr)
+        let nameDer = makeSimpleNameDer cn
+        let validity = makeValidityDer ()
+        let spki = wrapDerSeq (concatTwo sigAlg (wrapDerBitString pk))
+        let tbs = wrapDerSeq (concatTwo (concatTwo (concatTwo ver ser) (concatTwo sigAlg nameDer)) (concatTwo (concatTwo validity nameDer) spki))
+        let p = slhDsaParamsOf param
+        let sigBuf : int array = Array.zeroCreate p.SignatureBytes
+        let emptyCtx : int array = Array.zeroCreate 0
+        let signOk = match SlhDsa.signPureInternal param (toRo sk) (toRo tbs) (toRo emptyCtx) None (View.ofArray sigBuf) with | Ok () -> true | Error _ -> false
+        if signOk then wrapDerSeq (concatTwo (concatTwo tbs sigAlg) (wrapDerBitString sigBuf))
+        else Array.zeroCreate 0
+
+let encodeMlDsaPkcs8 (opts: PolicyOptions) (param: MlDsaParameterSet) (seed32: int array) : int array =
+    let outBuf : int array = Array.zeroCreate 128
+    let emptyExp : int array = Array.zeroCreate 0
+    match Pkcs8.encodeMlDsaPkcs8DerInto opts param Pkcs8FormatSeedOnly (toRo seed32) (toRo emptyExp) false (View.ofArray outBuf) with
+    | Ok n ->
+        let res : int array = Array.zeroCreate n
+        let mutable i = 0
+        while i < n do res.[i] <- outBuf.[i]; i <- i + 1
+        Octets.zeroize (View.ofArray outBuf)
+        res
+    | Error _ ->
+        Octets.zeroize (View.ofArray outBuf)
+        Array.zeroCreate 0
+
+let encodeMlKemPkcs8 (opts: PolicyOptions) (param: MlKemParameterSet) (seed64: int array) : int array =
+    let outBuf : int array = Array.zeroCreate 256
+    let emptyExp : int array = Array.zeroCreate 0
+    let is1024 = match param with | MlKem1024Param -> true | _ -> false
+    match Pkcs8.encodeMlKemPkcs8DerInto opts is1024 Pkcs8FormatSeedOnly (toRo seed64) (toRo emptyExp) false (View.ofArray outBuf) with
+    | Ok n ->
+        let res : int array = Array.zeroCreate n
+        let mutable i = 0
+        while i < n do res.[i] <- outBuf.[i]; i <- i + 1
+        Octets.zeroize (View.ofArray outBuf)
+        res
+    | Error _ ->
+        Octets.zeroize (View.ofArray outBuf)
+        Array.zeroCreate 0
+
+let findSubseq (hay: int array) (needle: int array) : int =
+    let mutable found = -1
+    let mutable i = 0
+    while i <= hay.Length - needle.Length && found < 0 do
+        let mutable eq = true
+        let mutable j = 0
+        while j < needle.Length && eq do
+            if hay.[i + j] <> needle.[j] then eq <- false
+            j <- j + 1
+        if eq then found <- i
+        i <- i + 1
+    found
+
+let assertP12Err (label: string) (expectedCode: int) (res: Result<'T, Pkcs12Error>) (passed: int array) (failed: int array) : unit =
+    match res with
+    | Error e when Pkcs12.pkcs12ErrCode e = expectedCode -> passed.[0] <- passed.[0] + 1
+    | Error e ->
+        let got = Pkcs12.pkcs12ErrCode e
+        Console.writeln $"FAIL {label} expected={expectedCode} got={got}"
+        failed.[0] <- failed.[0] + 1
+    | Ok _ ->
+        Console.writeln $"FAIL {label} expected Error got Ok"
+        failed.[0] <- failed.[0] + 1
+
+let assertCmsErr (label: string) (expectedCode: int) (res: Result<'T, CmsError>) (passed: int array) (failed: int array) : unit =
+    match res with
+    | Error e when Cms.cmsErrCode e = expectedCode -> passed.[0] <- passed.[0] + 1
+    | Error e ->
+        let got = Cms.cmsErrCode e
+        Console.writeln $"FAIL {label} expected={expectedCode} got={got}"
+        failed.[0] <- failed.[0] + 1
+    | Ok _ ->
+        Console.writeln $"FAIL {label} expected Error got Ok"
+        failed.[0] <- failed.[0] + 1
+
+let assertTrue (label: string) (cond: bool) (passed: int array) (failed: int array) : unit =
+    if cond then passed.[0] <- passed.[0] + 1
+    else
+        Console.write "FAIL "
+        Console.writeln label
+        failed.[0] <- failed.[0] + 1
+
+// Craft a PFX with RFC 9579 §5 test-vector A.6 defect: PBMAC1 PBKDF2-params omitting keyLength (MUST NOT accept).
+let buildOmittedKeyLenPbmac1Pfx () : int array =
+    let authSafe = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ]) (wrapDerCtxExp 0 (wrapDerOctet (wrapDerSeq [ 0x05; 0x00 ]))))
+    let macSalt = makeDetBytes 61 16
+    let prf = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x02; 0x0A ]) [ 0x05; 0x00 ])
+    // Omit optional keyLength INTEGER in PBKDF2-params!
+    let pbkPar = wrapDerSeq (concatTwo (concatTwo (wrapDerOctet macSalt) [ 0x02; 0x02; 0x03; 0xE8 ]) prf)
+    let kdfAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0C ]) pbkPar)
+    let pmAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0E ]) (wrapDerSeq (concatTwo kdfAlg prf)))
+    let digInfo = wrapDerSeq (concatTwo pmAlg (wrapDerOctet (makeDetBytes 62 48)))
+    let macData = wrapDerSeq (concatTwo (concatTwo digInfo (wrapDerOctet macSalt)) [ 0x02; 0x02; 0x03; 0xE8 ])
+    wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x03 ] authSafe) macData)
+
+// Craft a PBMAC1 PFX with RFC 7292 MacData defect: missing required macSalt (omitSalt=true) or non-canonical explicit iterations=1 (omitSalt=false).
+let buildBadMacDataTailPfx (omitSalt: bool) : int array =
+    let authSafe = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ]) (wrapDerCtxExp 0 (wrapDerOctet (wrapDerSeq [ 0x05; 0x00 ]))))
+    let macSalt = makeDetBytes 63 16
+    let prf = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x02; 0x0A ]) [ 0x05; 0x00 ])
+    let pbkPar = wrapDerSeq (concatTwo (concatTwo (wrapDerOctet macSalt) [ 0x02; 0x02; 0x03; 0xE8 ]) (concatTwo [ 0x02; 0x01; 0x30 ] prf))
+    let kdfAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0C ]) pbkPar)
+    let pmAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0E ]) (wrapDerSeq (concatTwo kdfAlg prf)))
+    let digInfo = wrapDerSeq (concatTwo pmAlg (wrapDerOctet (makeDetBytes 64 48)))
+    let macData =
+        if omitSalt then wrapDerSeq digInfo
+        else wrapDerSeq (concatTwo (concatTwo digInfo (wrapDerOctet macSalt)) [ 0x02; 0x01; 0x01 ])
+    wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x03 ] authSafe) macData)
+
+// Craft a PFX with legacy SHA-1 MacData to verify explicit Tier Red rejection (code 103).
+let buildLegacySha1MacPfx () : int array =
+    let authSafe = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ]) (wrapDerCtxExp 0 (wrapDerOctet (wrapDerSeq [ 0x05; 0x00 ]))))
+    let sha1Alg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2B; 0x0E; 0x03; 0x02; 0x1A ]) [ 0x05; 0x00 ])
+    let digInfo = wrapDerSeq (concatTwo sha1Alg (wrapDerOctet (makeDetBytes 9 20)))
+    let macData = wrapDerSeq (concatTwo (concatTwo digInfo (wrapDerOctet (makeDetBytes 10 16))) [ 0x02; 0x02; 0x08; 0x00 ])
+    wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x03 ] authSafe) macData)
+
+// Craft a PFX with valid RFC 9579 PBMAC1-SHA384 MAC over a legacy-PBE shroudedKeyBag (either 3DES Tier Red or AES-256-CBC).
+let buildValidPbmac1LegacyInnerPfx (opts: PolicyOptions) (password: int array) (isTierRed3Des: bool) : int array =
+    let pbeAlgDer =
+        if isTierRed3Des then
+            // 1.2.840.113549.1.12.1.3 (pbeWithSHAAnd3-KeyTripleDES-CBC)
+            wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x0C; 0x01; 0x03 ]) (wrapDerSeq (concatTwo (wrapDerOctet (makeDetBytes 31 16)) [ 0x02; 0x02; 0x08; 0x00 ])))
+        else
+            // PBES2(PBKDF2-SHA384, AES-256-CBC)
+            let prf = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x02; 0x0A ]) [ 0x05; 0x00 ])
+            let kdfPar = wrapDerSeq (concatTwo (concatTwo (wrapDerOctet (makeDetBytes 32 16)) [ 0x02; 0x02; 0x04; 0x00 ]) (concatTwo [ 0x02; 0x01; 0x20 ] prf))
+            let kdfAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0C ]) kdfPar)
+            let encAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x01; 0x2A ]) (wrapDerOctet (makeDetBytes 33 16)))
+            wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0D ]) (wrapDerSeq (concatTwo kdfAlg encAlg)))
+    let epki = wrapDerSeq (concatTwo pbeAlgDer (wrapDerOctet (makeDetBytes 34 32)))
+    let keyBag = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x0C; 0x0A; 0x01; 0x02 ]) (wrapDerCtxExp 0 epki))
+    let safeContents = wrapDerSeq keyBag
+    let keyCi = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ]) (wrapDerCtxExp 0 (wrapDerOctet safeContents)))
+    let authSafeBytes = wrapDerSeq keyCi
+    // Compute genuine PBMAC1-SHA384 MAC over authSafeBytes so verification reaches the inner PBE check!
+    let macSalt = makeDetBytes 35 16
+    let macKey : int array = Array.zeroCreate 48
+    let macVal : int array = Array.zeroCreate 48
+    let kdfOk = match Kdf.derivePbkdf2Sha384Into opts (toRo password) (toRo macSalt) 1000 (View.ofArray macKey) with | Ok _ -> true | Error _ -> false
+    let hmacOk = match HmacSha384.computeInto (toRo macKey) (toRo authSafeBytes) (View.ofArray macVal) with | Ok () -> true | Error _ -> false
+    Octets.zeroize (View.ofArray macKey)
+    if not kdfOk || not hmacOk then Array.zeroCreate 0
+    else
+        let prf = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x02; 0x0A ]) [ 0x05; 0x00 ])
+        let pbkPar = wrapDerSeq (concatTwo (concatTwo (wrapDerOctet macSalt) [ 0x02; 0x02; 0x03; 0xE8 ]) (concatTwo [ 0x02; 0x01; 0x30 ] prf))
+        let kdfAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0C ]) pbkPar)
+        let pmAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0E ]) (wrapDerSeq (concatTwo kdfAlg prf)))
+        let digInfo = wrapDerSeq (concatTwo pmAlg (wrapDerOctet macVal))
+        let macData = wrapDerSeq (concatTwo (concatTwo digInfo (wrapDerOctet macSalt)) [ 0x02; 0x02; 0x03; 0xE8 ])
+        let ciAuthSafe = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ]) (wrapDerCtxExp 0 (wrapDerOctet authSafeBytes)))
+        wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x03 ] ciAuthSafe) macData)
+
+// Craft a PFX with valid PBMAC1-SHA384 MAC over a PBES2(PBKDF2-SHA384, AES-256-GCM) shroudedKeyBag with bogus tag -> P12DecryptionFailed (306).
+let buildValidPbmac1BadGcmTagPfx (opts: PolicyOptions) (password: int array) : int array =
+    let prf = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x02; 0x0A ]) [ 0x05; 0x00 ])
+    let kdfPar = wrapDerSeq (concatTwo (concatTwo (wrapDerOctet (makeDetBytes 36 16)) [ 0x02; 0x02; 0x03; 0xE8 ]) (concatTwo [ 0x02; 0x01; 0x20 ] prf))
+    let kdfAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0C ]) kdfPar)
+    let gcmPar = wrapDerSeq (concatTwo (wrapDerOctet (makeDetBytes 37 12)) [ 0x02; 0x01; 0x10 ])
+    let encAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x01; 0x2E ]) gcmPar)
+    let pbeAlgDer = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0D ]) (wrapDerSeq (concatTwo kdfAlg encAlg)))
+    let epki = wrapDerSeq (concatTwo pbeAlgDer (wrapDerOctet (makeDetBytes 38 48)))
+    let keyBag = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x0C; 0x0A; 0x01; 0x02 ]) (wrapDerCtxExp 0 epki))
+    let safeContents = wrapDerSeq keyBag
+    let keyCi = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ]) (wrapDerCtxExp 0 (wrapDerOctet safeContents)))
+    let authSafeBytes = wrapDerSeq keyCi
+    let macSalt = makeDetBytes 39 16
+    let macKey : int array = Array.zeroCreate 48
+    let macVal : int array = Array.zeroCreate 48
+    let kdfOk = match Kdf.derivePbkdf2Sha384Into opts (toRo password) (toRo macSalt) 1000 (View.ofArray macKey) with | Ok _ -> true | Error _ -> false
+    let hmacOk = match HmacSha384.computeInto (toRo macKey) (toRo authSafeBytes) (View.ofArray macVal) with | Ok () -> true | Error _ -> false
+    Octets.zeroize (View.ofArray macKey)
+    if not kdfOk || not hmacOk then Array.zeroCreate 0
+    else
+        let pbkPar = wrapDerSeq (concatTwo (concatTwo (wrapDerOctet macSalt) [ 0x02; 0x02; 0x03; 0xE8 ]) (concatTwo [ 0x02; 0x01; 0x30 ] prf))
+        let mkdfAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0C ]) pbkPar)
+        let pmAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0E ]) (wrapDerSeq (concatTwo mkdfAlg prf)))
+        let digInfo = wrapDerSeq (concatTwo pmAlg (wrapDerOctet macVal))
+        let macData = wrapDerSeq (concatTwo (concatTwo digInfo (wrapDerOctet macSalt)) [ 0x02; 0x02; 0x03; 0xE8 ])
+        let ciAuthSafe = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ]) (wrapDerCtxExp 0 (wrapDerOctet authSafeBytes)))
+        wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x03 ] ciAuthSafe) macData)
+
+// Rewrite a valid exported PFX's MacData tail to RFC 9579 §4(c)-(d) form:
+// macSalt = "NOT USED" (04 08 ...), explicit iterations = 1 (02 01 01), matching RFC 9579 Appendix A.1-A.3.
+let rewritePfxMacDataExplicitIter1 (pfx: int array) : int array =
+    match Asn1.initDecoderForSlice (toRo pfx) with
+    | Error _ -> Array.zeroCreate 0
+    | Ok rootDec ->
+        let out =
+            match DerCodec.enterSequence rootDec with
+            | Error _ -> Array.zeroCreate 0
+            | Ok pfxSeq ->
+                match DerCodec.readTlv pfxSeq, DerCodec.readTlv pfxSeq, DerCodec.enterSequence pfxSeq with
+                | Ok _, Ok authSp, Ok macSeq ->
+                    match DerCodec.readTlv macSeq with
+                    | Ok digSp ->
+                        let authLen = (authSp.ValueStart - authSp.HeaderStart) + authSp.ValueLength
+                        let digLen = (digSp.ValueStart - digSp.HeaderStart) + digSp.ValueLength
+                        let authArr : int array = Array.zeroCreate authLen
+                        let digArr : int array = Array.zeroCreate digLen
+                        match Asn1.copyBoundRangeInto rootDec authSp.HeaderStart authLen (View.ofArray authArr), Asn1.copyBoundRangeInto rootDec digSp.HeaderStart digLen (View.ofArray digArr) with
+                        | Ok _, Ok _ ->
+                            let macData2 = wrapDerSeq (concatTwo (concatTwo digArr (wrapDerOctet (asciiBytes "NOT USED"))) [ 0x02; 0x01; 0x01 ])
+                            wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x03 ] authArr) macData2)
+                        | _ -> Array.zeroCreate 0
+                    | Error _ -> Array.zeroCreate 0
+                | _ -> Array.zeroCreate 0
+        Asn1.retireDecoder rootDec
+        out
+
+// Craft a PFX with legacy MD5 MacData (1.2.840.113549.2.5 -> Tier Red 103).
+let buildLegacyMd5MacPfx () : int array =
+    let authSafe = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ]) (wrapDerCtxExp 0 (wrapDerOctet (wrapDerSeq [ 0x05; 0x00 ]))))
+    let md5Alg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x02; 0x05 ]) [ 0x05; 0x00 ])
+    let digInfo = wrapDerSeq (concatTwo md5Alg (wrapDerOctet (makeDetBytes 9 16)))
+    let macData = wrapDerSeq (concatTwo (concatTwo digInfo (wrapDerOctet (makeDetBytes 10 16))) [ 0x02; 0x02; 0x08; 0x00 ])
+    wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x03 ] authSafe) macData)
+
+// Craft a PFX with genuine PBMAC1-SHA384 MAC over a shroudedKeyBag carrying custom pbeAlgDer.
+let buildValidPbmac1CustomPbePfx (opts: PolicyOptions) (password: int array) (pbeAlgDer: int array) : int array =
+    let epki = wrapDerSeq (concatTwo pbeAlgDer (wrapDerOctet (makeDetBytes 38 48)))
+    let keyBag = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x0C; 0x0A; 0x01; 0x02 ]) (wrapDerCtxExp 0 epki))
+    let safeContents = wrapDerSeq keyBag
+    let keyCi = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ]) (wrapDerCtxExp 0 (wrapDerOctet safeContents)))
+    let authSafeBytes = wrapDerSeq keyCi
+    let macSalt = makeDetBytes 39 16
+    let macKey : int array = Array.zeroCreate 48
+    let macVal : int array = Array.zeroCreate 48
+    let kdfOk = match Kdf.derivePbkdf2Sha384Into opts (toRo password) (toRo macSalt) 1000 (View.ofArray macKey) with | Ok _ -> true | Error _ -> false
+    let hmacOk = match HmacSha384.computeInto (toRo macKey) (toRo authSafeBytes) (View.ofArray macVal) with | Ok () -> true | Error _ -> false
+    Octets.zeroize (View.ofArray macKey)
+    if not kdfOk || not hmacOk then Array.zeroCreate 0
+    else
+        let prf = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x02; 0x0A ]) [ 0x05; 0x00 ])
+        let pbkPar = wrapDerSeq (concatTwo (concatTwo (wrapDerOctet macSalt) [ 0x02; 0x02; 0x03; 0xE8 ]) (concatTwo [ 0x02; 0x01; 0x30 ] prf))
+        let mkdfAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0C ]) pbkPar)
+        let pmAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0E ]) (wrapDerSeq (concatTwo mkdfAlg prf)))
+        let digInfo = wrapDerSeq (concatTwo pmAlg (wrapDerOctet macVal))
+        let macData = wrapDerSeq (concatTwo (concatTwo digInfo (wrapDerOctet macSalt)) [ 0x02; 0x02; 0x03; 0xE8 ])
+        let ciAuthSafe = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ]) (wrapDerCtxExp 0 (wrapDerOctet authSafeBytes)))
+        wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x03 ] ciAuthSafe) macData)
+
+let buildGcmSha256PbeAlg () : int array =
+    let prf256 = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x02; 0x09 ]) [ 0x05; 0x00 ])
+    let kdfPar = wrapDerSeq (concatTwo (concatTwo (wrapDerOctet (makeDetBytes 36 16)) [ 0x02; 0x02; 0x03; 0xE8 ]) (concatTwo [ 0x02; 0x01; 0x20 ] prf256))
+    let kdfAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0C ]) kdfPar)
+    let gcmPar = wrapDerSeq (concatTwo (wrapDerOctet (makeDetBytes 37 12)) [ 0x02; 0x01; 0x10 ])
+    let encAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x01; 0x2E ]) gcmPar)
+    wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0D ]) (wrapDerSeq (concatTwo kdfAlg encAlg)))
+
+let buildOmittedPrfSha1PbeAlg () : int array =
+    // PBKDF2-params omitting PRF -> RFC 8018 defaults to id-hmacWithSHA1 -> Tier Red 103
+    let kdfPar = wrapDerSeq (concatTwo (concatTwo (wrapDerOctet (makeDetBytes 36 16)) [ 0x02; 0x02; 0x03; 0xE8 ]) [ 0x02; 0x01; 0x20 ])
+    let kdfAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0C ]) kdfPar)
+    let gcmPar = wrapDerSeq (concatTwo (wrapDerOctet (makeDetBytes 37 12)) [ 0x02; 0x01; 0x10 ])
+    let encAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x01; 0x2E ]) gcmPar)
+    wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0D ]) (wrapDerSeq (concatTwo kdfAlg encAlg)))
+
+let buildBadAsn1ScryptPbeAlg () : int array =
+    // scrypt-params with OCTET STRING where costParameter INTEGER is expected -> exact Asn1UnexpectedTag
+    let scPar = wrapDerSeq (concatTwo (wrapDerOctet (makeDetBytes 36 16)) (wrapDerOctet [ 0x10 ]))
+    let kdfAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2B; 0x06; 0x01; 0x04; 0x01; 0xDA; 0x47; 0x04; 0x0B ]) scPar)
+    let gcmPar = wrapDerSeq (concatTwo (wrapDerOctet (makeDetBytes 37 12)) [ 0x02; 0x01; 0x10 ])
+    let encAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x01; 0x2E ]) gcmPar)
+    wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0D ]) (wrapDerSeq (concatTwo kdfAlg encAlg)))
+
+// Craft AuthEnvelopedData carrying [1] IMPLICIT ECDH KeyAgreeRecipientInfo (102) or [2] IMPLICIT KEK (402).
+let buildTaggedRecipientAuthEnveloped (tagByte: int) : int array =
+    let ri = wrapDerTag tagByte [ 0x02; 0x01; 0x00 ]
+    let aed = wrapDerSeq (concatTwo [ 0x02; 0x01; 0x00 ] (wrapDerSet ri))
+    wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x09; 0x10; 0x01; 0x17 ]) (wrapDerCtxExp 0 aed))
+
+// Take a previously successful exported PFX, flip 1 bit inside the encrypted shroudedKeyBag ciphertext body
+// (strictly before the 16-byte GCM tag), and recompute a valid outer PBMAC1-SHA384 MAC so import reaches GCM open.
+let tamperPfxCiphertextReMac (opts: PolicyOptions) (password: int array) (macSalt: int array) (pfx: int array) : int array =
+    match Asn1.initDecoderForSlice (toRo pfx) with
+    | Error _ -> Array.zeroCreate 0
+    | Ok rootDec ->
+        let out =
+            match DerCodec.enterSequence rootDec with
+            | Error _ -> Array.zeroCreate 0
+            | Ok pfxSeq ->
+                match DerCodec.readTlv pfxSeq, DerCodec.enterSequence pfxSeq with
+                | Ok _, Ok authCiDec ->
+                    match DerCodec.readTlv authCiDec, DerCodec.enterContextExplicit authCiDec 0 with
+                    | Ok _, Ok c0Dec ->
+                        match DerCodec.readOctetString c0Dec with
+                        | Error _ -> Array.zeroCreate 0
+                        | Ok asSp ->
+                            let asBytes : int array = Array.zeroCreate asSp.ValueLength
+                            match DerCodec.copySpanInto rootDec asSp (View.ofArray asBytes) with
+                            | Error _ -> Array.zeroCreate 0
+                            | Ok _ ->
+                                // Flip 1 bit inside the encrypted key-bag ciphertext body (strictly before the 16-byte GCM tag)
+                                match Asn1.initDecoderForSlice (toRo asBytes) with
+                                | Error _ -> Array.zeroCreate 0
+                                | Ok asDec ->
+                                    let flipPos =
+                                        match DerCodec.enterSequence asDec with
+                                        | Error _ -> -1
+                                        | Ok asSeq ->
+                                            match DerCodec.readTlv asSeq with
+                                            | Error _ -> -1
+                                            | Ok firstCiSp -> firstCiSp.ValueStart + firstCiSp.ValueLength - 24
+                                    Asn1.retireDecoder asDec
+                                    if flipPos < 0 || flipPos >= asBytes.Length then Array.zeroCreate 0
+                                    else
+                                        asBytes.[flipPos] <- asBytes.[flipPos] ^^^ 1
+                                        let macKey : int array = Array.zeroCreate 48
+                                        let macVal : int array = Array.zeroCreate 48
+                                        let kOk = match Kdf.derivePbkdf2Sha384Into opts (toRo password) (toRo macSalt) 1000 (View.ofArray macKey) with | Ok _ -> true | Error _ -> false
+                                        let hOk = match HmacSha384.computeInto (toRo macKey) (toRo asBytes) (View.ofArray macVal) with | Ok () -> true | Error _ -> false
+                                        Octets.zeroize (View.ofArray macKey)
+                                        if not kOk || not hOk then Array.zeroCreate 0
+                                        else
+                                            let prf = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x02; 0x0A ]) [ 0x05; 0x00 ])
+                                            let pbkPar = wrapDerSeq (concatTwo (concatTwo (wrapDerOctet macSalt) [ 0x02; 0x02; 0x03; 0xE8 ]) (concatTwo [ 0x02; 0x01; 0x30 ] prf))
+                                            let mkdfAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0C ]) pbkPar)
+                                            let pmAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0E ]) (wrapDerSeq (concatTwo mkdfAlg prf)))
+                                            let digInfo = wrapDerSeq (concatTwo pmAlg (wrapDerOctet macVal))
+                                            let macData = wrapDerSeq (concatTwo (concatTwo digInfo (wrapDerOctet macSalt)) [ 0x02; 0x02; 0x03; 0xE8 ])
+                                            let ciAuthSafe = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ]) (wrapDerCtxExp 0 (wrapDerOctet asBytes)))
+                                            wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x03 ] ciAuthSafe) macData)
+                    | _ -> Array.zeroCreate 0
+                | _ -> Array.zeroCreate 0
+        Asn1.retireDecoder rootDec
+        out
+
+// Append a sibling SignerInfo (with disallowed ML-DSA-44 sigAlg) to a valid ML-DSA-87 SignedData in canonical DER SET OF order.
+// When padAfterMatch=false, sibling is shorter (sorts BEFORE matched signer); when padAfterMatch=true, sibling is longer (sorts AFTER matched signer).
+let appendSiblingSignerToSignedData (baseCms: int array) (extraSigOid: int array) (padAfterMatch: bool) : int array =
+    match Asn1.initDecoderForSlice (toRo baseCms) with
+    | Error _ -> Array.zeroCreate 0
+    | Ok rootDec ->
+        let out =
+            match DerCodec.enterSequence rootDec with
+            | Error _ -> Array.zeroCreate 0
+            | Ok ciDec ->
+                match DerCodec.readTlv ciDec, DerCodec.enterContextExplicit ciDec 0 with
+                | Ok _, Ok c0Dec ->
+                    match DerCodec.enterSequence c0Dec with
+                    | Error _ -> Array.zeroCreate 0
+                    | Ok sdDec ->
+                        match DerCodec.readTlv sdDec, DerCodec.readTlv sdDec, DerCodec.readTlv sdDec, DerCodec.readTlv sdDec, DerCodec.enterCanonicalSetOf sdDec with
+                        | Ok _, Ok daSp, Ok eciSp, Ok _, Ok siSet ->
+                            match DerCodec.readTlv siSet with
+                            | Ok si1Sp ->
+                                let daLen = (daSp.ValueStart - daSp.HeaderStart) + daSp.ValueLength
+                                let eciLen = (eciSp.ValueStart - eciSp.HeaderStart) + eciSp.ValueLength
+                                let si1Len = (si1Sp.ValueStart - si1Sp.HeaderStart) + si1Sp.ValueLength
+                                let daArr : int array = Array.zeroCreate daLen
+                                let eciArr : int array = Array.zeroCreate eciLen
+                                let si1Arr : int array = Array.zeroCreate si1Len
+                                match Asn1.copyBoundRangeInto rootDec daSp.HeaderStart daLen (View.ofArray daArr), Asn1.copyBoundRangeInto rootDec eciSp.HeaderStart eciLen (View.ofArray eciArr), Asn1.copyBoundRangeInto rootDec si1Sp.HeaderStart si1Len (View.ofArray si1Arr) with
+                                | Ok _, Ok _, Ok _ ->
+                                    let sibSid = wrapDerSeq (concatTwo (makeSimpleNameDer "SafeSSL-SIB") [ 0x02; 0x01; 0x77 ])
+                                    let sibDig = wrapDerSeq (wrapDerOid [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x02; 0x03 ])
+                                    let sibSigAlg = wrapDerSeq (wrapDerOid extraSigOid)
+                                    let sibSigBytes = if padAfterMatch then makeDetBytes 88 5120 else makeDetBytes 88 16
+                                    let sibSi = wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x01 ] sibSid) (concatTwo (concatTwo sibDig sibSigAlg) (wrapDerOctet sibSigBytes)))
+                                    let siBody =
+                                        let mutable lt = false
+                                        let mutable dec = false
+                                        let mutable k = 0
+                                        let minL = if sibSi.Length < si1Arr.Length then sibSi.Length else si1Arr.Length
+                                        while k < minL && not dec do
+                                            if sibSi.[k] <> si1Arr.[k] then
+                                                lt <- sibSi.[k] < si1Arr.[k]
+                                                dec <- true
+                                            k <- k + 1
+                                        if not dec then lt <- sibSi.Length < si1Arr.Length
+                                        if lt then concatTwo sibSi si1Arr else concatTwo si1Arr sibSi
+                                    let sd = wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x01 ] daArr) (concatTwo eciArr (wrapDerSet siBody)))
+                                    wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x02 ]) (wrapDerCtxExp 0 sd))
+                                | _ -> Array.zeroCreate 0
+                            | Error _ -> Array.zeroCreate 0
+                        | _ -> Array.zeroCreate 0
+                | _ -> Array.zeroCreate 0
+        Asn1.retireDecoder rootDec
+        out
+
+// Rebuild a valid AuthEnvelopedData with RFC 5083 authAttrs [1] IMPLICIT authenticated as GCM AAD over retagged 0x31 SET OF.
+let rebuildAuthEnvelopedWithAuthAttrs (opts: PolicyOptions) (baseCms: int array) (cek32: int array) (nonce12: int array) (pt: int array) (canonical: bool) : int array =
+    match Asn1.initDecoderForSlice (toRo baseCms) with
+    | Error _ -> Array.zeroCreate 0
+    | Ok rootDec ->
+        let out =
+            match DerCodec.enterSequence rootDec with
+            | Error _ -> Array.zeroCreate 0
+            | Ok ciDec ->
+                match DerCodec.readTlv ciDec, DerCodec.enterContextExplicit ciDec 0 with
+                | Ok _, Ok c0Dec ->
+                    match DerCodec.enterSequence c0Dec with
+                    | Error _ -> Array.zeroCreate 0
+                    | Ok aedDec ->
+                        match DerCodec.readTlv aedDec, DerCodec.readTlv aedDec with
+                        | Ok _, Ok riSp ->
+                            let riLen = (riSp.ValueStart - riSp.HeaderStart) + riSp.ValueLength
+                            let riArr : int array = Array.zeroCreate riLen
+                            match Asn1.copyBoundRangeInto rootDec riSp.HeaderStart riLen (View.ofArray riArr) with
+                            | Error _ -> Array.zeroCreate 0
+                            | Ok _ ->
+                                let attrVal =
+                                    if canonical then
+                                        wrapDerSet (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ])
+                                    else
+                                        // Non-canonical DER BOOLEAN (0x01 instead of 0xFF) inside AttributeValue -> caught by validateCanonicalTlv!
+                                        wrapDerSet [ 0x01; 0x01; 0x01 ]
+                                let attrSeq = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x09; 0x03 ]) attrVal)
+                                let aadSet = wrapDerSet attrSeq
+                                let authAttrsImp = wrapDerTag 0xA1 attrSeq
+                                let ctBuf : int array = Array.zeroCreate pt.Length
+                                let tag16 : int array = Array.zeroCreate 16
+                                match Symmetric.sealAes256GcmInto opts RoleGeneralAead (toRo cek32) (toRo nonce12) (toRo aadSet) (toRo pt) (View.ofArray ctBuf) (View.ofArray tag16) with
+                                | Error _ -> Array.zeroCreate 0
+                                | Ok _ ->
+                                    let gcmPar = wrapDerSeq (concatTwo (wrapDerOctet nonce12) [ 0x02; 0x01; 0x10 ])
+                                    let encAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x01; 0x2E ]) gcmPar)
+                                    let eci = wrapDerSeq (concatTwo (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ]) encAlg) (wrapDerTag 0x80 ctBuf))
+                                    let aed = wrapDerSeq (concatTwo (concatTwo (concatTwo [ 0x02; 0x01; 0x00 ] riArr) eci) (concatTwo authAttrsImp (wrapDerOctet tag16)))
+                                    wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x09; 0x10; 0x01; 0x17 ]) (wrapDerCtxExp 0 aed))
+                        | _ -> Array.zeroCreate 0
+                | _ -> Array.zeroCreate 0
+        Asn1.retireDecoder rootDec
+        out
+
+let copyRawDerSpan (rootDec: FlatDecoder) (sp: DerSpan) : int array =
+    let l = (sp.ValueStart - sp.HeaderStart) + sp.ValueLength
+    let arr : int array = Array.zeroCreate l
+    match Asn1.copyBoundRangeInto rootDec sp.HeaderStart l (View.ofArray arr) with
+    | Ok _ -> arr
+    | Error _ -> Array.zeroCreate 0
+
+let extractPfxAuthSafeCi (pfx: int array) (idx: int) : int array =
+    match Asn1.initDecoderForSlice (toRo pfx) with
+    | Error _ -> Array.zeroCreate 0
+    | Ok rootDec ->
+        let res =
+            match DerCodec.enterSequence rootDec with
+            | Error _ -> Array.zeroCreate 0
+            | Ok pfxSeq ->
+                match DerCodec.readTlv pfxSeq, DerCodec.enterSequence pfxSeq with
+                | Ok _, Ok authCiDec ->
+                    match DerCodec.readTlv authCiDec, DerCodec.enterContextExplicit authCiDec 0 with
+                    | Ok _, Ok c0Dec ->
+                        match DerCodec.readOctetString c0Dec with
+                        | Error _ -> Array.zeroCreate 0
+                        | Ok asSp ->
+                            let asBytes : int array = Array.zeroCreate asSp.ValueLength
+                            match DerCodec.copySpanInto rootDec asSp (View.ofArray asBytes) with
+                            | Error _ -> Array.zeroCreate 0
+                            | Ok _ ->
+                                match Asn1.initDecoderForSlice (toRo asBytes) with
+                                | Error _ -> Array.zeroCreate 0
+                                | Ok asDec ->
+                                    let ciOut =
+                                        match DerCodec.enterSequence asDec with
+                                        | Error _ -> Array.zeroCreate 0
+                                        | Ok asSeq ->
+                                            match DerCodec.readTlv asSeq, DerCodec.readTlv asSeq with
+                                            | Ok ci0, Ok ci1 ->
+                                                let sp = if idx = 0 then ci0 else ci1
+                                                copyRawDerSpan asDec sp
+                                            | _ -> Array.zeroCreate 0
+                                    Asn1.retireDecoder asDec
+                                    ciOut
+                    | _ -> Array.zeroCreate 0
+                | _ -> Array.zeroCreate 0
+        Asn1.retireDecoder rootDec
+        res
+
+// Craft a valid PBMAC1 + AES-256-GCM PFX splicing the encrypted key bag from pfxKey with the encrypted cert bag
+// from pfxCert (different keys!) to exercise importPkcs12Der key/cert consistency verification (PkcsKeyConsistencyMismatch 206).
+let spliceMismatchedKeyCertPfx (opts: PolicyOptions) (password: int array) (macSalt: int array) (pfxKey: int array) (pfxCert: int array) : int array =
+    let ci0 = extractPfxAuthSafeCi pfxKey 0
+    let ci1 = extractPfxAuthSafeCi pfxCert 1
+    if ci0.Length = 0 || ci1.Length = 0 then Array.zeroCreate 0
+    else
+        let asBytes = wrapDerSeq (concatTwo ci0 ci1)
+        let macKey : int array = Array.zeroCreate 48
+        let macVal : int array = Array.zeroCreate 48
+        let kOk = match Kdf.derivePbkdf2Sha384Into opts (toRo password) (toRo macSalt) 1000 (View.ofArray macKey) with | Ok _ -> true | Error _ -> false
+        let hOk = match HmacSha384.computeInto (toRo macKey) (toRo asBytes) (View.ofArray macVal) with | Ok () -> true | Error _ -> false
+        Octets.zeroize (View.ofArray macKey)
+        if not kOk || not hOk then Array.zeroCreate 0
+        else
+            let prf = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x02; 0x0A ]) [ 0x05; 0x00 ])
+            let pbkPar = wrapDerSeq (concatTwo (concatTwo (wrapDerOctet macSalt) [ 0x02; 0x02; 0x03; 0xE8 ]) (concatTwo [ 0x02; 0x01; 0x30 ] prf))
+            let mkdfAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0C ]) pbkPar)
+            let pmAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0E ]) (wrapDerSeq (concatTwo mkdfAlg prf)))
+            let digInfo = wrapDerSeq (concatTwo pmAlg (wrapDerOctet macVal))
+            let macData = wrapDerSeq (concatTwo (concatTwo digInfo (wrapDerOctet macSalt)) [ 0x02; 0x02; 0x03; 0xE8 ])
+            let ciAuthSafe = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ]) (wrapDerCtxExp 0 (wrapDerOctet asBytes)))
+            wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x03 ] ciAuthSafe) macData)
+
+// Craft a RFC 5652 §5.1 violation: SignedData version=1 carrying a SignerInfo version=3 (SKI) -> CmsUnsupportedVersion (401).
+let buildVersion1WithV3SignerCms () : int array =
+    let digAlg = wrapDerSeq (wrapDerOid [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x02; 0x03 ])
+    let eci = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ]) (wrapDerCtxExp 0 (wrapDerOctet (asciiBytes "hi"))))
+    let ski = wrapDerTag 0x80 (makeDetBytes 51 20)
+    let sigAlg = wrapDerSeq (wrapDerOid [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03; 0x13 ])
+    let si3 = wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x03 ] ski) (concatTwo (concatTwo digAlg sigAlg) (wrapDerOctet (makeDetBytes 52 16))))
+    let sd = wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x01 ] (wrapDerSet digAlg)) (concatTwo eci (wrapDerSet si3)))
+    wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x02 ]) (wrapDerCtxExp 0 sd))
+
+// Craft a RFC 5652 §5.1 reverse violation: SignedData version=3 carrying ONLY a SignerInfo version=1 -> CmsUnsupportedVersion (401).
+let buildVersion3WithV1OnlyCms (baseCms: int array) : int array =
+    match Asn1.initDecoderForSlice (toRo baseCms) with
+    | Error _ -> Array.zeroCreate 0
+    | Ok rootDec ->
+        let out =
+            match DerCodec.enterSequence rootDec with
+            | Error _ -> Array.zeroCreate 0
+            | Ok ciDec ->
+                match DerCodec.readTlv ciDec, DerCodec.enterContextExplicit ciDec 0 with
+                | Ok _, Ok c0Dec ->
+                    match DerCodec.enterSequence c0Dec with
+                    | Error _ -> Array.zeroCreate 0
+                    | Ok sdDec ->
+                        match DerCodec.readTlv sdDec, DerCodec.readTlv sdDec, DerCodec.readTlv sdDec, DerCodec.readTlv sdDec, DerCodec.readTlv sdDec with
+                        | Ok _, Ok daSp, Ok eciSp, Ok _, Ok siSetSp ->
+                            let daArr = copyRawDerSpan rootDec daSp
+                            let eciArr = copyRawDerSpan rootDec eciSp
+                            let siSetArr = copyRawDerSpan rootDec siSetSp
+                            let sd = wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x03 ] daArr) (concatTwo eciArr siSetArr))
+                            wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x02 ]) (wrapDerCtxExp 0 sd))
+                        | _ -> Array.zeroCreate 0
+                | _ -> Array.zeroCreate 0
+        Asn1.retireDecoder rootDec
+        out
+
+// Append a post-match SignerInfo version=3 (SKI, padded to 5120B so it sorts AFTER matched ML-DSA-87 v1 signer) to a v1 SignedData -> CmsUnsupportedVersion (401).
+let appendPostMatchV3SiblingToV1SignedData (baseCms: int array) : int array =
+    match Asn1.initDecoderForSlice (toRo baseCms) with
+    | Error _ -> Array.zeroCreate 0
+    | Ok rootDec ->
+        let out =
+            match DerCodec.enterSequence rootDec with
+            | Error _ -> Array.zeroCreate 0
+            | Ok ciDec ->
+                match DerCodec.readTlv ciDec, DerCodec.enterContextExplicit ciDec 0 with
+                | Ok _, Ok c0Dec ->
+                    match DerCodec.enterSequence c0Dec with
+                    | Error _ -> Array.zeroCreate 0
+                    | Ok sdDec ->
+                        match DerCodec.readTlv sdDec, DerCodec.readTlv sdDec, DerCodec.readTlv sdDec, DerCodec.readTlv sdDec, DerCodec.enterCanonicalSetOf sdDec with
+                        | Ok _, Ok daSp, Ok eciSp, Ok _, Ok siSet ->
+                            match DerCodec.readTlv siSet with
+                            | Ok si1Sp ->
+                                let daArr = copyRawDerSpan rootDec daSp
+                                let eciArr = copyRawDerSpan rootDec eciSp
+                                let si1Arr = copyRawDerSpan rootDec si1Sp
+                                let ski = wrapDerTag 0x80 (makeDetBytes 53 20)
+                                let sibDig = wrapDerSeq (wrapDerOid [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x02; 0x03 ])
+                                let sibSigAlg = wrapDerSeq (wrapDerOid [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03; 0x13 ])
+                                let sibSi3 = wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x03 ] ski) (concatTwo (concatTwo sibDig sibSigAlg) (wrapDerOctet (makeDetBytes 54 5120))))
+                                // Canonical DER SET OF: si1Arr (~4750B) sorts BEFORE sibSi3 (~5180B) so sibSi3 hits post-match auditSiblingSignerInfo!
+                                let sd = wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x01 ] daArr) (concatTwo eciArr (wrapDerSet (concatTwo si1Arr sibSi3))))
+                                wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x02 ]) (wrapDerCtxExp 0 sd))
+                            | Error _ -> Array.zeroCreate 0
+                        | _ -> Array.zeroCreate 0
+                | _ -> Array.zeroCreate 0
+        Asn1.retireDecoder rootDec
+        out
+
+// Swap the two attributes inside [0] IMPLICIT signedAttrs of a valid SignedData so they violate canonical DER SET OF order.
+let buildMisorderedSignedAttrsCms (baseCms: int array) : int array =
+    match Asn1.initDecoderForSlice (toRo baseCms) with
+    | Error _ -> Array.zeroCreate 0
+    | Ok rootDec ->
+        let out =
+            match DerCodec.enterSequence rootDec with
+            | Error _ -> Array.zeroCreate 0
+            | Ok ciDec ->
+                match DerCodec.readTlv ciDec, DerCodec.enterContextExplicit ciDec 0 with
+                | Ok _, Ok c0Dec ->
+                    match DerCodec.enterSequence c0Dec with
+                    | Error _ -> Array.zeroCreate 0
+                    | Ok sdDec ->
+                        match DerCodec.readTlv sdDec, DerCodec.readTlv sdDec, DerCodec.readTlv sdDec, DerCodec.readTlv sdDec, DerCodec.enterCanonicalSetOf sdDec with
+                        | Ok _, Ok daSp, Ok eciSp, Ok _, Ok siSet ->
+                            match DerCodec.enterSequence siSet with
+                            | Error _ -> Array.zeroCreate 0
+                            | Ok siDec ->
+                                match DerCodec.readTlv siDec, DerCodec.readTlv siDec, DerCodec.readTlv siDec, DerCodec.enterContextImplicitConstructed siDec 0, DerCodec.readTlv siDec, DerCodec.readTlv siDec with
+                                | Ok _, Ok sidSp, Ok digSp, Ok saDec, Ok sigAlgSp, Ok sigSp ->
+                                    match DerCodec.readTlv saDec, DerCodec.readTlv saDec with
+                                    | Ok a1Sp, Ok a2Sp ->
+                                        let daArr = copyRawDerSpan rootDec daSp
+                                        let eciArr = copyRawDerSpan rootDec eciSp
+                                        let sidArr = copyRawDerSpan rootDec sidSp
+                                        let digArr = copyRawDerSpan rootDec digSp
+                                        let a1Arr = copyRawDerSpan rootDec a1Sp
+                                        let a2Arr = copyRawDerSpan rootDec a2Sp
+                                        let sigAlgArr = copyRawDerSpan rootDec sigAlgSp
+                                        let sigArr = copyRawDerSpan rootDec sigSp
+                                        // Reverse the canonical order: [a2; a1] instead of [a1; a2]!
+                                        let badSa = wrapDerTag 0xA0 (concatTwo a2Arr a1Arr)
+                                        let si = wrapDerSeq (concatTwo (concatTwo (concatTwo [ 0x02; 0x01; 0x01 ] sidArr) digArr) (concatTwo badSa (concatTwo sigAlgArr sigArr)))
+                                        let sd = wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x01 ] daArr) (concatTwo eciArr (wrapDerSet si)))
+                                        wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x02 ]) (wrapDerCtxExp 0 sd))
+                                    | _ -> Array.zeroCreate 0
+                                | _ -> Array.zeroCreate 0
+                        | _ -> Array.zeroCreate 0
+                | _ -> Array.zeroCreate 0
+        Asn1.retireDecoder rootDec
+        out
+
+// Rebuild AuthEnvelopedData with custom raw authAttrs body (mode: 0=empty 0xA1 0x00, 1=non-Attribute NULL 0x05 0x00, 2=Attribute with empty SET {}).
+let rebuildAuthEnvelopedWithBadAuthAttrs (opts: PolicyOptions) (baseCms: int array) (cek32: int array) (nonce12: int array) (pt: int array) (mode: int) : int array =
+    match Asn1.initDecoderForSlice (toRo baseCms) with
+    | Error _ -> Array.zeroCreate 0
+    | Ok rootDec ->
+        let out =
+            match DerCodec.enterSequence rootDec with
+            | Error _ -> Array.zeroCreate 0
+            | Ok ciDec ->
+                match DerCodec.readTlv ciDec, DerCodec.enterContextExplicit ciDec 0 with
+                | Ok _, Ok c0Dec ->
+                    match DerCodec.enterSequence c0Dec with
+                    | Error _ -> Array.zeroCreate 0
+                    | Ok aedDec ->
+                        match DerCodec.readTlv aedDec, DerCodec.readTlv aedDec with
+                        | Ok _, Ok riSp ->
+                            let riLen = (riSp.ValueStart - riSp.HeaderStart) + riSp.ValueLength
+                            let riArr : int array = Array.zeroCreate riLen
+                            match Asn1.copyBoundRangeInto rootDec riSp.HeaderStart riLen (View.ofArray riArr) with
+                            | Error _ -> Array.zeroCreate 0
+                            | Ok _ ->
+                                let aaBody : int array =
+                                    if mode = 0 then Array.zeroCreate 0
+                                    elif mode = 1 then [ 0x05; 0x00 ]
+                                    else wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x09; 0x03 ]) [ 0x31; 0x00 ])
+                                let aadSet = wrapDerSet aaBody
+                                let authAttrsImp = wrapDerTag 0xA1 aaBody
+                                let ctBuf : int array = Array.zeroCreate pt.Length
+                                let tag16 : int array = Array.zeroCreate 16
+                                match Symmetric.sealAes256GcmInto opts RoleGeneralAead (toRo cek32) (toRo nonce12) (toRo aadSet) (toRo pt) (View.ofArray ctBuf) (View.ofArray tag16) with
+                                | Error _ -> Array.zeroCreate 0
+                                | Ok _ ->
+                                    let gcmPar = wrapDerSeq (concatTwo (wrapDerOctet nonce12) [ 0x02; 0x01; 0x10 ])
+                                    let encAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x01; 0x2E ]) gcmPar)
+                                    let eci = wrapDerSeq (concatTwo (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ]) encAlg) (wrapDerTag 0x80 ctBuf))
+                                    let aed = wrapDerSeq (concatTwo (concatTwo (concatTwo [ 0x02; 0x01; 0x00 ] riArr) eci) (concatTwo authAttrsImp (wrapDerOctet tag16)))
+                                    wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x09; 0x10; 0x01; 0x17 ]) (wrapDerCtxExp 0 aed))
+                        | _ -> Array.zeroCreate 0
+                | _ -> Array.zeroCreate 0
+        Asn1.retireDecoder rootDec
+        out
+
+// Replace the signatureAlgorithm inside a valid SignedData's SignerInfo with rsaEncryption (1.2.840.113549.1.1.1)
+// while keeping the valid ML-DSA-87 certificate, so X509Parser succeeds and Cms.clef's SignerInfo check rejects (102) unshadowed!
+let buildRsaSignerAlgSignedData (baseCms: int array) : int array =
+    match Asn1.initDecoderForSlice (toRo baseCms) with
+    | Error _ -> Array.zeroCreate 0
+    | Ok rootDec ->
+        let out =
+            match DerCodec.enterSequence rootDec with
+            | Error _ -> Array.zeroCreate 0
+            | Ok ciDec ->
+                match DerCodec.readTlv ciDec, DerCodec.enterContextExplicit ciDec 0 with
+                | Ok _, Ok c0Dec ->
+                    match DerCodec.enterSequence c0Dec with
+                    | Error _ -> Array.zeroCreate 0
+                    | Ok sdDec ->
+                        match DerCodec.readTlv sdDec, DerCodec.readTlv sdDec, DerCodec.readTlv sdDec, DerCodec.readTlv sdDec, DerCodec.enterCanonicalSetOf sdDec with
+                        | Ok _, Ok daSp, Ok eciSp, Ok _, Ok siSet ->
+                            match DerCodec.enterSequence siSet with
+                            | Error _ -> Array.zeroCreate 0
+                            | Ok siDec ->
+                                match DerCodec.readTlv siDec, DerCodec.readTlv siDec, DerCodec.readTlv siDec, DerCodec.readTlv siDec, DerCodec.readTlv siDec, DerCodec.readTlv siDec with
+                                | Ok _, Ok sidSp, Ok digSp, Ok saSp, Ok _, Ok sigSp ->
+                                    let daArr = copyRawDerSpan rootDec daSp
+                                    let eciArr = copyRawDerSpan rootDec eciSp
+                                    let sidArr = copyRawDerSpan rootDec sidSp
+                                    let digArr = copyRawDerSpan rootDec digSp
+                                    let saArr = copyRawDerSpan rootDec saSp
+                                    let sigArr = copyRawDerSpan rootDec sigSp
+                                    let rsaSigAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x01; 0x01 ]) [ 0x05; 0x00 ])
+                                    let si = wrapDerSeq (concatTwo (concatTwo (concatTwo [ 0x02; 0x01; 0x01 ] sidArr) digArr) (concatTwo saArr (concatTwo rsaSigAlg sigArr)))
+                                    let sd = wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x01 ] daArr) (concatTwo eciArr (wrapDerSet si)))
+                                    wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x02 ]) (wrapDerCtxExp 0 sd))
+                                | _ -> Array.zeroCreate 0
+                        | _ -> Array.zeroCreate 0
+                | _ -> Array.zeroCreate 0
+        Asn1.retireDecoder rootDec
+        out
+
+// Build a custom minimal X.509 certificate for KEM cert validation controls (custom version, inner/outer sig OIDs, or malformed serial).
+let makeCustomKemX509Der (verVal: int) (badSerial: bool) (innerSigOid: int array) (outerSigOid: int array) (spkiOid: int array) (spkiPub: int array) : int array =
+    let ver = wrapDerCtxExp 0 [ 0x02; 0x01; verVal ]
+    let ser : int array = if badSerial then [ 0x05; 0x00 ] else [ 0x02; 0x01; 0x45 ]
+    let innerSigAlg = wrapDerSeq (wrapDerOid innerSigOid)
+    let outerSigAlg = wrapDerSeq (wrapDerOid outerSigOid)
+    let nameDer = makeSimpleNameDer "SafeSSL-KEM-CTL"
+    let validity = makeValidityDer ()
+    let spki = wrapDerSeq (concatTwo (wrapDerSeq (wrapDerOid spkiOid)) (wrapDerBitString spkiPub))
+    let tbs = wrapDerSeq (concatTwo (concatTwo (concatTwo ver ser) (concatTwo innerSigAlg nameDer)) (concatTwo (concatTwo validity nameDer) spki))
+    wrapDerSeq (concatTwo (concatTwo tbs outerSigAlg) (wrapDerBitString (makeDetBytes 55 64)))
+
+// Craft a PFX with RFC 9579 §9 boundary violation: PBMAC1 keyLength = 19 (< 20 octets) -> P12InvalidLength (307).
+let buildKeyLen19Pbmac1Pfx () : int array =
+    let authSafe = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ]) (wrapDerCtxExp 0 (wrapDerOctet (wrapDerSeq [ 0x05; 0x00 ]))))
+    let macSalt = makeDetBytes 61 16
+    let prf = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x02; 0x0A ]) [ 0x05; 0x00 ])
+    let pbkPar = wrapDerSeq (concatTwo (concatTwo (wrapDerOctet macSalt) [ 0x02; 0x02; 0x03; 0xE8 ]) (concatTwo [ 0x02; 0x01; 0x13 ] prf))
+    let kdfAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0C ]) pbkPar)
+    let pmAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0E ]) (wrapDerSeq (concatTwo kdfAlg prf)))
+    let digInfo = wrapDerSeq (concatTwo pmAlg (wrapDerOctet (makeDetBytes 62 48)))
+    let macData = wrapDerSeq (concatTwo (concatTwo digInfo (wrapDerOctet macSalt)) [ 0x02; 0x02; 0x03; 0xE8 ])
+    wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x03 ] authSafe) macData)
+
+// Craft a PFX with valid PBMAC1-SHA384 MAC over a shroudedKeyBag carrying malformed bagAttributes SET { NULL } (not PKCS12Attribute SEQUENCE).
+let buildBadBagAttrSchemaPfx (opts: PolicyOptions) (password: int array) : int array =
+    let prf = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x02; 0x0A ]) [ 0x05; 0x00 ])
+    let kdfPar = wrapDerSeq (concatTwo (concatTwo (wrapDerOctet (makeDetBytes 36 16)) [ 0x02; 0x02; 0x03; 0xE8 ]) (concatTwo [ 0x02; 0x01; 0x20 ] prf))
+    let kdfAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0C ]) kdfPar)
+    let gcmPar = wrapDerSeq (concatTwo (wrapDerOctet (makeDetBytes 37 12)) [ 0x02; 0x01; 0x10 ])
+    let encAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x01; 0x2E ]) gcmPar)
+    let pbeAlgDer = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0D ]) (wrapDerSeq (concatTwo kdfAlg encAlg)))
+    let epki = wrapDerSeq (concatTwo pbeAlgDer (wrapDerOctet (makeDetBytes 38 48)))
+    let badBagAttrs = wrapDerSet [ 0x05; 0x00 ]
+    let keyBag = wrapDerSeq (concatTwo (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x0C; 0x0A; 0x01; 0x02 ]) (wrapDerCtxExp 0 epki)) badBagAttrs)
+    let safeContents = wrapDerSeq keyBag
+    let keyCi = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ]) (wrapDerCtxExp 0 (wrapDerOctet safeContents)))
+    let authSafeBytes = wrapDerSeq keyCi
+    let macSalt = makeDetBytes 39 16
+    let macKey : int array = Array.zeroCreate 48
+    let macVal : int array = Array.zeroCreate 48
+    let kdfOk = match Kdf.derivePbkdf2Sha384Into opts (toRo password) (toRo macSalt) 1000 (View.ofArray macKey) with | Ok _ -> true | Error _ -> false
+    let hmacOk = match HmacSha384.computeInto (toRo macKey) (toRo authSafeBytes) (View.ofArray macVal) with | Ok () -> true | Error _ -> false
+    Octets.zeroize (View.ofArray macKey)
+    if not kdfOk || not hmacOk then Array.zeroCreate 0
+    else
+        let pbkPar = wrapDerSeq (concatTwo (concatTwo (wrapDerOctet macSalt) [ 0x02; 0x02; 0x03; 0xE8 ]) (concatTwo [ 0x02; 0x01; 0x30 ] prf))
+        let mkdfAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0C ]) pbkPar)
+        let pmAlg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x05; 0x0E ]) (wrapDerSeq (concatTwo mkdfAlg prf)))
+        let digInfo = wrapDerSeq (concatTwo pmAlg (wrapDerOctet macVal))
+        let macData = wrapDerSeq (concatTwo (concatTwo digInfo (wrapDerOctet macSalt)) [ 0x02; 0x02; 0x03; 0xE8 ])
+        let ciAuthSafe = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ]) (wrapDerCtxExp 0 (wrapDerOctet authSafeBytes)))
+        wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x03 ] ciAuthSafe) macData)
+
+// Craft a mixed-algorithm X.509v3 certificate: ML-DSA-87 subject public key signed with ML-DSA-65 issuer signatureAlgorithm
+// (subject key is CNSA-admitted, issuer signatureAlgorithm is blocked under CNSA-2.0 -> 101 ErrBlockedByProfile!).
+let buildMlDsa87SignedByMlDsa65Cert (pk87: int array) : int array =
+    let oidDsa87 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03; 0x13 ]
+    let oidDsa65 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03; 0x12 ]
+    let p65 = mlDsaParamsOf MlDsa65Param
+    makeMinimalX509Der 19 "SafeSSL-MIXED-87-BY-65" oidDsa87 pk87 oidDsa65 (makeDetBytes 59 p65.SignatureBytes)
+
+// Craft a SignedData with sibling SignerInfo carrying empty [0] IMPLICIT signedAttrs (0xA0 0x00 -> CmsMalformedStructure).
+let buildSiblingBadSignedAttrsCms (baseCms: int array) : int array =
+    match Asn1.initDecoderForSlice (toRo baseCms) with
+    | Error _ -> Array.zeroCreate 0
+    | Ok rootDec ->
+        let out =
+            match DerCodec.enterSequence rootDec with
+            | Error _ -> Array.zeroCreate 0
+            | Ok ciDec ->
+                match DerCodec.readTlv ciDec, DerCodec.enterContextExplicit ciDec 0 with
+                | Ok _, Ok c0Dec ->
+                    match DerCodec.enterSequence c0Dec with
+                    | Error _ -> Array.zeroCreate 0
+                    | Ok sdDec ->
+                        match DerCodec.readTlv sdDec, DerCodec.readTlv sdDec, DerCodec.readTlv sdDec, DerCodec.readTlv sdDec, DerCodec.enterCanonicalSetOf sdDec with
+                        | Ok _, Ok daSp, Ok eciSp, Ok _, Ok siSet ->
+                            match DerCodec.readTlv siSet with
+                            | Ok si1Sp ->
+                                let daArr = copyRawDerSpan rootDec daSp
+                                let eciArr = copyRawDerSpan rootDec eciSp
+                                let si1Arr = copyRawDerSpan rootDec si1Sp
+                                let sibSid = wrapDerSeq (concatTwo (makeSimpleNameDer "SafeSSL-SIBSA") [ 0x02; 0x01; 0x78 ])
+                                let sibDig = wrapDerSeq (wrapDerOid [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x02; 0x03 ])
+                                let sibSigAlg = wrapDerSeq (wrapDerOid [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03; 0x13 ])
+                                let badSa : int array = [ 0xA0; 0x00 ]
+                                let sibSi = wrapDerSeq (concatTwo (concatTwo (concatTwo [ 0x02; 0x01; 0x01 ] sibSid) sibDig) (concatTwo badSa (concatTwo sibSigAlg (wrapDerOctet (makeDetBytes 89 16)))))
+                                let sd = wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x01 ] daArr) (concatTwo eciArr (wrapDerSet (concatTwo sibSi si1Arr))))
+                                wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x02 ]) (wrapDerCtxExp 0 sd))
+                            | Error _ -> Array.zeroCreate 0
+                        | _ -> Array.zeroCreate 0
+                | _ -> Array.zeroCreate 0
+        Asn1.retireDecoder rootDec
+        out
+
+// Craft a SignedData v1 carrying certificates [0] IMPLICIT with a [2] v2 attribute certificate tag -> CmsUnsupportedVersion (401).
+let buildCertChoicesAttrCertV2Cms (baseCms: int array) : int array =
+    match Asn1.initDecoderForSlice (toRo baseCms) with
+    | Error _ -> Array.zeroCreate 0
+    | Ok rootDec ->
+        let out =
+            match DerCodec.enterSequence rootDec with
+            | Error _ -> Array.zeroCreate 0
+            | Ok ciDec ->
+                match DerCodec.readTlv ciDec, DerCodec.enterContextExplicit ciDec 0 with
+                | Ok _, Ok c0Dec ->
+                    match DerCodec.enterSequence c0Dec with
+                    | Error _ -> Array.zeroCreate 0
+                    | Ok sdDec ->
+                        match DerCodec.readTlv sdDec, DerCodec.readTlv sdDec, DerCodec.readTlv sdDec, DerCodec.readTlv sdDec, DerCodec.readTlv sdDec with
+                        | Ok _, Ok daSp, Ok eciSp, Ok _, Ok siSetSp ->
+                            let daArr = copyRawDerSpan rootDec daSp
+                            let eciArr = copyRawDerSpan rootDec eciSp
+                            let siSetArr = copyRawDerSpan rootDec siSetSp
+                            let attrCertV2 = wrapDerTag 0xA2 [ 0x02; 0x01; 0x01 ]
+                            let certsField = wrapDerTag 0xA0 attrCertV2
+                            let sd = wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x01 ] daArr) (concatTwo (concatTwo eciArr certsField) siSetArr))
+                            wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x02 ]) (wrapDerCtxExp 0 sd))
+                        | _ -> Array.zeroCreate 0
+                | _ -> Array.zeroCreate 0
+        Asn1.retireDecoder rootDec
+        out
+
+// Craft AuthEnvelopedData with KEMRecipientInfo carrying an invalid [1] rid tag (neither SEQUENCE nor [0] SKI -> CmsMalformedStructure).
+let buildBadRidTagKemAuthEnveloped () : int array =
+    let badRid = wrapDerTag 0x81 [ 0x01; 0x02 ]
+    let kri = wrapDerSeq (concatTwo [ 0x02; 0x01; 0x00 ] badRid)
+    let ori = wrapDerTag 0xA4 (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x09; 0x10; 0x0D; 0x03 ]) kri)
+    let aed = wrapDerSeq (concatTwo [ 0x02; 0x01; 0x00 ] (wrapDerSet ori))
+    wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x09; 0x10; 0x01; 0x17 ]) (wrapDerCtxExp 0 aed))
+
+// Craft a minimal CMS SignedData carrying SHA-1 digestAlgorithm (Tier Red 103).
+let buildSha1DigestSignedData () : int array =
+    let sha1Alg = wrapDerSeq (concatTwo (wrapDerOid [ 0x2B; 0x0E; 0x03; 0x02; 0x1A ]) [ 0x05; 0x00 ])
+    let eci = wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ]) (wrapDerCtxExp 0 (wrapDerOctet (asciiBytes "hi"))))
+    let sd = wrapDerSeq (concatTwo (concatTwo [ 0x02; 0x01; 0x01 ] (wrapDerSet sha1Alg)) (concatTwo eci (wrapDerSet (Array.zeroCreate 0))))
+    wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x02 ]) (wrapDerCtxExp 0 sd))
+
+// Craft legacy non-AEAD CMS EnvelopedData (oidPkcs7EnvelopedData -> ErrBlockedByProfile 101).
+let buildLegacyEnvelopedData () : int array =
+    wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x03 ]) (wrapDerCtxExp 0 (wrapDerSeq [ 0x02; 0x01; 0x00 ])))
+
+// Craft AuthEnvelopedData with RSA KeyTransRecipientInfo (SEQUENCE in recipientInfos -> ErrLegacyClassicalKeyRetired 102).
+let buildRsaKeyTransAuthEnveloped () : int array =
+    let ktri = wrapDerSeq [ 0x02; 0x01; 0x00 ]
+    let aed = wrapDerSeq (concatTwo [ 0x02; 0x01; 0x00 ] (wrapDerSet ktri))
+    wrapDerSeq (concatTwo (wrapDerOid [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x09; 0x10; 0x01; 0x17 ]) (wrapDerCtxExp 0 aed))
+
+// --- Self-contained PKCS#12 test group ---
+let runPkcs12Tests (passed: int array) (failed: int array) : unit =
+    let defOpts = Policy.defaultOptions
+    let cnsaOpts = Policy.cnsa20Options
+    // Generate ML-DSA-87 (CNSA-2.0 admitted) and ML-DSA-65 (default admitted) keypairs + certs
+    let seed87 = makeDetBytes 1 32
+    let p87 = mlDsaParamsOf MlDsa87Param
+    let pk87 : int array = Array.zeroCreate p87.PublicKeyBytes
+    let sk87 : int array = Array.zeroCreate p87.SecretKeyBytes
+    let kg87 = match MlDsa.keygenInternal MlDsa87Param (toRo seed87) (View.ofArray pk87) (View.ofArray sk87) with | Ok () -> true | Error _ -> false
+    assertTrue "p12.kg87" kg87 passed failed
+    let cert87 = signMlDsaSelfCert MlDsa87Param 11 "SafeSSL-P12-87" pk87 sk87
+    let pkcs8_87 = encodeMlDsaPkcs8 cnsaOpts MlDsa87Param seed87
+    let pass = asciiBytes "SafeSSL-PQ-2026!"
+    let wrongPass = asciiBytes "SafeSSL-WRONG!!!"
+    let kdfSalt = makeDetBytes 2 16
+    let macSalt = makeDetBytes 3 16
+    let kn12 = makeDetBytes 4 12
+    let cn12 = makeDetBytes 5 12
+    // 1. CNSA-2.0 PKCS#12 round-trip: PBKDF2-SHA384 + AES-256-GCM + PBMAC1-SHA384
+    let pfxBuf : int array = Array.zeroCreate 32768
+    let exp87 = Pkcs12.exportPkcs12DerInto cnsaOpts (toRo pass) (P12Pbkdf2Sha384 1000) (P12Pbmac1Sha384 1000) (toRo kdfSalt) (toRo macSalt) (toRo kn12) (toRo cn12) (toRo pkcs8_87) (toRo cert87) (View.ofArray pfxBuf)
+    match exp87 with
+    | Error e ->
+        let c = Pkcs12.pkcs12ErrCode e
+        Console.writeln $"FAIL p12.cnsa87.export err={c}"
+        failed.[0] <- failed.[0] + 1
+    | Ok pfxLen ->
+        assertTrue "p12.cnsa87.export" (pfxLen > 100) passed failed
+        let pfxSlice = slicePrefix pfxBuf pfxLen
+        // verifyPfxMacOnly positive & wrong-password negative
+        match Pkcs12.verifyPfxMacOnly cnsaOpts (toRo pass) pfxSlice with
+        | Ok bits -> assertTrue "p12.cnsa87.macOnly" (bits = 384) passed failed
+        | Error _ -> assertTrue "p12.cnsa87.macOnly" false passed failed
+        assertP12Err "p12.cnsa87.macWrongPass" 305 (Pkcs12.verifyPfxMacOnly cnsaOpts (toRo wrongPass) pfxSlice) passed failed
+        // Full importPkcs12Der round-trip + zeroizePkcs12
+        match Pkcs12.importPkcs12Der cnsaOpts (toRo pass) pfxSlice with
+        | Error e ->
+            let c = Pkcs12.pkcs12ErrCode e
+            Console.writeln $"FAIL p12.cnsa87.import err={c}"
+            failed.[0] <- failed.[0] + 1
+        | Ok dec ->
+            let gotKey : int array = Array.zeroCreate (Pkcs12.pkcs12KeyLength dec)
+            let gotCert : int array = Array.zeroCreate (Pkcs12.pkcs12CertLength dec)
+            let kOk = match Pkcs12.copyPkcs12KeyInto dec (View.ofArray gotKey) with | Ok n -> n = pkcs8_87.Length && Octets.constantTimeEqual (toRo gotKey) (toRo pkcs8_87) | Error _ -> false
+            let cOk = match Pkcs12.copyPkcs12CertInto dec (View.ofArray gotCert) with | Ok n -> n = cert87.Length && Octets.constantTimeEqual (toRo gotCert) (toRo cert87) | Error _ -> false
+            assertTrue "p12.cnsa87.keyEq" kOk passed failed
+            assertTrue "p12.cnsa87.certEq" cOk passed failed
+            assertTrue "p12.cnsa87.codes" (Pkcs12.pkcs12KdfCode dec = 384 && Pkcs12.pkcs12MacCode dec = 384) passed failed
+            assertTrue "p12.cnsa87.warnEmpty" (Pkcs12.pkcs12WarningTag dec = "") passed failed
+            Pkcs12.zeroizePkcs12 dec
+            let zeroKey : int array = Array.zeroCreate (Pkcs12.pkcs12KeyLength dec)
+            let zeroCert : int array = Array.zeroCreate (Pkcs12.pkcs12CertLength dec)
+            let zCheck =
+                match Pkcs12.copyPkcs12KeyInto dec (View.ofArray zeroKey), Pkcs12.copyPkcs12CertInto dec (View.ofArray zeroCert) with
+                | Ok _, Ok _ -> isAllZero zeroKey && isAllZero zeroCert
+                | _ -> false
+            assertTrue "p12.cnsa87.zeroizePkcs12" zCheck passed failed
+            Octets.zeroize (View.ofArray gotKey)
+            Octets.zeroize (View.ofArray gotCert)
+        // Wrong password import -> P12MacMismatch (305)
+        assertP12Err "p12.wrongPass" 305 (Pkcs12.importPkcs12Der cnsaOpts (toRo wrongPass) pfxSlice) passed failed
+        // 1-bit tamper in PFX body -> P12MacMismatch (305)
+        let pfxCopy : int array = Array.zeroCreate pfxLen
+        let mutable ti = 0
+        while ti < pfxLen do pfxCopy.[ti] <- pfxBuf.[ti]; ti <- ti + 1
+        pfxCopy.[80] <- pfxCopy.[80] ^^^ 1
+        assertP12Err "p12.tamperAuthSafe" 305 (Pkcs12.importPkcs12Der cnsaOpts (toRo pass) (toRo pfxCopy)) passed failed
+        // Trailing garbage byte -> Asn1TrailingGarbage
+        let pfxExact : int array = Array.zeroCreate pfxLen
+        let mutable ei = 0
+        while ei < pfxLen do pfxExact.[ei] <- pfxBuf.[ei]; ei <- ei + 1
+        // RFC 9579 §4(c)-(d) positive control: explicit MacData.iterations=1 (02 01 01) + macSalt="NOT USED" MUST be accepted
+        let iter1Pfx = rewritePfxMacDataExplicitIter1 pfxExact
+        assertTrue "p12.rfc9579Sec4dExplicitIter1Mac" (match Pkcs12.verifyPfxMacOnly cnsaOpts (toRo pass) (toRo iter1Pfx) with | Ok 384 -> true | _ -> false) passed failed
+        let iter1ImpOk =
+            match Pkcs12.importPkcs12Der cnsaOpts (toRo pass) (toRo iter1Pfx) with
+            | Ok d ->
+                let okLen = Pkcs12.pkcs12KeyLength d = pkcs8_87.Length && Pkcs12.pkcs12CertLength d = cert87.Length
+                Pkcs12.zeroizePkcs12 d
+                okLen
+            | Error _ -> false
+        assertTrue "p12.rfc9579Sec4dExplicitIter1Imp" iter1ImpOk passed failed
+        Octets.zeroize (View.ofArray iter1Pfx)
+        let pfxTrail = appendByte pfxExact 0x00
+        let trailRes = Pkcs12.importPkcs12Der cnsaOpts (toRo pass) (toRo pfxTrail)
+        assertP12Err "p12.trailingGarbage" (Pkcs12.pkcs12ErrCode (P12Asn1Error Asn1TrailingGarbage)) trailRes passed failed
+        assertTrue "p12.typed.trailingGarbage" (match trailRes with | Error (P12Asn1Error Asn1TrailingGarbage) -> true | _ -> false) passed failed
+        // Distinct ciphertext-only tampering against previously successful exported PFX (valid outer PBMAC1 MAC -> GCM open rejects 306)
+        let tamperCtPfx = tamperPfxCiphertextReMac cnsaOpts pass macSalt pfxExact
+        assertTrue "p12.tamperCiphertextValidMac" (match Pkcs12.importPkcs12Der cnsaOpts (toRo pass) (toRo tamperCtPfx) with | Error P12DecryptionFailed -> true | _ -> false) passed failed
+        Octets.zeroize (View.ofArray tamperCtPfx)
+        // Tampered version (v2 instead of v3) -> P12UnsupportedVersion (301)
+        let badVer = cloneArr pfxExact
+        let verIdx = findSubseq badVer [ 0x02; 0x01; 0x03 ]
+        if verIdx >= 0 then badVer.[verIdx + 2] <- 0x02
+        assertP12Err "p12.badVersion" 301 (Pkcs12.importPkcs12Der cnsaOpts (toRo pass) (toRo badVer)) passed failed
+        assertTrue "p12.macOnlyBadVersion" (match Pkcs12.verifyPfxMacOnly cnsaOpts (toRo pass) (toRo badVer) with | Error P12UnsupportedVersion -> true | _ -> false) passed failed
+        Octets.zeroize (View.ofArray pfxCopy)
+        Octets.zeroize (View.ofArray pfxExact)
+        Octets.zeroize (View.ofArray pfxTrail)
+        Octets.zeroize (View.ofArray badVer)
+        // Boundary control: 128-octet kdfSalt and 128-octet macSalt (max admitted salt length) full round-trip
+        let kdfSalt128 = makeDetBytes 71 128
+        let macSalt128 = makeDetBytes 72 128
+        let salt128Ok =
+            match Pkcs12.exportPkcs12DerInto cnsaOpts (toRo pass) (P12Pbkdf2Sha512 1000) (P12Pbmac1Sha512 1000) (toRo kdfSalt128) (toRo macSalt128) (toRo kn12) (toRo cn12) (toRo pkcs8_87) (toRo cert87) (View.ofArray pfxBuf) with
+            | Error _ -> false
+            | Ok n128 ->
+                match Pkcs12.importPkcs12Der cnsaOpts (toRo pass) (slicePrefix pfxBuf n128) with
+                | Error _ -> false
+                | Ok d128 ->
+                    let gk : int array = Array.zeroCreate (Pkcs12.pkcs12KeyLength d128)
+                    let gc : int array = Array.zeroCreate (Pkcs12.pkcs12CertLength d128)
+                    let eq128 =
+                        match Pkcs12.copyPkcs12KeyInto d128 (View.ofArray gk), Pkcs12.copyPkcs12CertInto d128 (View.ofArray gc) with
+                        | Ok kl, Ok cl -> kl = pkcs8_87.Length && cl = cert87.Length && Octets.constantTimeEqual (toRo gk) (toRo pkcs8_87) && Octets.constantTimeEqual (toRo gc) (toRo cert87)
+                        | _ -> false
+                    Pkcs12.zeroizePkcs12 d128
+                    Octets.zeroize (View.ofArray gk)
+                    Octets.zeroize (View.ofArray gc)
+                    eq128
+        assertTrue "p12.salt128BoundaryRoundTrip" salt128Ok passed failed
+    // 2. PBKDF2-SHA512 + PBMAC1-SHA512 + scrypt default round-trip + scrypt CNSA-2.0 blocked
+    let exp512 = Pkcs12.exportPkcs12DerInto defOpts (toRo pass) (P12Pbkdf2Sha512 1000) (P12Pbmac1Sha512 1000) (toRo kdfSalt) (toRo macSalt) (toRo kn12) (toRo cn12) (toRo pkcs8_87) (toRo cert87) (View.ofArray pfxBuf)
+    match exp512 with
+    | Ok n ->
+        match Pkcs12.importPkcs12Der defOpts (toRo pass) (slicePrefix pfxBuf n) with
+        | Ok dec ->
+            assertTrue "p12.sha512.codes" (Pkcs12.pkcs12KdfCode dec = 512 && Pkcs12.pkcs12MacCode dec = 512) passed failed
+            Pkcs12.zeroizePkcs12 dec
+        | Error _ -> assertTrue "p12.sha512.import" false passed failed
+    | Error _ -> assertTrue "p12.sha512.export" false passed failed
+    let expScrypt = Pkcs12.exportPkcs12DerInto defOpts (toRo pass) (P12Scrypt (16, 1, 1)) (P12Pbmac1Sha384 1000) (toRo kdfSalt) (toRo macSalt) (toRo kn12) (toRo cn12) (toRo pkcs8_87) (toRo cert87) (View.ofArray pfxBuf)
+    match expScrypt with
+    | Ok n ->
+        match Pkcs12.importPkcs12Der defOpts (toRo pass) (slicePrefix pfxBuf n) with
+        | Ok dec ->
+            assertTrue "p12.scrypt.codes" (Pkcs12.pkcs12KdfCode dec = 7914 && Pkcs12.pkcs12MacCode dec = 384) passed failed
+            Pkcs12.zeroizePkcs12 dec
+        | Error _ -> assertTrue "p12.scrypt.import" false passed failed
+        // Same scrypt PFX rejected under CNSA-2.0 (ErrBlockedByProfile 101)
+        assertP12Err "p12.scrypt.cnsaBlockedImport" 101 (Pkcs12.importPkcs12Der cnsaOpts (toRo pass) (slicePrefix pfxBuf n)) passed failed
+    | Error _ -> assertTrue "p12.scrypt.export" false passed failed
+    // Export with scrypt under CNSA-2.0 rejected + poisoned buffer zeroized
+    let poisonOut : int array = Array.zeroCreate 512
+    fillPoison poisonOut
+    assertP12Err "p12.scrypt.cnsaBlockedExport" 101 (Pkcs12.exportPkcs12DerInto cnsaOpts (toRo pass) (P12Scrypt (16, 1, 1)) (P12Pbmac1Sha384 1000) (toRo kdfSalt) (toRo macSalt) (toRo kn12) (toRo cn12) (toRo pkcs8_87) (toRo cert87) (View.ofArray poisonOut)) passed failed
+    assertTrue "p12.scrypt.cnsaBlockedZeroized" (isAllZero poisonOut) passed failed
+    // Nonce reuse rejected + poisoned buffer zeroized
+    fillPoison poisonOut
+    assertP12Err "p12.nonceReuse" 307 (Pkcs12.exportPkcs12DerInto defOpts (toRo pass) (P12Pbkdf2Sha384 1000) (P12Pbmac1Sha384 1000) (toRo kdfSalt) (toRo macSalt) (toRo kn12) (toRo kn12) (toRo pkcs8_87) (toRo cert87) (View.ofArray poisonOut)) passed failed
+    assertTrue "p12.nonceReuseZeroized" (isAllZero poisonOut) passed failed
+    // Small output buffer rejected + poisoned buffer zeroized
+    let smallOut : int array = Array.zeroCreate 32
+    fillPoison smallOut
+    assertP12Err "p12.smallOut" 309 (Pkcs12.exportPkcs12DerInto defOpts (toRo pass) (P12Pbkdf2Sha384 1000) (P12Pbmac1Sha384 1000) (toRo kdfSalt) (toRo macSalt) (toRo kn12) (toRo cn12) (toRo pkcs8_87) (toRo cert87) (View.ofArray smallOut)) passed failed
+    assertTrue "p12.smallOutZeroized" (isAllZero smallOut) passed failed
+    // Tier Red SHA-1 MacData -> ErrTierRedPermanentlyExcluded (103); Tier Red 3DES -> 103;
+    // AES-256-CBC -> ErrAmberOptInRequired (105) under default, ErrBlockedByProfile (101) under CNSA-2.0 even with opt-in!
+    let sha1Pfx = buildLegacySha1MacPfx ()
+    let sha1Res = Pkcs12.importPkcs12Der defOpts (toRo pass) (toRo sha1Pfx)
+    assertP12Err "p12.tierRedSha1Mac" 103 sha1Res passed failed
+    assertTrue "p12.typed.tierRedSha1" (match sha1Res with | Error (P12PolicyRejected ErrTierRedPermanentlyExcluded) -> true | _ -> false) passed failed
+    let desPfx = buildValidPbmac1LegacyInnerPfx defOpts pass true
+    let desRes = Pkcs12.importPkcs12Der defOpts (toRo pass) (toRo desPfx)
+    assertP12Err "p12.tierRed3DesPbe" 103 desRes passed failed
+    assertTrue "p12.typed.tierRed3Des" (match desRes with | Error (P12PolicyRejected ErrTierRedPermanentlyExcluded) -> true | _ -> false) passed failed
+    let cbcPfx = buildValidPbmac1LegacyInnerPfx defOpts pass false
+    let cbcDefRes = Pkcs12.importPkcs12Der defOpts (toRo pass) (toRo cbcPfx)
+    assertP12Err "p12.cbcDefaultOptInRequired" 105 cbcDefRes passed failed
+    assertTrue "p12.typed.cbcDefaultOptInRequired" (match cbcDefRes with | Error (P12PolicyRejected ErrAmberOptInRequired) -> true | _ -> false) passed failed
+    let cnsaCbcOptIn = { cnsaOpts with AllowLegacyCbcDecrypt = true }
+    let cbcCnsaRes = Pkcs12.importPkcs12Der cnsaCbcOptIn (toRo pass) (toRo cbcPfx)
+    assertP12Err "p12.cbcCnsaHardBlocked" 101 cbcCnsaRes passed failed
+    assertTrue "p12.typed.cbcCnsaHardBlocked" (match cbcCnsaRes with | Error (P12PolicyRejected ErrBlockedByProfile) -> true | _ -> false) passed failed
+    let purePqCbcOptIn = { defOpts with Profile = ProfilePurePq; AllowLegacyCbcDecrypt = true }
+    assertTrue "p12.cbcPurePqHardBlocked" (match Pkcs12.importPkcs12Der purePqCbcOptIn (toRo pass) (toRo cbcPfx) with | Error (P12PolicyRejected ErrBlockedByProfile) -> true | _ -> false) passed failed
+    let pqStrictCbcOptIn = { defOpts with Profile = ProfilePqStrict; AllowLegacyCbcDecrypt = true }
+    assertTrue "p12.cbcPqStrictHardBlocked" (match Pkcs12.importPkcs12Der pqStrictCbcOptIn (toRo pass) (toRo cbcPfx) with | Error (P12PolicyRejected ErrBlockedByProfile) -> true | _ -> false) passed failed
+    // Modern AES-256-GCM rejects PBKDF2-SHA256 (SHA-256 authorized for CBC migration only per SAFESSL-ADL-12)
+    let gcmSha256Pfx = buildValidPbmac1CustomPbePfx defOpts pass (buildGcmSha256PbeAlg ())
+    assertTrue "p12.gcmSha256DefaultRejected" (match Pkcs12.importPkcs12Der defOpts (toRo pass) (toRo gcmSha256Pfx) with | Error P12UnsupportedAlgorithm -> true | _ -> false) passed failed
+    assertTrue "p12.gcmSha256CnsaRejected" (match Pkcs12.importPkcs12Der cnsaOpts (toRo pass) (toRo gcmSha256Pfx) with | Error (P12PolicyRejected ErrBlockedByProfile) -> true | _ -> false) passed failed
+    // Additional Tier Red & exact scrypt ASN.1 controls: MD5 MacData (103), omitted PBKDF2 PRF -> SHA-1 (103), scrypt bad ASN.1 (Asn1UnexpectedTag)
+    let md5Pfx = buildLegacyMd5MacPfx ()
+    assertTrue "p12.tierRedMd5Mac" (match Pkcs12.importPkcs12Der defOpts (toRo pass) (toRo md5Pfx) with | Error (P12PolicyRejected ErrTierRedPermanentlyExcluded) -> true | _ -> false) passed failed
+    let omitPrfPfx = buildValidPbmac1CustomPbePfx defOpts pass (buildOmittedPrfSha1PbeAlg ())
+    assertTrue "p12.pbes2OmittedPrfSha1TierRed" (match Pkcs12.importPkcs12Der defOpts (toRo pass) (toRo omitPrfPfx) with | Error (P12PolicyRejected ErrTierRedPermanentlyExcluded) -> true | _ -> false) passed failed
+    let badScryptPfx = buildValidPbmac1CustomPbePfx defOpts pass (buildBadAsn1ScryptPbeAlg ())
+    assertTrue "p12.scryptBadAsn1Exact" (match Pkcs12.importPkcs12Der defOpts (toRo pass) (toRo badScryptPfx) with | Error (P12Asn1Error Asn1UnexpectedTag) -> true | _ -> false) passed failed
+    // RFC 9579 §5 A.6: PBMAC1 with omitted keyLength MUST be rejected (P12MalformedPfx 304)
+    let omitKlPfx = buildOmittedKeyLenPbmac1Pfx ()
+    assertTrue "p12.rfc9579A6OmittedKeyLenMac" (match Pkcs12.verifyPfxMacOnly defOpts (toRo pass) (toRo omitKlPfx) with | Error P12MalformedPfx -> true | _ -> false) passed failed
+    assertTrue "p12.rfc9579A6OmittedKeyLenImport" (match Pkcs12.importPkcs12Der defOpts (toRo pass) (toRo omitKlPfx) with | Error P12MalformedPfx -> true | _ -> false) passed failed
+    // RFC 9579 §9 boundary: PBMAC1 keyLength = 19 (< 20 octets) rejected with P12InvalidLength (307)
+    let kl19Pfx = buildKeyLen19Pbmac1Pfx ()
+    assertTrue "p12.rfc9579KeyLen19Refused" (match Pkcs12.verifyPfxMacOnly defOpts (toRo pass) (toRo kl19Pfx) with | Error P12InvalidLength -> true | _ -> false) passed failed
+    // RFC 7292 bagAttributes schema: non-PKCS12Attribute primitive inside SET rejected with Asn1UnexpectedTag
+    let badAttrPfx = buildBadBagAttrSchemaPfx defOpts pass
+    assertTrue "p12.badBagAttrSchemaRefused" (match Pkcs12.importPkcs12Der defOpts (toRo pass) (toRo badAttrPfx) with | Error (P12Asn1Error Asn1UnexpectedTag) -> true | _ -> false) passed failed
+    // SAFESSL-ADL-10 issuer-signature policy isolation: ML-DSA-87 key + cert signed by ML-DSA-65 blocked under CNSA-2.0 (101)
+    let mixedCert87By65 = buildMlDsa87SignedByMlDsa65Cert pk87
+    fillPoison poisonOut
+    assertTrue "p12.certIssuerSigBlockedCnsa" (match Pkcs12.exportPkcs12DerInto cnsaOpts (toRo pass) (P12Pbkdf2Sha384 1000) (P12Pbmac1Sha384 1000) (toRo kdfSalt) (toRo macSalt) (toRo kn12) (toRo cn12) (toRo pkcs8_87) (toRo mixedCert87By65) (View.ofArray poisonOut) with | Error (P12PkcsError (PkcsPolicyRejected ErrBlockedByProfile)) -> isAllZero poisonOut | _ -> false) passed failed
+    // RFC 7292 MacData: omitted required macSalt OCTET STRING rejected (exact Asn1TruncatedInput)
+    let noSaltMacPfx = buildBadMacDataTailPfx true
+    assertTrue "p12.rfc7292MissingMacSalt" (match Pkcs12.verifyPfxMacOnly defOpts (toRo pass) (toRo noSaltMacPfx) with | Error (P12Asn1Error Asn1TruncatedInput) -> true | _ -> false) passed failed
+    // Mismatched PKCS#8 private key vs X.509 certificate rejected on BOTH export and import!
+    let seed87b = makeDetBytes 77 32
+    let pk87b : int array = Array.zeroCreate p87.PublicKeyBytes
+    let sk87b : int array = Array.zeroCreate p87.SecretKeyBytes
+    let _ = MlDsa.keygenInternal MlDsa87Param (toRo seed87b) (View.ofArray pk87b) (View.ofArray sk87b)
+    let cert87b = signMlDsaSelfCert MlDsa87Param 12 "SafeSSL-P12-87B" pk87b sk87b
+    let pkcs8_87b = encodeMlDsaPkcs8 cnsaOpts MlDsa87Param seed87b
+    fillPoison poisonOut
+    let misKeyCertRes = Pkcs12.exportPkcs12DerInto cnsaOpts (toRo pass) (P12Pbkdf2Sha384 1000) (P12Pbmac1Sha384 1000) (toRo kdfSalt) (toRo macSalt) (toRo kn12) (toRo cn12) (toRo pkcs8_87b) (toRo cert87) (View.ofArray poisonOut)
+    assertTrue "p12.keyCertMismatchExport" (match misKeyCertRes with | Error (P12PkcsError PkcsKeyConsistencyMismatch) -> isAllZero poisonOut | _ -> false) passed failed
+    let pfxBufB : int array = Array.zeroCreate 32768
+    let pfxBufA : int array = Array.zeroCreate 32768
+    let impMisOk =
+        match Pkcs12.exportPkcs12DerInto cnsaOpts (toRo pass) (P12Pbkdf2Sha384 1000) (P12Pbmac1Sha384 1000) (toRo kdfSalt) (toRo macSalt) (toRo kn12) (toRo cn12) (toRo pkcs8_87) (toRo cert87) (View.ofArray pfxBufA),
+              Pkcs12.exportPkcs12DerInto cnsaOpts (toRo pass) (P12Pbkdf2Sha384 1000) (P12Pbmac1Sha384 1000) (toRo kdfSalt) (toRo macSalt) (toRo kn12) (toRo cn12) (toRo pkcs8_87b) (toRo cert87b) (View.ofArray pfxBufB) with
+        | Ok nA, Ok nB ->
+            let pA : int array = Array.zeroCreate nA
+            let pB : int array = Array.zeroCreate nB
+            let mutable ia = 0
+            while ia < nA do pA.[ia] <- pfxBufA.[ia]; ia <- ia + 1
+            let mutable ib = 0
+            while ib < nB do pB.[ib] <- pfxBufB.[ib]; ib <- ib + 1
+            let spliced = spliceMismatchedKeyCertPfx cnsaOpts pass macSalt pB pA
+            let r = match Pkcs12.importPkcs12Der cnsaOpts (toRo pass) (toRo spliced) with | Error (P12PkcsError PkcsKeyConsistencyMismatch) -> true | _ -> false
+            Octets.zeroize (View.ofArray pA)
+            Octets.zeroize (View.ofArray pB)
+            Octets.zeroize (View.ofArray spliced)
+            r
+        | _ -> false
+    assertTrue "p12.importKeyCertMismatch" impMisOk passed failed
+    Octets.zeroize (View.ofArray pfxBufA)
+    Octets.zeroize (View.ofArray pfxBufB)
+    Octets.zeroize (View.ofArray sk87b)
+    Octets.zeroize (View.ofArray seed87b)
+    Octets.zeroize (View.ofArray pkcs8_87b)
+    let badGcmPfx = buildValidPbmac1BadGcmTagPfx defOpts pass
+    assertP12Err "p12.badGcmTagValidMac" 306 (Pkcs12.importPkcs12Der defOpts (toRo pass) (toRo badGcmPfx)) passed failed
+    Octets.zeroize (View.ofArray seed87)
+    Octets.zeroize (View.ofArray sk87)
+    Octets.zeroize (View.ofArray pkcs8_87)
+    Octets.zeroize (View.ofArray pfxBuf)
+
+// --- Self-contained CMS SignedData test group ---
+let runCmsSignedDataTests (passed: int array) (failed: int array) : unit =
+    let defOpts = Policy.defaultOptions
+    let cnsaOpts = Policy.cnsa20Options
+    let msg = asciiBytes "SafeSSL post-quantum CMS SignedData payload"
+    // 1. ML-DSA-87 (CNSA-2.0 admitted) with signedAttrs (SHAKE256) AND -noattr (SHA-384)
+    let seed87 = makeDetBytes 11 32
+    let p87 = mlDsaParamsOf MlDsa87Param
+    let pk87 : int array = Array.zeroCreate p87.PublicKeyBytes
+    let sk87 : int array = Array.zeroCreate p87.SecretKeyBytes
+    let kg87 = match MlDsa.keygenInternal MlDsa87Param (toRo seed87) (View.ofArray pk87) (View.ofArray sk87) with | Ok () -> true | Error _ -> false
+    assertTrue "cms.sd.kg87" kg87 passed failed
+    let cert87 = signMlDsaSelfCert MlDsa87Param 21 "SafeSSL-CMS-DSA87" pk87 sk87
+    let wrongCert = signMlDsaSelfCert MlDsa87Param 22 "SafeSSL-CMS-OTHER" pk87 sk87
+    let rnd32 = makeDetBytes 12 32
+    let cmsBuf : int array = Array.zeroCreate 65536
+    // SignedAttrs + SHA-512 under CNSA-2.0
+    match Cms.signMlDsaCmsDerInto cnsaOpts MlDsa87Param CmsSha512 true (toRo cert87) (toRo sk87) (toRo rnd32) (toRo msg) (View.ofArray cmsBuf) with
+    | Error e ->
+        let c = Cms.cmsErrCode e
+        Console.writeln $"FAIL cms.sd.dsa87.signAttrs err={c}"
+        failed.[0] <- failed.[0] + 1
+    | Ok n ->
+        let cmsExact : int array = Array.zeroCreate n
+        let mutable i = 0
+        while i < n do cmsExact.[i] <- cmsBuf.[i]; i <- i + 1
+        match Cms.verifyCmsSignedDataDer cnsaOpts (toRo cert87) (toRo cmsExact) with
+        | Error e ->
+            let c = Cms.cmsErrCode e
+            Console.writeln $"FAIL cms.sd.dsa87.verifyAttrs err={c}"
+            failed.[0] <- failed.[0] + 1
+        | Ok v ->
+            let gotMsg : int array = Array.zeroCreate (Cms.verifiedContentLength v)
+            let mOk = match Cms.copyVerifiedContentInto v (View.ofArray gotMsg) with | Ok mLen -> mLen = msg.Length && Octets.constantTimeEqual (toRo gotMsg) (toRo msg) | Error _ -> false
+            assertTrue "cms.sd.dsa87.attrsEq" (mOk && Cms.verifiedHasSignedAttrs v && Cms.cmsDigestCode (Cms.verifiedDigestAlg v) = 512 && PkixOids.pqAlgCode (Cms.verifiedSignerAlg v) = PkixOids.pqAlgCode AlgMlDsa87) passed failed
+        // Sibling SignerInfo policy audit (both pre-match and post-match canonical DER SET OF positions):
+        // ML-DSA-44 sibling alongside valid ML-DSA-87 rejected under CNSA-2.0 (101)
+        let oidDsa44 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03; 0x11 ]
+        let multiSignerCms = appendSiblingSignerToSignedData cmsExact oidDsa44 false
+        assertTrue "cms.sd.siblingSignerPolicyBlocked" (match Cms.verifyCmsSignedDataDer cnsaOpts (toRo cert87) (toRo multiSignerCms) with | Error (CmsPolicyRejected ErrBlockedByProfile) -> true | _ -> false) passed failed
+        let postMatchSignerCms = appendSiblingSignerToSignedData cmsExact oidDsa44 true
+        assertTrue "cms.sd.postMatchSiblingPolicyBlocked" (match Cms.verifyCmsSignedDataDer cnsaOpts (toRo cert87) (toRo postMatchSignerCms) with | Error (CmsPolicyRejected ErrBlockedByProfile) -> true | _ -> false) passed failed
+        // RFC 5652 §5.1 version consistency: pre-match v1/v3, post-match v1/v3, and reverse v3/v1-only -> CmsUnsupportedVersion (401)
+        let v1v3Cms = buildVersion1WithV3SignerCms ()
+        assertTrue "cms.sd.version1WithV3SignerRefused" (match Cms.verifyCmsSignedDataDer cnsaOpts (toRo cert87) (toRo v1v3Cms) with | Error CmsUnsupportedVersion -> true | _ -> false) passed failed
+        let v1v3PostCms = appendPostMatchV3SiblingToV1SignedData cmsExact
+        assertTrue "cms.sd.postMatchV1WithV3SiblingRefused" (match Cms.verifyCmsSignedDataDer cnsaOpts (toRo cert87) (toRo v1v3PostCms) with | Error CmsUnsupportedVersion -> true | _ -> false) passed failed
+        let v3v1OnlyCms = buildVersion3WithV1OnlyCms cmsExact
+        assertTrue "cms.sd.version3WithOnlyV1SignerRefused" (match Cms.verifyCmsSignedDataDer cnsaOpts (toRo cert87) (toRo v3v1OnlyCms) with | Error CmsUnsupportedVersion -> true | _ -> false) passed failed
+        // RFC 5652 §5.4 signedAttrs canonical DER SET OF order violation -> Asn1NonCanonicalSetOrder
+        let badOrderCms = buildMisorderedSignedAttrsCms cmsExact
+        assertTrue "cms.sd.signedAttrsBadOrderRefused" (match Cms.verifyCmsSignedDataDer cnsaOpts (toRo cert87) (toRo badOrderCms) with | Error (CmsAsn1Error Asn1NonCanonicalSetOrder) -> true | _ -> false) passed failed
+        // Unshadowed classical SignerInfo.signatureAlgorithm (rsaEncryption) with valid PQ ML-DSA-87 cert -> 102 ErrLegacyClassicalKeyRetired
+        let rsaSiCms = buildRsaSignerAlgSignedData cmsExact
+        assertTrue "cms.sd.rsaSignerAlgWithPqCert" (match Cms.verifyCmsSignedDataDer cnsaOpts (toRo cert87) (toRo rsaSiCms) with | Error (CmsPolicyRejected ErrLegacyClassicalKeyRetired) -> true | _ -> false) passed failed
+        // SAFESSL-ADL-10 issuer-signature policy isolation on verify: ML-DSA-87 cert signed by ML-DSA-65 blocked under CNSA-2.0 (101)
+        let mixedCert87By65 = buildMlDsa87SignedByMlDsa65Cert pk87
+        assertTrue "cms.sd.certIssuerSigBlockedCnsa" (match Cms.verifyCmsSignedDataDer cnsaOpts (toRo mixedCert87By65) (toRo cmsExact) with | Error (CmsPolicyRejected ErrBlockedByProfile) -> true | _ -> false) passed failed
+        // Sibling SignerInfo with empty/malformed signedAttrs -> CmsMalformedStructure
+        let sibBadSaCms = buildSiblingBadSignedAttrsCms cmsExact
+        assertTrue "cms.sd.siblingBadSignedAttrsRefused" (match Cms.verifyCmsSignedDataDer cnsaOpts (toRo cert87) (toRo sibBadSaCms) with | Error CmsMalformedStructure -> true | _ -> false) passed failed
+        // SignedData v1 carrying [2] v2 attribute certificate in certificates -> CmsUnsupportedVersion (401)
+        let attrCertV2Cms = buildCertChoicesAttrCertV2Cms cmsExact
+        assertTrue "cms.sd.certChoicesAttrCertV2Refused" (match Cms.verifyCmsSignedDataDer cnsaOpts (toRo cert87) (toRo attrCertV2Cms) with | Error CmsUnsupportedVersion -> true | _ -> false) passed failed
+        // Unshadowed CNSA-2.0 SHA-256 verify refusal with CNSA-admitted ML-DSA-87 cert (isolates digest policy from key policy!)
+        let sha256Dsa87Buf : int array = Array.zeroCreate 65536
+        let unshSha256Ok =
+            match Cms.signMlDsaCmsDerInto defOpts MlDsa87Param CmsSha256 true (toRo cert87) (toRo sk87) (toRo rnd32) (toRo msg) (View.ofArray sha256Dsa87Buf) with
+            | Error _ -> false
+            | Ok n256 ->
+                match Cms.verifyCmsSignedDataDer cnsaOpts (toRo cert87) (slicePrefix sha256Dsa87Buf n256) with
+                | Error (CmsPolicyRejected ErrBlockedByProfile) -> true
+                | _ -> false
+        Octets.zeroize (View.ofArray sha256Dsa87Buf)
+        assertTrue "cms.sd.dsa87.cnsaBlocksSha256Verify" unshSha256Ok passed failed
+        // Wrong signer cert -> CmsSignerNotFound (406)
+        assertCmsErr "cms.sd.wrongSigner" 406 (Cms.verifyCmsSignedDataDer cnsaOpts (toRo wrongCert) (toRo cmsExact)) passed failed
+        // 1-bit tampered message inside eContent -> CmsDigestMismatch (408)
+        let badMsgCms = cloneArr cmsExact
+        let msgPos = findSubseq badMsgCms msg
+        if msgPos >= 0 then badMsgCms.[msgPos] <- badMsgCms.[msgPos] ^^^ 1
+        assertCmsErr "cms.sd.tamperContentAttrs" 408 (Cms.verifyCmsSignedDataDer cnsaOpts (toRo cert87) (toRo badMsgCms)) passed failed
+        // 1-bit tampered signature (last byte) -> CmsSignatureInvalid (409)
+        let badSigCms = cloneArr cmsExact
+        badSigCms.[badSigCms.Length - 1] <- badSigCms.[badSigCms.Length - 1] ^^^ 1
+        assertCmsErr "cms.sd.tamperSig" 409 (Cms.verifyCmsSignedDataDer cnsaOpts (toRo cert87) (toRo badSigCms)) passed failed
+        // Trailing garbage byte -> Asn1TrailingGarbage
+        let trailCms = appendByte cmsExact 0x00
+        let trailSdRes = Cms.verifyCmsSignedDataDer cnsaOpts (toRo cert87) (toRo trailCms)
+        assertCmsErr "cms.sd.trailingGarbage" (Cms.cmsErrCode (CmsAsn1Error Asn1TrailingGarbage)) trailSdRes passed failed
+        assertTrue "cms.sd.typed.trailingGarbage" (match trailSdRes with | Error (CmsAsn1Error Asn1TrailingGarbage) -> true | _ -> false) passed failed
+        // Mutate digestAlgorithms OID (first occurrence of SHA-512 0x03 -> SHA-384 0x02) while SignerInfo keeps SHA-512 -> CmsAlgorithmMismatch (404)
+        let badDaCms = cloneArr cmsExact
+        let sha512Oid : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x02; 0x03 ]
+        let daPos = findSubseq badDaCms sha512Oid
+        if daPos >= 0 then badDaCms.[daPos + 8] <- 0x02
+        assertTrue "cms.sd.digestAlgNotInSet" (match Cms.verifyCmsSignedDataDer cnsaOpts (toRo cert87) (toRo badDaCms) with | Error CmsAlgorithmMismatch -> true | _ -> false) passed failed
+    // -noattr + SHA-384 under CNSA-2.0
+    match Cms.signMlDsaCmsDerInto cnsaOpts MlDsa87Param CmsSha384 false (toRo cert87) (toRo sk87) (toRo rnd32) (toRo msg) (View.ofArray cmsBuf) with
+    | Error e ->
+        let c = Cms.cmsErrCode e
+        Console.writeln $"FAIL cms.sd.dsa87.signNoattr err={c}"
+        failed.[0] <- failed.[0] + 1
+    | Ok n ->
+        let cmsExact : int array = Array.zeroCreate n
+        let mutable i = 0
+        while i < n do cmsExact.[i] <- cmsBuf.[i]; i <- i + 1
+        match Cms.verifyCmsSignedDataDer cnsaOpts (toRo cert87) (toRo cmsExact) with
+        | Ok v -> assertTrue "cms.sd.dsa87.verifyNoattr" (not (Cms.verifiedHasSignedAttrs v) && Cms.cmsDigestCode (Cms.verifiedDigestAlg v) = 384) passed failed
+        | Error _ -> assertTrue "cms.sd.dsa87.verifyNoattr" false passed failed
+        // 1-bit tampered content in -noattr -> CmsSignatureInvalid (409)
+        let badMsgCms = cloneArr cmsExact
+        let msgPos = findSubseq badMsgCms msg
+        if msgPos >= 0 then badMsgCms.[msgPos] <- badMsgCms.[msgPos] ^^^ 1
+        assertCmsErr "cms.sd.tamperContentNoattr" 409 (Cms.verifyCmsSignedDataDer cnsaOpts (toRo cert87) (toRo badMsgCms)) passed failed
+    // 2. ML-DSA-65 + SHA-256 admitted under default, rejected under CNSA-2.0 (101)
+    let seed65 = makeDetBytes 13 32
+    let p65 = mlDsaParamsOf MlDsa65Param
+    let pk65 : int array = Array.zeroCreate p65.PublicKeyBytes
+    let sk65 : int array = Array.zeroCreate p65.SecretKeyBytes
+    let kg65 = match MlDsa.keygenInternal MlDsa65Param (toRo seed65) (View.ofArray pk65) (View.ofArray sk65) with | Ok () -> true | Error _ -> false
+    assertTrue "cms.sd.kg65" kg65 passed failed
+    let cert65 = signMlDsaSelfCert MlDsa65Param 23 "SafeSSL-CMS-DSA65" pk65 sk65
+    match Cms.signMlDsaCmsDerInto defOpts MlDsa65Param CmsSha256 true (toRo cert65) (toRo sk65) (toRo rnd32) (toRo msg) (View.ofArray cmsBuf) with
+    | Ok n ->
+        match Cms.verifyCmsSignedDataDer defOpts (toRo cert65) (slicePrefix cmsBuf n) with
+        | Ok v -> assertTrue "cms.sd.dsa65.defOk" (Cms.cmsDigestCode (Cms.verifiedDigestAlg v) = 256) passed failed
+        | Error _ -> assertTrue "cms.sd.dsa65.defOk" false passed failed
+        assertCmsErr "cms.sd.dsa65.cnsaBlockedVerify" 101 (Cms.verifyCmsSignedDataDer cnsaOpts (toRo cert65) (slicePrefix cmsBuf n)) passed failed
+    | Error _ -> assertTrue "cms.sd.dsa65.sign" false passed failed
+    // CNSA-2.0 blocks SHA-256 even with ML-DSA-87 + zeroizes poisoned output
+    let poisonOut : int array = Array.zeroCreate 256
+    fillPoison poisonOut
+    assertCmsErr "cms.sd.cnsaBlocksSha256" 101 (Cms.signMlDsaCmsDerInto cnsaOpts MlDsa87Param CmsSha256 true (toRo cert87) (toRo sk87) (toRo rnd32) (toRo msg) (View.ofArray poisonOut)) passed failed
+    assertTrue "cms.sd.cnsaBlocksSha256Zero" (isAllZero poisonOut) passed failed
+    // Small output buffer -> CmsBufferTooSmall (414) + zeroized
+    fillPoison poisonOut
+    assertCmsErr "cms.sd.smallOut" 414 (Cms.signMlDsaCmsDerInto cnsaOpts MlDsa87Param CmsSha512 true (toRo cert87) (toRo sk87) (toRo rnd32) (toRo msg) (View.ofArray poisonOut)) passed failed
+    assertTrue "cms.sd.smallOutZero" (isAllZero poisonOut) passed failed
+    // Mismatched SK vs cert -> PkcsKeyConsistencyMismatch (206)
+    let badSk87 = cloneArr sk87
+    badSk87.[64] <- badSk87.[64] ^^^ 1
+    fillPoison poisonOut
+    let skMisRes = Cms.signMlDsaCmsDerInto cnsaOpts MlDsa87Param CmsSha512 true (toRo cert87) (toRo badSk87) (toRo rnd32) (toRo msg) (View.ofArray poisonOut)
+    assertCmsErr "cms.sd.skMismatch" 206 skMisRes passed failed
+    assertTrue "cms.sd.typed.skMismatch" (match skMisRes with | Error (CmsPkcsError PkcsKeyConsistencyMismatch) -> true | _ -> false) passed failed
+    assertTrue "cms.sd.skMismatchZero" (isAllZero poisonOut) passed failed
+    // 3. SLH-DSA-SHA2-128f (default) round-trip
+    let pSlh = slhDsaParamsOf SlhDsaSha2_128f
+    let slhSeed = makeDetBytes 14 (3 * pSlh.N)
+    let slhPk : int array = Array.zeroCreate pSlh.PublicKeyBytes
+    let slhSk : int array = Array.zeroCreate pSlh.SecretKeyBytes
+    let kgSlh = match SlhDsa.keygenInternal SlhDsaSha2_128f (View.slice 0 (pSlh.N - 1) (toRo slhSeed)) (View.slice pSlh.N (2 * pSlh.N - 1) (toRo slhSeed)) (View.slice (2 * pSlh.N) (3 * pSlh.N - 1) (toRo slhSeed)) (View.ofArray slhPk) (View.ofArray slhSk) with | Ok () -> true | Error _ -> false
+    assertTrue "cms.sd.kgSlh" kgSlh passed failed
+    let certSlh = signSlhDsaSelfCert AlgSlhDsaSha2_128f 24 "SafeSSL-CMS-SLH128f" slhPk slhSk
+    let emptyOptRand : int array = Array.zeroCreate 0
+    match Cms.signSlhDsaCmsDerInto defOpts AlgSlhDsaSha2_128f CmsSha256 true (toRo certSlh) (toRo slhSk) (toRo emptyOptRand) (toRo msg) (View.ofArray cmsBuf) with
+    | Ok n ->
+        match Cms.verifyCmsSignedDataDer defOpts (toRo certSlh) (slicePrefix cmsBuf n) with
+        | Ok v -> assertTrue "cms.sd.slh128f.verify" (PkixOids.pqAlgCode (Cms.verifiedSignerAlg v) = PkixOids.pqAlgCode AlgSlhDsaSha2_128f) passed failed
+        | Error _ -> assertTrue "cms.sd.slh128f.verify" false passed failed
+    | Error _ -> assertTrue "cms.sd.slh128f.sign" false passed failed
+    // SLH-DSA error-path poisoned-output erasure under CNSA-2.0 -> ErrBlockedByProfile (101) + all zero!
+    fillPoison poisonOut
+    let slhCnsaRes = Cms.signSlhDsaCmsDerInto cnsaOpts AlgSlhDsaSha2_128f CmsSha384 true (toRo certSlh) (toRo slhSk) (toRo emptyOptRand) (toRo msg) (View.ofArray poisonOut)
+    assertTrue "cms.sd.slh.cnsaBlockedZero" (match slhCnsaRes with | Error (CmsPolicyRejected ErrBlockedByProfile) -> isAllZero poisonOut | _ -> false) passed failed
+    // 4. Tier Red SHA-1 digest in SignedData -> ErrTierRedPermanentlyExcluded (103)
+    let sha1Cms = buildSha1DigestSignedData ()
+    let sha1SdRes = Cms.verifyCmsSignedDataDer defOpts (toRo cert87) (toRo sha1Cms)
+    assertCmsErr "cms.sd.tierRedSha1" 103 sha1SdRes passed failed
+    assertTrue "cms.sd.typed.tierRedSha1" (match sha1SdRes with | Error (CmsPolicyRejected ErrTierRedPermanentlyExcluded) -> true | _ -> false) passed failed
+    Octets.zeroize (View.ofArray seed87)
+    Octets.zeroize (View.ofArray sk87)
+    Octets.zeroize (View.ofArray badSk87)
+    Octets.zeroize (View.ofArray seed65)
+    Octets.zeroize (View.ofArray sk65)
+    Octets.zeroize (View.ofArray slhSeed)
+    Octets.zeroize (View.ofArray slhSk)
+    Octets.zeroize (View.ofArray rnd32)
+    Octets.zeroize (View.ofArray cmsBuf)
+
+// --- Self-contained CMS AuthEnvelopedData + KEMRecipientInfo (RFC 9629) test group ---
+let runCmsKemEnvelopedTests (passed: int array) (failed: int array) : unit =
+    let defOpts = Policy.defaultOptions
+    let cnsaOpts = Policy.cnsa20Options
+    let pt = asciiBytes "SafeSSL RFC 9629 KEMRecipientInfo secret message"
+    let ukm = asciiBytes "safessl-ukm-context-v1"
+    let emptyUkm : int array = Array.zeroCreate 0
+    let m32 = makeDetBytes 41 32
+    let cek32 = makeDetBytes 42 32
+    let nonce12 = makeDetBytes 43 12
+    // ML-KEM-1024 keypair + cert + PKCS#8
+    let seed1024 = makeDetBytes 44 64
+    let sz1024 = mlKemSizes MlKem1024Param
+    let ek1024 : int array = Array.zeroCreate sz1024.EncapsulationKeyBytes
+    let dk1024 : int array = Array.zeroCreate sz1024.DecapsulationKeyBytes
+    let kg1024 = match MlKem.keygenInternal MlKem1024Param (View.slice 0 31 (toRo seed1024)) (View.slice 32 63 (toRo seed1024)) (View.ofArray ek1024) (View.ofArray dk1024) with | Ok () -> true | Error _ -> false
+    assertTrue "cms.kem.kg1024" kg1024 passed failed
+    let oidKem1024 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x04; 0x03 ]
+    let oidDsa87 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03; 0x13 ]
+    let cert1024 = makeMinimalX509Der 31 "SafeSSL-KEM-1024" oidKem1024 ek1024 oidDsa87 (makeDetBytes 45 64)
+    let otherCert1024 = makeMinimalX509Der 32 "SafeSSL-KEM-OTHER" oidKem1024 ek1024 oidDsa87 (makeDetBytes 45 64)
+    let pkcs8_1024 = encodeMlKemPkcs8 cnsaOpts MlKem1024Param seed1024
+    let cmsBuf : int array = Array.zeroCreate 16384
+    // 1. ML-KEM-1024 + HKDF-SHA384 + UKM under CNSA-2.0
+    match Cms.encryptKemAuthEnvelopedDerInto cnsaOpts CmsHkdfSha384 (toRo cert1024) (toRo ukm) (toRo m32) (toRo cek32) (toRo nonce12) (toRo pt) (View.ofArray cmsBuf) with
+    | Error e ->
+        let c = Cms.cmsErrCode e
+        Console.writeln $"FAIL cms.kem1024.enc err={c}"
+        failed.[0] <- failed.[0] + 1
+    | Ok n ->
+        let cmsExact : int array = Array.zeroCreate n
+        let mutable i = 0
+        while i < n do cmsExact.[i] <- cmsBuf.[i]; i <- i + 1
+        match Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo cert1024) (toRo pkcs8_1024) (toRo cmsExact) with
+        | Error e ->
+            let c = Cms.cmsErrCode e
+            Console.writeln $"FAIL cms.kem1024.dec err={c}"
+            failed.[0] <- failed.[0] + 1
+        | Ok dec ->
+            let gotPt : int array = Array.zeroCreate (Cms.decryptedPlaintextLength dec)
+            let pOk = match Cms.copyDecryptedPlaintextInto dec (View.ofArray gotPt) with | Ok pLen -> pLen = pt.Length && Octets.constantTimeEqual (toRo gotPt) (toRo pt) | Error _ -> false
+            assertTrue "cms.kem1024.ptEq" (pOk && Cms.decryptedHasUkm dec && Cms.cmsHkdfCode (Cms.decryptedHkdfAlg dec) = 384 && Pkcs.pkcsAlgCode (Cms.decryptedKemAlg dec) = Pkcs.pkcsAlgCode KeyMlKem1024) passed failed
+            Cms.zeroizeDecryptedCms dec
+            let zeroPt : int array = Array.zeroCreate (Cms.decryptedPlaintextLength dec)
+            let zOk = match Cms.copyDecryptedPlaintextInto dec (View.ofArray zeroPt) with | Ok _ -> isAllZero zeroPt | Error _ -> false
+            assertTrue "cms.kem1024.zeroizeDec" zOk passed failed
+            Octets.zeroize (View.ofArray gotPt)
+        // Wrong recipient cert (different serial) -> CmsRecipientNotFound (407)
+        assertCmsErr "cms.kem1024.wrongRecip" 407 (Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo otherCert1024) (toRo pkcs8_1024) (toRo cmsExact)) passed failed
+        // Tampered GCM tag (last byte of AuthEnvelopedData) -> CmsDecryptionFailed (411)
+        let badTagCms = cloneArr cmsExact
+        badTagCms.[badTagCms.Length - 1] <- badTagCms.[badTagCms.Length - 1] ^^^ 1
+        assertCmsErr "cms.kem1024.tamperTag" 411 (Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo cert1024) (toRo pkcs8_1024) (toRo badTagCms)) passed failed
+        // Distinct ciphertext-body tampering (30 bytes before EOF, strictly inside encryptedContent before the 16-byte GCM tag) -> CmsDecryptionFailed (411)
+        let badCtCms = cloneArr cmsExact
+        badCtCms.[badCtCms.Length - 30] <- badCtCms.[badCtCms.Length - 30] ^^^ 1
+        assertTrue "cms.kem1024.tamperCiphertext" (match Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo cert1024) (toRo pkcs8_1024) (toRo badCtCms) with | Error CmsDecryptionFailed -> true | _ -> false) passed failed
+        // Tampered UKM (breaks HKDF otherInfo -> AES-KW unwrap fails -> 410!)
+        let badUkmCms = cloneArr cmsExact
+        let ukmPos = findSubseq badUkmCms ukm
+        if ukmPos >= 0 then badUkmCms.[ukmPos] <- badUkmCms.[ukmPos] ^^^ 1
+        assertCmsErr "cms.kem1024.tamperUkm" 410 (Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo cert1024) (toRo pkcs8_1024) (toRo badUkmCms)) passed failed
+        // Trailing garbage byte -> Asn1TrailingGarbage
+        let trailCms = appendByte cmsExact 0x00
+        let trailKemRes = Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo cert1024) (toRo pkcs8_1024) (toRo trailCms)
+        assertCmsErr "cms.kem1024.trailingGarbage" (Cms.cmsErrCode (CmsAsn1Error Asn1TrailingGarbage)) trailKemRes passed failed
+        assertTrue "cms.kem.typed.trailingGarbage" (match trailKemRes with | Error (CmsAsn1Error Asn1TrailingGarbage) -> true | _ -> false) passed failed
+        // RFC 5083 authAttrs [1] IMPLICIT positive + tamper + non-canonical negative controls
+        let authAttrCms = rebuildAuthEnvelopedWithAuthAttrs cnsaOpts cmsExact cek32 nonce12 pt true
+        let aaPosOk =
+            match Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo cert1024) (toRo pkcs8_1024) (toRo authAttrCms) with
+            | Ok dec ->
+                let gotPt2 : int array = Array.zeroCreate (Cms.decryptedPlaintextLength dec)
+                let eq2 = match Cms.copyDecryptedPlaintextInto dec (View.ofArray gotPt2) with | Ok l -> l = pt.Length && Octets.constantTimeEqual (toRo gotPt2) (toRo pt) | Error _ -> false
+                Cms.zeroizeDecryptedCms dec
+                Octets.zeroize (View.ofArray gotPt2)
+                eq2
+            | Error _ -> false
+        assertTrue "cms.kem.authAttrs.ok" aaPosOk passed failed
+        let badAuthAttrCms = cloneArr authAttrCms
+        let oidDataNeedle : int array = [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ]
+        let aaOidPos = findSubseq badAuthAttrCms oidDataNeedle
+        let mutable aaOidPos2 = -1
+        if aaOidPos >= 0 then
+            let mutable j = aaOidPos + 1
+            while j <= badAuthAttrCms.Length - oidDataNeedle.Length && aaOidPos2 < 0 do
+                let mutable eq = true
+                let mutable k = 0
+                while k < oidDataNeedle.Length && eq do
+                    if badAuthAttrCms.[j + k] <> oidDataNeedle.[k] then eq <- false
+                    k <- k + 1
+                if eq then aaOidPos2 <- j
+                j <- j + 1
+        if aaOidPos2 >= 0 then badAuthAttrCms.[aaOidPos2 + 8] <- badAuthAttrCms.[aaOidPos2 + 8] ^^^ 1
+        assertTrue "cms.kem.authAttrs.tamper" (match Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo cert1024) (toRo pkcs8_1024) (toRo badAuthAttrCms) with | Error CmsDecryptionFailed -> true | _ -> false) passed failed
+        let nonCanonAaCms = rebuildAuthEnvelopedWithAuthAttrs cnsaOpts cmsExact cek32 nonce12 pt false
+        assertTrue "cms.kem.authAttrs.nonCanonical" (match Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo cert1024) (toRo pkcs8_1024) (toRo nonCanonAaCms) with | Error (CmsAsn1Error Asn1NonCanonicalBoolean) -> true | _ -> false) passed failed
+        // RFC 5083 §2.1 AuthAttributes schema conformance: empty SIZE(1..MAX), non-Attribute primitive, empty attrValues SET
+        let emptyAaCms = rebuildAuthEnvelopedWithBadAuthAttrs cnsaOpts cmsExact cek32 nonce12 pt 0
+        assertTrue "cms.kem.authAttrs.emptyRefused" (match Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo cert1024) (toRo pkcs8_1024) (toRo emptyAaCms) with | Error CmsMalformedStructure -> true | _ -> false) passed failed
+        let badSchemaAaCms = rebuildAuthEnvelopedWithBadAuthAttrs cnsaOpts cmsExact cek32 nonce12 pt 1
+        assertTrue "cms.kem.authAttrs.badSchemaRefused" (match Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo cert1024) (toRo pkcs8_1024) (toRo badSchemaAaCms) with | Error (CmsAsn1Error Asn1UnexpectedTag) -> true | _ -> false) passed failed
+        let emptyValAaCms = rebuildAuthEnvelopedWithBadAuthAttrs cnsaOpts cmsExact cek32 nonce12 pt 2
+        assertTrue "cms.kem.authAttrs.emptyAttrValuesRefused" (match Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo cert1024) (toRo pkcs8_1024) (toRo emptyValAaCms) with | Error CmsMalformedStructure -> true | _ -> false) passed failed
+    // 2. ML-KEM-1024 + HKDF-SHA512 without UKM under CNSA-2.0
+    match Cms.encryptKemAuthEnvelopedDerInto cnsaOpts CmsHkdfSha512 (toRo cert1024) (toRo emptyUkm) (toRo m32) (toRo cek32) (toRo nonce12) (toRo pt) (View.ofArray cmsBuf) with
+    | Ok n ->
+        match Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo cert1024) (toRo pkcs8_1024) (slicePrefix cmsBuf n) with
+        | Ok dec ->
+            assertTrue "cms.kem1024.hkdf512" (not (Cms.decryptedHasUkm dec) && Cms.cmsHkdfCode (Cms.decryptedHkdfAlg dec) = 512) passed failed
+            Cms.zeroizeDecryptedCms dec
+        | Error _ -> assertTrue "cms.kem1024.hkdf512" false passed failed
+    | Error _ -> assertTrue "cms.kem1024.hkdf512.enc" false passed failed
+    // 3. ML-KEM-768 + HKDF-SHA256 admitted under default, blocked under CNSA-2.0 (101)
+    let seed768 = makeDetBytes 46 64
+    let sz768 = mlKemSizes MlKem768Param
+    let ek768 : int array = Array.zeroCreate sz768.EncapsulationKeyBytes
+    let dk768 : int array = Array.zeroCreate sz768.DecapsulationKeyBytes
+    let kg768 = match MlKem.keygenInternal MlKem768Param (View.slice 0 31 (toRo seed768)) (View.slice 32 63 (toRo seed768)) (View.ofArray ek768) (View.ofArray dk768) with | Ok () -> true | Error _ -> false
+    assertTrue "cms.kem.kg768" kg768 passed failed
+    let oidKem768 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x04; 0x02 ]
+    let cert768 = makeMinimalX509Der 33 "SafeSSL-KEM-768" oidKem768 ek768 oidDsa87 (makeDetBytes 47 64)
+    let pkcs8_768 = encodeMlKemPkcs8 defOpts MlKem768Param seed768
+    match Cms.encryptKemAuthEnvelopedDerInto defOpts CmsHkdfSha256 (toRo cert768) (toRo emptyUkm) (toRo m32) (toRo cek32) (toRo nonce12) (toRo pt) (View.ofArray cmsBuf) with
+    | Ok n ->
+        match Cms.decryptKemAuthEnvelopedDer defOpts (toRo cert768) (toRo pkcs8_768) (slicePrefix cmsBuf n) with
+        | Ok dec ->
+            assertTrue "cms.kem768.defOk" (Cms.cmsHkdfCode (Cms.decryptedHkdfAlg dec) = 256 && Pkcs.pkcsAlgCode (Cms.decryptedKemAlg dec) = Pkcs.pkcsAlgCode KeyMlKem768) passed failed
+            Cms.zeroizeDecryptedCms dec
+        | Error _ -> assertTrue "cms.kem768.defOk" false passed failed
+        // CNSA-2.0 rejects ML-KEM-768 / HKDF-SHA256
+        assertCmsErr "cms.kem768.cnsaBlockedDec" 101 (Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo cert768) (toRo pkcs8_768) (slicePrefix cmsBuf n)) passed failed
+    | Error _ -> assertTrue "cms.kem768.enc" false passed failed
+    // Mismatched ML-KEM-1024 cert vs ML-KEM-768 PKCS#8 -> CmsAlgorithmMismatch (404)
+    assertCmsErr "cms.kem.algMismatch" 404 (Cms.decryptKemAuthEnvelopedDer defOpts (toRo cert1024) (toRo pkcs8_768) (toRo (buildRsaKeyTransAuthEnveloped ()))) passed failed
+    // Mismatched ML-KEM-1024 cert vs different ML-KEM-1024 PKCS#8 -> PkcsKeyConsistencyMismatch (206)
+    let seed1024b = makeDetBytes 48 64
+    let pkcs8_1024b = encodeMlKemPkcs8 cnsaOpts MlKem1024Param seed1024b
+    let kemMisRes = Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo cert1024) (toRo pkcs8_1024b) (toRo (buildRsaKeyTransAuthEnveloped ()))
+    assertCmsErr "cms.kem.keyMismatch" 206 kemMisRes passed failed
+    assertTrue "cms.kem.typed.keyMismatch" (match kemMisRes with | Error (CmsPkcsError PkcsKeyConsistencyMismatch) -> true | _ -> false) passed failed
+    // Malformed recipient cert (Asn1TruncatedInput) + malformed PKCS#8 key (Asn1UnexpectedTag):
+    // proves BOTH exact nested diagnostic identity AND cert-before-key execution ordering (key is never decoded on cert failure)!
+    let badCertDer : int array = [ 0x30; 0x01; 0xFF ]
+    let badKeyDer : int array = [ 0x05; 0x00 ]
+    let certOrderRes = Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo badCertDer) (toRo badKeyDer) (toRo (buildRsaKeyTransAuthEnveloped ()))
+    assertTrue "cms.kem.badCertBeforeKeyExact" (match certOrderRes with | Error (CmsAsn1Error Asn1TruncatedInput) -> true | _ -> false) passed failed
+    // Also verify malformed cert + valid key returns exact Asn1TruncatedInput
+    let badCertValidKeyRes = Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo badCertDer) (toRo pkcs8_1024) (toRo (buildRsaKeyTransAuthEnveloped ()))
+    assertTrue "cms.kem.badCertValidKeyExact" (match badCertValidKeyRes with | Error (CmsAsn1Error Asn1TruncatedInput) -> true | _ -> false) passed failed
+    // 4. Negative policy controls: ML-KEM-512 cert -> Tier Red (103), RSA KeyTrans -> Classical (102), legacy EnvelopedData -> BlockedByProfile (101)
+    let oidKem512 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x04; 0x01 ]
+    let cert512 = makeMinimalX509Der 34 "SafeSSL-KEM-512" oidKem512 (makeDetBytes 49 800) oidDsa87 (makeDetBytes 49 64)
+    let poisonOut : int array = Array.zeroCreate 256
+    fillPoison poisonOut
+    let kem512Res = Cms.encryptKemAuthEnvelopedDerInto defOpts CmsHkdfSha256 (toRo cert512) (toRo emptyUkm) (toRo m32) (toRo cek32) (toRo nonce12) (toRo pt) (View.ofArray poisonOut)
+    assertCmsErr "cms.kem512.tierRed" 103 kem512Res passed failed
+    assertTrue "cms.kem.typed.tierRed512" (match kem512Res with | Error (CmsPolicyRejected ErrTierRedPermanentlyExcluded) -> true | _ -> false) passed failed
+    assertTrue "cms.kem512.zeroized" (isAllZero poisonOut) passed failed
+    let rsaKtriRes = Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo cert1024) (toRo pkcs8_1024) (toRo (buildRsaKeyTransAuthEnveloped ()))
+    assertCmsErr "cms.rsaKeyTrans" 102 rsaKtriRes passed failed
+    assertTrue "cms.kem.typed.rsaKeyTrans" (match rsaKtriRes with | Error (CmsPolicyRejected ErrLegacyClassicalKeyRetired) -> true | _ -> false) passed failed
+    assertTrue "cms.kem.ecdhKariRetired" (match Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo cert1024) (toRo pkcs8_1024) (toRo (buildTaggedRecipientAuthEnveloped 0xA1)) with | Error (CmsPolicyRejected ErrLegacyClassicalKeyRetired) -> true | _ -> false) passed failed
+    assertTrue "cms.kem.kekUnsupported" (match Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo cert1024) (toRo pkcs8_1024) (toRo (buildTaggedRecipientAuthEnveloped 0xA2)) with | Error CmsUnsupportedAlgorithm -> true | _ -> false) passed failed
+    let legEnvRes = Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo cert1024) (toRo pkcs8_1024) (toRo (buildLegacyEnvelopedData ()))
+    assertCmsErr "cms.legacyEnvelopedData" 101 legEnvRes passed failed
+    assertTrue "cms.kem.typed.legacyEnv" (match legEnvRes with | Error (CmsPolicyRejected ErrBlockedByProfile) -> true | _ -> false) passed failed
+    // ML-KEM recipient certificate validation controls (SAFESSL-ADL-01, RFC 5280 §4.1.1.2, exact ASN.1 preservation):
+    let oidSha256Rsa : int array = [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x01; 0x0B ]
+    let oidDsa65 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03; 0x12 ]
+    let rsaCaKemCert = makeCustomKemX509Der 2 false oidSha256Rsa oidSha256Rsa oidKem1024 ek1024
+    fillPoison poisonOut
+    let rsaCaKemRes = Cms.encryptKemAuthEnvelopedDerInto cnsaOpts CmsHkdfSha384 (toRo rsaCaKemCert) (toRo emptyUkm) (toRo m32) (toRo cek32) (toRo nonce12) (toRo pt) (View.ofArray poisonOut)
+    assertTrue "cms.kem.certRsaSigRetired" (match rsaCaKemRes with | Error (CmsPolicyRejected ErrLegacyClassicalKeyRetired) -> isAllZero poisonOut | _ -> false) passed failed
+    let misOuterKemCert = makeCustomKemX509Der 2 false oidDsa87 oidDsa65 oidKem1024 ek1024
+    assertTrue "cms.kem.certInnerOuterAlgMismatch" (match Cms.encryptKemAuthEnvelopedDerInto defOpts CmsHkdfSha384 (toRo misOuterKemCert) (toRo emptyUkm) (toRo m32) (toRo cek32) (toRo nonce12) (toRo pt) (View.ofArray poisonOut) with | Error CmsAlgorithmMismatch -> true | _ -> false) passed failed
+    let notV3KemCert = makeCustomKemX509Der 1 false oidDsa87 oidDsa87 oidKem1024 ek1024
+    assertTrue "cms.kem.certNotV3" (match Cms.encryptKemAuthEnvelopedDerInto cnsaOpts CmsHkdfSha384 (toRo notV3KemCert) (toRo emptyUkm) (toRo m32) (toRo cek32) (toRo nonce12) (toRo pt) (View.ofArray poisonOut) with | Error CmsUnsupportedVersion -> true | _ -> false) passed failed
+    let badSerKemCert = makeCustomKemX509Der 2 true oidDsa87 oidDsa87 oidKem1024 ek1024
+    assertTrue "cms.kem.certBadSerialAsn1Exact" (match Cms.encryptKemAuthEnvelopedDerInto cnsaOpts CmsHkdfSha384 (toRo badSerKemCert) (toRo emptyUkm) (toRo m32) (toRo cek32) (toRo nonce12) (toRo pt) (View.ofArray poisonOut) with | Error (CmsAsn1Error Asn1UnexpectedTag) -> true | _ -> false) passed failed
+    // Unshadowed CNSA-2.0 HKDF-SHA256 refusal with CNSA-admitted ML-KEM-1024 cert (isolates HKDF policy from KEM cert policy!)
+    fillPoison poisonOut
+    assertTrue "cms.kem1024.cnsaBlocksHkdf256" (match Cms.encryptKemAuthEnvelopedDerInto cnsaOpts CmsHkdfSha256 (toRo cert1024) (toRo emptyUkm) (toRo m32) (toRo cek32) (toRo nonce12) (toRo pt) (View.ofArray poisonOut) with | Error (CmsPolicyRejected ErrBlockedByProfile) -> isAllZero poisonOut | _ -> false) passed failed
+    // Invalid [1] rid tag inside KEMRecipientInfo -> CmsMalformedStructure
+    assertTrue "cms.kem.badRidTagRefused" (match Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo cert1024) (toRo pkcs8_1024) (toRo (buildBadRidTagKemAuthEnveloped ())) with | Error CmsMalformedStructure -> true | _ -> false) passed failed
+    // Small output buffer -> CmsBufferTooSmall (414) + zeroized
+    fillPoison poisonOut
+    assertCmsErr "cms.kem.smallOut" 414 (Cms.encryptKemAuthEnvelopedDerInto cnsaOpts CmsHkdfSha384 (toRo cert1024) (toRo emptyUkm) (toRo m32) (toRo cek32) (toRo nonce12) (toRo pt) (View.ofArray poisonOut)) passed failed
+    assertTrue "cms.kem.smallOutZero" (isAllZero poisonOut) passed failed
+    Octets.zeroize (View.ofArray m32)
+    Octets.zeroize (View.ofArray cek32)
+    Octets.zeroize (View.ofArray nonce12)
+    Octets.zeroize (View.ofArray seed1024)
+    Octets.zeroize (View.ofArray seed1024b)
+    Octets.zeroize (View.ofArray dk1024)
+    Octets.zeroize (View.ofArray pkcs8_1024)
+    Octets.zeroize (View.ofArray pkcs8_1024b)
+    Octets.zeroize (View.ofArray seed768)
+    Octets.zeroize (View.ofArray dk768)
+    Octets.zeroize (View.ofArray pkcs8_768)
+    Octets.zeroize (View.ofArray cmsBuf)
+
+// --- Strict CLI option parsers (zero fallbacks) ---
+let parseProfile (s: string) : Option<PolicyOptions> =
+    if s = "default" then Some (Policy.defaultOptions)
+    elif s = "default-cbc-optin" then Some ({ Policy.defaultOptions with AllowLegacyCbcDecrypt = true })
+    elif s = "nist-cbc-optin" then Some ({ Policy.defaultOptions with Profile = ProfileNistGeneralInterop; AllowLegacyCbcDecrypt = true })
+    elif s = "cnsa20" then Some (Policy.cnsa20Options)
+    elif s = "cnsa20-cbc-optin" then Some ({ Policy.cnsa20Options with AllowLegacyCbcDecrypt = true })
+    else None
+
+let parseDigestAlg (s: string) : Option<CmsDigestAlg> =
+    if s = "sha256" then Some CmsSha256
+    elif s = "sha384" then Some CmsSha384
+    elif s = "sha512" then Some CmsSha512
+    elif s = "shake128" then Some CmsShake128
+    elif s = "shake256" then Some CmsShake256
+    else None
+
+let parseHkdfAlg (s: string) : Option<CmsHkdfAlg> =
+    if s = "hkdf256" then Some CmsHkdfSha256
+    elif s = "hkdf384" then Some CmsHkdfSha384
+    elif s = "hkdf512" then Some CmsHkdfSha512
+    else None
+
+let parseP12KdfAlg (s: string) : Option<Pkcs12KdfAlg> =
+    if s = "pbkdf2-384" then Some (P12Pbkdf2Sha384 2048)
+    elif s = "pbkdf2-512" then Some (P12Pbkdf2Sha512 2048)
+    elif s = "scrypt" then Some (P12Scrypt (16, 1, 1))
+    else None
+
+let parseP12MacAlg (s: string) : Option<Pkcs12MacAlg> =
+    if s = "pbmac1-384" then Some (P12Pbmac1Sha384 2048)
+    elif s = "pbmac1-512" then Some (P12Pbmac1Sha512 2048)
+    else None
+
+let cliCmsSign (profStr: string) (algStr: string) (digStr: string) (attrStr: string) (certHex: string) (pkcs8Hex: string) (msgHex: string) : int =
+    let certOpt = hexDecode certHex
+    let pkcs8Opt = hexDecode pkcs8Hex
+    let msgOpt = hexDecode msgHex
+    let rc =
+        match parseProfile profStr, parseDigestAlg digStr, certOpt, pkcs8Opt, msgOpt with
+        | Some opts, Some dAlg, Some certBytes, Some pkcs8Bytes, Some msgBytes when attrStr = "attrs" || attrStr = "noattr" ->
+            let incAttrs = (attrStr = "attrs")
+            match Pkcs8.decodePkcs8Der opts (toRo pkcs8Bytes) with
+            | Error pe ->
+                let c = Pkcs.pkcsErrCode pe
+                Console.writeln $"CMS_ERR {c}"
+                1
+            | Ok decKey ->
+                let skBuf : int array = Array.zeroCreate (Pkcs8.expandedKeyLength decKey)
+                let outBuf : int array = Array.zeroCreate 131072
+                let rnd32 = makeDetBytes 91 32
+                let emptyOptRand : int array = Array.zeroCreate 0
+                let res =
+                    match Pkcs8.copyExpandedKeyInto decKey (View.ofArray skBuf) with
+                    | Error pe -> Error (CmsPkcsError pe)
+                    | Ok _ ->
+                        if algStr = "mldsa44" then Cms.signMlDsaCmsDerInto opts MlDsa44Param dAlg incAttrs (toRo certBytes) (toRo skBuf) (toRo rnd32) (toRo msgBytes) (View.ofArray outBuf)
+                        elif algStr = "mldsa65" then Cms.signMlDsaCmsDerInto opts MlDsa65Param dAlg incAttrs (toRo certBytes) (toRo skBuf) (toRo rnd32) (toRo msgBytes) (View.ofArray outBuf)
+                        elif algStr = "mldsa87" then Cms.signMlDsaCmsDerInto opts MlDsa87Param dAlg incAttrs (toRo certBytes) (toRo skBuf) (toRo rnd32) (toRo msgBytes) (View.ofArray outBuf)
+                        elif algStr = "slh128f" then Cms.signSlhDsaCmsDerInto opts AlgSlhDsaSha2_128f dAlg incAttrs (toRo certBytes) (toRo skBuf) (toRo emptyOptRand) (toRo msgBytes) (View.ofArray outBuf)
+                        elif algStr = "slhshake128f" then Cms.signSlhDsaCmsDerInto opts AlgSlhDsaShake_128f dAlg incAttrs (toRo certBytes) (toRo skBuf) (toRo emptyOptRand) (toRo msgBytes) (View.ofArray outBuf)
+                        else Error CmsUnsupportedAlgorithm
+                Pkcs8.zeroizePkcs8Key decKey
+                Octets.zeroize (View.ofArray skBuf)
+                Octets.zeroize (View.ofArray rnd32)
+                let r =
+                    match res with
+                    | Ok n ->
+                        writeHexLine outBuf n
+                        0
+                    | Error ce ->
+                        let c = Cms.cmsErrCode ce
+                        Console.writeln $"CMS_ERR {c}"
+                        1
+                Octets.zeroize (View.ofArray outBuf)
+                r
+        | _ ->
+            Console.writeln "CLI_USAGE_ERR"
+            2
+    zeroizeOpt certOpt
+    zeroizeOpt pkcs8Opt
+    zeroizeOpt msgOpt
+    rc
+
+let cliCmsVerify (profStr: string) (certHex: string) (cmsHex: string) : int =
+    let certOpt = hexDecode certHex
+    let cmsOpt = hexDecode cmsHex
+    let rc =
+        match parseProfile profStr, certOpt, cmsOpt with
+        | Some opts, Some certBytes, Some cmsBytes ->
+            match Cms.verifyCmsSignedDataDer opts (toRo certBytes) (toRo cmsBytes) with
+            | Error ce ->
+                let c = Cms.cmsErrCode ce
+                Console.writeln $"CMS_ERR {c}"
+                1
+            | Ok v ->
+                let cBuf : int array = Array.zeroCreate (Cms.verifiedContentLength v)
+                let r =
+                    match Cms.copyVerifiedContentInto v (View.ofArray cBuf) with
+                    | Error ce ->
+                        let c = Cms.cmsErrCode ce
+                        Console.writeln $"CMS_ERR {c}"
+                        1
+                    | Ok n ->
+                        let aCode = PkixOids.pqAlgCode (Cms.verifiedSignerAlg v)
+                        let dCode = Cms.cmsDigestCode (Cms.verifiedDigestAlg v)
+                        let a01 = if Cms.verifiedHasSignedAttrs v then 1 else 0
+                        Console.write $"CMS_OK {aCode} {dCode} {a01} "
+                        writeHexLine cBuf n
+                        0
+                Octets.zeroize (View.ofArray cBuf)
+                r
+        | _ ->
+            Console.writeln "CLI_USAGE_ERR"
+            2
+    zeroizeOpt certOpt
+    zeroizeOpt cmsOpt
+    rc
+
+let cliCmsEncrypt (profStr: string) (hkdfStr: string) (certHex: string) (ukmArg: string) (msgHex: string) : int =
+    let certOpt = hexDecode certHex
+    let ukmOpt = if ukmArg = "-" then Some (Array.zeroCreate 0) else hexDecode ukmArg
+    let msgOpt = hexDecode msgHex
+    let rc =
+        match parseProfile profStr, parseHkdfAlg hkdfStr, certOpt, ukmOpt, msgOpt with
+        | Some opts, Some hAlg, Some certBytes, Some ukmBytes, Some msgBytes ->
+            let m32 = makeDetBytes 92 32
+            let cek32 = makeDetBytes 93 32
+            let nonce12 = makeDetBytes 94 12
+            let outBuf : int array = Array.zeroCreate 32768
+            let r =
+                match Cms.encryptKemAuthEnvelopedDerInto opts hAlg (toRo certBytes) (toRo ukmBytes) (toRo m32) (toRo cek32) (toRo nonce12) (toRo msgBytes) (View.ofArray outBuf) with
+                | Ok n ->
+                    writeHexLine outBuf n
+                    0
+                | Error ce ->
+                    let c = Cms.cmsErrCode ce
+                    Console.writeln $"CMS_ERR {c}"
+                    1
+            Octets.zeroize (View.ofArray m32)
+            Octets.zeroize (View.ofArray cek32)
+            Octets.zeroize (View.ofArray nonce12)
+            Octets.zeroize (View.ofArray outBuf)
+            r
+        | _ ->
+            Console.writeln "CLI_USAGE_ERR"
+            2
+    zeroizeOpt certOpt
+    zeroizeOpt ukmOpt
+    zeroizeOpt msgOpt
+    rc
+
+let cliCmsDecrypt (profStr: string) (certHex: string) (pkcs8Hex: string) (cmsHex: string) : int =
+    let certOpt = hexDecode certHex
+    let pkcs8Opt = hexDecode pkcs8Hex
+    let cmsOpt = hexDecode cmsHex
+    let rc =
+        match parseProfile profStr, certOpt, pkcs8Opt, cmsOpt with
+        | Some opts, Some certBytes, Some pkcs8Bytes, Some cmsBytes ->
+            match Cms.decryptKemAuthEnvelopedDer opts (toRo certBytes) (toRo pkcs8Bytes) (toRo cmsBytes) with
+            | Error ce ->
+                let c = Cms.cmsErrCode ce
+                Console.writeln $"CMS_ERR {c}"
+                1
+            | Ok dec ->
+                let ptBuf : int array = Array.zeroCreate (Cms.decryptedPlaintextLength dec)
+                let r =
+                    match Cms.copyDecryptedPlaintextInto dec (View.ofArray ptBuf) with
+                    | Error ce ->
+                        let c = Cms.cmsErrCode ce
+                        Console.writeln $"CMS_ERR {c}"
+                        1
+                    | Ok n ->
+                        let kCode = Pkcs.pkcsAlgCode (Cms.decryptedKemAlg dec)
+                        let hCode = Cms.cmsHkdfCode (Cms.decryptedHkdfAlg dec)
+                        let u01 = if Cms.decryptedHasUkm dec then 1 else 0
+                        Console.write $"CMS_DEC_OK {kCode} {hCode} {u01} "
+                        writeHexLine ptBuf n
+                        0
+                Cms.zeroizeDecryptedCms dec
+                Octets.zeroize (View.ofArray ptBuf)
+                r
+        | _ ->
+            Console.writeln "CLI_USAGE_ERR"
+            2
+    zeroizeOpt certOpt
+    zeroizeOpt pkcs8Opt
+    zeroizeOpt cmsOpt
+    rc
+
+let cliP12Export (profStr: string) (kdfStr: string) (macStr: string) (passHex: string) (pkcs8Hex: string) (certHex: string) : int =
+    let passOpt = hexDecode passHex
+    let pkcs8Opt = hexDecode pkcs8Hex
+    let certOpt = hexDecode certHex
+    let rc =
+        match parseProfile profStr, parseP12KdfAlg kdfStr, parseP12MacAlg macStr, passOpt, pkcs8Opt, certOpt with
+        | Some opts, Some kdfAlg, Some macAlg, Some passBytes, Some pkcs8Bytes, Some certBytes ->
+            let kdfSalt = makeDetBytes 95 16
+            let macSalt = makeDetBytes 96 16
+            let kn12 = makeDetBytes 97 12
+            let cn12 = makeDetBytes 98 12
+            let outBuf : int array = Array.zeroCreate 65536
+            let r =
+                match Pkcs12.exportPkcs12DerInto opts (toRo passBytes) kdfAlg macAlg (toRo kdfSalt) (toRo macSalt) (toRo kn12) (toRo cn12) (toRo pkcs8Bytes) (toRo certBytes) (View.ofArray outBuf) with
+                | Ok n ->
+                    writeHexLine outBuf n
+                    0
+                | Error pe ->
+                    let c = Pkcs12.pkcs12ErrCode pe
+                    Console.writeln $"P12_ERR {c}"
+                    1
+            Octets.zeroize (View.ofArray outBuf)
+            r
+        | _ ->
+            Console.writeln "CLI_USAGE_ERR"
+            2
+    zeroizeOpt passOpt
+    zeroizeOpt pkcs8Opt
+    zeroizeOpt certOpt
+    rc
+
+let cliP12Import (profStr: string) (passHex: string) (pfxHex: string) : int =
+    let passOpt = hexDecode passHex
+    let pfxOpt = hexDecode pfxHex
+    let rc =
+        match parseProfile profStr, passOpt, pfxOpt with
+        | Some opts, Some passBytes, Some pfxBytes ->
+            match Pkcs12.importPkcs12Der opts (toRo passBytes) (toRo pfxBytes) with
+            | Error pe ->
+                let c = Pkcs12.pkcs12ErrCode pe
+                Console.writeln $"P12_ERR {c}"
+                1
+            | Ok dec ->
+                let kBuf : int array = Array.zeroCreate (Pkcs12.pkcs12KeyLength dec)
+                let cBuf : int array = Array.zeroCreate (Pkcs12.pkcs12CertLength dec)
+                let r =
+                    match Pkcs12.copyPkcs12KeyInto dec (View.ofArray kBuf), Pkcs12.copyPkcs12CertInto dec (View.ofArray cBuf) with
+                    | Ok kn, Ok cn ->
+                        let kCode = Pkcs12.pkcs12KdfCode dec
+                        let mCode = Pkcs12.pkcs12MacCode dec
+                        let wTag = Pkcs12.pkcs12WarningTag dec
+                        let wShow = if wTag = "" then "-" else wTag
+                        Console.write $"P12_OK {kCode} {mCode} {wShow} "
+                        writeHex kBuf kn
+                        Console.write " "
+                        writeHexLine cBuf cn
+                        0
+                    | Error pe, _ ->
+                        let c = Pkcs12.pkcs12ErrCode pe
+                        Console.writeln $"P12_ERR {c}"
+                        1
+                    | _, Error pe ->
+                        let c = Pkcs12.pkcs12ErrCode pe
+                        Console.writeln $"P12_ERR {c}"
+                        1
+                Pkcs12.zeroizePkcs12 dec
+                Octets.zeroize (View.ofArray kBuf)
+                Octets.zeroize (View.ofArray cBuf)
+                r
+        | _ ->
+            Console.writeln "CLI_USAGE_ERR"
+            2
+    zeroizeOpt passOpt
+    zeroizeOpt pfxOpt
+    rc
+
+let cliP12VerifyMac (profStr: string) (passHex: string) (pfxHex: string) : int =
+    let passOpt = hexDecode passHex
+    let pfxOpt = hexDecode pfxHex
+    let rc =
+        match parseProfile profStr, passOpt, pfxOpt with
+        | Some opts, Some passBytes, Some pfxBytes ->
+            match Pkcs12.verifyPfxMacOnly opts (toRo passBytes) (toRo pfxBytes) with
+            | Ok bits ->
+                Console.writeln $"P12_MAC_OK {bits}"
+                0
+            | Error pe ->
+                let c = Pkcs12.pkcs12ErrCode pe
+                Console.writeln $"P12_ERR {c}"
+                1
+        | _ ->
+            Console.writeln "CLI_USAGE_ERR"
+            2
+    zeroizeOpt passOpt
+    zeroizeOpt pfxOpt
+    rc
+
+[<EntryPoint>]
+let main (args: string array) : int =
+    if args.Length = 0 then
+        let passed : int array = Array.zeroCreate 1
+        let failed : int array = Array.zeroCreate 1
+        runPkcs12Tests passed failed
+        runCmsSignedDataTests passed failed
+        runCmsKemEnvelopedTests passed failed
+        let p = passed.[0]
+        let f = failed.[0]
+        let expected = 129
+        Console.writeln $"Pkcs12CmsTests: {p} passed, {f} failed, expected={expected}"
+        if failed.[0] = 0 && passed.[0] = expected then 0 else 1
+    elif args.[0] = "--cms-sign-hex" && args.Length = 8 then
+        cliCmsSign args.[1] args.[2] args.[3] args.[4] args.[5] args.[6] args.[7]
+    elif args.[0] = "--cms-verify-hex" && args.Length = 4 then
+        cliCmsVerify args.[1] args.[2] args.[3]
+    elif args.[0] = "--cms-encrypt-hex" && args.Length = 6 then
+        cliCmsEncrypt args.[1] args.[2] args.[3] args.[4] args.[5]
+    elif args.[0] = "--cms-decrypt-hex" && args.Length = 5 then
+        cliCmsDecrypt args.[1] args.[2] args.[3] args.[4]
+    elif args.[0] = "--p12-export-hex" && args.Length = 7 then
+        cliP12Export args.[1] args.[2] args.[3] args.[4] args.[5] args.[6]
+    elif args.[0] = "--p12-import-hex" && args.Length = 4 then
+        cliP12Import args.[1] args.[2] args.[3]
+    elif args.[0] = "--p12-verify-mac-hex" && args.Length = 4 then
+        cliP12VerifyMac args.[1] args.[2] args.[3]
+    else
+        Console.writeln "CLI_USAGE_ERR"
+        2
