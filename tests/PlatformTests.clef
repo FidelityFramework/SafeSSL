@@ -1,0 +1,1072 @@
+///{ SafeSSL.PlatformTests: Discriminating positive, negative, fault-injection, and live Linux x86_64
+     host adapter test suite + CLI oracle driver for SafeSSL#7.
+     Covers:
+       - Exact nested error constructor identity (PlatPolicyRejected, PlatPkixError, PlatformError)
+       - Civil calendar conversion (Platform.unixSecondsToDerTime / wallClockToDerTime)
+       - Live Linux clock_gettime(2) (CLOCK_MONOTONIC + CLOCK_REALTIME -> DerTime)
+       - Live Linux zero-copy getrandom(2) + NIST SP 800-90B §§4.3-4.4.2 1,024-sample startup /
+         512-sample reseed health-checked CTR_DRBG & HMAC_DRBG (RCT C=6, APT W=512 C=62)
+       - Deterministic SP 800-90A Rev. 1 §11.3.1 KAT verification for CTR_DRBG & HMAC_DRBG
+       - CNSA-2.0 policy enforcement on DRBG modes (CTR_DRBG admitted, HMAC_DRBG-256 blocked)
+       - Fault-injection controls: stuck all-zero, stuck constant, exact RCT boundary (5 vs 6),
+         exact APT Table-2 boundary (61 vs 62 in startup window 0, window 1, and 512B reseed),
+         seed/nonce mirror, unattested noise source, latched reseed fault, reseed exhaustion
+       - Volatile explicit_bzero(3) erasure verification on full 64-bit word arrays
+       - Live Linux loopback non-blocking POSIX TCP socket listen/accept4(SOCK_NONBLOCK|SOCK_CLOEXEC)/
+         connect/poll/send(MSG_NOSIGNAL)/recv/close + server-side would-block + broken-pipe SIGPIPE safety
+       - Pure-NTU multi-PEM PQ trust-anchor parsing, strict fail-closed rejection, and SafeSSL.Pkix handoff
+       - CLI subcommands for live OpenSSL 4.1.1 SSL_CERT_FILE/SSL_CERT_DIR/host CA & LD_PRELOAD fault oracle
+}///
+module SafeSSL.PlatformTests
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Random.Drbg
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.MlDsa
+open SafeSSL.Policy.Policy
+open SafeSSL.Asn1.Asn1
+open SafeSSL.Asn1.DerCodec
+open SafeSSL.Asn1.PemCodec
+open SafeSSL.Pkix.Pkix
+open SafeSSL.Pkix.PkixOids
+open SafeSSL.Pkix.X509Parser
+open SafeSSL.Pkix.ChainValidator
+open SafeSSL.Platform.Platform
+open SafeSSL.Platform.DrbgAdapter
+open SafeSSL.Platform.TrustStore
+open SafeSSL.Platform.Linux.LinuxAdapter
+
+let toRo (a: int array) : ReadOnlyView<int> =
+    View.asReadOnly (View.ofArray a)
+
+let isAllZero (a: int array) : bool =
+    let mutable acc = 0
+    let mutable i = 0
+    while i < a.Length do
+        acc <- acc ||| a.[i]
+        i <- i + 1
+    acc = 0
+
+let fillPoison (a: int array) : unit =
+    let mutable i = 0
+    while i < a.Length do
+        a.[i] <- 0xAA
+        i <- i + 1
+
+let arraysEqual (a: int array) (b: int array) : bool =
+    if a.Length <> b.Length then false
+    else
+        let mutable eq = true
+        let mutable i = 0
+        while i < a.Length && eq do
+            if a.[i] <> b.[i] then eq <- false
+            i <- i + 1
+        eq
+
+let concatTwo (a: int array) (b: int array) : int array =
+    let out : int array = Array.zeroCreate (a.Length + b.Length)
+    let mutable i = 0
+    while i < a.Length do
+        out.[i] <- a.[i]
+        i <- i + 1
+    let mutable j = 0
+    while j < b.Length do
+        out.[a.Length + j] <- b.[j]
+        j <- j + 1
+    out
+
+// Uniform-like deterministic byte generator with low repetition (each byte appears ~n/256 times; passes RCT=6 & APT W=512 C=62)
+let makeVariedBytes (tag: int) (n: int) : int array =
+    let out : int array = Array.zeroCreate n
+    let mutable i = 0
+    while i < n do
+        out.[i] <- ((tag * 53 + i * 37 + (i >>> 8) * 17 + 19) &&& 255)
+        i <- i + 1
+    out
+
+// Construct a 512-byte window where target = window.[0] appears EXACTLY `targetCount` times
+// with stride 8 (so only 4 occurrences fall in any 32-byte prefix, passing RCT=6 and Drbg's internal
+// W=32/C=13 check while hitting the exact NIST SP 800-90B Table-2 W=512 C=62 boundary!).
+let stampExactAptWindow (buf: int array) (winOff: int) (targetByte: int) (targetCount: int) : unit =
+    let mutable j = 0
+    while j < 512 do
+        let v = (targetByte + 1 + ((j * 37 + 13) % 250)) &&& 255
+        buf.[winOff + j] <- if v = targetByte then ((targetByte + 1) &&& 255) else v
+        j <- j + 1
+    buf.[winOff] <- targetByte
+    let mutable placed = 1
+    let mutable pos = 8
+    while placed < targetCount && pos < 512 do
+        buf.[winOff + pos] <- targetByte
+        placed <- placed + 1
+        pos <- pos + 8
+
+let makeConstantBytes (v: int) (n: int) : int array =
+    let out : int array = Array.zeroCreate n
+    let mutable i = 0
+    while i < n do
+        out.[i] <- v &&& 255
+        i <- i + 1
+    out
+
+// Hex helpers for CLI oracle interface
+let hexVal (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 65 && c <= 70 then c - 55
+    elif c >= 97 && c <= 102 then c - 87
+    else -1
+
+let decodeHexStrict (s: string) : option<int array> =
+    let raw = String.toBytes s
+    if (raw.Length &&& 1) <> 0 then None
+    else
+        let n = raw.Length / 2
+        let out : int array = Array.zeroCreate n
+        let mutable ok = true
+        let mutable i = 0
+        while i < n && ok do
+            let hi = hexVal raw.[i * 2]
+            let lo = hexVal raw.[i * 2 + 1]
+            if hi < 0 || lo < 0 then ok <- false
+            else out.[i] <- (hi <<< 4) ||| lo
+            i <- i + 1
+        if ok then Some out else None
+
+// Minimal DER / X.509v3 PQ cert builder for self-contained TrustStore tests
+let rawDerTlv (tagByte: int) (body: int array) : int array =
+    let n = body.Length
+    let lb = if n < 0x80 then 1 elif n <= 0xFF then 2 elif n <= 0xFFFF then 3 else 4
+    let out : int array = Array.zeroCreate (1 + lb + n)
+    out.[0] <- tagByte
+    if lb = 1 then
+        out.[1] <- n
+    elif lb = 2 then
+        out.[1] <- 0x81
+        out.[2] <- n
+    elif lb = 3 then
+        out.[1] <- 0x82
+        out.[2] <- (n >>> 8) &&& 255
+        out.[3] <- n &&& 255
+    else
+        out.[1] <- 0x83
+        out.[2] <- (n >>> 16) &&& 255
+        out.[3] <- (n >>> 8) &&& 255
+        out.[4] <- n &&& 255
+    let mutable i = 0
+    while i < n do
+        out.[1 + lb + i] <- body.[i]
+        i <- i + 1
+    out
+
+let derSeq (body: int array) : int array = rawDerTlv 0x30 body
+let derOctet (body: int array) : int array = rawDerTlv 0x04 body
+
+let derBitString0 (body: int array) : int array =
+    let z : int array = [ 0 ]
+    rawDerTlv 0x03 (concatTwo z body)
+
+let derOid (oidBytes: int array) : int array =
+    rawDerTlv 0x06 oidBytes
+
+let derAlgId (oidBytes: int array) : int array =
+    derSeq (derOid oidBytes)
+
+let buildCnName (cnAscii: string) : int array =
+    let atv = rawDerTlv 0x30 (concatTwo (derOid [ 0x55; 0x04; 0x03 ]) (rawDerTlv 0x0C (String.toBytes cnAscii)))
+    rawDerTlv 0x30 (rawDerTlv 0x31 atv)
+
+let buildExt (extOid: int array) (critical: bool) (valDer: int array) : int array =
+    let critBytes : int array = if critical then [ 0x01; 0x01; 0xFF ] else Array.zeroCreate 0
+    rawDerTlv 0x30 (concatTwo (concatTwo (derOid extOid) critBytes) (derOctet valDer))
+
+let buildUtcTimeDer (t: DerTime) : int array =
+    match DerCodec.initWriter 32 with
+    | Error _ -> Array.zeroCreate 0
+    | Ok w ->
+        let _ = DerCodec.writeUtcTime w t
+        let o : int array = Array.zeroCreate (DerCodec.writerLength w)
+        let _ = DerCodec.copyWriterInto w (View.ofArray o)
+        o
+
+let oidMlDsa87 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03; 19 ]
+let oidMlDsa65 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03; 18 ]
+
+let buildCaExts () : int array =
+    // BasicConstraints (2.5.29.19) critical cA=TRUE
+    let bc = buildExt [ 0x55; 0x1D; 0x13 ] true [ 0x30; 0x03; 0x01; 0x01; 0xFF ]
+    // KeyUsage (2.5.29.15) critical keyCertSign (bit 5 -> 0x04 = 0b00000100, unused=2 -> 03 02 02 04)
+    let ku = buildExt [ 0x55; 0x1D; 0x0F ] true [ 0x03; 0x02; 0x02; 0x04 ]
+    concatTwo bc ku
+
+let buildLeafExts (dnsHost: string) : int array =
+    // BasicConstraints (2.5.29.19) critical cA=FALSE (empty SEQUENCE)
+    let bc = buildExt [ 0x55; 0x1D; 0x13 ] true [ 0x30; 0x00 ]
+    // KeyUsage (2.5.29.15) critical digitalSignature (bit 0 -> 0x80, unused=7 -> 03 02 07 80)
+    let ku = buildExt [ 0x55; 0x1D; 0x0F ] true [ 0x03; 0x02; 0x07; 0x80 ]
+    // SAN (2.5.29.17) dNSName [2] IMPLICIT
+    let san = buildExt [ 0x55; 0x1D; 0x11 ] false (derSeq (rawDerTlv 0x82 (String.toBytes dnsHost)))
+    concatTwo (concatTwo bc ku) san
+
+let signCertMlDsa
+    (signerParam: MlDsaParameterSet)
+    (signerOid: int array)
+    (signerSk: int array)
+    (serialByte: int)
+    (issuerCn: string)
+    (subjCn: string)
+    (nb: DerTime)
+    (na: DerTime)
+    (spkiOid: int array)
+    (subjPk: int array)
+    (extsConcat: int array) : int array =
+    let verSer : int array = [ 0xA0; 0x03; 0x02; 0x01; 0x02; 0x02; 0x01; serialByte ]
+    let algDer = derAlgId signerOid
+    let valDer = derSeq (concatTwo (buildUtcTimeDer nb) (buildUtcTimeDer na))
+    let spkiDer = derSeq (concatTwo (derAlgId spkiOid) (derBitString0 subjPk))
+    let extWrap = if extsConcat.Length = 0 then Array.zeroCreate 0 else rawDerTlv 0xA3 (rawDerTlv 0x30 extsConcat)
+    let p1 = concatTwo (concatTwo verSer algDer) (concatTwo (buildCnName issuerCn) valDer)
+    let p2 = concatTwo (concatTwo (buildCnName subjCn) spkiDer) extWrap
+    let tbsDer = rawDerTlv 0x30 (concatTwo p1 p2)
+    let p = mlDsaParamsOf signerParam
+    let sigOut : int array = Array.zeroCreate p.SignatureBytes
+    let emptyCtx : int array = Array.zeroCreate 0
+    let rnd = makeVariedBytes serialByte 32
+    let _ = MlDsa.signPureInternal signerParam (toRo signerSk) (toRo tbsDer) (toRo emptyCtx) (toRo rnd) (View.ofArray sigOut)
+    rawDerTlv 0x30 (concatTwo (concatTwo tbsDer algDer) (derBitString0 sigOut))
+
+let derToCertPem (der: int array) : int array =
+    let label = String.toBytes "CERTIFICATE"
+    let buf : int array = Array.zeroCreate (der.Length * 2 + 256)
+    match PemCodec.pemEncodeInto (toRo label) (toRo der) (View.ofArray buf) with
+    | Error _ -> Array.zeroCreate 0
+    | Ok n ->
+        let exact : int array = Array.zeroCreate n
+        let mutable i = 0
+        while i < n do
+            exact.[i] <- buf.[i]
+            i <- i + 1
+        exact
+
+let counts : int array = Array.zeroCreate 2
+
+let expect (name: string) (cond: bool) : unit =
+    if cond then
+        counts.[0] <- counts.[0] + 1
+    else
+        counts.[1] <- counts.[1] + 1
+        Console.writeln $"FAIL {name}"
+
+// Exact constructor-level error identity matchers (never conflates PlatPolicyRejected with PlatPkixError)
+let expectPlatErr (name: string) (wantCode: int) (isExact: PlatformError -> bool) (res: Result<'T, PlatformError>) : unit =
+    match res with
+    | Ok _ ->
+        counts.[1] <- counts.[1] + 1
+        Console.writeln $"FAIL {name} expected=Error({wantCode}) got=Ok"
+    | Error pe ->
+        let got = Platform.platformErrCode pe
+        if isExact pe && got = wantCode then
+            counts.[0] <- counts.[0] + 1
+        else
+            counts.[1] <- counts.[1] + 1
+            Console.writeln $"FAIL {name} expectedExact({wantCode}) gotCode={got}"
+
+let isClockUnavailable (e: PlatformError) : bool = match e with | PlatClockUnavailable -> true | _ -> false
+let isEntropyHealthFailed (e: PlatformError) : bool = match e with | PlatEntropyHealthFailed -> true | _ -> false
+let isDrbgInvalidRequest (e: PlatformError) : bool = match e with | PlatDrbgInvalidRequest -> true | _ -> false
+let isDrbgReseedRequired (e: PlatformError) : bool = match e with | PlatDrbgReseedRequired -> true | _ -> false
+let isDrbgRetired (e: PlatformError) : bool = match e with | PlatDrbgRetired -> true | _ -> false
+let isSocketInvalidArg (e: PlatformError) : bool = match e with | PlatSocketInvalidArg -> true | _ -> false
+let isSocketWouldBlock (e: PlatformError) : bool = match e with | PlatSocketWouldBlock -> true | _ -> false
+let isSocketClosed (e: PlatformError) : bool = match e with | PlatSocketClosed -> true | _ -> false
+let isTrustNotFound (e: PlatformError) : bool = match e with | PlatTrustStoreNotFound -> true | _ -> false
+let isTrustEmpty (e: PlatformError) : bool = match e with | PlatTrustStoreEmpty -> true | _ -> false
+let isTrustCorrupt (e: PlatformError) : bool = match e with | PlatTrustStoreCorrupt -> true | _ -> false
+let isDirectPolicyBlocked (e: PlatformError) : bool = match e with | PlatPolicyRejected ErrBlockedByProfile -> true | _ -> false
+let isPkixPolicyBlocked (e: PlatformError) : bool = match e with | PlatPkixError (PkixPolicyRejected ErrBlockedByProfile) -> true | _ -> false
+let isPkixHostnameMismatch (e: PlatformError) : bool = match e with | PlatPkixError PkixHostnameMismatch -> true | _ -> false
+let isPkixSigInvalid (e: PlatformError) : bool = match e with | PlatPkixError PkixSignatureInvalid -> true | _ -> false
+
+let runClockTests () : unit =
+    // 1. Exact civil calendar conversions
+    match Platform.unixSecondsToDerTime 0 with
+    | Ok t -> expect "clock.epoch1970" (t.Year = 1970 && t.Month = 1 && t.Day = 1 && t.Hour = 0 && t.Minute = 0 && t.Second = 0)
+    | Error _ -> expect "clock.epoch1970" false
+
+    match Platform.unixSecondsToDerTime 951827696 with
+    | Ok t -> expect "clock.leap2000Feb29" (t.Year = 2000 && t.Month = 2 && t.Day = 29 && t.Hour = 12 && t.Minute = 34 && t.Second = 56)
+    | Error _ -> expect "clock.leap2000Feb29" false
+
+    match Platform.unixSecondsToDerTime 4107542400 with
+    | Ok t -> expect "clock.nonLeap2100Mar01" (t.Year = 2100 && t.Month = 3 && t.Day = 1 && t.Hour = 0 && t.Minute = 0 && t.Second = 0)
+    | Error _ -> expect "clock.nonLeap2100Mar01" false
+
+    match Platform.unixSecondsToDerTime 1797390000 with
+    | Ok t -> expect "clock.2026Dec16" (t.Year = 2026 && t.Month = 12 && t.Day = 16 && t.Hour = 3 && t.Minute = 0 && t.Second = 0)
+    | Error _ -> expect "clock.2026Dec16" false
+
+    match Platform.unixSecondsToDerTime Platform.maxUnixSecondsForDerTime with
+    | Ok t -> expect "clock.max9999" (t.Year = 9999 && t.Month = 12 && t.Day = 31 && t.Hour = 23 && t.Minute = 59 && t.Second = 59)
+    | Error _ -> expect "clock.max9999" false
+
+    expectPlatErr "clock.negSecRefused" 506 isClockUnavailable (Platform.unixSecondsToDerTime (-1))
+    expectPlatErr "clock.overflowSecRefused" 506 isClockUnavailable (Platform.unixSecondsToDerTime (Platform.maxUnixSecondsForDerTime + 1))
+    expectPlatErr "clock.negNsecRefused" 506 isClockUnavailable (Platform.wallClockToDerTime { UnixSeconds = 100; Nanoseconds = -1 })
+    expectPlatErr "clock.highNsecRefused" 506 isClockUnavailable (Platform.wallClockToDerTime { UnixSeconds = 100; Nanoseconds = 1000000000 })
+
+    // 2. Live Linux clock_gettime(2)
+    match LinuxAdapter.monotonicNow (), LinuxAdapter.monotonicNow () with
+    | Ok t1, Ok t2 ->
+        expect "clock.linuxMonotonicValid" (t1.Seconds >= 0 && t1.Nanoseconds >= 0 && t1.Nanoseconds < 1000000000 && t1.TotalMs >= 0)
+        expect "clock.linuxMonotonicNonDecreasing" (t2.TotalMs >= t1.TotalMs && (t2.Seconds > t1.Seconds || (t2.Seconds = t1.Seconds && t2.Nanoseconds >= t1.Nanoseconds)))
+    | _ ->
+        expect "clock.linuxMonotonicValid" false
+        expect "clock.linuxMonotonicNonDecreasing" false
+
+    match LinuxAdapter.wallClockNow (), LinuxAdapter.wallClockNowDerTime () with
+    | Ok wt, Ok dt ->
+        expect "clock.linuxRealtimeValid" (wt.UnixSeconds > 1700000000 && wt.Nanoseconds >= 0 && wt.Nanoseconds < 1000000000)
+        expect "clock.linuxRealtimeDerTime" (dt.Year >= 2026 && dt.Month >= 1 && dt.Month <= 12 && dt.Day >= 1 && dt.Day <= 31)
+    | _ ->
+        expect "clock.linuxRealtimeValid" false
+        expect "clock.linuxRealtimeDerTime" false
+
+let runZeroizationTests () : unit =
+    let secretWords : int array = Array.zeroCreate 64
+    let mutable i = 0
+    while i < 64 do
+        secretWords.[i] <- 0x7F123456789ABCDE - i
+        i <- i + 1
+    LinuxAdapter.zeroizeArrayVolatile secretWords
+    expect "zeroize.arrayVolatileClearsAllWords" (isAllZero secretWords)
+
+let runDrbgAndHealthTests () : unit =
+    let defOpts = Policy.defaultOptions
+    let cnsaOpts = Policy.cnsa20Options
+    let emptyPers : int array = Array.zeroCreate 0
+    let goodHealth : EntropySourceHealth = { RawNoiseSourceHealthy = true; ContinuousHealthTestsPassed = true; PlatformAttestationEpoch = 1 }
+
+    // 1. Live Linux zero-copy getrandom(2) (1,024-sample SP 800-90B startup draw)
+    let osA : int array = Array.zeroCreate 1024
+    let osB : int array = Array.zeroCreate 1024
+    match LinuxAdapter.readOsEntropyInto (View.ofArray osA), LinuxAdapter.readOsEntropyInto (View.ofArray osB) with
+    | Ok (), Ok () ->
+        expect "entropy.linuxGetrandomValidOctets" (Octets.allOctetsValid (toRo osA) && Octets.allOctetsValid (toRo osB))
+        expect "entropy.linuxGetrandomDistinct" (not (arraysEqual osA osB))
+        match DrbgAdapter.checkStartupEntropyHealth (toRo osA) goodHealth with
+        | Ok () -> expect "entropy.linuxGetrandomPassesSp80090b" true
+        | Error _ -> expect "entropy.linuxGetrandomPassesSp80090b" false
+    | _ ->
+        expect "entropy.linuxGetrandomValidOctets" false
+        expect "entropy.linuxGetrandomDistinct" false
+        expect "entropy.linuxGetrandomPassesSp80090b" false
+    LinuxAdapter.zeroizeArrayVolatile osA
+    LinuxAdapter.zeroizeArrayVolatile osB
+
+    let emptyBuf : int array = Array.zeroCreate 0
+    expectPlatErr "entropy.emptyReqRefused" 504 isDrbgInvalidRequest (LinuxAdapter.readOsEntropyInto (View.ofArray emptyBuf))
+
+    // 2. Policy enforcement on DRBG modes (CNSA-2.0 admits CTR_DRBG, rejects HMAC_DRBG-SHA256 with exact PlatPolicyRejected ErrBlockedByProfile)
+    expectPlatErr "drbg.cnsaBlocksHmacSha256" 101 isDirectPolicyBlocked (LinuxAdapter.instantiateLinuxDrbg cnsaOpts DrbgHmacSha256 (toRo emptyPers) 16 1024)
+
+    // 3. NIST SP 800-90A Rev. 1 §§11.3.1-11.3.4 Known-Answer Self-Tests (no-reseed + post-reseed CAVP vectors)
+    //    executed inside DrbgAdapter, plus live Linux kernel CRNG health probe and H=4 64B seed / 32B nonce / 64B reseed checks.
+    expect "drbg.selfTestCtrAes256DfKat" (match DrbgAdapter.runKnownAnswerSelfTest DrbgCtrAes256Df with | Ok () -> true | Error _ -> false)
+    expect "drbg.selfTestHmacSha256Kat" (match DrbgAdapter.runKnownAnswerSelfTest DrbgHmacSha256 with | Ok () -> true | Error _ -> false)
+    expect "drbg.linuxKernelCrngHealthProbe" (
+        match LinuxAdapter.probeLinuxKernelCrngHealth () with
+        | Ok kh -> kh.RawNoiseSourceHealthy && kh.ContinuousHealthTestsPassed && kh.PlatformAttestationEpoch > 0
+        | Error _ -> false)
+
+    // Verify H=4 bits/octet SP 800-90A §§8.6.3/8.6.7 sizing: full 64B seed ([0..63]), 32B nonce ([64..95]),
+    // and 64B reseed ([0..63]) actively enter CTR_DRBG(AES-256-DF) and match direct Fidelity.Cryptography.Random.Drbg.
+    let ctrRaw1024 = makeVariedBytes 91 1024
+    let ctrReseed512 = makeVariedBytes 92 512
+    match DrbgAdapter.instantiateFromRawEntropy cnsaOpts DrbgCtrAes256Df (toRo ctrRaw1024) (toRo emptyPers) goodHealth 8 256,
+          Drbg.ctrDrbgInstantiate true (View.slice 0 63 (toRo ctrRaw1024)) (View.slice 64 95 (toRo ctrRaw1024)) (toRo emptyPers) 8 256 with
+    | Ok adapCtr, Ok refCtr ->
+        let stOk = match DrbgAdapter.selfTestDrbg adapCtr with | Ok () -> true | Error _ -> false
+        let aOut1 : int array = Array.zeroCreate 32
+        let rOut1 : int array = Array.zeroCreate 32
+        let aOut2 : int array = Array.zeroCreate 32
+        let rOut2 : int array = Array.zeroCreate 32
+        let g1 =
+            (match DrbgAdapter.generateInto adapCtr (toRo emptyPers) (View.ofArray aOut1) with | Ok () -> true | Error _ -> false)
+            && (match Drbg.ctrDrbgGenerateInto refCtr (toRo emptyPers) (View.ofArray rOut1) with | Ok () -> true | Error _ -> false)
+            && arraysEqual aOut1 rOut1
+        let r1 =
+            (match DrbgAdapter.reseedFromRawEntropy adapCtr (toRo ctrReseed512) (toRo emptyPers) goodHealth with | Ok () -> true | Error _ -> false)
+            && (match Drbg.ctrDrbgReseed refCtr (View.slice 0 63 (toRo ctrReseed512)) (toRo emptyPers) with | Ok () -> true | Error _ -> false)
+        let g2 =
+            (match DrbgAdapter.generateInto adapCtr (toRo emptyPers) (View.ofArray aOut2) with | Ok () -> true | Error _ -> false)
+            && (match Drbg.ctrDrbgGenerateInto refCtr (toRo emptyPers) (View.ofArray rOut2) with | Ok () -> true | Error _ -> false)
+            && arraysEqual aOut2 rOut2
+        // Flip high-half seed byte (40), high-half nonce byte (85), and high-half reseed byte (40) to ensure no truncation to 32B/16B/32B.
+        let ctrSeedFlip = makeVariedBytes 91 1024
+        ctrSeedFlip.[40] <- ctrSeedFlip.[40] ^^^ 0x55
+        let ctrNonceFlip = makeVariedBytes 91 1024
+        ctrNonceFlip.[85] <- ctrNonceFlip.[85] ^^^ 0xAA
+        let ctrReseedFlip = makeVariedBytes 92 512
+        ctrReseedFlip.[40] <- ctrReseedFlip.[40] ^^^ 0x33
+        let fSeedOut : int array = Array.zeroCreate 32
+        let fNonceOut : int array = Array.zeroCreate 32
+        let fReseedOut : int array = Array.zeroCreate 32
+        let seedSens =
+            match DrbgAdapter.instantiateFromRawEntropy cnsaOpts DrbgCtrAes256Df (toRo ctrSeedFlip) (toRo emptyPers) goodHealth 8 256 with
+            | Ok s ->
+                let ok = match DrbgAdapter.generateInto s (toRo emptyPers) (View.ofArray fSeedOut) with | Ok () -> not (arraysEqual fSeedOut aOut1) | Error _ -> false
+                DrbgAdapter.zeroizeDrbg s
+                ok
+            | Error _ -> false
+        let nonceSens =
+            match DrbgAdapter.instantiateFromRawEntropy cnsaOpts DrbgCtrAes256Df (toRo ctrNonceFlip) (toRo emptyPers) goodHealth 8 256 with
+            | Ok s ->
+                let ok = match DrbgAdapter.generateInto s (toRo emptyPers) (View.ofArray fNonceOut) with | Ok () -> not (arraysEqual fNonceOut aOut1) | Error _ -> false
+                DrbgAdapter.zeroizeDrbg s
+                ok
+            | Error _ -> false
+        let reseedSens =
+            match DrbgAdapter.instantiateFromRawEntropy cnsaOpts DrbgCtrAes256Df (toRo ctrRaw1024) (toRo emptyPers) goodHealth 8 256 with
+            | Ok s ->
+                let tmp : int array = Array.zeroCreate 32
+                let ok =
+                    (match DrbgAdapter.generateInto s (toRo emptyPers) (View.ofArray tmp) with | Ok () -> true | Error _ -> false)
+                    && (match DrbgAdapter.reseedFromRawEntropy s (toRo ctrReseedFlip) (toRo emptyPers) goodHealth with | Ok () -> true | Error _ -> false)
+                    && (match DrbgAdapter.generateInto s (toRo emptyPers) (View.ofArray fReseedOut) with | Ok () -> not (arraysEqual fReseedOut aOut2) | Error _ -> false)
+                DrbgAdapter.zeroizeDrbg s
+                LinuxAdapter.zeroizeArrayVolatile tmp
+                ok
+            | Error _ -> false
+        DrbgAdapter.zeroizeDrbg adapCtr
+        Drbg.ctrDrbgZeroize refCtr
+        let retiredSelfTestRefused = match DrbgAdapter.selfTestDrbg adapCtr with | Error PlatDrbgRetired -> true | _ -> false
+        expect "drbg.ctrSeed64Nonce32Reseed64Exact" (stOk && g1 && r1 && g2 && seedSens && nonceSens && reseedSens && retiredSelfTestRefused)
+        LinuxAdapter.zeroizeArrayVolatile aOut1
+        LinuxAdapter.zeroizeArrayVolatile rOut1
+        LinuxAdapter.zeroizeArrayVolatile aOut2
+        LinuxAdapter.zeroizeArrayVolatile rOut2
+        LinuxAdapter.zeroizeArrayVolatile fSeedOut
+        LinuxAdapter.zeroizeArrayVolatile fNonceOut
+        LinuxAdapter.zeroizeArrayVolatile fReseedOut
+    | _ -> expect "drbg.ctrSeed64Nonce32Reseed64Exact" false
+
+    // Same 64B seed / 32B nonce / 64B reseed exactness check for HMAC_DRBG(SHA-256).
+    let hmacRaw1024 = makeVariedBytes 93 1024
+    let hmacReseed512 = makeVariedBytes 94 512
+    match DrbgAdapter.instantiateFromRawEntropy defOpts DrbgHmacSha256 (toRo hmacRaw1024) (toRo emptyPers) goodHealth 8 256,
+          Drbg.hmacDrbgInstantiate (View.slice 0 63 (toRo hmacRaw1024)) (View.slice 64 95 (toRo hmacRaw1024)) (toRo emptyPers) 8 256 with
+    | Ok adapHmac, Ok refHmac ->
+        let stOk = match DrbgAdapter.selfTestDrbg adapHmac with | Ok () -> true | Error _ -> false
+        let aOut1 : int array = Array.zeroCreate 32
+        let rOut1 : int array = Array.zeroCreate 32
+        let aOut2 : int array = Array.zeroCreate 32
+        let rOut2 : int array = Array.zeroCreate 32
+        let g1 =
+            (match DrbgAdapter.generateInto adapHmac (toRo emptyPers) (View.ofArray aOut1) with | Ok () -> true | Error _ -> false)
+            && (match Drbg.hmacDrbgGenerateInto refHmac (toRo emptyPers) (View.ofArray rOut1) with | Ok () -> true | Error _ -> false)
+            && arraysEqual aOut1 rOut1
+        let r1 =
+            (match DrbgAdapter.reseedFromRawEntropy adapHmac (toRo hmacReseed512) (toRo emptyPers) goodHealth with | Ok () -> true | Error _ -> false)
+            && (match Drbg.hmacDrbgReseed refHmac (View.slice 0 63 (toRo hmacReseed512)) (toRo emptyPers) with | Ok () -> true | Error _ -> false)
+        let g2 =
+            (match DrbgAdapter.generateInto adapHmac (toRo emptyPers) (View.ofArray aOut2) with | Ok () -> true | Error _ -> false)
+            && (match Drbg.hmacDrbgGenerateInto refHmac (toRo emptyPers) (View.ofArray rOut2) with | Ok () -> true | Error _ -> false)
+            && arraysEqual aOut2 rOut2
+        DrbgAdapter.latchEntropyFault adapHmac
+        let faultedSelfTestRefused = match DrbgAdapter.selfTestDrbg adapHmac with | Error PlatEntropyHealthFailed -> true | _ -> false
+        Drbg.hmacDrbgZeroize refHmac
+        expect "drbg.hmacSeed64Nonce32Reseed64Exact" (stOk && g1 && r1 && g2 && faultedSelfTestRefused)
+        LinuxAdapter.zeroizeArrayVolatile aOut1
+        LinuxAdapter.zeroizeArrayVolatile rOut1
+        LinuxAdapter.zeroizeArrayVolatile aOut2
+        LinuxAdapter.zeroizeArrayVolatile rOut2
+    | _ -> expect "drbg.hmacSeed64Nonce32Reseed64Exact" false
+
+    // Live-instance SP 800-90A §11.3.4 KAT failure transition control:
+    // Healthy live DRBG generates successfully, then a KAT failure permanently latches faulted/retired state,
+    // blocks subsequent generateInto with PlatEntropyHealthFailed + output erasure, and blocks reseedFromRawEntropy.
+    match DrbgAdapter.instantiateFromRawEntropy cnsaOpts DrbgCtrAes256Df (toRo ctrRaw1024) (toRo emptyPers) goodHealth 8 256 with
+    | Error _ -> expect "drbg.selfTestFailureLatchesLiveInstance" false
+    | Ok liveDrbg ->
+        let preOut : int array = Array.zeroCreate 32
+        let preOk =
+            (match DrbgAdapter.generateInto liveDrbg (toRo emptyPers) (View.ofArray preOut) with | Ok () -> true | Error _ -> false)
+            && not (DrbgAdapter.drbgIsFaulted liveDrbg)
+            && not (DrbgAdapter.drbgIsRetired liveDrbg)
+        let failTransition = DrbgAdapter.applySelfTestOutcome liveDrbg (Error PlatEntropyHealthFailed)
+        let postOut : int array = Array.zeroCreate 32
+        fillPoison postOut
+        let postGen = DrbgAdapter.generateInto liveDrbg (toRo emptyPers) (View.ofArray postOut)
+        let postReseed = DrbgAdapter.reseedFromRawEntropy liveDrbg (toRo ctrReseed512) (toRo emptyPers) goodHealth
+        expect "drbg.selfTestFailureLatchesLiveInstance" (
+            preOk
+            && (match failTransition with | Error PlatEntropyHealthFailed -> true | _ -> false)
+            && DrbgAdapter.drbgIsFaulted liveDrbg
+            && DrbgAdapter.drbgIsRetired liveDrbg
+            && (match postGen with | Error PlatEntropyHealthFailed -> true | _ -> false)
+            && isAllZero postOut
+            && (match postReseed with | Error PlatEntropyHealthFailed -> true | _ -> false))
+        LinuxAdapter.zeroizeArrayVolatile preOut
+
+    // 4. Live Linux CTR_DRBG (CNSA-2.0): instantiate -> generate -> exhaust -> reseed -> generate -> zeroize
+    let pers = String.toBytes "SafeSSL-M2-CTR-DRBG"
+    match LinuxAdapter.instantiateLinuxDrbg cnsaOpts DrbgCtrAes256Df (toRo pers) 2 1024 with
+    | Error _ ->
+        expect "drbg.linuxCtrInstantiate" false
+        expect "drbg.linuxCtrGenerateDistinct" false
+        expect "drbg.exhaustedDirectGenerateZeroizes" false
+        expect "drbg.linuxCtrExhaustReseedRequired" false
+        expect "drbg.linuxCtrReseedRestores" false
+        expect "drbg.retiredDirectGenerateZeroizes" false
+        expect "drbg.linuxCtrZeroizeRetires" false
+    | Ok ctr ->
+        expect "drbg.linuxCtrInstantiate" (DrbgAdapter.drbgReseedCounter ctr = 1 && not (DrbgAdapter.drbgIsFaulted ctr))
+        let out1 : int array = Array.zeroCreate 32
+        let out2 : int array = Array.zeroCreate 32
+        let out3 : int array = Array.zeroCreate 32
+        fillPoison out3
+        match LinuxAdapter.generateLinuxDrbgInto ctr (toRo emptyPers) (View.ofArray out1), LinuxAdapter.generateLinuxDrbgInto ctr (toRo emptyPers) (View.ofArray out2) with
+        | Ok (), Ok () ->
+            expect "drbg.linuxCtrGenerateDistinct" (not (arraysEqual out1 out2) && not (isAllZero out1) && DrbgAdapter.drbgReseedCounter ctr = 3)
+        | _ ->
+            expect "drbg.linuxCtrGenerateDistinct" false
+        let exhDirect = DrbgAdapter.generateInto ctr (toRo emptyPers) (View.ofArray out3)
+        expect "drbg.exhaustedDirectGenerateZeroizes" ((match exhDirect with | Error PlatDrbgReseedRequired -> true | _ -> false) && isAllZero out3)
+        fillPoison out3
+        let exhRes = LinuxAdapter.generateLinuxDrbgInto ctr (toRo emptyPers) (View.ofArray out3)
+        expect "drbg.linuxCtrExhaustReseedRequired" ((match exhRes with | Error PlatDrbgReseedRequired -> true | _ -> false) && isAllZero out3)
+        match LinuxAdapter.reseedLinuxDrbg ctr (toRo emptyPers) with
+        | Ok () ->
+            let out4 : int array = Array.zeroCreate 32
+            match LinuxAdapter.generateLinuxDrbgInto ctr (toRo emptyPers) (View.ofArray out4) with
+            | Ok () ->
+                expect "drbg.linuxCtrReseedRestores" (DrbgAdapter.drbgReseedCount ctr = 1 && DrbgAdapter.drbgReseedCounter ctr = 2 && not (arraysEqual out2 out4))
+            | Error _ -> expect "drbg.linuxCtrReseedRestores" false
+            LinuxAdapter.zeroizeArrayVolatile out4
+        | Error _ ->
+            expect "drbg.linuxCtrReseedRestores" false
+        DrbgAdapter.zeroizeDrbg ctr
+        let out5 : int array = Array.zeroCreate 32
+        fillPoison out5
+        let postZeroDirect = DrbgAdapter.generateInto ctr (toRo emptyPers) (View.ofArray out5)
+        expect "drbg.retiredDirectGenerateZeroizes" ((match postZeroDirect with | Error PlatDrbgRetired -> true | _ -> false) && isAllZero out5)
+        let out6 : int array = Array.zeroCreate 32
+        fillPoison out6
+        let postZeroRes = LinuxAdapter.generateLinuxDrbgInto ctr (toRo emptyPers) (View.ofArray out6)
+        expect "drbg.linuxCtrZeroizeRetires" (DrbgAdapter.drbgIsRetired ctr && (match postZeroRes with | Error PlatDrbgRetired -> true | _ -> false) && isAllZero out6)
+        LinuxAdapter.zeroizeArrayVolatile out1
+        LinuxAdapter.zeroizeArrayVolatile out2
+
+    // 5. Live Linux HMAC_DRBG (DefaultPq): instantiate -> generate -> reseed -> generate -> zeroize
+    match LinuxAdapter.instantiateLinuxDrbg defOpts DrbgHmacSha256 (toRo emptyPers) 4 1024 with
+    | Error _ ->
+        expect "drbg.linuxHmacLifecycle" false
+    | Ok hmacDrbg ->
+        let h1 : int array = Array.zeroCreate 32
+        let h2 : int array = Array.zeroCreate 32
+        let ok1 = match LinuxAdapter.generateLinuxDrbgInto hmacDrbg (toRo emptyPers) (View.ofArray h1) with | Ok () -> true | Error _ -> false
+        let okR = match LinuxAdapter.reseedLinuxDrbg hmacDrbg (toRo emptyPers) with | Ok () -> true | Error _ -> false
+        let ok2 = match LinuxAdapter.generateLinuxDrbgInto hmacDrbg (toRo emptyPers) (View.ofArray h2) with | Ok () -> true | Error _ -> false
+        DrbgAdapter.zeroizeDrbg hmacDrbg
+        expect "drbg.linuxHmacLifecycle" (ok1 && okR && ok2 && not (arraysEqual h1 h2) && DrbgAdapter.drbgReseedCount hmacDrbg = 1 && DrbgAdapter.drbgIsRetired hmacDrbg)
+        LinuxAdapter.zeroizeArrayVolatile h1
+        LinuxAdapter.zeroizeArrayVolatile h2
+
+    // 6. Standard NIST SP 800-90B §§4.3-4.4.2 Fault-Injection Controls (N=1024, W=512, RCT C=6, APT Table-2 C=62)
+    let allZero1024 = makeConstantBytes 0 1024
+    expectPlatErr "health.stuckAllZeroRefused" 502 isEntropyHealthFailed (DrbgAdapter.instantiateFromRawEntropy defOpts DrbgCtrAes256Df (toRo allZero1024) (toRo emptyPers) goodHealth 16 1024)
+
+    let allConst1024 = makeConstantBytes 0x5A 1024
+    expectPlatErr "health.stuckConstRefused" 502 isEntropyHealthFailed (DrbgAdapter.instantiateFromRawEntropy defOpts DrbgCtrAes256Df (toRo allConst1024) (toRo emptyPers) goodHealth 16 1024)
+
+    // Exact RCT boundary (C=6): 5 consecutive identical bytes passes, 6 fails closed
+    let rct5 = makeVariedBytes 11 1024
+    rct5.[200] <- 77; rct5.[201] <- 77; rct5.[202] <- 77; rct5.[203] <- 77; rct5.[204] <- 77
+    match DrbgAdapter.checkStartupEntropyHealth (toRo rct5) goodHealth with
+    | Ok () -> expect "health.rctRun5Admitted" true
+    | Error _ -> expect "health.rctRun5Admitted" false
+
+    let rct6 = makeVariedBytes 11 1024
+    rct6.[200] <- 77; rct6.[201] <- 77; rct6.[202] <- 77; rct6.[203] <- 77; rct6.[204] <- 77; rct6.[205] <- 77
+    expectPlatErr "health.rctRun6Refused" 502 isEntropyHealthFailed (DrbgAdapter.checkStartupEntropyHealth (toRo rct6) goodHealth)
+
+    // Exact NIST SP 800-90B Table 2 APT boundary (W=512, C=62) in BOTH startup window 0 ([0..511]) AND window 1 ([512..1023]):
+    // count = 61 passes, count = 62 fails closed with PlatEntropyHealthFailed (502)!
+    let aptW1Pass = makeVariedBytes 17 1024
+    stampExactAptWindow aptW1Pass 0 0xBB 61
+    match DrbgAdapter.checkStartupEntropyHealth (toRo aptW1Pass) goodHealth with
+    | Ok () -> expect "health.aptW512Win1Count61Admitted" true
+    | Error _ -> expect "health.aptW512Win1Count61Admitted" false
+
+    let aptW1Fail = makeVariedBytes 17 1024
+    stampExactAptWindow aptW1Fail 0 0xBB 62
+    expectPlatErr "health.aptW512Win1Count62Refused" 502 isEntropyHealthFailed (DrbgAdapter.instantiateFromRawEntropy defOpts DrbgCtrAes256Df (toRo aptW1Fail) (toRo emptyPers) goodHealth 16 1024)
+
+    let apt61 = makeVariedBytes 19 1024
+    stampExactAptWindow apt61 512 0xCC 61
+    match DrbgAdapter.checkStartupEntropyHealth (toRo apt61) goodHealth with
+    | Ok () -> expect "health.aptW512Win2Count61Admitted" true
+    | Error _ -> expect "health.aptW512Win2Count61Admitted" false
+
+    let apt62 = makeVariedBytes 19 1024
+    stampExactAptWindow apt62 512 0xCC 62
+    expectPlatErr "health.aptW512Win2Count62Refused" 502 isEntropyHealthFailed (DrbgAdapter.instantiateFromRawEntropy defOpts DrbgCtrAes256Df (toRo apt62) (toRo emptyPers) goodHealth 16 1024)
+
+    // Seed/nonce prefix mirror (passes RCT & APT, caught by seed[0..31] == nonce[64..95])
+    let mirror1024 = makeVariedBytes 23 1024
+    let mutable mi = 0
+    while mi < 32 do
+        mirror1024.[64 + mi] <- mirror1024.[mi]
+        mi <- mi + 1
+    expectPlatErr "health.seedNonceMirrorRefused" 502 isEntropyHealthFailed (DrbgAdapter.checkStartupEntropyHealth (toRo mirror1024) goodHealth)
+
+    // Reseed 512B positive APT (count=61) and RCT (run=5 vs run=6 at offset 200..205, unshadowed by reseed32)
+    let reseedApt61 = makeVariedBytes 37 512
+    stampExactAptWindow reseedApt61 0 0xEE 61
+    match DrbgAdapter.checkReseedEntropyHealth (toRo reseedApt61) goodHealth with
+    | Ok () -> expect "health.reseedAptW512Count61Admitted" true
+    | Error _ -> expect "health.reseedAptW512Count61Admitted" false
+
+    let reseedRct5 = makeVariedBytes 39 512
+    reseedRct5.[200] <- 66; reseedRct5.[201] <- 66; reseedRct5.[202] <- 66; reseedRct5.[203] <- 66; reseedRct5.[204] <- 66
+    match DrbgAdapter.checkReseedEntropyHealth (toRo reseedRct5) goodHealth with
+    | Ok () -> expect "health.reseedRctRun5Admitted" true
+    | Error _ -> expect "health.reseedRctRun5Admitted" false
+
+    let reseedRct6 = makeVariedBytes 39 512
+    reseedRct6.[200] <- 66; reseedRct6.[201] <- 66; reseedRct6.[202] <- 66; reseedRct6.[203] <- 66; reseedRct6.[204] <- 66; reseedRct6.[205] <- 66
+    expectPlatErr "health.reseedRctRun6Refused" 502 isEntropyHealthFailed (DrbgAdapter.checkReseedEntropyHealth (toRo reseedRct6) goodHealth)
+
+    // Exact startup (1024B) and reseed (512B) length bounds
+    let badHealth1 : EntropySourceHealth = { RawNoiseSourceHealthy = false; ContinuousHealthTestsPassed = true; PlatformAttestationEpoch = 1 }
+    let badHealth2 : EntropySourceHealth = { RawNoiseSourceHealthy = true; ContinuousHealthTestsPassed = false; PlatformAttestationEpoch = 1 }
+    let badHealth3 : EntropySourceHealth = { RawNoiseSourceHealthy = true; ContinuousHealthTestsPassed = true; PlatformAttestationEpoch = 0 }
+    let good1024 = makeVariedBytes 31 1024
+    expectPlatErr "health.shortStartupEntropyRefused" 504 isDrbgInvalidRequest (DrbgAdapter.checkStartupEntropyHealth (toRo (makeVariedBytes 31 64)) goodHealth)
+    expectPlatErr "health.overlongStartupEntropyRefused" 504 isDrbgInvalidRequest (DrbgAdapter.checkStartupEntropyHealth (toRo (makeVariedBytes 31 1025)) goodHealth)
+    expectPlatErr "health.shortReseedEntropyRefused" 504 isDrbgInvalidRequest (DrbgAdapter.checkReseedEntropyHealth (toRo (makeVariedBytes 31 48)) goodHealth)
+    expectPlatErr "health.overlongReseedEntropyRefused" 504 isDrbgInvalidRequest (DrbgAdapter.checkReseedEntropyHealth (toRo (makeVariedBytes 31 513)) goodHealth)
+    expectPlatErr "health.unhealthyRawSourceRefused" 502 isEntropyHealthFailed (DrbgAdapter.instantiateFromRawEntropy defOpts DrbgCtrAes256Df (toRo good1024) (toRo emptyPers) badHealth1 16 1024)
+    expectPlatErr "health.unhealthyContTestRefused" 502 isEntropyHealthFailed (DrbgAdapter.instantiateFromRawEntropy defOpts DrbgCtrAes256Df (toRo good1024) (toRo emptyPers) badHealth2 16 1024)
+    expectPlatErr "health.zeroAttestationEpochRefused" 502 isEntropyHealthFailed (DrbgAdapter.instantiateFromRawEntropy defOpts DrbgCtrAes256Df (toRo good1024) (toRo emptyPers) badHealth3 16 1024)
+
+    // 512-byte reseed APT failure (count=62 in W=512) latches ErrorState and zeroizes subsequent generate output!
+    match DrbgAdapter.instantiateFromRawEntropy defOpts DrbgCtrAes256Df (toRo good1024) (toRo emptyPers) goodHealth 16 1024 with
+    | Error _ ->
+        expect "health.reseedAptW512LatchesFault" false
+        expect "health.latchedFaultBlocksGenerateAndZeroizes" false
+    | Ok st ->
+        let badReseed512 = makeVariedBytes 41 512
+        stampExactAptWindow badReseed512 0 0xDD 62
+        let rRes = DrbgAdapter.reseedFromRawEntropy st (toRo badReseed512) (toRo emptyPers) goodHealth
+        expect "health.reseedAptW512LatchesFault" ((match rRes with | Error PlatEntropyHealthFailed -> true | _ -> false) && DrbgAdapter.drbgIsFaulted st)
+        let poisoned : int array = Array.zeroCreate 32
+        fillPoison poisoned
+        let gRes = DrbgAdapter.generateInto st (toRo emptyPers) (View.ofArray poisoned)
+        expect "health.latchedFaultBlocksGenerateAndZeroizes" ((match gRes with | Error PlatEntropyHealthFailed -> true | _ -> false) && isAllZero poisoned)
+
+    // Explicit latchEntropyFault blocks both generate and reseed and zeroes poisoned output
+    match DrbgAdapter.instantiateFromRawEntropy defOpts DrbgHmacSha256 (toRo good1024) (toRo emptyPers) goodHealth 16 1024 with
+    | Error _ -> expect "health.latchEntropyFaultBlocksAll" false
+    | Ok st2 ->
+        DrbgAdapter.latchEntropyFault st2
+        let pOut : int array = Array.zeroCreate 16
+        fillPoison pOut
+        let g2 = DrbgAdapter.generateInto st2 (toRo emptyPers) (View.ofArray pOut)
+        let r2 = DrbgAdapter.reseedFromRawEntropy st2 (toRo (makeVariedBytes 55 512)) (toRo emptyPers) goodHealth
+        expect "health.latchEntropyFaultBlocksAll" (
+            DrbgAdapter.drbgIsFaulted st2
+            && (match g2 with | Error PlatEntropyHealthFailed -> true | _ -> false)
+            && (match r2 with | Error PlatEntropyHealthFailed -> true | _ -> false)
+            && isAllZero pOut)
+
+    // Reseed unhealthy attestation (RawNoiseSourceHealthy=false) refuses with 502 and latches fault!
+    match DrbgAdapter.instantiateFromRawEntropy defOpts DrbgCtrAes256Df (toRo good1024) (toRo emptyPers) goodHealth 16 1024 with
+    | Error _ -> expect "health.reseedUnhealthyAttestationLatches" false
+    | Ok st3 ->
+        let rBad = DrbgAdapter.reseedFromRawEntropy st3 (toRo (makeVariedBytes 57 512)) (toRo emptyPers) badHealth1
+        expect "health.reseedUnhealthyAttestationLatches" (
+            (match rBad with | Error PlatEntropyHealthFailed -> true | _ -> false)
+            && DrbgAdapter.drbgIsFaulted st3)
+
+    // Invalid additionalInput octets refused BEFORE health test (504, no false fault latch) and on generateInto (zeroizes poisoned output!)
+    match DrbgAdapter.instantiateFromRawEntropy defOpts DrbgCtrAes256Df (toRo good1024) (toRo emptyPers) goodHealth 16 1024 with
+    | Error _ -> expect "drbg.invalidAddInRefusedAndZeroizes" false
+    | Ok st4 ->
+        let badAddIn : int array = [ 256 ]
+        let rInv = DrbgAdapter.reseedFromRawEntropy st4 (toRo (makeConstantBytes 0 512)) (toRo badAddIn) goodHealth
+        let notFaultedAfterInv = not (DrbgAdapter.drbgIsFaulted st4)
+        let pOut2 : int array = Array.zeroCreate 16
+        fillPoison pOut2
+        let gInv = DrbgAdapter.generateInto st4 (toRo badAddIn) (View.ofArray pOut2)
+        DrbgAdapter.zeroizeDrbg st4
+        expect "drbg.invalidAddInRefusedAndZeroizes" (
+            (match rInv with | Error PlatDrbgInvalidRequest -> true | _ -> false)
+            && notFaultedAfterInv
+            && (match gInv with | Error PlatDrbgInvalidRequest -> true | _ -> false)
+            && isAllZero pOut2)
+
+let runSocketTests () : unit =
+    // Invalid arguments fail closed with exact PlatSocketInvalidArg
+    expectPlatErr "socket.invalidIpListen" 507 isSocketInvalidArg (LinuxAdapter.tcpListenIpv4 "999.0.0.1" 0 4)
+    expectPlatErr "socket.invalidPortListen" 507 isSocketInvalidArg (LinuxAdapter.tcpListenIpv4 "127.0.0.1" 70000 4)
+    expectPlatErr "socket.invalidBacklogListen" 507 isSocketInvalidArg (LinuxAdapter.tcpListenIpv4 "127.0.0.1" 0 0)
+    expectPlatErr "socket.invalidPortConnect" 507 isSocketInvalidArg (LinuxAdapter.tcpConnectIpv4 "127.0.0.1" 0 100)
+
+    // Live loopback TCP round-trip + accept4 non-blocking server recv + MSG_NOSIGNAL broken-pipe safety
+    match LinuxAdapter.tcpListenIpv4 "127.0.0.1" 0 4 with
+    | Error _ ->
+        expect "socket.loopbackListen" false
+        expect "socket.acceptBeforeConnectWouldBlock" false
+        expect "socket.acceptedServerNonBlockingWouldBlock" false
+        expect "socket.clientNonBlockingWouldBlock" false
+        expect "socket.invalidOctetSendRefused" false
+        expect "socket.loopbackRoundTrip" false
+        expect "socket.peerEofAndPostClose" false
+        expect "socket.brokenPipeNoSigpipe" false
+    | Ok listener ->
+        let port = LinuxAdapter.tcpListenerPort listener
+        expect "socket.loopbackListen" (port > 0 && port <= 65535 && LinuxAdapter.tcpListenerFd listener >= 0)
+        expectPlatErr "socket.acceptBeforeConnectWouldBlock" 509 isSocketWouldBlock (LinuxAdapter.tcpAccept listener)
+        match LinuxAdapter.tcpConnectIpv4 "127.0.0.1" port 1000 with
+        | Error _ ->
+            LinuxAdapter.tcpCloseListener listener
+            expect "socket.acceptedServerNonBlockingWouldBlock" false
+            expect "socket.clientNonBlockingWouldBlock" false
+            expect "socket.invalidOctetSendRefused" false
+            expect "socket.loopbackRoundTrip" false
+            expect "socket.peerEofAndPostClose" false
+            expect "socket.brokenPipeNoSigpipe" false
+        | Ok client ->
+            let mutable srvOpt : option<LinuxTcpSocket> = None
+            let mutable tries = 0
+            while (match srvOpt with | None -> true | Some _ -> false) && tries < 50 do
+                match LinuxAdapter.tcpAccept listener with
+                | Ok s -> srvOpt <- Some s
+                | Error PlatSocketWouldBlock -> tries <- tries + 1
+                | Error _ -> tries <- 50
+            match srvOpt with
+            | None ->
+                LinuxAdapter.tcpCloseSocket client
+                LinuxAdapter.tcpCloseListener listener
+                expect "socket.acceptedServerNonBlockingWouldBlock" false
+                expect "socket.clientNonBlockingWouldBlock" false
+                expect "socket.invalidOctetSendRefused" false
+                expect "socket.loopbackRoundTrip" false
+                expect "socket.peerEofAndPostClose" false
+                expect "socket.brokenPipeNoSigpipe" false
+            | Some server ->
+                let ping = String.toBytes "SAFESSL-PING-PQ"
+                let pong = String.toBytes "SAFESSL-PONG-OK"
+                let rx1 : int array = Array.zeroCreate 64
+                let rx2 : int array = Array.zeroCreate 64
+                // Verify kernel fdinfo flags O_NONBLOCK | O_CLOEXEC on BOTH accepted server socket and client socket
+                // BEFORE non-blocking recv (kills M32 deterministically with zero blocking/timeout!).
+                let srvFlagsOk = match LinuxAdapter.tcpSocketHasNonBlockCloexec server with | Ok true -> true | _ -> false
+                let cliFlagsOk = match LinuxAdapter.tcpSocketHasNonBlockCloexec client with | Ok true -> true | _ -> false
+                expect "socket.acceptedServerHasNonBlockCloexec" srvFlagsOk
+                expect "socket.clientHasNonBlockCloexec" cliFlagsOk
+                if srvFlagsOk then
+                    expectPlatErr "socket.acceptedServerNonBlockingWouldBlock" 509 isSocketWouldBlock (LinuxAdapter.tcpRecvInto server (View.ofArray rx1))
+                else
+                    expect "socket.acceptedServerNonBlockingWouldBlock" false
+                expectPlatErr "socket.clientNonBlockingWouldBlock" 509 isSocketWouldBlock (LinuxAdapter.tcpRecvInto client (View.ofArray rx2))
+                let badOctet : int array = [ 256 ]
+                expectPlatErr "socket.invalidOctetSendRefused" 507 isSocketInvalidArg (LinuxAdapter.tcpSendInto client (toRo badOctet))
+                match LinuxAdapter.tcpSendInto client (toRo ping), LinuxAdapter.tcpPollReadable server 1000 with
+                | Ok nw1, Ok true ->
+                    match LinuxAdapter.tcpRecvInto server (View.ofArray rx1) with
+                    | Ok nr1 ->
+                        let gotPing = View.slice 0 (nr1 - 1) (toRo rx1)
+                        let pingEq = Octets.constantTimeEqual gotPing (toRo ping)
+                        match LinuxAdapter.tcpSendInto server (toRo pong), LinuxAdapter.tcpPollReadable client 1000 with
+                        | Ok nw2, Ok true ->
+                            match LinuxAdapter.tcpRecvInto client (View.ofArray rx2) with
+                            | Ok nr2 ->
+                                let gotPong = View.slice 0 (nr2 - 1) (toRo rx2)
+                                let pongEq = Octets.constantTimeEqual gotPong (toRo pong)
+                                expect "socket.loopbackRoundTrip" (nw1 = ping.Length && nr1 = ping.Length && pingEq && nw2 = pong.Length && nr2 = pong.Length && pongEq)
+                            | Error _ -> expect "socket.loopbackRoundTrip" false
+                        | _ -> expect "socket.loopbackRoundTrip" false
+                    | Error _ -> expect "socket.loopbackRoundTrip" false
+                | _ -> expect "socket.loopbackRoundTrip" false
+
+                // Close client, confirm server sees EOF (510), confirm idempotent double-close & post-close rejection
+                LinuxAdapter.tcpCloseSocket client
+                LinuxAdapter.tcpCloseSocket client
+                let eofPoll = LinuxAdapter.tcpPollReadable server 1000
+                let eofBuf : int array = Array.zeroCreate 16
+                let eofRecv = LinuxAdapter.tcpRecvInto server (View.ofArray eofBuf)
+                let postCloseSend = LinuxAdapter.tcpSendInto client (toRo ping)
+                let postClosePoll = LinuxAdapter.tcpPollReadable client 10
+                expect "socket.peerEofAndPostClose" (
+                    (match eofPoll with | Ok true -> true | _ -> false)
+                    && (match eofRecv with | Error PlatSocketClosed -> true | _ -> false)
+                    && (match postCloseSend with | Error PlatSocketClosed -> true | _ -> false)
+                    && (match postClosePoll with | Error PlatSocketClosed -> true | _ -> false))
+
+                // Broken-pipe SIGPIPE safety test: write to server after peer closed -> MSG_NOSIGNAL returns PlatSocketClosed without dying!
+                let mutable pipeClosed = false
+                let mutable wAttempt = 0
+                while not pipeClosed && wAttempt < 8 do
+                    match LinuxAdapter.tcpSendInto server (toRo pong) with
+                    | Error PlatSocketClosed -> pipeClosed <- true
+                    | _ -> wAttempt <- wAttempt + 1
+                expect "socket.brokenPipeNoSigpipe" pipeClosed
+
+                LinuxAdapter.tcpCloseSocket server
+                LinuxAdapter.tcpCloseListener listener
+                LinuxAdapter.tcpCloseListener listener
+
+let runTrustStoreUnitTests () : unit =
+    let defOpts = Policy.defaultOptions
+    let cnsaOpts = Policy.cnsa20Options
+    let nb : DerTime = { Year = 2025; Month = 1; Day = 1; Hour = 0; Minute = 0; Second = 0; Nanoseconds = 0 }
+    let na : DerTime = { Year = 2035; Month = 1; Day = 1; Hour = 0; Minute = 0; Second = 0; Nanoseconds = 0 }
+    let nowDtOpt = LinuxAdapter.wallClockNowDerTime ()
+    expect "trust.wallClockAvailable" (match nowDtOpt with | Ok _ -> true | Error _ -> false)
+    match nowDtOpt with
+    | Error _ -> ()
+    | Ok nowDt ->
+        let p87 = mlDsaParamsOf MlDsa87Param
+        let r87Pk : int array = Array.zeroCreate p87.PublicKeyBytes
+        let r87Sk : int array = Array.zeroCreate p87.SecretKeyBytes
+        let _ = MlDsa.keygenInternal MlDsa87Param (toRo (makeVariedBytes 71 32)) (View.ofArray r87Pk) (View.ofArray r87Sk)
+
+        let l87Pk : int array = Array.zeroCreate p87.PublicKeyBytes
+        let l87Sk : int array = Array.zeroCreate p87.SecretKeyBytes
+        let _ = MlDsa.keygenInternal MlDsa87Param (toRo (makeVariedBytes 72 32)) (View.ofArray l87Pk) (View.ofArray l87Sk)
+
+        let p65 = mlDsaParamsOf MlDsa65Param
+        let r65Pk : int array = Array.zeroCreate p65.PublicKeyBytes
+        let r65Sk : int array = Array.zeroCreate p65.SecretKeyBytes
+        let _ = MlDsa.keygenInternal MlDsa65Param (toRo (makeVariedBytes 73 32)) (View.ofArray r65Pk) (View.ofArray r65Sk)
+
+        let root87Der = signCertMlDsa MlDsa87Param oidMlDsa87 r87Sk 1 "SafeSSL Root 87" "SafeSSL Root 87" nb na oidMlDsa87 r87Pk (buildCaExts ())
+        let leaf87Der = signCertMlDsa MlDsa87Param oidMlDsa87 r87Sk 2 "SafeSSL Root 87" "leaf.safessl.test" nb na oidMlDsa87 l87Pk (buildLeafExts "leaf.safessl.test")
+        let root65Der = signCertMlDsa MlDsa65Param oidMlDsa65 r65Sk 3 "SafeSSL Root 65" "SafeSSL Root 65" nb na oidMlDsa65 r65Pk (buildCaExts ())
+        let selfSignedNonCaDer = signCertMlDsa MlDsa87Param oidMlDsa87 l87Sk 4 "Not A CA" "Not A CA" nb na oidMlDsa87 l87Pk (buildLeafExts "notca.test")
+
+        let root87Pem = derToCertPem root87Der
+        let root65Pem = derToCertPem root65Der
+        let nonCaPem = derToCertPem selfSignedNonCaDer
+
+        let hdrComment = String.toBytes "# SafeSSL PQ Root 87\n\n"
+        let midComment = String.toBytes "\n# SafeSSL PQ Root 65\r\n"
+        let multiPem = concatTwo (concatTwo hdrComment root87Pem) (concatTwo midComment root65Pem)
+
+        match TrustStore.parseTrustAnchorPemBundle defOpts (toRo multiPem), X509Parser.parseCertificate (toRo leaf87Der) with
+        | Ok bundle, Ok leafCert ->
+            expect "trust.multiPemLoadsTwoRoots" (TrustStore.trustAnchorCount bundle = 2)
+            let emptyInters : ParsedCertificate array = []
+            let targetDns = String.toBytes "leaf.safessl.test"
+            match TrustStore.verifyLeafWithTrustBundle defOpts leafCert emptyInters bundle nowDt PurposeServerAuth (TargetDns (toRo targetDns)) with
+            | Ok vc -> expect "trust.pkixHandoffVerifiesLeaf" (vc.ChainLength = 2 && vc.AnchorIndex = 0)
+            | Error _ -> expect "trust.pkixHandoffVerifiesLeaf" false
+            let wrongDns = String.toBytes "wrong.safessl.test"
+            expectPlatErr "trust.pkixHandoffWrongHostRefused" 216 isPkixHostnameMismatch (TrustStore.verifyLeafWithTrustBundle defOpts leafCert emptyInters bundle nowDt PurposeServerAuth (TargetDns (toRo wrongDns)))
+        | _ ->
+            expect "trust.multiPemLoadsTwoRoots" false
+            expect "trust.pkixHandoffVerifiesLeaf" false
+            expect "trust.pkixHandoffWrongHostRefused" false
+
+        // CNSA-2.0 admits ML-DSA-87 root bundle, rejects ML-DSA-65 with exact nested PlatPkixError (PkixPolicyRejected ErrBlockedByProfile)!
+        match TrustStore.parseTrustAnchorPemBundle cnsaOpts (toRo root87Pem) with
+        | Ok b87 -> expect "trust.cnsaAdmitsMlDsa87Root" (TrustStore.trustAnchorCount b87 = 1)
+        | Error _ -> expect "trust.cnsaAdmitsMlDsa87Root" false
+        expectPlatErr "trust.cnsaBlocksMlDsa65Root" 101 isPkixPolicyBlocked (TrustStore.parseTrustAnchorPemBundle cnsaOpts (toRo multiPem))
+
+        match TrustStore.parseTrustAnchorPemBundle defOpts (toRo root87Pem), TrustStore.parseTrustAnchorPemBundle defOpts (toRo root65Pem) with
+        | Ok b1, Ok b2 ->
+            match TrustStore.mergeTrustAnchorBundles b1 b2 with
+            | Ok bm -> expect "trust.mergeBundles" (TrustStore.trustAnchorCount bm = 2)
+            | Error _ -> expect "trust.mergeBundles" false
+        | _ -> expect "trust.mergeBundles" false
+
+        // Exact constructor negative controls
+        let emptyArr : int array = Array.zeroCreate 0
+        expectPlatErr "trust.emptyRefused" 512 isTrustEmpty (TrustStore.parseTrustAnchorPemBundle defOpts (toRo emptyArr))
+        expectPlatErr "trust.commentsOnlyRefused" 512 isTrustEmpty (TrustStore.parseTrustAnchorPemBundle defOpts (toRo (String.toBytes "# just a comment\n   \n\t\n")))
+        expectPlatErr "trust.strayGarbageRefused" 513 isTrustCorrupt (TrustStore.parseTrustAnchorPemBundle defOpts (toRo (concatTwo (String.toBytes "not a pem line\n") root87Pem)))
+        expectPlatErr "trust.unclosedPemRefused" 513 isTrustCorrupt (TrustStore.parseTrustAnchorPemBundle defOpts (toRo (String.toBytes "-----BEGIN CERTIFICATE-----\nAAAA\n")))
+        expectPlatErr "trust.wrongLabelRefused" 513 isTrustCorrupt (TrustStore.parseTrustAnchorPemBundle defOpts (toRo (String.toBytes "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n")))
+        expectPlatErr "trust.loneCrRefused" 513 isTrustCorrupt (TrustStore.parseTrustAnchorPemBundle defOpts (toRo (String.toBytes "# comment\r-----BEGIN CERTIFICATE-----\n")))
+        expectPlatErr "trust.nonCaSelfSignedRefused" 513 isTrustCorrupt (TrustStore.parseTrustAnchorPemBundle defOpts (toRo nonCaPem))
+
+        let badSigDer : int array = Array.zeroCreate root87Der.Length
+        let mutable bi = 0
+        while bi < root87Der.Length do
+            badSigDer.[bi] <- root87Der.[bi]
+            bi <- bi + 1
+        badSigDer.[badSigDer.Length - 1] <- badSigDer.[badSigDer.Length - 1] ^^^ 0xFF
+        let badSigPem = derToCertPem badSigDer
+        expectPlatErr "trust.tamperedRootSigRefused" 211 isPkixSigInvalid (TrustStore.parseTrustAnchorPemBundle defOpts (toRo badSigPem))
+
+        let mixedCorrupt = concatTwo root87Pem (String.toBytes "\n-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n")
+        expectPlatErr "trust.mixedValidAndCorruptRefused" 513 isTrustCorrupt (TrustStore.parseTrustAnchorPemBundle defOpts (toRo mixedCorrupt))
+
+        expectPlatErr "trust.missingFileRefused" 511 isTrustNotFound (LinuxAdapter.loadTrustAnchorsFromFile defOpts "/nonexistent/safessl/root.pem")
+        expectPlatErr "trust.missingDirRefused" 511 isTrustNotFound (LinuxAdapter.loadTrustAnchorsFromDir defOpts "/nonexistent/safessl/certs.d")
+
+        LinuxAdapter.zeroizeArrayVolatile r87Sk
+        LinuxAdapter.zeroizeArrayVolatile l87Sk
+        LinuxAdapter.zeroizeArrayVolatile r65Sk
+
+let parseProfileArg (s: string) : option<PolicyOptions> =
+    if s = "default" then Some Policy.defaultOptions
+    elif s = "cnsa20" then Some Policy.cnsa20Options
+    elif s = "purepq" then Some Policy.purePqOptions
+    elif s = "pqstrict" then Some Policy.pqStrictOptions
+    else None
+
+let runCliMode (args: string array) : int =
+    let cmd = args.[0]
+    if cmd = "--load-system-trust" && args.Length = 2 then
+        match parseProfileArg args.[1] with
+        | None ->
+            Console.writeln "CLI_USAGE_ERR"
+            1
+        | Some opts ->
+            match LinuxAdapter.loadSystemTrustAnchors opts with
+            | Ok bundle ->
+                Console.writeln $"TRUST_OK {TrustStore.trustAnchorCount bundle}"
+                0
+            | Error pe ->
+                Console.writeln $"PLAT_ERR {Platform.platformErrCode pe} {Platform.platformErrTag pe}"
+                1
+    elif cmd = "--verify-system-trust" && args.Length = 4 then
+        match parseProfileArg args.[1], decodeHexStrict args.[2] with
+        | Some opts, Some leafDer ->
+            match LinuxAdapter.loadSystemTrustAnchors opts with
+            | Error pe ->
+                Console.writeln $"PLAT_ERR {Platform.platformErrCode pe} {Platform.platformErrTag pe}"
+                1
+            | Ok bundle ->
+                match X509Parser.parseCertificate (toRo leafDer), LinuxAdapter.wallClockNowDerTime () with
+                | Error pkErr, _ ->
+                    let pe = PlatPkixError pkErr
+                    Console.writeln $"PLAT_ERR {Platform.platformErrCode pe} {Platform.platformErrTag pe}"
+                    1
+                | _, Error clkErr ->
+                    Console.writeln $"PLAT_ERR {Platform.platformErrCode clkErr} {Platform.platformErrTag clkErr}"
+                    1
+                | Ok leafCert, Ok nowDt ->
+                    let emptyInters : ParsedCertificate array = []
+                    let targetDns = String.toBytes args.[3]
+                    match TrustStore.verifyLeafWithTrustBundle opts leafCert emptyInters bundle nowDt PurposeServerAuth (TargetDns (toRo targetDns)) with
+                    | Ok vc ->
+                        Console.writeln $"CHAIN_OK {TrustStore.trustAnchorCount bundle} {vc.ChainLength} {vc.AnchorIndex}"
+                        0
+                    | Error pe ->
+                        Console.writeln $"PLAT_ERR {Platform.platformErrCode pe} {Platform.platformErrTag pe}"
+                        1
+        | _ ->
+            Console.writeln "CLI_USAGE_ERR"
+            1
+    elif cmd = "--linux-drbg-smoke" && args.Length = 1 then
+        let emptyPers : int array = Array.zeroCreate 0
+        match LinuxAdapter.instantiateLinuxDrbg Policy.cnsa20Options DrbgCtrAes256Df (toRo emptyPers) 4 256,
+              LinuxAdapter.instantiateLinuxDrbg Policy.defaultOptions DrbgHmacSha256 (toRo emptyPers) 4 256 with
+        | Ok ctr, Ok hmac ->
+            let a1 : int array = Array.zeroCreate 32
+            let a2 : int array = Array.zeroCreate 32
+            let b1 : int array = Array.zeroCreate 32
+            let b2 : int array = Array.zeroCreate 32
+            let ok =
+                (match LinuxAdapter.generateLinuxDrbgInto ctr (toRo emptyPers) (View.ofArray a1) with | Ok () -> true | Error _ -> false)
+                && (match LinuxAdapter.reseedLinuxDrbg ctr (toRo emptyPers) with | Ok () -> true | Error _ -> false)
+                && (match LinuxAdapter.generateLinuxDrbgInto ctr (toRo emptyPers) (View.ofArray a2) with | Ok () -> true | Error _ -> false)
+                && (match LinuxAdapter.generateLinuxDrbgInto hmac (toRo emptyPers) (View.ofArray b1) with | Ok () -> true | Error _ -> false)
+                && (match LinuxAdapter.reseedLinuxDrbg hmac (toRo emptyPers) with | Ok () -> true | Error _ -> false)
+                && (match LinuxAdapter.generateLinuxDrbgInto hmac (toRo emptyPers) (View.ofArray b2) with | Ok () -> true | Error _ -> false)
+                && not (arraysEqual a1 a2)
+                && not (arraysEqual b1 b2)
+                && not (arraysEqual a1 b1)
+            let ctrReseeds = DrbgAdapter.drbgReseedCount ctr
+            let hmacReseeds = DrbgAdapter.drbgReseedCount hmac
+            let ctrCounter = DrbgAdapter.drbgReseedCounter ctr
+            let hmacCounter = DrbgAdapter.drbgReseedCounter hmac
+            DrbgAdapter.zeroizeDrbg ctr
+            DrbgAdapter.zeroizeDrbg hmac
+            LinuxAdapter.zeroizeArrayVolatile a1
+            LinuxAdapter.zeroizeArrayVolatile a2
+            LinuxAdapter.zeroizeArrayVolatile b1
+            LinuxAdapter.zeroizeArrayVolatile b2
+            if ok then
+                Console.writeln $"DRBG_SMOKE_OK {ctrReseeds} {hmacReseeds} {ctrCounter} {hmacCounter}"
+                0
+            else
+                Console.writeln "DRBG_SMOKE_ERR"
+                1
+        | Error pe, _ ->
+            Console.writeln $"PLAT_ERR {Platform.platformErrCode pe} {Platform.platformErrTag pe}"
+            1
+        | _, Error pe ->
+            Console.writeln $"PLAT_ERR {Platform.platformErrCode pe} {Platform.platformErrTag pe}"
+            1
+    elif cmd = "--linux-entropy-start-smoke" && args.Length = 1 then
+        let emptyPers : int array = Array.zeroCreate 0
+        match LinuxAdapter.instantiateLinuxDrbg Policy.cnsa20Options DrbgCtrAes256Df (toRo emptyPers) 4 256 with
+        | Ok drbg ->
+            DrbgAdapter.zeroizeDrbg drbg
+            Console.writeln "DRBG_START_OK"
+            0
+        | Error pe ->
+            Console.writeln $"PLAT_ERR {Platform.platformErrCode pe} {Platform.platformErrTag pe}"
+            1
+    elif cmd = "--linux-entropy-reseed-fault-check" && args.Length = 1 then
+        let emptyPers : int array = Array.zeroCreate 0
+        match LinuxAdapter.instantiateLinuxDrbg Policy.cnsa20Options DrbgCtrAes256Df (toRo emptyPers) 4 256 with
+        | Error pe ->
+            Console.writeln $"START_ERR {Platform.platformErrCode pe} {Platform.platformErrTag pe}"
+            1
+        | Ok drbg ->
+            match LinuxAdapter.reseedLinuxDrbg drbg (toRo emptyPers) with
+            | Ok () ->
+                DrbgAdapter.zeroizeDrbg drbg
+                Console.writeln "UNEXPECTED_RESEED_OK"
+                1
+            | Error rErr ->
+                let rCode = Platform.platformErrCode rErr
+                let rTag = Platform.platformErrTag rErr
+                let faulted = DrbgAdapter.drbgIsFaulted drbg
+                let poisoned : int array = Array.zeroCreate 32
+                fillPoison poisoned
+                let gRes = LinuxAdapter.generateLinuxDrbgInto drbg (toRo emptyPers) (View.ofArray poisoned)
+                let wiped = isAllZero poisoned
+                match gRes with
+                | Error gErr when faulted && wiped ->
+                    Console.writeln $"RESEED_FAULT_LATCH_OK {rCode} {rTag} {Platform.platformErrCode gErr} {Platform.platformErrTag gErr}"
+                    0
+                | _ ->
+                    Console.writeln $"RESEED_FAULT_LATCH_FAIL {rCode} {rTag} faulted={faulted} wiped={wiped}"
+                    1
+    elif cmd = "--linux-clock-smoke" && args.Length = 1 then
+        match LinuxAdapter.monotonicNow (), LinuxAdapter.wallClockNowDerTime () with
+        | Ok _, Ok _ ->
+            Console.writeln "CLOCK_OK"
+            0
+        | Error pe, _ ->
+            Console.writeln $"PLAT_ERR {Platform.platformErrCode pe} {Platform.platformErrTag pe}"
+            1
+        | _, Error pe ->
+            Console.writeln $"PLAT_ERR {Platform.platformErrCode pe} {Platform.platformErrTag pe}"
+            1
+    else
+        Console.writeln "CLI_USAGE_ERR"
+        1
+
+[<EntryPoint>]
+let main (args: string array) : int =
+    if args.Length > 0 then
+        runCliMode args
+    else
+        runClockTests ()
+        runZeroizationTests ()
+        runDrbgAndHealthTests ()
+        runSocketTests ()
+        runTrustStoreUnitTests ()
+        let expected = 89
+        let p = counts.[0]
+        let f = counts.[1]
+        Console.writeln $"PlatformTests: {p} passed, {f} failed, expected={expected}"
+        if f = 0 && p = expected then 0 else 1

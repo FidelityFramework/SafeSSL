@@ -1,0 +1,234 @@
+///{ SafeSSL.Platform.TrustStore: Pure-NTU Zone A strict multi-PEM post-quantum trust-anchor
+     loader and direct SafeSSL.Pkix.ChainValidator handoff (SafeSSL#7, SAFESSL-ADL-00,
+     SAFESSL-ADL-01, SAFESSL-ADL-06, SAFESSL-ADL-07).
+     - Never invokes any host TLS or X.509 stack: decodes raw PEM blocks via SafeSSL.Asn1.PemCodec,
+       verifies self-signed PQ X.509v3 roots via SafeSSL.Pkix.X509Verify.verifySelfSignedCertificate,
+       and enforces SafeSSL.Pkix.ChainValidator.isValidCaIssuer (BasicConstraints cA=TRUE critical
+       + KeyUsage keyCertSign) plus full SafeSSL.Policy admission.
+     - Halts closed on empty bundles, stray non-comment garbage, unclosed PEM blocks, non-CERTIFICATE
+       blocks, corrupt DER, classical RSA/ECDSA/P-256 certs (ErrLegacyClassicalKeyRetired), non-CA
+       leaf certs, or invalid self-signatures with zero silent skipping or fallback.
+     Signature-sealed, gradeZero.
+}///
+module SafeSSL.Platform.TrustStore
+
+open Fidelity.Cryptography.Core.Octets
+open SafeSSL.Policy.Policy
+open SafeSSL.Asn1.DerCodec
+open SafeSSL.Asn1.PemCodec
+open SafeSSL.Pkix.Pkix
+open SafeSSL.Pkix.X509Parser
+open SafeSSL.Pkix.X509Verify
+open SafeSSL.Pkix.ChainValidator
+open SafeSSL.Platform.Platform
+
+signature
+    type TrustAnchorBundle
+    val maxTrustBundleBytes : int
+    val maxTrustAnchors : int
+    val maxSingleCertPemBytes : int
+    val parseTrustAnchorPemBundle (opts: PolicyOptions) (pemBundle: ReadOnlyView<int>) : Result<TrustAnchorBundle, PlatformError>
+    val mergeTrustAnchorBundles (first: TrustAnchorBundle) (second: TrustAnchorBundle) : Result<TrustAnchorBundle, PlatformError>
+    val trustAnchorCount (bundle: TrustAnchorBundle) : int
+    val trustAnchorsArray (bundle: TrustAnchorBundle) : ParsedCertificate array
+    val verifyLeafWithTrustBundle
+        (opts: PolicyOptions)
+        (leaf: ParsedCertificate)
+        (intermediates: ParsedCertificate array)
+        (bundle: TrustAnchorBundle)
+        (now: DerTime)
+        (purpose: ChainPurpose)
+        (target: ChainTarget) : Result<ValidatedChain, PlatformError>
+end
+module TrustStore : gradeZero =
+    let maxTrustBundleBytes : int = 2097152
+    let maxTrustAnchors : int = ChainValidator.maxTrustAnchors
+    let maxSingleCertPemBytes : int = 350000
+
+    // "CERTIFICATE" (11 bytes)
+    let certLabelBytes : int array = [ 67; 69; 82; 84; 73; 70; 73; 67; 65; 84; 69 ]
+    // "-----BEGIN CERTIFICATE-----" (27 bytes)
+    let beginCertLine : int array =
+        [ 45; 45; 45; 45; 45; 66; 69; 71; 73; 78; 32; 67; 69; 82; 84; 73; 70; 73; 67; 65; 84; 69; 45; 45; 45; 45; 45 ]
+    // "-----END CERTIFICATE-----" (25 bytes)
+    let endCertLine : int array =
+        [ 45; 45; 45; 45; 45; 69; 78; 68; 32; 67; 69; 82; 84; 73; 70; 73; 67; 65; 84; 69; 45; 45; 45; 45; 45 ]
+
+    type TrustAnchorBundle = {
+        Anchors: ParsedCertificate array
+    }
+
+    let lineEqualsArr (buf: ReadOnlyView<int>) (startPos: int) (lineLen: int) (pat: int array) : bool =
+        if lineLen <> pat.Length || startPos < 0 || startPos + lineLen > View.length buf then false
+        else
+            let mutable eq = true
+            let mutable i = 0
+            while i < lineLen && eq do
+                if buf.[startPos + i] <> pat.[i] then eq <- false
+                i <- i + 1
+            eq
+
+    let isBlankOrCommentLine (buf: ReadOnlyView<int>) (startPos: int) (lineLen: int) : bool =
+        if startPos < 0 || lineLen < 0 || startPos + lineLen > View.length buf then false
+        else
+            let mutable i = 0
+            while i < lineLen && (buf.[startPos + i] = 32 || buf.[startPos + i] = 9) do
+                i <- i + 1
+            if i = lineLen then true
+            elif buf.[startPos + i] = 35 then true // '#' comment line (standard in /etc/ssl/certs/ca-certificates.crt)
+            else false
+
+    let decodeAndVerifyAnchorBlock (opts: PolicyOptions) (pemBundle: ReadOnlyView<int>) (blockStart: int) (blockEnd: int) : Result<ParsedCertificate, PlatformError> =
+        let blockLen = blockEnd - blockStart
+        if blockLen <= 0 || blockLen > maxSingleCertPemBytes then
+            Error PlatTrustStoreCorrupt
+        else
+            let blockSlice = View.slice blockStart (blockEnd - 1) pemBundle
+            let derBuf : int array = Array.zeroCreate X509Parser.maxCertificateBytes
+            let res : Result<ParsedCertificate, PlatformError> =
+                match PemCodec.pemDecodeInto blockSlice (View.asReadOnly (View.ofArray certLabelBytes)) (View.ofArray derBuf) with
+                | Error _ -> Error PlatTrustStoreCorrupt
+                | Ok derLen ->
+                    if derLen <= 0 then
+                        Error PlatTrustStoreCorrupt
+                    else
+                        let derSlice = View.slice 0 (derLen - 1) (View.asReadOnly (View.ofArray derBuf))
+                        match X509Verify.verifySelfSignedCertificate opts derSlice with
+                        | Error pe -> Error (PlatPkixError pe)
+                        | Ok cert ->
+                            if not (ChainValidator.isValidCaIssuer cert) then
+                                Error PlatTrustStoreCorrupt
+                            else
+                                Ok cert
+            Octets.zeroize (View.ofArray derBuf)
+            res
+
+    let parseTrustAnchorPemBundle (opts: PolicyOptions) (pemBundle: ReadOnlyView<int>) : Result<TrustAnchorBundle, PlatformError> =
+        let totalLen = View.length pemBundle
+        if totalLen <= 0 then
+            Error PlatTrustStoreEmpty
+        elif totalLen > maxTrustBundleBytes then
+            Error PlatTrustStoreCapacityExceeded
+        elif not (Octets.allOctetsValid pemBundle) then
+            Error PlatTrustStoreCorrupt
+        else
+            let mutable pos = 0
+            let mutable inBlock = false
+            let mutable blockStart = 0
+            let mutable count = 0
+            let mutable firstCertOpt : option<ParsedCertificate> = None
+            let mutable anchorsOpt : option<ParsedCertificate array> = None
+            let mutable errOpt : option<PlatformError> = None
+            while pos < totalLen && (match errOpt with | None -> true | Some _ -> false) do
+                let lineStart = pos
+                let mutable lineEnd = pos
+                let mutable foundLf = false
+                let mutable badCr = false
+                while lineEnd < totalLen && not foundLf && not badCr do
+                    let b = pemBundle.[lineEnd]
+                    if b = 10 then
+                        foundLf <- true
+                    elif b = 13 then
+                        if lineEnd + 1 < totalLen && pemBundle.[lineEnd + 1] = 10 then
+                            foundLf <- true
+                        else
+                            badCr <- true
+                    else
+                        lineEnd <- lineEnd + 1
+                if badCr then
+                    errOpt <- Some PlatTrustStoreCorrupt
+                else
+                    let lineLen = lineEnd - lineStart
+                    let nextPos =
+                        if not foundLf then totalLen
+                        elif pemBundle.[lineEnd] = 13 then lineEnd + 2
+                        else lineEnd + 1
+                    if not inBlock then
+                        if isBlankOrCommentLine pemBundle lineStart lineLen then
+                            pos <- nextPos
+                        elif lineEqualsArr pemBundle lineStart lineLen beginCertLine then
+                            inBlock <- true
+                            blockStart <- lineStart
+                            pos <- nextPos
+                        else
+                            errOpt <- Some PlatTrustStoreCorrupt
+                    else
+                        if lineEqualsArr pemBundle lineStart lineLen beginCertLine then
+                            errOpt <- Some PlatTrustStoreCorrupt
+                        elif lineEqualsArr pemBundle lineStart lineLen endCertLine then
+                            if count >= maxTrustAnchors then
+                                errOpt <- Some PlatTrustStoreCapacityExceeded
+                            else
+                                match decodeAndVerifyAnchorBlock opts pemBundle blockStart nextPos with
+                                | Error pe -> errOpt <- Some pe
+                                | Ok cert ->
+                                    match anchorsOpt with
+                                    | None ->
+                                        let arr : ParsedCertificate array = Array.create maxTrustAnchors cert
+                                        firstCertOpt <- Some cert
+                                        anchorsOpt <- Some arr
+                                        count <- 1
+                                    | Some arr ->
+                                        arr.[count] <- cert
+                                        count <- count + 1
+                                    inBlock <- false
+                                    pos <- nextPos
+                        else
+                            pos <- nextPos
+            match errOpt with
+            | Some pe -> Error pe
+            | None ->
+                if inBlock then
+                    Error PlatTrustStoreCorrupt
+                elif count = 0 then
+                    Error PlatTrustStoreEmpty
+                else
+                    match firstCertOpt, anchorsOpt with
+                    | Some firstCert, Some arr ->
+                        let trimmed : ParsedCertificate array = Array.create count firstCert
+                        let mutable i = 0
+                        while i < count do
+                            trimmed.[i] <- arr.[i]
+                            i <- i + 1
+                        Ok { Anchors = trimmed }
+                    | _ -> Error PlatTrustStoreEmpty
+
+    let mergeTrustAnchorBundles (first: TrustAnchorBundle) (second: TrustAnchorBundle) : Result<TrustAnchorBundle, PlatformError> =
+        let n1 = first.Anchors.Length
+        let n2 = second.Anchors.Length
+        let total = n1 + n2
+        if total <= 0 then
+            Error PlatTrustStoreEmpty
+        elif total > maxTrustAnchors then
+            Error PlatTrustStoreCapacityExceeded
+        elif n1 = 0 then
+            Ok second
+        elif n2 = 0 then
+            Ok first
+        else
+            let merged : ParsedCertificate array = Array.create total first.Anchors.[0]
+            let mutable i = 0
+            while i < n1 do
+                merged.[i] <- first.Anchors.[i]
+                i <- i + 1
+            let mutable j = 0
+            while j < n2 do
+                merged.[n1 + j] <- second.Anchors.[j]
+                j <- j + 1
+            Ok { Anchors = merged }
+
+    let trustAnchorCount (bundle: TrustAnchorBundle) : int = bundle.Anchors.Length
+
+    let trustAnchorsArray (bundle: TrustAnchorBundle) : ParsedCertificate array = bundle.Anchors
+
+    let verifyLeafWithTrustBundle
+        (opts: PolicyOptions)
+        (leaf: ParsedCertificate)
+        (intermediates: ParsedCertificate array)
+        (bundle: TrustAnchorBundle)
+        (now: DerTime)
+        (purpose: ChainPurpose)
+        (target: ChainTarget) : Result<ValidatedChain, PlatformError> =
+        match ChainValidator.verifyCertificateChain opts leaf intermediates bundle.Anchors now purpose target with
+        | Ok vc -> Ok vc
+        | Error pe -> Error (PlatPkixError pe)

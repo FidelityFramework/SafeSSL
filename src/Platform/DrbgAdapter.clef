@@ -1,0 +1,528 @@
+///{ SafeSSL.Platform.DrbgAdapter: Pure-NTU Zone A SP 800-90B health-checked DRBG controller
+     over Fidelity.Cryptography.Random.Drbg (SafeSSL#7, SAFESSL-ADL-00, SAFESSL-ADL-06,
+     SAFESSL-ADL-07, SAFESSL-ADL-08, SAFESSL-ADL-10).
+     - Zero duplicated DRBG, RCT, or APT math: delegates directly to Fidelity.Cryptography.Random.Drbg.
+     - Enforces SafeSSL.Policy admission for RoleRandomGeneration (CNSA-2.0 admits CTR_DRBG(AES-256)
+       and rejects HMAC_DRBG(SHA-256) with ErrBlockedByProfile).
+     - Enforces standard NIST SP 800-90B §§4.3-4.4.2 health parameters (H = 4 bits/octet, alpha = 2^-20):
+       * Startup health sample: 1,024 consecutive octets (SP 800-90B §4.3)
+       * Reseed health sample: 512 consecutive octets (full non-binary APT window)
+       * Repetition Count Test (RCT §4.4.1): C = 1 + ceil(20/4) = 6
+       * Adaptive Proportion Test (APT §4.4.2 Table 2): W = 512, C = 62 (both 512B startup windows
+         and full 512B reseed window), plus seed/nonce non-repetition and EntropySourceHealth attestation.
+     - Enforces NIST SP 800-90A Rev. 1 §§8.6.3/8.6.7 entropy sizing for 256-bit security strength at H=4:
+       * Instantiate: 64 octets entropy input (256 bits min-entropy) + 32 octets nonce (128 bits min-entropy)
+       * Reseed: 64 octets entropy input (256 bits min-entropy)
+     - Runs NIST SP 800-90A Rev. 1 §§11.3.1-11.3.4 pre-use Known-Answer Self-Tests (both no-reseed and
+       post-reseed official CAVP vectors) inside DrbgAdapter before instantiation and on demand via
+       selfTestDrbg, latching permanent fail-closed error state on failure.
+     - Latches permanent fail-closed error state (SP 800-90A §9/§11.3) and zeroizes internal DRBG
+       state and caller output buffers on any health-test failure, KAT failure, OS entropy fault, or teardown.
+     Signature-sealed, gradeZero.
+}///
+module SafeSSL.Platform.DrbgAdapter
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Core.RandomSource
+open Fidelity.Cryptography.Random.Drbg
+open SafeSSL.Policy.Policy
+open SafeSSL.Platform.Platform
+
+type DrbgMode =
+    | DrbgCtrAes256Df
+    | DrbgHmacSha256
+
+signature
+    type SafeSslDrbg
+    val startupEntropyBytes : int
+    val reseedEntropyBytes : int
+    val instantiateSeedBytes : int
+    val instantiateNonceBytes : int
+    val reseedSeedBytes : int
+    val rctCutoff : int
+    val aptWindow : int
+    val aptCutoff : int
+    val defaultMaxReseedInterval : int
+    val defaultMaxBytesPerRequest : int
+    val runKnownAnswerSelfTest (mode: DrbgMode) : Result<unit, PlatformError>
+    val applySelfTestOutcome (drbg: SafeSslDrbg) (outcome: Result<unit, PlatformError>) : Result<unit, PlatformError>
+    val selfTestDrbg (drbg: SafeSslDrbg) : Result<unit, PlatformError>
+    val checkStartupEntropyHealth (rawEntropy: ReadOnlyView<int>) (sourceHealth: EntropySourceHealth) : Result<unit, PlatformError>
+    val checkReseedEntropyHealth (rawEntropy: ReadOnlyView<int>) (sourceHealth: EntropySourceHealth) : Result<unit, PlatformError>
+    val instantiateFromRawEntropy
+        (opts: PolicyOptions)
+        (mode: DrbgMode)
+        (rawEntropy: ReadOnlyView<int>)
+        (personalization: ReadOnlyView<int>)
+        (sourceHealth: EntropySourceHealth)
+        (maxReseedInterval: int)
+        (maxBytesPerRequest: int) : Result<SafeSslDrbg, PlatformError>
+    val reseedFromRawEntropy
+        (drbg: SafeSslDrbg)
+        (rawEntropy: ReadOnlyView<int>)
+        (additionalInput: ReadOnlyView<int>)
+        (sourceHealth: EntropySourceHealth) : Result<unit, PlatformError>
+    val generateInto
+        (drbg: SafeSslDrbg)
+        (additionalInput: ReadOnlyView<int>)
+        (outBytes: View<int>) : Result<unit, PlatformError>
+    val latchEntropyFault (drbg: SafeSslDrbg) : unit
+    val zeroizeDrbg (drbg: SafeSslDrbg) : unit
+    val drbgMode (drbg: SafeSslDrbg) : DrbgMode
+    val drbgReseedCounter (drbg: SafeSslDrbg) : int
+    val drbgReseedCount (drbg: SafeSslDrbg) : int
+    val drbgIsFaulted (drbg: SafeSslDrbg) : bool
+    val drbgIsRetired (drbg: SafeSslDrbg) : bool
+end
+module DrbgAdapter : gradeZero =
+    // NIST SP 800-90B §4.3 startup requires >= 1,024 consecutive samples; §4.4.2 non-binary APT window W = 512.
+    let startupEntropyBytes : int = 1024
+    let reseedEntropyBytes : int = 512
+    // NIST SP 800-90A Rev. 1 §§8.6.3/8.6.7 under conservative H = 4 bits/octet for 256-bit security strength:
+    //   instantiate entropy >= 256 / 4 = 64 octets, nonce >= 128 / 4 = 32 octets, reseed entropy >= 64 octets.
+    let instantiateSeedBytes : int = 64
+    let instantiateNonceBytes : int = 32
+    let reseedSeedBytes : int = 64
+    // NIST SP 800-90B §4.4.1 & §4.4.2 Table 2 (conservative H = 4 bits/octet, alpha = 2^-20):
+    //   RCT cutoff C = 1 + ceil(20 / 4) = 6; APT W = 512, cutoff C = 62.
+    let rctCutoff : int = 6
+    let aptWindow : int = 512
+    let aptCutoff : int = 62
+    let defaultMaxReseedInterval : int = 4096
+    let defaultMaxBytesPerRequest : int = 65536
+
+    type SafeSslDrbg = {
+        Mode: DrbgMode
+        CtrState: option<CtrDrbgState>
+        HmacState: option<HmacDrbgState>
+        SourceDesc: RandomSourceDescriptor
+        mutable SourceHealth: EntropySourceHealth
+        mutable RequestsSinceReseed: int
+        mutable SuccessfulReseeds: int
+        mutable Faulted: bool
+        mutable Retired: bool
+    }
+
+    let mapRandomError (re: RandomError) : PlatformError =
+        match re with
+        | HealthTestFailed -> PlatEntropyHealthFailed
+        | SourceExhausted -> PlatDrbgReseedRequired
+        | SourceUnavailable -> PlatDrbgRetired
+        | InvalidRequestLength -> PlatDrbgInvalidRequest
+        | InvalidInput -> PlatDrbgInvalidRequest
+
+    let primitiveOfMode (mode: DrbgMode) : CorePrimitive =
+        match mode with
+        | DrbgCtrAes256Df -> PrimDrbgCtrAes256
+        | DrbgHmacSha256 -> PrimDrbgHmacSha256
+
+    let isHealthAttested (h: EntropySourceHealth) : bool =
+        h.RawNoiseSourceHealthy && h.ContinuousHealthTestsPassed && h.PlatformAttestationEpoch > 0
+
+    let katHexVal (c: int) : int =
+        if c >= 48 && c <= 57 then c - 48
+        elif c >= 65 && c <= 70 then c - 55
+        elif c >= 97 && c <= 102 then c - 87
+        else -1
+
+    let decodeKatHex (s: string) : option<int array> =
+        let raw = String.toBytes s
+        if raw.Length = 0 || (raw.Length % 2) <> 0 then None
+        else
+            let out : int array = Array.zeroCreate (raw.Length / 2)
+            let mutable ok = true
+            let mutable i = 0
+            while i < out.Length && ok do
+                let hi = katHexVal raw.[i * 2]
+                let lo = katHexVal raw.[i * 2 + 1]
+                if hi < 0 || lo < 0 then ok <- false
+                else out.[i] <- (hi <<< 4) ||| lo
+                i <- i + 1
+            if ok then Some out else None
+
+    // NIST SP 800-90A Rev. 1 §§11.3.1-11.3.4 Known-Answer Self-Tests (instantiate, reseed, generate):
+    // Vectors from OpenSSL test/recipes/30-test_evp_data/evprand.txt:
+    //   - CTR-DRBG AES-256-CTR DF=1 PR=0 no-reseed: lines 2388-2394
+    //   - CTR-DRBG AES-256-CTR DF=1 PR=0 reseed:    lines 25817-25825
+    let runCtrDrbgKnownAnswerSelfTest () : Result<unit, PlatformError> =
+        let emptyArr : int array = Array.zeroCreate 0
+        let emptyRo = View.asReadOnly (View.ofArray emptyArr)
+        // Vector 1: instantiate + 2 generates (no reseed)
+        let ok1 =
+            match decodeKatHex "36401940fa8b1fba91a1661f211d78a0b9389a74e5bccfece8d766af1a6d3b14",
+                  decodeKatHex "496f25b0f1301b4f501be30380a137eb",
+                  decodeKatHex "5862eb38bd558dd978a696e6df164782ddd887e7e9a6c9f3f1fbafb78941b535a64912dfd224c6dc7454e5250b3d97165e16260c2faf1cc7735cb75fb4f07e1d" with
+            | Some ent, Some nonce, Some exp ->
+                let res =
+                    match Drbg.ctrDrbgInstantiate true (View.asReadOnly (View.ofArray ent)) (View.asReadOnly (View.ofArray nonce)) emptyRo 8 256 with
+                    | Error _ -> false
+                    | Ok st ->
+                        let d1 : int array = Array.zeroCreate 64
+                        let d2 : int array = Array.zeroCreate 64
+                        let g1 = Drbg.ctrDrbgGenerateInto st emptyRo (View.ofArray d1)
+                        let g2 = Drbg.ctrDrbgGenerateInto st emptyRo (View.ofArray d2)
+                        let matched =
+                            (match g1 with | Ok () -> true | Error _ -> false)
+                            && (match g2 with | Ok () -> true | Error _ -> false)
+                            && Octets.constantTimeEqual (View.asReadOnly (View.ofArray d2)) (View.asReadOnly (View.ofArray exp))
+                        Drbg.ctrDrbgZeroize st
+                        Octets.zeroize (View.ofArray d1)
+                        Octets.zeroize (View.ofArray d2)
+                        matched
+                Octets.zeroize (View.ofArray ent)
+                Octets.zeroize (View.ofArray nonce)
+                Octets.zeroize (View.ofArray exp)
+                res
+            | _ -> false
+        if not ok1 then
+            Error PlatEntropyHealthFailed
+        else
+            // Vector 2: instantiate + reseed + 2 generates
+            let ok2 =
+                match decodeKatHex "2d4c9f46b981c6a0b2b5d8c69391e569ff13851437ebc0fc00d616340252fed5",
+                      decodeKatHex "0bf814b411f65ec4866be1abb59d3c32",
+                      decodeKatHex "93500fae4fa32b86033b7a7bac9d37e710dcc67ca266bc8607d665937766d207",
+                      decodeKatHex "322dd28670e75c0ea638f3cb68d6a9d6e50ddfd052b772a7b1d78263a7b8978b6740c2b65a9550c3a76325866fa97e16d74006bc96f26249b9f0a90d076f08e5" with
+                | Some ent, Some nonce, Some reseedEnt, Some exp ->
+                    let res =
+                        match Drbg.ctrDrbgInstantiate true (View.asReadOnly (View.ofArray ent)) (View.asReadOnly (View.ofArray nonce)) emptyRo 8 256 with
+                        | Error _ -> false
+                        | Ok st ->
+                            let d1 : int array = Array.zeroCreate 64
+                            let d2 : int array = Array.zeroCreate 64
+                            let rr = Drbg.ctrDrbgReseed st (View.asReadOnly (View.ofArray reseedEnt)) emptyRo
+                            let g1 = match rr with | Ok () -> Drbg.ctrDrbgGenerateInto st emptyRo (View.ofArray d1) | Error e -> Error e
+                            let g2 = match g1 with | Ok () -> Drbg.ctrDrbgGenerateInto st emptyRo (View.ofArray d2) | Error e -> Error e
+                            let matched =
+                                (match g2 with | Ok () -> true | Error _ -> false)
+                                && Octets.constantTimeEqual (View.asReadOnly (View.ofArray d2)) (View.asReadOnly (View.ofArray exp))
+                            Drbg.ctrDrbgZeroize st
+                            Octets.zeroize (View.ofArray d1)
+                            Octets.zeroize (View.ofArray d2)
+                            matched
+                    Octets.zeroize (View.ofArray ent)
+                    Octets.zeroize (View.ofArray nonce)
+                    Octets.zeroize (View.ofArray reseedEnt)
+                    Octets.zeroize (View.ofArray exp)
+                    res
+                | _ -> false
+            if ok2 then Ok () else Error PlatEntropyHealthFailed
+
+    // NIST SP 800-90A Rev. 1 §§11.3.1-11.3.4 Known-Answer Self-Tests (instantiate, reseed, generate):
+    // Vectors from OpenSSL test/recipes/30-test_evp_data/evprand.txt:
+    //   - HMAC-DRBG SHA-256 PR=0 no-reseed: lines 16895-16901
+    //   - HMAC-DRBG SHA-256 PR=1 reseedA+reseedB: lines 71675-71683
+    let runHmacDrbgKnownAnswerSelfTest () : Result<unit, PlatformError> =
+        let emptyArr : int array = Array.zeroCreate 0
+        let emptyRo = View.asReadOnly (View.ofArray emptyArr)
+        // Vector 1: instantiate + 2 generates (no reseed)
+        let ok1 =
+            match decodeKatHex "ca851911349384bffe89de1cbdc46e6831e44d34a4fb935ee285dd14b71a7488",
+                  decodeKatHex "659ba96c601dc69fc902940805ec0ca8",
+                  decodeKatHex "e528e9abf2dece54d47c7e75e5fe302149f817ea9fb4bee6f4199697d04d5b89d54fbb978a15b5c443c9ec21036d2460b6f73ebad0dc2aba6e624abf07745bc107694bb7547bb0995f70de25d6b29e2d3011bb19d27676c07162c8b5ccde0668961df86803482cb37ed6d5c0bb8d50cf1f50d476aa0458bdaba806f48be9dcb8" with
+            | Some ent, Some nonce, Some exp ->
+                let res =
+                    match Drbg.hmacDrbgInstantiate (View.asReadOnly (View.ofArray ent)) (View.asReadOnly (View.ofArray nonce)) emptyRo 8 256 with
+                    | Error _ -> false
+                    | Ok st ->
+                        let d1 : int array = Array.zeroCreate 128
+                        let d2 : int array = Array.zeroCreate 128
+                        let g1 = Drbg.hmacDrbgGenerateInto st emptyRo (View.ofArray d1)
+                        let g2 = Drbg.hmacDrbgGenerateInto st emptyRo (View.ofArray d2)
+                        let matched =
+                            (match g1 with | Ok () -> true | Error _ -> false)
+                            && (match g2 with | Ok () -> true | Error _ -> false)
+                            && Octets.constantTimeEqual (View.asReadOnly (View.ofArray d2)) (View.asReadOnly (View.ofArray exp))
+                        Drbg.hmacDrbgZeroize st
+                        Octets.zeroize (View.ofArray d1)
+                        Octets.zeroize (View.ofArray d2)
+                        matched
+                Octets.zeroize (View.ofArray ent)
+                Octets.zeroize (View.ofArray nonce)
+                Octets.zeroize (View.ofArray exp)
+                res
+            | _ -> false
+        if not ok1 then
+            Error PlatEntropyHealthFailed
+        else
+            // Vector 2: instantiate + reseedA + generate + reseedB + generate (SP 800-90A PR=1 reseed sequence)
+            let ok2 =
+                match decodeKatHex "9969e54b4703ff31785b879a7e5c0eae0d3e309559e9fe96b0676d49d591ea4d",
+                      decodeKatHex "07d20d46d064757d3023cac2376127ab",
+                      decodeKatHex "c60f2999100f738c10f74792676a3fc4a262d13721798046e29a295181569f54",
+                      decodeKatHex "c11d4524c9071bd3096015fcf7bc24a607f22fa065c937658a2a77a8699089f4",
+                      decodeKatHex "abc015856094803a938dffd20da94843870ef935b82cfec17706b8f551b8385044235dd44b599f94b39be78dd476e0cf11309c995a7334e0a78b37bc9586235086fa3b637ba91cf8fb65efa22a589c137531aa7b2d4e2607aac27292b01c698e6e01ae679eb87c01a89c7422d4372d6d754ababb4bf896fcb1cd09d692d0283f" with
+                | Some ent, Some nonce, Some reseedA, Some reseedB, Some exp ->
+                    let res =
+                        match Drbg.hmacDrbgInstantiate (View.asReadOnly (View.ofArray ent)) (View.asReadOnly (View.ofArray nonce)) emptyRo 8 256 with
+                        | Error _ -> false
+                        | Ok st ->
+                            let d1 : int array = Array.zeroCreate 128
+                            let d2 : int array = Array.zeroCreate 128
+                            let r1 = Drbg.hmacDrbgReseed st (View.asReadOnly (View.ofArray reseedA)) emptyRo
+                            let g1 = match r1 with | Ok () -> Drbg.hmacDrbgGenerateInto st emptyRo (View.ofArray d1) | Error e -> Error e
+                            let r2 = match g1 with | Ok () -> Drbg.hmacDrbgReseed st (View.asReadOnly (View.ofArray reseedB)) emptyRo | Error e -> Error e
+                            let g2 = match r2 with | Ok () -> Drbg.hmacDrbgGenerateInto st emptyRo (View.ofArray d2) | Error e -> Error e
+                            let matched =
+                                (match g2 with | Ok () -> true | Error _ -> false)
+                                && Octets.constantTimeEqual (View.asReadOnly (View.ofArray d2)) (View.asReadOnly (View.ofArray exp))
+                            Drbg.hmacDrbgZeroize st
+                            Octets.zeroize (View.ofArray d1)
+                            Octets.zeroize (View.ofArray d2)
+                            matched
+                    Octets.zeroize (View.ofArray ent)
+                    Octets.zeroize (View.ofArray nonce)
+                    Octets.zeroize (View.ofArray reseedA)
+                    Octets.zeroize (View.ofArray reseedB)
+                    Octets.zeroize (View.ofArray exp)
+                    res
+                | _ -> false
+            if ok2 then Ok () else Error PlatEntropyHealthFailed
+
+    let runKnownAnswerSelfTest (mode: DrbgMode) : Result<unit, PlatformError> =
+        match mode with
+        | DrbgCtrAes256Df -> runCtrDrbgKnownAnswerSelfTest ()
+        | DrbgHmacSha256 -> runHmacDrbgKnownAnswerSelfTest ()
+
+    let checkStartupEntropyHealth (rawEntropy: ReadOnlyView<int>) (sourceHealth: EntropySourceHealth) : Result<unit, PlatformError> =
+        if not (isHealthAttested sourceHealth) then
+            Error PlatEntropyHealthFailed
+        elif View.length rawEntropy <> startupEntropyBytes then
+            Error PlatDrbgInvalidRequest
+        elif not (Octets.allOctetsValid rawEntropy) then
+            Error PlatDrbgInvalidRequest
+        else
+            match Drbg.checkRepetitionCountTest rawEntropy rctCutoff with
+            | Error _ -> Error PlatEntropyHealthFailed
+            | Ok () ->
+                // Check NIST SP 800-90B §4.4.2 APT (W=512, C=62) across both disjoint 512-byte startup windows.
+                match Drbg.checkAdaptiveProportionTest rawEntropy aptWindow aptCutoff with
+                | Error _ -> Error PlatEntropyHealthFailed
+                | Ok () ->
+                    // Reject stuck repeating 64-byte buffer where 32-byte nonce (bytes 64..95) mirrors seed prefix (bytes 0..31).
+                    let seedPrefix = View.slice 0 31 rawEntropy
+                    let noncePart = View.slice 64 95 rawEntropy
+                    if Octets.constantTimeEqual seedPrefix noncePart then
+                        Error PlatEntropyHealthFailed
+                    else
+                        Ok ()
+
+    let checkReseedEntropyHealth (rawEntropy: ReadOnlyView<int>) (sourceHealth: EntropySourceHealth) : Result<unit, PlatformError> =
+        if not (isHealthAttested sourceHealth) then
+            Error PlatEntropyHealthFailed
+        elif View.length rawEntropy <> reseedEntropyBytes then
+            Error PlatDrbgInvalidRequest
+        elif not (Octets.allOctetsValid rawEntropy) then
+            Error PlatDrbgInvalidRequest
+        else
+            match Drbg.checkRepetitionCountTest rawEntropy rctCutoff with
+            | Error _ -> Error PlatEntropyHealthFailed
+            | Ok () ->
+                // Full NIST SP 800-90B §4.4.2 APT (W=512, C=62) over the 512-byte reseed sample.
+                match Drbg.checkAdaptiveProportionTest rawEntropy aptWindow aptCutoff with
+                | Ok () -> Ok ()
+                | Error _ -> Error PlatEntropyHealthFailed
+
+    let zeroizeUnderlying (drbg: SafeSslDrbg) : unit =
+        match drbg.CtrState with
+        | Some st -> Drbg.ctrDrbgZeroize st
+        | None -> ()
+        match drbg.HmacState with
+        | Some st -> Drbg.hmacDrbgZeroize st
+        | None -> ()
+
+    let latchEntropyFault (drbg: SafeSslDrbg) : unit =
+        drbg.Faulted <- true
+        drbg.Retired <- true
+        drbg.SourceHealth <- {
+            RawNoiseSourceHealthy = false
+            ContinuousHealthTestsPassed = false
+            PlatformAttestationEpoch = 0
+        }
+        zeroizeUnderlying drbg
+
+    let zeroizeDrbg (drbg: SafeSslDrbg) : unit =
+        drbg.Retired <- true
+        zeroizeUnderlying drbg
+
+    // SP 800-90A Rev. 1 §11.3.4 self-test state transition:
+    // Any self-test mismatch on a live DRBG permanently latches faulted/retired state and zeroizes working state.
+    let applySelfTestOutcome (drbg: SafeSslDrbg) (outcome: Result<unit, PlatformError>) : Result<unit, PlatformError> =
+        if drbg.Faulted then
+            Error PlatEntropyHealthFailed
+        elif drbg.Retired then
+            Error PlatDrbgRetired
+        else
+            match outcome with
+            | Ok () -> Ok ()
+            | Error _ ->
+                latchEntropyFault drbg
+                Error PlatEntropyHealthFailed
+
+    let selfTestDrbg (drbg: SafeSslDrbg) : Result<unit, PlatformError> =
+        if drbg.Faulted then
+            Error PlatEntropyHealthFailed
+        elif drbg.Retired then
+            Error PlatDrbgRetired
+        else
+            applySelfTestOutcome drbg (runKnownAnswerSelfTest drbg.Mode)
+
+    let instantiateFromRawEntropy
+        (opts: PolicyOptions)
+        (mode: DrbgMode)
+        (rawEntropy: ReadOnlyView<int>)
+        (personalization: ReadOnlyView<int>)
+        (sourceHealth: EntropySourceHealth)
+        (maxReseedInterval: int)
+        (maxBytesPerRequest: int) : Result<SafeSslDrbg, PlatformError> =
+        match Policy.admit opts (primitiveOfMode mode) RoleRandomGeneration with
+        | Error pe -> Error (PlatPolicyRejected pe)
+        | Ok _ ->
+            if maxReseedInterval <= 0 || maxBytesPerRequest <= 0 then
+                Error PlatDrbgInvalidRequest
+            elif not (Octets.allOctetsValid personalization) then
+                Error PlatDrbgInvalidRequest
+            else
+                // NIST SP 800-90A Rev. 1 §11.3.2 pre-use Known-Answer Self-Test (instantiate + reseed + generate).
+                match runKnownAnswerSelfTest mode with
+                | Error pe -> Error pe
+                | Ok () ->
+                    match checkStartupEntropyHealth rawEntropy sourceHealth with
+                    | Error pe -> Error pe
+                    | Ok () ->
+                        // NIST SP 800-90A Rev. 1 §§8.6.3/8.6.7 at H = 4 bits/octet for 256-bit security strength:
+                        // 64 octets entropy input (256 bits min-entropy) + 32 octets nonce (128 bits min-entropy).
+                        let seed64 = View.slice 0 63 rawEntropy
+                        let nonce32 = View.slice 64 95 rawEntropy
+                        let desc : RandomSourceDescriptor = {
+                            Kind = Sp800_90aDrbg
+                            MaxBytesPerRequest = maxBytesPerRequest
+                            MaxRequestsBeforeReseed = maxReseedInterval
+                            SupportsPredictionResistance = false
+                        }
+                        match mode with
+                        | DrbgCtrAes256Df ->
+                            match Drbg.ctrDrbgInstantiate true seed64 nonce32 personalization maxReseedInterval maxBytesPerRequest with
+                            | Error re -> Error (mapRandomError re)
+                            | Ok st ->
+                                Ok {
+                                    Mode = DrbgCtrAes256Df
+                                    CtrState = Some st
+                                    HmacState = None
+                                    SourceDesc = desc
+                                    SourceHealth = sourceHealth
+                                    RequestsSinceReseed = 0
+                                    SuccessfulReseeds = 0
+                                    Faulted = false
+                                    Retired = false
+                                }
+                        | DrbgHmacSha256 ->
+                            match Drbg.hmacDrbgInstantiate seed64 nonce32 personalization maxReseedInterval maxBytesPerRequest with
+                            | Error re -> Error (mapRandomError re)
+                            | Ok st ->
+                                Ok {
+                                    Mode = DrbgHmacSha256
+                                    CtrState = None
+                                    HmacState = Some st
+                                    SourceDesc = desc
+                                    SourceHealth = sourceHealth
+                                    RequestsSinceReseed = 0
+                                    SuccessfulReseeds = 0
+                                    Faulted = false
+                                    Retired = false
+                                }
+
+    let reseedFromRawEntropy
+        (drbg: SafeSslDrbg)
+        (rawEntropy: ReadOnlyView<int>)
+        (additionalInput: ReadOnlyView<int>)
+        (sourceHealth: EntropySourceHealth) : Result<unit, PlatformError> =
+        if drbg.Faulted then
+            Error PlatEntropyHealthFailed
+        elif drbg.Retired then
+            Error PlatDrbgRetired
+        elif not (Octets.allOctetsValid additionalInput) then
+            Error PlatDrbgInvalidRequest
+        else
+            match checkReseedEntropyHealth rawEntropy sourceHealth with
+            | Error PlatEntropyHealthFailed ->
+                latchEntropyFault drbg
+                Error PlatEntropyHealthFailed
+            | Error pe -> Error pe
+            | Ok () ->
+                // NIST SP 800-90A Rev. 1 §8.6.3 at H = 4 bits/octet: 64 octets reseed entropy (256 bits min-entropy).
+                let reseed64 = View.slice 0 63 rawEntropy
+                let res : Result<unit, RandomError> =
+                    match drbg.Mode, drbg.CtrState, drbg.HmacState with
+                    | DrbgCtrAes256Df, Some st, _ -> Drbg.ctrDrbgReseed st reseed64 additionalInput
+                    | DrbgHmacSha256, _, Some st -> Drbg.hmacDrbgReseed st reseed64 additionalInput
+                    | _ -> Error SourceUnavailable
+                match res with
+                | Error re ->
+                    let pe = mapRandomError re
+                    match pe with
+                    | PlatEntropyHealthFailed -> latchEntropyFault drbg
+                    | PlatDrbgRetired -> zeroizeDrbg drbg
+                    | _ -> ()
+                    Error pe
+                | Ok () ->
+                    drbg.SourceHealth <- sourceHealth
+                    drbg.RequestsSinceReseed <- 0
+                    drbg.SuccessfulReseeds <- drbg.SuccessfulReseeds + 1
+                    Ok ()
+
+    let generateInto
+        (drbg: SafeSslDrbg)
+        (additionalInput: ReadOnlyView<int>)
+        (outBytes: View<int>) : Result<unit, PlatformError> =
+        if drbg.Faulted then
+            Octets.zeroize outBytes
+            Error PlatEntropyHealthFailed
+        elif drbg.Retired then
+            Octets.zeroize outBytes
+            Error PlatDrbgRetired
+        elif not (Octets.allOctetsValid additionalInput) then
+            Octets.zeroize outBytes
+            Error PlatDrbgInvalidRequest
+        else
+            let res : Result<unit, RandomError> =
+                match drbg.Mode, drbg.CtrState, drbg.HmacState with
+                | DrbgCtrAes256Df, Some st, _ ->
+                    Drbg.ctrDrbgGenerateCheckedInto st drbg.SourceDesc drbg.RequestsSinceReseed drbg.SourceHealth additionalInput outBytes
+                | DrbgHmacSha256, _, Some st ->
+                    Drbg.hmacDrbgGenerateCheckedInto st drbg.SourceDesc drbg.RequestsSinceReseed drbg.SourceHealth additionalInput outBytes
+                | _ ->
+                    Octets.zeroize outBytes
+                    Error SourceUnavailable
+            match res with
+            | Error re ->
+                Octets.zeroize outBytes
+                let pe = mapRandomError re
+                match pe with
+                | PlatEntropyHealthFailed -> latchEntropyFault drbg
+                | PlatDrbgRetired -> zeroizeDrbg drbg
+                | _ -> ()
+                Error pe
+            | Ok () ->
+                drbg.RequestsSinceReseed <- drbg.RequestsSinceReseed + 1
+                Ok ()
+
+    let drbgMode (drbg: SafeSslDrbg) : DrbgMode = drbg.Mode
+
+    let drbgReseedCounter (drbg: SafeSslDrbg) : int =
+        match drbg.CtrState, drbg.HmacState with
+        | Some st, _ -> Drbg.ctrDrbgReseedCounter st
+        | _, Some st -> Drbg.hmacDrbgReseedCounter st
+        | _ -> 0
+
+    let drbgReseedCount (drbg: SafeSslDrbg) : int = drbg.SuccessfulReseeds
+
+    let drbgIsFaulted (drbg: SafeSslDrbg) : bool =
+        if drbg.Faulted then true
+        else
+            match drbg.CtrState, drbg.HmacState with
+            | Some st, _ -> Drbg.ctrDrbgInErrorState st
+            | _, Some st -> Drbg.hmacDrbgInErrorState st
+            | _ -> true
+
+    let drbgIsRetired (drbg: SafeSslDrbg) : bool = drbg.Retired
