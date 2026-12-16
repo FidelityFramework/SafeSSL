@@ -1,0 +1,1079 @@
+///{ SafeSSL.Cli.CryptoCmds: native `safessl` CLI subcommands for version, list, rand,
+     dgst, mac, kdf, and enc (SafeSSL#13, SAFESSL-ADL-00, SAFESSL-ADL-06, SAFESSL-ADL-08,
+     SAFESSL-ADL-10, SAFESSL-ADL-12).
+     - Single source of cryptographic truth: delegates every primitive directly to
+       Fidelity.Cryptography, SafeSSL.Symmetric, SafeSSL.Kdf, and SafeSSL.Platform.Linux.
+     - Enforces SafeSSL three-tier rubric before executing any primitive, emits structured
+       SAFESSL_WARN_* advisories on stderr for admitted Tier Amber flags, and refuses Tier
+       Red flags/algorithms with exit code 2.
+     Signature-sealed, gradeZero.
+}///
+module SafeSSL.Cli.CryptoCmds
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Blake3
+open Fidelity.Cryptography.Hash.Blake2b
+open Fidelity.Cryptography.Hash.Blake2s
+open Fidelity.Cryptography.Hash.Sha256
+open Fidelity.Cryptography.Hash.Sha384
+open Fidelity.Cryptography.Hash.Sha512
+open Fidelity.Cryptography.Hash.Shake
+open Fidelity.Cryptography.Hash.Md5
+open Fidelity.Cryptography.Mac.HmacSha256
+open Fidelity.Cryptography.Mac.HmacSha384
+open Fidelity.Cryptography.Mac.HmacSha512
+open Fidelity.Cryptography.Mac.Kmac
+open Fidelity.Cryptography.Kdf.HkdfSha256
+open Fidelity.Cryptography.Kdf.HkdfSha384
+open Fidelity.Cryptography.Kdf.HkdfSha512
+open Fidelity.Cryptography.Random.Drbg
+open SafeSSL.Policy.Policy
+open SafeSSL.Symmetric.Symmetric
+open SafeSSL.Kdf.Kdf
+open SafeSSL.Platform.DrbgAdapter
+open SafeSSL.Platform.Linux.LinuxAdapter
+open SafeSSL.Cli.CliCommon
+
+signature
+    val cmdVersion (args: string array) : int
+    val cmdList (args: string array) : int
+    val cmdRand (args: string array) : int
+    val cmdDgst (args: string array) : int
+    val cmdMac (args: string array) : int
+    val cmdKdf (args: string array) : int
+    val cmdEnc (args: string array) : int
+end
+module CryptoCmds : gradeZero =
+    let literal MAX_RAND_BYTES = 65536
+    let literal MAX_XOF_BYTES = 65536
+    let literal MAX_KDF_BYTES = 4096
+
+    // ======================== version ========================
+    let cmdVersion (args: string array) : int =
+        let mutable showAll = false
+        let mutable showBuild = false
+        let mutable showPlatform = false
+        let mutable showDir = false
+        let mutable errCode = 0
+        let mutable i = 1
+        while i < args.Length && errCode = 0 do
+            let a = args.[i]
+            if a = "-a" then showAll <- true
+            elif a = "-b" then showBuild <- true
+            elif a = "-p" then showPlatform <- true
+            elif a = "-d" then showDir <- true
+            elif a = "-v" then ()
+            else
+                Console.ewriteln $"safessl version: unknown option '{a}'"
+                errCode <- CliCommon.cliExitError
+            i <- i + 1
+        if errCode <> 0 then errCode
+        else
+            Console.writeln "SafeSSL 0.1.0 (Pure-NTU Clef 0.5.0-selfhost, Post-Quantum TLS 1.3 + Safe Classical Suite)"
+            if showAll || showBuild then
+                Console.writeln "built on: Pure-NTU Clef 0.5.0-selfhost (LLVM+LLD native, zero .NET runtime)"
+            if showAll || showPlatform then
+                Console.writeln "platform: linux-x86_64"
+            if showAll || showDir then
+                Console.writeln $"TRUSTSTORE: \"{LinuxAdapter.defaultSystemCaBundlePath}\""
+                Console.writeln "POLICY_PROFILES: default-pq, pure-pq, pq-strict, cnsa-2.0, nist-interop"
+            CliCommon.cliExitOk
+
+    // ======================== list ========================
+    let cmdList (args: string array) : int =
+        let mutable showCmds = false
+        let mutable showDigests = false
+        let mutable showCiphers = false
+        let mutable showMacs = false
+        let mutable showKdfs = false
+        let mutable showPkeys = false
+        let mutable showGroups = false
+        let mutable showProfiles = false
+        let mutable anyFlag = false
+        let mutable errCode = 0
+        let mutable i = 1
+        while i < args.Length && errCode = 0 do
+            let a = args.[i]
+            if a = "-commands" then showCmds <- true; anyFlag <- true
+            elif a = "-digest-algorithms" || a = "-digests" then showDigests <- true; anyFlag <- true
+            elif a = "-cipher-algorithms" || a = "-ciphers" then showCiphers <- true; anyFlag <- true
+            elif a = "-mac-algorithms" || a = "-macs" then showMacs <- true; anyFlag <- true
+            elif a = "-kdf-algorithms" || a = "-kdfs" then showKdfs <- true; anyFlag <- true
+            elif a = "-public-key-algorithms" || a = "-pkeys" then showPkeys <- true; anyFlag <- true
+            elif a = "-groups" then showGroups <- true; anyFlag <- true
+            elif a = "-profiles" then showProfiles <- true; anyFlag <- true
+            else
+                Console.ewriteln $"safessl list: unknown option '{a}'"
+                errCode <- CliCommon.cliExitError
+            i <- i + 1
+        if errCode <> 0 then errCode
+        else
+            if not anyFlag then
+                showCmds <- true
+            if showCmds then
+                Console.writeln "Commands:"
+                Console.writeln "  version list rand dgst mac kdf enc genpkey pkeyutl x509 req verify cms s_client s_server dossier"
+            if showDigests then
+                Console.writeln "Digest Algorithms (Tier Green):"
+                Console.writeln "  BLAKE3 BLAKE2b512 BLAKE2s256 SHA2-256 SHA2-384 SHA2-512 SHA3-256 SHA3-512 SHAKE128 SHAKE256"
+                Console.writeln "Digest Algorithms (Tier Amber, opt-in non-crypto checksum only, barred from signatures/PKIX/TLS):"
+                Console.writeln "  MD5 [--allow-non-crypto-checksums]"
+            if showCiphers then
+                Console.writeln "Cipher Algorithms (Tier Green AEAD & Key Wrap):"
+                Console.writeln "  AES-256-GCM (default) AES-192-GCM AES-256-GCM-SIV AES-256-CCM ChaCha20-Poly1305 XChaCha20-Poly1305 AES-256-KW AES-256-KWP"
+                Console.writeln "Cipher Algorithms (Tier Amber, explicit opt-in with SAFESSL_WARN_*):"
+                Console.writeln "  AES-128-GCM [--allow-aes128] AES-256-CTR [--allow-unauthenticated] AES-256-XTS [--allow-unauthenticated] AES-256-CBC (decrypt-only) [--allow-legacy-cbc-decrypt]"
+            if showMacs then
+                Console.writeln "MAC Algorithms (Tier Green):"
+                Console.writeln "  HMAC (SHA256/SHA384/SHA512) KMAC128 KMAC256 BLAKE3 CMAC (AES-256-CMAC) BLAKE2B BLAKE2S"
+            if showKdfs then
+                Console.writeln "KDF Algorithms (Tier Green):"
+                Console.writeln "  HKDF (SHA256/SHA384/SHA512) BLAKE3 ARGON2ID SCRYPT PBKDF2 (SHA256/SHA384/SHA512)"
+            if showPkeys then
+                Console.writeln "Public-Key Algorithms (Tier Green Post-Quantum Only; Classical RSA/ECDSA/P-256/EdDSA Retired):"
+                Console.writeln "  ML-KEM-768 ML-KEM-1024 ML-DSA-44 ML-DSA-65 ML-DSA-87"
+                Console.writeln "  SLH-DSA-SHA2-128s SLH-DSA-SHA2-128f SLH-DSA-SHA2-192s SLH-DSA-SHA2-192f SLH-DSA-SHA2-256s SLH-DSA-SHA2-256f"
+                Console.writeln "  SLH-DSA-SHAKE-128s SLH-DSA-SHAKE-128f SLH-DSA-SHAKE-192s SLH-DSA-SHAKE-192f SLH-DSA-SHAKE-256s SLH-DSA-SHAKE-256f"
+                Console.writeln "  FN-DSA-512 FN-DSA-1024"
+            if showGroups then
+                Console.writeln "TLS 1.3 Key-Exchange Groups (SAFESSL-ADL-04 Preference Order):"
+                Console.writeln "  X25519MLKEM768 (default-pq, nist-interop) MLKEM1024 MLKEM768"
+            if showProfiles then
+                Console.writeln "Security Profiles:"
+                Console.writeln "  default-pq pure-pq pq-strict cnsa-2.0 nist-interop"
+            CliCommon.cliExitOk
+
+    // ======================== rand ========================
+    let cmdRand (args: string array) : int =
+        let mutable opts = Policy.defaultOptions
+        let mutable fmtHex = false
+        let mutable fmtB64 = false
+        let mutable outPath = ""
+        let mutable countStr = ""
+        let mutable i = 1
+        let mutable errCode = 0
+        while i < args.Length && errCode = 0 do
+            let a = args.[i]
+            let nxt = if i + 1 < args.Length then args.[i + 1] else ""
+            match CliCommon.checkTierRedFlag a nxt with
+            | Some reason -> errCode <- CliCommon.emitTierRedRefusal "rand" reason
+            | None ->
+                match CliCommon.tryConsumePolicyFlag opts args i with
+                | Error e -> Console.ewriteln $"safessl rand: {e}"; errCode <- CliCommon.cliExitError
+                | Ok (ni, nopts) ->
+                    if ni <> i then
+                        opts <- nopts; i <- ni
+                    elif a = "-hex" then fmtHex <- true; i <- i + 1
+                    elif a = "-base64" then fmtB64 <- true; i <- i + 1
+                    elif a = "-out" && i + 1 < args.Length then outPath <- args.[i + 1]; i <- i + 2
+                    elif not (CliCommon.strStartsWith a "-") && countStr.Length = 0 then countStr <- a; i <- i + 1
+                    else
+                        Console.ewriteln $"safessl rand: unknown or invalid argument '{a}'"
+                        errCode <- CliCommon.cliExitError
+        if errCode <> 0 then errCode
+        elif countStr.Length = 0 then
+            Console.ewriteln "Usage: safessl rand [-hex|-base64] [-out <file>] <numbytes>"
+            CliCommon.cliExitError
+        elif fmtHex && fmtB64 then
+            Console.ewriteln "safessl rand: -hex and -base64 are mutually exclusive"
+            CliCommon.cliExitError
+        else
+            match CliCommon.parseDecimalInt countStr with
+            | Error e -> Console.ewriteln $"safessl rand: {e}"; CliCommon.cliExitError
+            | Ok numBytes ->
+                if numBytes <= 0 || numBytes > MAX_RAND_BYTES then
+                    Console.ewriteln $"safessl rand: numbytes must be between 1 and {MAX_RAND_BYTES}"
+                    CliCommon.cliExitError
+                else
+                    let pers = CliCommon.strToBytes "SafeSSL.Cli.rand"
+                    let emptyAdd : int array = Array.zeroCreate 0
+                    match LinuxAdapter.instantiateLinuxDrbg opts DrbgCtrAes256Df (View.asReadOnly (View.ofArray pers)) 16 MAX_RAND_BYTES with
+                    | Error _ ->
+                        Console.ewriteln "safessl rand: OS CSPRNG / SP 800-90B DRBG initialization failed"
+                        CliCommon.cliExitError
+                    | Ok drbg ->
+                        let outBuf : int array = Array.zeroCreate numBytes
+                        let genRes = LinuxAdapter.generateLinuxDrbgInto drbg (View.asReadOnly (View.ofArray emptyAdd)) (View.ofArray outBuf)
+                        DrbgAdapter.zeroizeDrbg drbg
+                        match genRes with
+                        | Error _ ->
+                            CliCommon.zeroizeBytes outBuf
+                            Console.ewriteln "safessl rand: DRBG generation failed"
+                            CliCommon.cliExitError
+                        | Ok () ->
+                            let outV = View.asReadOnly (View.ofArray outBuf)
+                            let wr =
+                                if fmtHex then
+                                    CliCommon.writeOutputString outPath ((CliCommon.hexEncodeLower outV) + "\n") true
+                                elif fmtB64 then
+                                    CliCommon.writeOutputString outPath ((CliCommon.base64Encode outV true) + "\n") true
+                                else
+                                    CliCommon.writeOutputBytes outPath outV true
+                            CliCommon.zeroizeBytes outBuf
+                            match wr with
+                            | Error e -> Console.ewriteln $"safessl rand: {e}"; CliCommon.cliExitError
+                            | Ok () -> CliCommon.cliExitOk
+
+    // ======================== dgst ========================
+    let dgstPrimOf (algId: int) : CorePrimitive =
+        if algId = 1 then PrimBlake3
+        elif algId = 2 then PrimBlake2b
+        elif algId = 3 then PrimBlake2s
+        elif algId = 4 then PrimSha256
+        elif algId = 5 then PrimSha384
+        elif algId = 6 then PrimSha512
+        elif algId = 7 then PrimSha3
+        elif algId = 8 then PrimSha3
+        elif algId = 9 then PrimShake
+        elif algId = 10 then PrimShake
+        elif algId = 11 then PrimMd5
+        else PrimSha1
+
+    let dgstLabelOf (algId: int) : string =
+        if algId = 1 then "BLAKE3"
+        elif algId = 2 then "BLAKE2B-512"
+        elif algId = 3 then "BLAKE2S-256"
+        elif algId = 4 then "SHA2-256"
+        elif algId = 5 then "SHA2-384"
+        elif algId = 6 then "SHA2-512"
+        elif algId = 7 then "SHA3-256"
+        elif algId = 8 then "SHA3-512"
+        elif algId = 9 then "SHAKE128"
+        elif algId = 10 then "SHAKE256"
+        elif algId = 11 then "MD5"
+        else "SHA1"
+
+    let dgstDefaultLen (algId: int) : int =
+        if algId = 1 then 32
+        elif algId = 2 then 64
+        elif algId = 3 then 32
+        elif algId = 4 then 32
+        elif algId = 5 then 48
+        elif algId = 6 then 64
+        elif algId = 7 then 32
+        elif algId = 8 then 64
+        elif algId = 9 then 16
+        elif algId = 10 then 32
+        elif algId = 11 then 16
+        else 20
+
+    let computeDigestBytes (algId: int) (data: int array) (xofLen: int) : Result<int array, string> =
+        let dv = View.asReadOnly (View.ofArray data)
+        let outLen =
+            if algId = 1 || algId = 9 || algId = 10 then
+                if xofLen > 0 then xofLen else dgstDefaultLen algId
+            else dgstDefaultLen algId
+        if outLen <= 0 || outLen > MAX_XOF_BYTES then
+            Error $"Invalid digest output length {outLen}"
+        else
+            let outBuf : int array = Array.zeroCreate outLen
+            let ov = View.ofArray outBuf
+            if algId = 1 then
+                match Blake3.hashXofInto dv ov with
+                | Ok () -> Ok outBuf
+                | Error _ -> Error "BLAKE3 computation failed"
+            elif algId = 2 then
+                match Blake2b.hash512Into dv ov with
+                | Ok () -> Ok outBuf
+                | Error _ -> Error "BLAKE2b-512 computation failed"
+            elif algId = 3 then
+                match Blake2s.hashInto dv ov with
+                | Ok () -> Ok outBuf
+                | Error _ -> Error "BLAKE2s-256 computation failed"
+            elif algId = 4 then
+                match Sha256.hashViewInto dv ov with
+                | Ok () -> Ok outBuf
+                | Error _ -> Error "SHA-256 computation failed"
+            elif algId = 5 then
+                match Sha384.sha384Into dv ov with
+                | Ok () -> Ok outBuf
+                | Error _ -> Error "SHA-384 computation failed"
+            elif algId = 6 then
+                match Sha512.sha512Into dv ov with
+                | Ok () -> Ok outBuf
+                | Error _ -> Error "SHA-512 computation failed"
+            elif algId = 7 then
+                match Shake.sha3_256Into dv ov with
+                | Ok () -> Ok outBuf
+                | Error _ -> Error "SHA3-256 computation failed"
+            elif algId = 8 then
+                match Shake.sha3_512Into dv ov with
+                | Ok () -> Ok outBuf
+                | Error _ -> Error "SHA3-512 computation failed"
+            elif algId = 9 then
+                match Shake.shake128Into dv ov with
+                | Ok () -> Ok outBuf
+                | Error _ -> Error "SHAKE128 computation failed"
+            elif algId = 10 then
+                match Shake.shake256Into dv ov with
+                | Ok () -> Ok outBuf
+                | Error _ -> Error "SHAKE256 computation failed"
+            elif algId = 11 then
+                let md5St = Md5.create ()
+                let st = Md5.hashInto md5St data outBuf
+                if st = Md5Status.Ok then Ok outBuf
+                else Error "MD5 computation failed"
+            else
+                Error "SHA-1 is retired and omitted from SafeSSL/Fidelity.Cryptography (SAFESSL-ADL-00, SAFESSL-ADL-10)"
+
+    let cmdDgst (args: string array) : int =
+        let mutable opts = Policy.defaultOptions
+        let mutable algId = 4 // default SHA-256
+        let mutable xofLen = 0
+        let mutable reverseFmt = false
+        let mutable binaryOut = false
+        let mutable outPath = ""
+        let mutable inPath = ""
+        let mutable hasSignOrVerify = false
+        let mutable i = 1
+        let mutable errCode = 0
+        while i < args.Length && errCode = 0 do
+            let a = args.[i]
+            let low = CliCommon.toLowerAscii a
+            let nxt = if i + 1 < args.Length then args.[i + 1] else ""
+            match CliCommon.checkTierRedFlag a nxt with
+            | Some reason -> errCode <- CliCommon.emitTierRedRefusal "dgst" reason
+            | None ->
+                match CliCommon.tryConsumePolicyFlag opts args i with
+                | Error e -> Console.ewriteln $"safessl dgst: {e}"; errCode <- CliCommon.cliExitError
+                | Ok (ni, nopts) ->
+                    if ni <> i then
+                        opts <- nopts; i <- ni
+                    elif low = "-blake3" then algId <- 1; i <- i + 1
+                    elif low = "-blake2b512" || low = "-blake2b" then algId <- 2; i <- i + 1
+                    elif low = "-blake2s256" || low = "-blake2s" then algId <- 3; i <- i + 1
+                    elif low = "-sha256" || low = "-sha2-256" then algId <- 4; i <- i + 1
+                    elif low = "-sha384" || low = "-sha2-384" then algId <- 5; i <- i + 1
+                    elif low = "-sha512" || low = "-sha2-512" then algId <- 6; i <- i + 1
+                    elif low = "-sha3-256" then algId <- 7; i <- i + 1
+                    elif low = "-sha3-512" then algId <- 8; i <- i + 1
+                    elif low = "-shake128" then algId <- 9; i <- i + 1
+                    elif low = "-shake256" then algId <- 10; i <- i + 1
+                    elif low = "-md5" then algId <- 11; i <- i + 1
+                    elif low = "-sha1" then algId <- 12; i <- i + 1
+                    elif low = "-xoflen" && i + 1 < args.Length then
+                        match CliCommon.parseDecimalInt args.[i + 1] with
+                        | Error e -> Console.ewriteln $"safessl dgst: {e}"; errCode <- CliCommon.cliExitError
+                        | Ok n -> xofLen <- n; i <- i + 2
+                    elif low = "-r" then reverseFmt <- true; i <- i + 1
+                    elif low = "-binary" then binaryOut <- true; i <- i + 1
+                    elif low = "-hex" then binaryOut <- false; i <- i + 1
+                    elif low = "-out" && i + 1 < args.Length then outPath <- args.[i + 1]; i <- i + 2
+                    elif low = "-sign" || low = "-verify" || low = "-prverify" then
+                        hasSignOrVerify <- true
+                        if i + 1 < args.Length then i <- i + 2 else i <- i + 1
+                    elif low = "-signature" && i + 1 < args.Length then i <- i + 2
+                    elif not (CliCommon.strStartsWith a "-") && inPath.Length = 0 then inPath <- a; i <- i + 1
+                    else
+                        Console.ewriteln $"safessl dgst: unknown or unsupported option '{a}'"
+                        errCode <- CliCommon.cliExitError
+        if errCode <> 0 then errCode
+        else
+            let prim = dgstPrimOf algId
+            if hasSignOrVerify then
+                if algId = 11 || algId = 12 then
+                    CliCommon.emitPolicyError $"dgst -{dgstLabelOf algId} -sign" ErrProhibitedForUsageRole
+                else
+                    Console.ewriteln "safessl dgst: for post-quantum ML-DSA/SLH-DSA/FN-DSA signing and verification, use 'safessl pkeyutl -sign|-verify -rawin' (FIPS 204/205 pure signing)"
+                    CliCommon.cliExitError
+            else
+                let role = if algId = 11 || algId = 12 then RoleNonCryptoChecksum else RoleGeneralDigest
+                match Policy.admit opts prim role with
+                | Error pe -> CliCommon.emitPolicyError $"dgst {dgstLabelOf algId}" pe
+                | Ok adm ->
+                    if algId = 12 then
+                        CliCommon.emitTierRedRefusal "dgst -sha1" "SHA-1 is retired and omitted from SafeSSL/Fidelity.Cryptography (SAFESSL-ADL-00, SAFESSL-ADL-06, SAFESSL-ADL-10)"
+                    else
+                        CliCommon.emitAmberWarning adm.Warning
+                        match CliCommon.readInputBytes inPath CliCommon.maxCliFileBytes with
+                        | Error e -> Console.ewriteln $"safessl dgst: {e}"; CliCommon.cliExitError
+                        | Ok data ->
+                            match computeDigestBytes algId data xofLen with
+                            | Error e -> Console.ewriteln $"safessl dgst: {e}"; CliCommon.cliExitError
+                            | Ok dig ->
+                                let dv = View.asReadOnly (View.ofArray dig)
+                                let wr =
+                                    if binaryOut then
+                                        CliCommon.writeOutputBytes outPath dv false
+                                    else
+                                        let hex = CliCommon.hexEncodeLower dv
+                                        let dispName = if inPath.Length = 0 || inPath = "-" then "stdin" else inPath
+                                        let line =
+                                            if reverseFmt then $"{hex} *{dispName}\n"
+                                            else $"{dgstLabelOf algId}({dispName})= {hex}\n"
+                                        CliCommon.writeOutputString outPath line false
+                                match wr with
+                                | Error e -> Console.ewriteln $"safessl dgst: {e}"; CliCommon.cliExitError
+                                | Ok () -> CliCommon.cliExitOk
+
+    // ======================== mac ========================
+    let splitColonOpt (s: string) : Result<string * string, string> =
+        let idx = CliCommon.strFindByte s 58 0
+        if idx <= 0 then Error $"Invalid option '{s}' (expected key:value)"
+        else Ok (CliCommon.toLowerAscii (CliCommon.strSliceRange s 0 idx), CliCommon.strSliceFrom s (idx + 1))
+
+    let cmdMac (args: string array) : int =
+        let mutable opts = Policy.defaultOptions
+        let mutable algName = ""
+        let mutable keyStr = ""
+        let mutable keyIsHex = false
+        let mutable hasKey = false
+        let mutable digestOpt = "sha256"
+        let mutable cipherOpt = "aes-256-cbc"
+        let mutable customStr = ""
+        let mutable sizeOpt = 0
+        let mutable inPath = ""
+        let mutable outPath = ""
+        let mutable binaryOut = false
+        let mutable i = 1
+        let mutable errCode = 0
+        while i < args.Length && errCode = 0 do
+            let a = args.[i]
+            let low = CliCommon.toLowerAscii a
+            let nxt = if i + 1 < args.Length then args.[i + 1] else ""
+            match CliCommon.checkTierRedFlag a nxt with
+            | Some reason -> errCode <- CliCommon.emitTierRedRefusal "mac" reason
+            | None ->
+                match CliCommon.tryConsumePolicyFlag opts args i with
+                | Error e -> Console.ewriteln $"safessl mac: {e}"; errCode <- CliCommon.cliExitError
+                | Ok (ni, nopts) ->
+                    if ni <> i then
+                        opts <- nopts; i <- ni
+                    elif low = "-macopt" && i + 1 < args.Length then
+                        match splitColonOpt args.[i + 1] with
+                        | Error e -> Console.ewriteln $"safessl mac: {e}"; errCode <- CliCommon.cliExitError
+                        | Ok (k, v) ->
+                            if k = "key" then keyStr <- v; keyIsHex <- false; hasKey <- true
+                            elif k = "hexkey" then keyStr <- v; keyIsHex <- true; hasKey <- true
+                            elif k = "digest" then digestOpt <- CliCommon.toLowerAscii v
+                            elif k = "cipher" then cipherOpt <- CliCommon.toLowerAscii v
+                            elif k = "custom" then customStr <- v
+                            elif k = "size" then
+                                match CliCommon.parseDecimalInt v with
+                                | Error e -> Console.ewriteln $"safessl mac: {e}"; errCode <- CliCommon.cliExitError
+                                | Ok n -> sizeOpt <- n
+                            else
+                                Console.ewriteln $"safessl mac: unknown -macopt '{k}'"
+                                errCode <- CliCommon.cliExitError
+                        i <- i + 2
+                    elif low = "-in" && i + 1 < args.Length then inPath <- args.[i + 1]; i <- i + 2
+                    elif low = "-out" && i + 1 < args.Length then outPath <- args.[i + 1]; i <- i + 2
+                    elif low = "-binary" then binaryOut <- true; i <- i + 1
+                    elif not (CliCommon.strStartsWith a "-") && algName.Length = 0 then algName <- CliCommon.toLowerAscii a; i <- i + 1
+                    else
+                        Console.ewriteln $"safessl mac: unknown option '{a}'"
+                        errCode <- CliCommon.cliExitError
+        if errCode <> 0 then errCode
+        elif algName.Length = 0 || not hasKey then
+            Console.ewriteln "Usage: safessl mac -macopt key:...|hexkey:... [-macopt digest:...|cipher:...|custom:...|size:...] [-in <file>] [-out <file>] [-binary] <HMAC|KMAC128|KMAC256|BLAKE3|CMAC|BLAKE2B|BLAKE2S>"
+            CliCommon.cliExitError
+        else
+            // Pre-check policy admission BEFORE blocking on stdin/file I/O
+            let prePolicyRc =
+                if algName = "hmac" then
+                    if digestOpt = "md5" || digestOpt = "sha1" then
+                        CliCommon.emitTierRedRefusal $"mac HMAC-{digestOpt}" "MD5/SHA-1 HMAC is disallowed in SafeSSL (use SHA256, SHA384, or SHA512)"
+                    elif digestOpt = "sha256" || digestOpt = "sha2-256" then
+                        match Policy.admit opts PrimHmacSha256 RoleMacOrKdf with | Ok _ -> 0 | Error pe -> CliCommon.emitPolicyError "mac HMAC-SHA256" pe
+                    elif digestOpt = "sha384" || digestOpt = "sha2-384" then
+                        match Policy.admit opts PrimHmacSha384 RoleMacOrKdf with | Ok _ -> 0 | Error pe -> CliCommon.emitPolicyError "mac HMAC-SHA384" pe
+                    elif digestOpt = "sha512" || digestOpt = "sha2-512" then
+                        match Policy.admit opts PrimHmacSha512 RoleMacOrKdf with | Ok _ -> 0 | Error pe -> CliCommon.emitPolicyError "mac HMAC-SHA512" pe
+                    else 0
+                elif algName = "kmac128" || algName = "kmac-128" then
+                    match Policy.admit opts PrimKmac128 RoleMacOrKdf with | Ok _ -> 0 | Error pe -> CliCommon.emitPolicyError "mac KMAC128" pe
+                elif algName = "kmac256" || algName = "kmac-256" then
+                    match Policy.admit opts PrimKmac256 RoleMacOrKdf with | Ok _ -> 0 | Error pe -> CliCommon.emitPolicyError "mac KMAC256" pe
+                elif algName = "blake3" || algName = "blake3-mac" then
+                    match Policy.admit opts PrimBlake3 RoleMacOrKdf with | Ok _ -> 0 | Error pe -> CliCommon.emitPolicyError "mac BLAKE3" pe
+                elif algName = "cmac" || algName = "aes-256-cmac" then
+                    if cipherOpt <> "aes-256-cbc" && cipherOpt <> "aes-256-cmac" && cipherOpt <> "aes256" then
+                        CliCommon.emitTierRedRefusal $"mac CMAC ({cipherOpt})" "SafeSSL CMAC admits AES-256-CMAC only (use -macopt cipher:AES-256-CBC)"
+                    else
+                        match Policy.admit opts PrimAes256Cmac RoleMacOrKdf with | Ok _ -> 0 | Error pe -> CliCommon.emitPolicyError "mac AES-256-CMAC" pe
+                elif algName = "blake2b" || algName = "blake2bmac" then
+                    match Policy.admit opts PrimBlake2b RoleMacOrKdf with | Ok _ -> 0 | Error pe -> CliCommon.emitPolicyError "mac BLAKE2b" pe
+                elif algName = "blake2s" || algName = "blake2smac" then
+                    match Policy.admit opts PrimBlake2s RoleMacOrKdf with | Ok _ -> 0 | Error pe -> CliCommon.emitPolicyError "mac BLAKE2s" pe
+                else 0
+            if prePolicyRc <> 0 then prePolicyRc
+            else
+            let keyRes =
+                if keyIsHex then CliCommon.hexDecode keyStr
+                else Ok (CliCommon.strToBytes keyStr)
+            match keyRes with
+            | Error e -> Console.ewriteln $"safessl mac: {e}"; CliCommon.cliExitError
+            | Ok keyBytes ->
+                match CliCommon.readInputBytes inPath CliCommon.maxCliFileBytes with
+                | Error e ->
+                    CliCommon.zeroizeBytes keyBytes
+                    Console.ewriteln $"safessl mac: {e}"
+                    CliCommon.cliExitError
+                | Ok msgBytes ->
+                    let kv = View.asReadOnly (View.ofArray keyBytes)
+                    let mv = View.asReadOnly (View.ofArray msgBytes)
+                    let mutable rc = CliCommon.cliExitOk
+                    let mutable outMac : int array = Array.zeroCreate 0
+                    if algName = "hmac" then
+                        if digestOpt = "md5" || digestOpt = "sha1" then
+                            rc <- CliCommon.emitTierRedRefusal $"mac HMAC-{digestOpt}" "MD5/SHA-1 HMAC is disallowed in SafeSSL (use SHA256, SHA384, or SHA512)"
+                        elif digestOpt = "sha256" || digestOpt = "sha2-256" then
+                            match Policy.admit opts PrimHmacSha256 RoleMacOrKdf with
+                            | Error pe -> rc <- CliCommon.emitPolicyError "mac HMAC-SHA256" pe
+                            | Ok _ ->
+                                let buf : int array = Array.zeroCreate 32
+                                match HmacSha256.computeInto kv mv (View.ofArray buf) with
+                                | Ok () -> outMac <- buf
+                                | Error _ -> Console.ewriteln "safessl mac: HMAC-SHA256 failed"; rc <- CliCommon.cliExitError
+                        elif digestOpt = "sha384" || digestOpt = "sha2-384" then
+                            match Policy.admit opts PrimHmacSha384 RoleMacOrKdf with
+                            | Error pe -> rc <- CliCommon.emitPolicyError "mac HMAC-SHA384" pe
+                            | Ok _ ->
+                                let buf : int array = Array.zeroCreate 48
+                                match HmacSha384.computeInto kv mv (View.ofArray buf) with
+                                | Ok () -> outMac <- buf
+                                | Error _ -> Console.ewriteln "safessl mac: HMAC-SHA384 failed"; rc <- CliCommon.cliExitError
+                        elif digestOpt = "sha512" || digestOpt = "sha2-512" then
+                            match Policy.admit opts PrimHmacSha512 RoleMacOrKdf with
+                            | Error pe -> rc <- CliCommon.emitPolicyError "mac HMAC-SHA512" pe
+                            | Ok _ ->
+                                let buf : int array = Array.zeroCreate 64
+                                match HmacSha512.computeInto kv mv (View.ofArray buf) with
+                                | Ok () -> outMac <- buf
+                                | Error _ -> Console.ewriteln "safessl mac: HMAC-SHA512 failed"; rc <- CliCommon.cliExitError
+                        else
+                            Console.ewriteln $"safessl mac: unsupported HMAC digest '{digestOpt}'"
+                            rc <- CliCommon.cliExitError
+                    elif algName = "kmac128" || algName = "kmac-128" then
+                        match Policy.admit opts PrimKmac128 RoleMacOrKdf with
+                        | Error pe -> rc <- CliCommon.emitPolicyError "mac KMAC128" pe
+                        | Ok _ ->
+                            let outLen = if sizeOpt > 0 then sizeOpt else 32
+                            if outLen <= 0 || outLen > MAX_KDF_BYTES then
+                                Console.ewriteln "safessl mac: invalid KMAC128 size"; rc <- CliCommon.cliExitError
+                            else
+                                let custB = CliCommon.strToBytes customStr
+                                let buf : int array = Array.zeroCreate outLen
+                                match Kmac.mac128Into kv (View.asReadOnly (View.ofArray custB)) mv (View.ofArray buf) with
+                                | Ok () -> outMac <- buf
+                                | Error _ -> Console.ewriteln "safessl mac: KMAC128 failed"; rc <- CliCommon.cliExitError
+                    elif algName = "kmac256" || algName = "kmac-256" then
+                        match Policy.admit opts PrimKmac256 RoleMacOrKdf with
+                        | Error pe -> rc <- CliCommon.emitPolicyError "mac KMAC256" pe
+                        | Ok _ ->
+                            let outLen = if sizeOpt > 0 then sizeOpt else 64
+                            if outLen <= 0 || outLen > MAX_KDF_BYTES then
+                                Console.ewriteln "safessl mac: invalid KMAC256 size"; rc <- CliCommon.cliExitError
+                            else
+                                let custB = CliCommon.strToBytes customStr
+                                let buf : int array = Array.zeroCreate outLen
+                                match Kmac.mac256Into kv (View.asReadOnly (View.ofArray custB)) mv (View.ofArray buf) with
+                                | Ok () -> outMac <- buf
+                                | Error _ -> Console.ewriteln "safessl mac: KMAC256 failed"; rc <- CliCommon.cliExitError
+                    elif algName = "blake3" || algName = "blake3-mac" then
+                        match Policy.admit opts PrimBlake3 RoleMacOrKdf with
+                        | Error pe -> rc <- CliCommon.emitPolicyError "mac BLAKE3" pe
+                        | Ok _ ->
+                            let outLen = if sizeOpt > 0 then sizeOpt else 32
+                            if outLen <= 0 || outLen > MAX_KDF_BYTES then
+                                Console.ewriteln "safessl mac: invalid BLAKE3 MAC size"; rc <- CliCommon.cliExitError
+                            else
+                                let buf : int array = Array.zeroCreate outLen
+                                match Blake3.keyedHashInto kv mv (View.ofArray buf) with
+                                | Ok () -> outMac <- buf
+                                | Error _ -> Console.ewriteln "safessl mac: BLAKE3 keyed MAC failed (requires exact 32-byte key)"; rc <- CliCommon.cliExitError
+                    elif algName = "cmac" || algName = "aes-256-cmac" then
+                        if cipherOpt <> "aes-256-cbc" && cipherOpt <> "aes-256-cmac" && cipherOpt <> "aes256" then
+                            rc <- CliCommon.emitTierRedRefusal $"mac CMAC ({cipherOpt})" "SafeSSL CMAC admits AES-256-CMAC only (use -macopt cipher:AES-256-CBC)"
+                        else
+                            let buf : int array = Array.zeroCreate 16
+                            match Symmetric.macAes256CmacInto opts kv mv (View.ofArray buf) with
+                            | Error (PolicyRejected pe) -> rc <- CliCommon.emitPolicyError "mac AES-256-CMAC" pe
+                            | Error (CryptoFailed _) -> Console.ewriteln "safessl mac: AES-256-CMAC failed (requires 32-byte key)"; rc <- CliCommon.cliExitError
+                            | Ok _ -> outMac <- buf
+                    elif algName = "blake2b" || algName = "blake2bmac" then
+                        match Policy.admit opts PrimBlake2b RoleMacOrKdf with
+                        | Error pe -> rc <- CliCommon.emitPolicyError "mac BLAKE2b" pe
+                        | Ok _ ->
+                            let outLen = if sizeOpt > 0 then sizeOpt else 64
+                            if outLen <= 0 || outLen > 64 then
+                                Console.ewriteln "safessl mac: BLAKE2b MAC size must be 1..64"; rc <- CliCommon.cliExitError
+                            else
+                                let buf : int array = Array.zeroCreate outLen
+                                match Blake2b.keyedHashInto kv mv (View.ofArray buf) with
+                                | Ok () -> outMac <- buf
+                                | Error _ -> Console.ewriteln "safessl mac: BLAKE2b keyed MAC failed"; rc <- CliCommon.cliExitError
+                    elif algName = "blake2s" || algName = "blake2smac" then
+                        match Policy.admit opts PrimBlake2s RoleMacOrKdf with
+                        | Error pe -> rc <- CliCommon.emitPolicyError "mac BLAKE2s" pe
+                        | Ok _ ->
+                            let outLen = if sizeOpt > 0 then sizeOpt else 32
+                            if outLen <= 0 || outLen > 32 then
+                                Console.ewriteln "safessl mac: BLAKE2s MAC size must be 1..32"; rc <- CliCommon.cliExitError
+                            else
+                                let buf : int array = Array.zeroCreate outLen
+                                match Blake2s.keyedHashInto kv mv (View.ofArray buf) with
+                                | Ok () -> outMac <- buf
+                                | Error _ -> Console.ewriteln "safessl mac: BLAKE2s keyed MAC failed"; rc <- CliCommon.cliExitError
+                    else
+                        Console.ewriteln $"safessl mac: unsupported MAC algorithm '{algName}'"
+                        rc <- CliCommon.cliExitError
+                    CliCommon.zeroizeBytes keyBytes
+                    if rc <> CliCommon.cliExitOk then rc
+                    else
+                        let ov = View.asReadOnly (View.ofArray outMac)
+                        let wr =
+                            if binaryOut then CliCommon.writeOutputBytes outPath ov false
+                            else CliCommon.writeOutputString outPath ((CliCommon.hexEncodeUpper ov) + "\n") false
+                        match wr with
+                        | Error e -> Console.ewriteln $"safessl mac: {e}"; CliCommon.cliExitError
+                        | Ok () -> CliCommon.cliExitOk
+
+    // ======================== kdf ========================
+    let cmdKdf (args: string array) : int =
+        let mutable opts = Policy.defaultOptions
+        let mutable algName = ""
+        let mutable keyLen = 32
+        let mutable passStr = ""
+        let mutable passIsHex = false
+        let mutable saltStr = ""
+        let mutable saltIsHex = false
+        let mutable infoStr = ""
+        let mutable infoIsHex = false
+        let mutable contextStr = ""
+        let mutable digestOpt = "sha256"
+        let mutable modeOpt = "extract_and_expand"
+        let mutable iterOpt = 600000
+        let mutable hasIterOpt = false
+        let mutable memCostOpt = 65536
+        let mutable lanesOpt = 1
+        let mutable scryptN = 16384
+        let mutable scryptR = 8
+        let mutable scryptP = 1
+        let mutable outPath = ""
+        let mutable binaryOut = false
+        let mutable plainHexOut = false
+        let mutable i = 1
+        let mutable errCode = 0
+        while i < args.Length && errCode = 0 do
+            let a = args.[i]
+            let low = CliCommon.toLowerAscii a
+            let nxt = if i + 1 < args.Length then args.[i + 1] else ""
+            match CliCommon.checkTierRedFlag a nxt with
+            | Some reason -> errCode <- CliCommon.emitTierRedRefusal "kdf" reason
+            | None ->
+                match CliCommon.tryConsumePolicyFlag opts args i with
+                | Error e -> Console.ewriteln $"safessl kdf: {e}"; errCode <- CliCommon.cliExitError
+                | Ok (ni, nopts) ->
+                    if ni <> i then
+                        opts <- nopts; i <- ni
+                    elif low = "-keylen" && i + 1 < args.Length then
+                        match CliCommon.parseDecimalInt args.[i + 1] with
+                        | Error e -> Console.ewriteln $"safessl kdf: {e}"; errCode <- CliCommon.cliExitError
+                        | Ok n -> keyLen <- n; i <- i + 2
+                    elif low = "-kdfopt" && i + 1 < args.Length then
+                        match splitColonOpt args.[i + 1] with
+                        | Error e -> Console.ewriteln $"safessl kdf: {e}"; errCode <- CliCommon.cliExitError
+                        | Ok (k, v) ->
+                            if k = "pass" || k = "key" then passStr <- v; passIsHex <- false
+                            elif k = "hexpass" || k = "hexkey" then passStr <- v; passIsHex <- true
+                            elif k = "salt" then saltStr <- v; saltIsHex <- false
+                            elif k = "hexsalt" then saltStr <- v; saltIsHex <- true
+                            elif k = "info" then infoStr <- v; infoIsHex <- false
+                            elif k = "hexinfo" then infoStr <- v; infoIsHex <- true
+                            elif k = "context" then contextStr <- v
+                            elif k = "digest" then digestOpt <- CliCommon.toLowerAscii v
+                            elif k = "mode" then modeOpt <- CliCommon.toLowerAscii v
+                            elif k = "iter" then
+                                match CliCommon.parseDecimalInt v with
+                                | Error e -> Console.ewriteln $"safessl kdf: {e}"; errCode <- CliCommon.cliExitError
+                                | Ok n -> iterOpt <- n; hasIterOpt <- true
+                            elif k = "memcost" then
+                                match CliCommon.parseDecimalInt v with
+                                | Error e -> Console.ewriteln $"safessl kdf: {e}"; errCode <- CliCommon.cliExitError
+                                | Ok n -> memCostOpt <- n
+                            elif k = "lanes" || k = "threads" then
+                                match CliCommon.parseDecimalInt v with
+                                | Error e -> Console.ewriteln $"safessl kdf: {e}"; errCode <- CliCommon.cliExitError
+                                | Ok n -> lanesOpt <- n
+                            elif k = "n" then
+                                match CliCommon.parseDecimalInt v with
+                                | Error e -> Console.ewriteln $"safessl kdf: {e}"; errCode <- CliCommon.cliExitError
+                                | Ok n -> scryptN <- n
+                            elif k = "r" then
+                                match CliCommon.parseDecimalInt v with
+                                | Error e -> Console.ewriteln $"safessl kdf: {e}"; errCode <- CliCommon.cliExitError
+                                | Ok n -> scryptR <- n
+                            elif k = "p" then
+                                match CliCommon.parseDecimalInt v with
+                                | Error e -> Console.ewriteln $"safessl kdf: {e}"; errCode <- CliCommon.cliExitError
+                                | Ok n -> scryptP <- n
+                            else
+                                Console.ewriteln $"safessl kdf: unknown -kdfopt '{k}'"
+                                errCode <- CliCommon.cliExitError
+                        i <- i + 2
+                    elif low = "-out" && i + 1 < args.Length then outPath <- args.[i + 1]; i <- i + 2
+                    elif low = "-binary" then binaryOut <- true; i <- i + 1
+                    elif low = "-hex" then plainHexOut <- true; i <- i + 1
+                    elif not (CliCommon.strStartsWith a "-") && algName.Length = 0 then algName <- CliCommon.toLowerAscii a; i <- i + 1
+                    else
+                        Console.ewriteln $"safessl kdf: unknown option '{a}'"
+                        errCode <- CliCommon.cliExitError
+        if errCode <> 0 then errCode
+        elif algName.Length = 0 || keyLen <= 0 || keyLen > MAX_KDF_BYTES then
+            Console.ewriteln "Usage: safessl kdf -keylen <n> [-kdfopt ...] [-out <file>] [-binary|-hex] <HKDF|BLAKE3|ARGON2ID|SCRYPT|PBKDF2>"
+            CliCommon.cliExitError
+        else
+            let passRes = if passIsHex then CliCommon.hexDecode passStr else Ok (CliCommon.strToBytes passStr)
+            let saltRes = if saltIsHex then CliCommon.hexDecode saltStr else Ok (CliCommon.strToBytes saltStr)
+            let infoRes = if infoIsHex then CliCommon.hexDecode infoStr else Ok (CliCommon.strToBytes infoStr)
+            match passRes with
+            | Error e -> Console.ewriteln $"safessl kdf: {e}"; CliCommon.cliExitError
+            | Ok passBytes ->
+                match saltRes with
+                | Error e -> CliCommon.zeroizeBytes passBytes; Console.ewriteln $"safessl kdf: {e}"; CliCommon.cliExitError
+                | Ok saltBytes ->
+                    match infoRes with
+                    | Error e ->
+                        CliCommon.zeroizeBytes passBytes; CliCommon.zeroizeBytes saltBytes
+                        Console.ewriteln $"safessl kdf: {e}"; CliCommon.cliExitError
+                    | Ok infoBytes ->
+                        let outDk : int array = Array.zeroCreate keyLen
+                        let pv = View.asReadOnly (View.ofArray passBytes)
+                        let sv = View.asReadOnly (View.ofArray saltBytes)
+                        let iv = View.asReadOnly (View.ofArray infoBytes)
+                        let ov = View.ofArray outDk
+                        let mutable rc = CliCommon.cliExitOk
+                        if algName = "hkdf" then
+                            if digestOpt = "md5" || digestOpt = "sha1" then
+                                rc <- CliCommon.emitTierRedRefusal $"kdf HKDF-{digestOpt}" "MD5/SHA-1 HKDF is disallowed in SafeSSL (use SHA256, SHA384, or SHA512)"
+                            elif digestOpt = "sha256" || digestOpt = "sha2-256" then
+                                match Policy.admit opts PrimHkdfSha256 RoleMacOrKdf with
+                                | Error pe -> rc <- CliCommon.emitPolicyError "kdf HKDF-SHA256" pe
+                                | Ok _ ->
+                                    let r =
+                                        if modeOpt = "extract_only" then HkdfSha256.extractInto sv pv ov
+                                        elif modeOpt = "expand_only" then HkdfSha256.expandInto pv iv ov
+                                        else HkdfSha256.deriveInto sv pv iv ov
+                                    match r with
+                                    | Ok () -> ()
+                                    | Error _ -> Console.ewriteln "safessl kdf: HKDF-SHA256 failed"; rc <- CliCommon.cliExitError
+                            elif digestOpt = "sha384" || digestOpt = "sha2-384" then
+                                match Policy.admit opts PrimHkdfSha384 RoleMacOrKdf with
+                                | Error pe -> rc <- CliCommon.emitPolicyError "kdf HKDF-SHA384" pe
+                                | Ok _ ->
+                                    let r =
+                                        if modeOpt = "extract_only" then HkdfSha384.extractInto sv pv ov
+                                        elif modeOpt = "expand_only" then HkdfSha384.expandInto pv iv ov
+                                        else HkdfSha384.deriveInto sv pv iv ov
+                                    match r with
+                                    | Ok () -> ()
+                                    | Error _ -> Console.ewriteln "safessl kdf: HKDF-SHA384 failed"; rc <- CliCommon.cliExitError
+                            elif digestOpt = "sha512" || digestOpt = "sha2-512" then
+                                match Policy.admit opts PrimHkdfSha512 RoleMacOrKdf with
+                                | Error pe -> rc <- CliCommon.emitPolicyError "kdf HKDF-SHA512" pe
+                                | Ok _ ->
+                                    let r =
+                                        if modeOpt = "extract_only" then HkdfSha512.extractInto sv pv ov
+                                        elif modeOpt = "expand_only" then HkdfSha512.expandInto pv iv ov
+                                        else HkdfSha512.deriveInto sv pv iv ov
+                                    match r with
+                                    | Ok () -> ()
+                                    | Error _ -> Console.ewriteln "safessl kdf: HKDF-SHA512 failed"; rc <- CliCommon.cliExitError
+                            else
+                                Console.ewriteln $"safessl kdf: unsupported HKDF digest '{digestOpt}'"
+                                rc <- CliCommon.cliExitError
+                        elif algName = "blake3" || algName = "blake3-kdf" then
+                            match Policy.admit opts PrimBlake3 RoleMacOrKdf with
+                            | Error pe -> rc <- CliCommon.emitPolicyError "kdf BLAKE3" pe
+                            | Ok _ ->
+                                let ctxB = CliCommon.strToBytes contextStr
+                                match Blake3.deriveKeyInto (View.asReadOnly (View.ofArray ctxB)) pv ov with
+                                | Ok () -> ()
+                                | Error _ -> Console.ewriteln "safessl kdf: BLAKE3-KDF failed"; rc <- CliCommon.cliExitError
+                        elif algName = "pbkdf2" then
+                            if digestOpt = "md5" || digestOpt = "sha1" then
+                                match Kdf.rejectRetiredPasswordKdf ov with
+                                | Error (KdfPolicyRejected pe) -> rc <- CliCommon.emitPolicyError $"kdf PBKDF2-{digestOpt}" pe
+                                | _ -> rc <- CliCommon.cliExitPolicyRefused
+                            elif digestOpt = "sha256" || digestOpt = "sha2-256" then
+                                match Kdf.derivePbkdf2Sha256Into opts pv sv iterOpt ov with
+                                | Ok _ -> ()
+                                | Error (KdfPolicyRejected pe) -> rc <- CliCommon.emitPolicyError "kdf PBKDF2-SHA256" pe
+                                | Error (KdfCryptoFailed _) -> Console.ewriteln "safessl kdf: PBKDF2-SHA256 failed (requires salt>=16B, keylen>=16B, iter>=100000)"; rc <- CliCommon.cliExitError
+                            elif digestOpt = "sha384" || digestOpt = "sha2-384" then
+                                match Kdf.derivePbkdf2Sha384Into opts pv sv iterOpt ov with
+                                | Ok _ -> ()
+                                | Error (KdfPolicyRejected pe) -> rc <- CliCommon.emitPolicyError "kdf PBKDF2-SHA384" pe
+                                | Error (KdfCryptoFailed _) -> Console.ewriteln "safessl kdf: PBKDF2-SHA384 failed (requires salt>=16B, keylen>=16B, iter>=100000)"; rc <- CliCommon.cliExitError
+                            elif digestOpt = "sha512" || digestOpt = "sha2-512" then
+                                match Kdf.derivePbkdf2Sha512Into opts pv sv iterOpt ov with
+                                | Ok _ -> ()
+                                | Error (KdfPolicyRejected pe) -> rc <- CliCommon.emitPolicyError "kdf PBKDF2-SHA512" pe
+                                | Error (KdfCryptoFailed _) -> Console.ewriteln "safessl kdf: PBKDF2-SHA512 failed (requires salt>=16B, keylen>=16B, iter>=100000)"; rc <- CliCommon.cliExitError
+                            else
+                                Console.ewriteln $"safessl kdf: unsupported PBKDF2 digest '{digestOpt}'"
+                                rc <- CliCommon.cliExitError
+                        elif algName = "scrypt" then
+                            match Kdf.deriveScryptInto opts pv sv scryptN scryptR scryptP ov with
+                            | Ok _ -> ()
+                            | Error (KdfPolicyRejected pe) -> rc <- CliCommon.emitPolicyError "kdf scrypt" pe
+                            | Error (KdfCryptoFailed _) -> Console.ewriteln "safessl kdf: scrypt failed (check salt>=16B, keylen>=16B, power-of-2 N)"; rc <- CliCommon.cliExitError
+                        elif algName = "argon2id" then
+                            let effIter = if hasIterOpt then iterOpt else 3
+                            match Kdf.deriveArgon2idInto opts pv sv memCostOpt effIter lanesOpt ov with
+                            | Ok _ -> ()
+                            | Error (KdfPolicyRejected pe) -> rc <- CliCommon.emitPolicyError "kdf Argon2id" pe
+                            | Error (KdfCryptoFailed _) -> Console.ewriteln "safessl kdf: Argon2id failed (check salt>=16B, keylen>=16B, memcost/iter/lanes)"; rc <- CliCommon.cliExitError
+                        elif algName = "pbkdf1" || algName = "evp_bytestokey" then
+                            match Kdf.rejectRetiredPasswordKdf ov with
+                            | Error (KdfPolicyRejected pe) -> rc <- CliCommon.emitPolicyError $"kdf {algName}" pe
+                            | _ -> rc <- CliCommon.cliExitPolicyRefused
+                        else
+                            Console.ewriteln $"safessl kdf: unsupported KDF '{algName}'"
+                            rc <- CliCommon.cliExitError
+                        CliCommon.zeroizeBytes passBytes
+                        CliCommon.zeroizeBytes saltBytes
+                        CliCommon.zeroizeBytes infoBytes
+                        if rc <> CliCommon.cliExitOk then
+                            CliCommon.zeroizeBytes outDk
+                            rc
+                        else
+                            let dv = View.asReadOnly (View.ofArray outDk)
+                            let wr =
+                                if binaryOut then CliCommon.writeOutputBytes outPath dv true
+                                elif plainHexOut then CliCommon.writeOutputString outPath ((CliCommon.hexEncodeLower dv) + "\n") true
+                                else CliCommon.writeOutputString outPath ((CliCommon.hexEncodeColonUpper dv) + "\n") true
+                            CliCommon.zeroizeBytes outDk
+                            match wr with
+                            | Error e -> Console.ewriteln $"safessl kdf: {e}"; CliCommon.cliExitError
+                            | Ok () -> CliCommon.cliExitOk
+
+    // ======================== enc ========================
+    let isAeadCipher (cid: int) : bool =
+        cid = 1 || cid = 2 || cid = 3 || cid = 4 || cid = 5 || cid = 6 || cid = 9
+
+    let handleSymOutcome (ctx: string) (r: Result<SymmetricResult, SymmetricError>) : Result<int, int> =
+        match r with
+        | Error (PolicyRejected pe) -> Error (CliCommon.emitPolicyError ctx pe)
+        | Error (CryptoFailed _) ->
+            Console.ewriteln $"safessl enc ({ctx}): cryptographic operation or authentication failed"
+            Error CliCommon.cliExitError
+        | Ok sr ->
+            CliCommon.emitAmberWarning sr.Admission.Warning
+            Ok sr.BytesWritten
+
+    let cmdEnc (args: string array) : int =
+        let mutable opts = Policy.defaultOptions
+        // 1=aes-256-gcm (default), 2=aes-192-gcm, 3=aes-256-gcm-siv, 4=aes-256-ccm,
+        // 5=chacha20-poly1305, 6=xchacha20-poly1305, 7=aes-256-kw, 8=aes-256-kwp,
+        // 9=aes-128-gcm (Amber), 10=aes-256-ctr (Amber), 11=aes-256-xts (Amber), 12=aes-256-cbc (Amber decrypt-only)
+        let mutable cid = 1
+        let mutable decryptMode = false
+        let mutable keyHex = ""
+        let mutable ivHex = ""
+        let mutable aadHex = ""
+        let mutable tagHex = ""
+        let mutable outTagPath = ""
+        let mutable inPath = ""
+        let mutable outPath = ""
+        let mutable i = 1
+        let mutable errCode = 0
+        while i < args.Length && errCode = 0 do
+            let a = args.[i]
+            let low = CliCommon.toLowerAscii a
+            let nxt = if i + 1 < args.Length then args.[i + 1] else ""
+            match CliCommon.checkTierRedFlag a nxt with
+            | Some reason -> errCode <- CliCommon.emitTierRedRefusal "enc" reason
+            | None ->
+                match CliCommon.tryConsumePolicyFlag opts args i with
+                | Error e -> Console.ewriteln $"safessl enc: {e}"; errCode <- CliCommon.cliExitError
+                | Ok (ni, nopts) ->
+                    if ni <> i then
+                        opts <- nopts; i <- ni
+                    elif low = "-aes-256-gcm" then cid <- 1; i <- i + 1
+                    elif low = "-aes-192-gcm" then cid <- 2; i <- i + 1
+                    elif low = "-aes-256-gcm-siv" then cid <- 3; i <- i + 1
+                    elif low = "-aes-256-ccm" then cid <- 4; i <- i + 1
+                    elif low = "-chacha20-poly1305" then cid <- 5; i <- i + 1
+                    elif low = "-xchacha20-poly1305" then cid <- 6; i <- i + 1
+                    elif low = "-aes-256-kw" || low = "-id-aes256-wrap" then cid <- 7; i <- i + 1
+                    elif low = "-aes-256-kwp" || low = "-id-aes256-wrap-pad" then cid <- 8; i <- i + 1
+                    elif low = "-aes-128-gcm" then cid <- 9; i <- i + 1
+                    elif low = "-aes-256-ctr" then cid <- 10; i <- i + 1
+                    elif low = "-aes-256-xts" then cid <- 11; i <- i + 1
+                    elif low = "-aes-256-cbc" then cid <- 12; i <- i + 1
+                    elif low = "-e" then decryptMode <- false; i <- i + 1
+                    elif low = "-d" then decryptMode <- true; i <- i + 1
+                    elif a = "-K" && i + 1 < args.Length then keyHex <- args.[i + 1]; i <- i + 2
+                    elif low = "-iv" && i + 1 < args.Length then ivHex <- args.[i + 1]; i <- i + 2
+                    elif low = "-aad" && i + 1 < args.Length then aadHex <- args.[i + 1]; i <- i + 2
+                    elif low = "-tag" && i + 1 < args.Length then tagHex <- args.[i + 1]; i <- i + 2
+                    elif low = "-outtag" && i + 1 < args.Length then outTagPath <- args.[i + 1]; i <- i + 2
+                    elif low = "-in" && i + 1 < args.Length then inPath <- args.[i + 1]; i <- i + 2
+                    elif low = "-out" && i + 1 < args.Length then outPath <- args.[i + 1]; i <- i + 2
+                    else
+                        Console.ewriteln $"safessl enc: unknown option '{a}'"
+                        errCode <- CliCommon.cliExitError
+        if errCode <> 0 then errCode
+        elif cid = 12 && not decryptMode then
+            CliCommon.emitTierRedRefusal "enc -aes-256-cbc -e" "SafeSSL prohibits CBC encryption (SAFESSL-ADL-12); AES-256-CBC is Tier Amber decrypt-only with --allow-legacy-cbc-decrypt"
+        elif keyHex.Length = 0 then
+            Console.ewriteln "Usage: safessl enc [-aes-256-gcm|...] [-e|-d] -K <hex> [-iv <hex>] [-aad <hex>] [-tag <hex>] [-outtag <file>] [-in <file>] [-out <file>]"
+            CliCommon.cliExitError
+        else
+            match CliCommon.hexDecode keyHex with
+            | Error e -> Console.ewriteln $"safessl enc: invalid -K: {e}"; CliCommon.cliExitError
+            | Ok keyBytes ->
+                let ivRes = if ivHex.Length > 0 then CliCommon.hexDecode ivHex else Ok (Array.zeroCreate 0)
+                let aadRes = if aadHex.Length > 0 then CliCommon.hexDecode aadHex else Ok (Array.zeroCreate 0)
+                match ivRes with
+                | Error e -> CliCommon.zeroizeBytes keyBytes; Console.ewriteln $"safessl enc: invalid -iv: {e}"; CliCommon.cliExitError
+                | Ok ivBytes ->
+                    match aadRes with
+                    | Error e ->
+                        CliCommon.zeroizeBytes keyBytes; CliCommon.zeroizeBytes ivBytes
+                        Console.ewriteln $"safessl enc: invalid -aad: {e}"; CliCommon.cliExitError
+                    | Ok aadBytes ->
+                        match CliCommon.readInputBytes inPath CliCommon.maxCliFileBytes with
+                        | Error e ->
+                            CliCommon.zeroizeBytes keyBytes; CliCommon.zeroizeBytes ivBytes; CliCommon.zeroizeBytes aadBytes
+                            Console.ewriteln $"safessl enc: {e}"; CliCommon.cliExitError
+                        | Ok inBytes ->
+                            let kv = View.asReadOnly (View.ofArray keyBytes)
+                            let ivv = View.asReadOnly (View.ofArray ivBytes)
+                            let aadv = View.asReadOnly (View.ofArray aadBytes)
+                            let mutable rc = CliCommon.cliExitOk
+                            let mutable finalOut : int array = Array.zeroCreate 0
+                            let mutable tagOut : int array = Array.zeroCreate 0
+                            if isAeadCipher cid then
+                                if not decryptMode then
+                                    let ct : int array = Array.zeroCreate inBytes.Length
+                                    let tag16 : int array = Array.zeroCreate 16
+                                    let inv = View.asReadOnly (View.ofArray inBytes)
+                                    let ctv = View.ofArray ct
+                                    let tagv = View.ofArray tag16
+                                    let res =
+                                        if cid = 1 then handleSymOutcome "AES-256-GCM" (Symmetric.sealAes256GcmInto opts RoleGeneralAead kv ivv aadv inv ctv tagv)
+                                        elif cid = 2 then handleSymOutcome "AES-192-GCM" (Symmetric.sealAes192GcmInto opts kv ivv aadv inv ctv tagv)
+                                        elif cid = 3 then handleSymOutcome "AES-256-GCM-SIV" (Symmetric.sealAes256GcmSivInto opts kv ivv aadv inv ctv tagv)
+                                        elif cid = 4 then handleSymOutcome "AES-256-CCM" (Symmetric.sealAes256CcmInto opts kv ivv aadv inv ctv tagv)
+                                        elif cid = 5 then handleSymOutcome "ChaCha20-Poly1305" (Symmetric.sealChaCha20Poly1305Into opts RoleGeneralAead kv ivv aadv inv ctv tagv)
+                                        elif cid = 6 then handleSymOutcome "XChaCha20-Poly1305" (Symmetric.sealXChaCha20Poly1305Into opts kv ivv aadv inv ctv tagv)
+                                        else handleSymOutcome "AES-128-GCM" (Symmetric.sealAes128GcmInto opts RoleGeneralAead kv ivv aadv inv ctv tagv)
+                                    match res with
+                                    | Error ec -> rc <- ec
+                                    | Ok _ ->
+                                        if outTagPath.Length > 0 then
+                                            finalOut <- ct
+                                            tagOut <- tag16
+                                        else
+                                            // Append 16-byte authentication tag so single-file enc -e / enc -d round-trips cleanly
+                                            let combined : int array = Array.zeroCreate (ct.Length + 16)
+                                            let mutable k = 0
+                                            while k < ct.Length do combined.[k] <- ct.[k]; k <- k + 1
+                                            k <- 0
+                                            while k < 16 do combined.[ct.Length + k] <- tag16.[k]; k <- k + 1
+                                            finalOut <- combined
+                                else
+                                    let ctAndTagRes : Result<int array * int array, string> =
+                                        if tagHex.Length > 0 then
+                                            match CliCommon.hexDecode tagHex with
+                                            | Error e -> Error $"invalid -tag: {e}"
+                                            | Ok tb -> Ok (inBytes, tb)
+                                        elif inBytes.Length < 16 then
+                                            Error "AEAD ciphertext shorter than 16-byte authentication tag (supply -tag or appended tag)"
+                                        else
+                                            let ctLen = inBytes.Length - 16
+                                            let ctPart : int array = Array.zeroCreate ctLen
+                                            let tagPart : int array = Array.zeroCreate 16
+                                            let mutable k = 0
+                                            while k < ctLen do ctPart.[k] <- inBytes.[k]; k <- k + 1
+                                            k <- 0
+                                            while k < 16 do tagPart.[k] <- inBytes.[ctLen + k]; k <- k + 1
+                                            Ok (ctPart, tagPart)
+                                    match ctAndTagRes with
+                                    | Error e -> Console.ewriteln $"safessl enc: {e}"; rc <- CliCommon.cliExitError
+                                    | Ok (ctPart, tagPart) ->
+                                        let pt : int array = Array.zeroCreate ctPart.Length
+                                        let ctv = View.asReadOnly (View.ofArray ctPart)
+                                        let tv = View.asReadOnly (View.ofArray tagPart)
+                                        let ptv = View.ofArray pt
+                                        let res =
+                                            if cid = 1 then handleSymOutcome "AES-256-GCM" (Symmetric.openAes256GcmInto opts RoleGeneralAead kv ivv aadv ctv tv ptv)
+                                            elif cid = 2 then handleSymOutcome "AES-192-GCM" (Symmetric.openAes192GcmInto opts kv ivv aadv ctv tv ptv)
+                                            elif cid = 3 then handleSymOutcome "AES-256-GCM-SIV" (Symmetric.openAes256GcmSivInto opts kv ivv aadv ctv tv ptv)
+                                            elif cid = 4 then handleSymOutcome "AES-256-CCM" (Symmetric.openAes256CcmInto opts kv ivv aadv ctv tv ptv)
+                                            elif cid = 5 then handleSymOutcome "ChaCha20-Poly1305" (Symmetric.openChaCha20Poly1305Into opts RoleGeneralAead kv ivv aadv ctv tv ptv)
+                                            elif cid = 6 then handleSymOutcome "XChaCha20-Poly1305" (Symmetric.openXChaCha20Poly1305Into opts kv ivv aadv ctv tv ptv)
+                                            else handleSymOutcome "AES-128-GCM" (Symmetric.openAes128GcmInto opts RoleGeneralAead kv ivv aadv ctv tv ptv)
+                                        match res with
+                                        | Error ec -> CliCommon.zeroizeBytes pt; rc <- ec
+                                        | Ok _ -> finalOut <- pt
+                            elif cid = 7 || cid = 8 then
+                                let inv = View.asReadOnly (View.ofArray inBytes)
+                                let cap =
+                                    if not decryptMode then
+                                        if cid = 7 then inBytes.Length + 8
+                                        else
+                                            let padded = ((inBytes.Length + 7) / 8) * 8
+                                            (if padded = 0 then 8 else padded) + 8
+                                    else
+                                        if inBytes.Length >= 8 then inBytes.Length - 8 else 0
+                                let outBuf : int array = Array.zeroCreate cap
+                                let res =
+                                    if cid = 7 && not decryptMode then handleSymOutcome "AES-256-KW" (Symmetric.wrapAes256KwInto opts kv inv (View.ofArray outBuf))
+                                    elif cid = 7 then handleSymOutcome "AES-256-KW" (Symmetric.unwrapAes256KwInto opts kv inv (View.ofArray outBuf))
+                                    elif not decryptMode then handleSymOutcome "AES-256-KWP" (Symmetric.wrapAes256KwpInto opts kv inv (View.ofArray outBuf))
+                                    else handleSymOutcome "AES-256-KWP" (Symmetric.unwrapAes256KwpInto opts kv inv (View.ofArray outBuf))
+                                match res with
+                                | Error ec -> CliCommon.zeroizeBytes outBuf; rc <- ec
+                                | Ok n ->
+                                    let exact : int array = Array.zeroCreate n
+                                    let mutable k = 0
+                                    while k < n do exact.[k] <- outBuf.[k]; k <- k + 1
+                                    CliCommon.zeroizeBytes outBuf
+                                    finalOut <- exact
+                            elif cid = 10 then
+                                let outBuf : int array = Array.zeroCreate inBytes.Length
+                                match handleSymOutcome "AES-256-CTR" (Symmetric.xorAes256CtrInto opts RoleUnauthenticatedStream kv ivv (View.asReadOnly (View.ofArray inBytes)) (View.ofArray outBuf)) with
+                                | Error ec -> CliCommon.zeroizeBytes outBuf; rc <- ec
+                                | Ok _ -> finalOut <- outBuf
+                            elif cid = 11 then
+                                let outBuf : int array = Array.zeroCreate inBytes.Length
+                                let inv = View.asReadOnly (View.ofArray inBytes)
+                                let res =
+                                    if not decryptMode then handleSymOutcome "AES-256-XTS" (Symmetric.encryptAes256XtsInto opts kv ivv inv (View.ofArray outBuf))
+                                    else handleSymOutcome "AES-256-XTS" (Symmetric.decryptAes256XtsInto opts kv ivv inv (View.ofArray outBuf))
+                                match res with
+                                | Error ec -> CliCommon.zeroizeBytes outBuf; rc <- ec
+                                | Ok _ -> finalOut <- outBuf
+                            else
+                                // cid = 12 (Tier Amber decrypt-only AES-256-CBC PKCS#7)
+                                let outBuf : int array = Array.zeroCreate inBytes.Length
+                                match handleSymOutcome "AES-256-CBC-decrypt" (Symmetric.decryptAes256CbcPkcs7Into opts kv ivv (View.asReadOnly (View.ofArray inBytes)) (View.ofArray outBuf)) with
+                                | Error ec -> CliCommon.zeroizeBytes outBuf; rc <- ec
+                                | Ok n ->
+                                    let exact : int array = Array.zeroCreate n
+                                    let mutable k = 0
+                                    while k < n do exact.[k] <- outBuf.[k]; k <- k + 1
+                                    CliCommon.zeroizeBytes outBuf
+                                    finalOut <- exact
+                            CliCommon.zeroizeBytes keyBytes
+                            CliCommon.zeroizeBytes ivBytes
+                            CliCommon.zeroizeBytes aadBytes
+                            CliCommon.zeroizeBytes inBytes
+                            if rc <> CliCommon.cliExitOk then
+                                CliCommon.zeroizeBytes finalOut
+                                rc
+                            else
+                                let wr = CliCommon.writeOutputBytes outPath (View.asReadOnly (View.ofArray finalOut)) decryptMode
+                                CliCommon.zeroizeBytes finalOut
+                                match wr with
+                                | Error e -> Console.ewriteln $"safessl enc: {e}"; CliCommon.cliExitError
+                                | Ok () ->
+                                    if outTagPath.Length > 0 && tagOut.Length > 0 then
+                                        match CliCommon.writeOutputString outTagPath ((CliCommon.hexEncodeLower (View.asReadOnly (View.ofArray tagOut))) + "\n") false with
+                                        | Error e -> Console.ewriteln $"safessl enc: {e}"; CliCommon.cliExitError
+                                        | Ok () -> CliCommon.cliExitOk
+                                    else CliCommon.cliExitOk

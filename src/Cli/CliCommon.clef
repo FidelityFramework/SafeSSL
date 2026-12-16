@@ -1,0 +1,765 @@
+///{ SafeSSL.Cli.CliCommon: shared I/O, encoding, policy-flag, Tier-Red refusal,
+     and SPKI public-key helpers for the native Pure-NTU `safessl` CLI (SafeSSL#13,
+     SAFESSL-ADL-00, SAFESSL-ADL-01, SAFESSL-ADL-06, SAFESSL-ADL-08, SAFESSL-ADL-10).
+     - Zero direct raw foreign imports: uses existing Farscape-generated PosixStorage
+       and SafeSSL.Platform.Linux.LinuxAdapter bindings.
+     - Zero duplicated cryptographic math: delegates all DER/PEM/OID/policy checks
+       to SafeSSL.Policy, SafeSSL.Asn1, SafeSSL.Pkix, and SafeSSL.Pkcs.
+     - Deterministic volatile erasure on every secret error path.
+     Signature-sealed, gradeZero.
+}///
+module SafeSSL.Cli.CliCommon
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Platform.Storage.PosixStorage
+open SafeSSL.Policy.Policy
+open SafeSSL.Symmetric.Symmetric
+open SafeSSL.Asn1.Asn1
+open SafeSSL.Asn1.DerCodec
+open SafeSSL.Asn1.PemCodec
+open SafeSSL.Pkix.Pkix
+open SafeSSL.Pkix.PkixOids
+open SafeSSL.Pkcs.Pkcs
+open SafeSSL.Platform.Linux.LinuxAdapter
+
+type ParsedSpki = {
+    Alg: PkcsKeyAlg
+    PublicKey: int array
+}
+
+signature
+    val cliExitOk : int
+    val cliExitError : int
+    val cliExitPolicyRefused : int
+    val maxCliFileBytes : int
+
+    val strToBytes (s: string) : int array
+    val bytesToStr (b: ReadOnlyView<int>) : string
+    val toLowerAscii (s: string) : string
+    val strEqIgnoreCase (a: string) (b: string) : bool
+    val strStartsWith (s: string) (prefix: string) : bool
+    val strSliceFrom (s: string) (startIdx: int) : string
+    val strSliceRange (s: string) (startIdx: int) (endExclusive: int) : string
+    val strFindByte (s: string) (targetByte: int) (startIdx: int) : int
+    val parseDecimalInt (s: string) : Result<int, string>
+
+    val hexEncodeLower (data: ReadOnlyView<int>) : string
+    val hexEncodeUpper (data: ReadOnlyView<int>) : string
+    val hexEncodeColonUpper (data: ReadOnlyView<int>) : string
+    val hexDecode (s: string) : Result<int array, string>
+    val base64Encode (data: ReadOnlyView<int>) (wrap64: bool) : string
+
+    val readInputBytes (pathOpt: string) (maxBytes: int) : Result<int array, string>
+    val writeOutputBytes (pathOpt: string) (data: ReadOnlyView<int>) (isSecret: bool) : Result<unit, string>
+    val writeOutputString (pathOpt: string) (text: string) (isSecret: bool) : Result<unit, string>
+
+    val parseProfileName (name: string) : Result<SecurityProfile, string>
+    val tryConsumePolicyFlag (opts: PolicyOptions) (args: string array) (idx: int) : Result<int * PolicyOptions, string>
+    val checkTierRedFlag (arg: string) (nextArg: string) : option<string>
+    val emitTierRedRefusal (subject: string) (detail: string) : int
+    val emitPolicyError (ctx: string) (pe: PolicyError) : int
+    val emitAmberWarning (w: WarningCode) : unit
+
+    val pqSigAlgName (alg: PqSignatureAlg) : string
+    val pkcsAlgName (alg: PkcsKeyAlg) : string
+    val parsePkcsAlgName (name: string) : Result<PkcsKeyAlg, string>
+    val isTierRedAlgName (name: string) : bool
+
+    val encodeSpkiDerInto (alg: PkcsKeyAlg) (pk: ReadOnlyView<int>) (outDer: View<int>) : Result<int, string>
+    val encodeSpkiPemInto (alg: PkcsKeyAlg) (pk: ReadOnlyView<int>) (outPem: View<int>) : Result<int, string>
+    val decodeSpkiDer (opts: PolicyOptions) (der: ReadOnlyView<int>) : Result<ParsedSpki, string>
+    val decodeSpkiPemOrDer (opts: PolicyOptions) (raw: ReadOnlyView<int>) : Result<ParsedSpki, string>
+    val decodePemOrDerWithLabel (raw: ReadOnlyView<int>) (inform: string) (pemLabel: string) (maxDer: int) : Result<int array, string>
+    val zeroizeBytes (buf: int array) : unit
+end
+module CliCommon : gradeZero =
+    let cliExitOk : int = 0
+    let cliExitError : int = 1
+    let cliExitPolicyRefused : int = 2
+    let maxCliFileBytes : int = 1048576
+
+    let literal IO_CHUNK = 4096
+    let literal MODE_SECRET_0600 = 384
+    let literal MODE_PUBLIC_0644 = 420
+    let literal MAX_EINTR_RETRIES = 32
+
+    let b64Chars : int array =
+        [ 65; 66; 67; 68; 69; 70; 71; 72; 73; 74; 75; 76; 77; 78; 79; 80
+          81; 82; 83; 84; 85; 86; 87; 88; 89; 90; 97; 98; 99; 100; 101; 102
+          103; 104; 105; 106; 107; 108; 109; 110; 111; 112; 113; 114; 115; 116
+          117; 118; 119; 120; 121; 122; 48; 49; 50; 51; 52; 53; 54; 55; 56; 57
+          43; 47 ]
+
+    let zeroizeBytes (buf: int array) : unit =
+        if buf.Length > 0 then
+            Octets.zeroize (View.ofArray buf)
+            LinuxAdapter.zeroizeArrayVolatile buf
+
+    let readErrno () : int =
+        let buf : int array = Array.zeroCreate 8
+        let p = c_errno_location ()
+        let _ = c_memcpy_handle buf p 4
+        (buf.[0] &&& 255)
+        ||| ((buf.[1] &&& 255) <<< 8)
+        ||| ((buf.[2] &&& 255) <<< 16)
+        ||| ((buf.[3] &&& 255) <<< 24)
+
+    let strToBytes (s: string) : int array =
+        let raw = String.toBytes s
+        let n = raw.Length
+        let out : int array = Array.zeroCreate n
+        let mutable i = 0
+        while i < n do
+            out.[i] <- raw.[i] &&& 255
+            i <- i + 1
+        out
+
+    let bytesToStr (b: ReadOnlyView<int>) : string =
+        let n = View.length b
+        let out : int array = Array.zeroCreate n
+        let mutable i = 0
+        while i < n do
+            out.[i] <- b.[i] &&& 255
+            i <- i + 1
+        String.fromBytes out
+
+    let toLowerAscii (s: string) : string =
+        let b = strToBytes s
+        let n = b.Length
+        let mutable i = 0
+        while i < n do
+            let c = b.[i]
+            if c >= 65 && c <= 90 then
+                b.[i] <- c + 32
+            i <- i + 1
+        String.fromBytes b
+
+    let strEqIgnoreCase (a: string) (b: string) : bool =
+        toLowerAscii a = toLowerAscii b
+
+    let strStartsWith (s: string) (prefix: string) : bool =
+        let sb = strToBytes s
+        let pb = strToBytes prefix
+        if pb.Length > sb.Length then
+            false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while i < pb.Length && ok do
+                if sb.[i] <> pb.[i] then ok <- false
+                i <- i + 1
+            ok
+
+    let strSliceRange (s: string) (startIdx: int) (endExclusive: int) : string =
+        let sb = strToBytes s
+        let lo = if startIdx < 0 then 0 elif startIdx > sb.Length then sb.Length else startIdx
+        let hi = if endExclusive < lo then lo elif endExclusive > sb.Length then sb.Length else endExclusive
+        let len = hi - lo
+        let out : int array = Array.zeroCreate len
+        let mutable i = 0
+        while i < len do
+            out.[i] <- sb.[lo + i]
+            i <- i + 1
+        String.fromBytes out
+
+    let strSliceFrom (s: string) (startIdx: int) : string =
+        strSliceRange s startIdx s.Length
+
+    let strFindByte (s: string) (targetByte: int) (startIdx: int) : int =
+        let sb = strToBytes s
+        let mutable i = if startIdx < 0 then 0 else startIdx
+        let mutable found = -1
+        while i < sb.Length && found = -1 do
+            if sb.[i] = targetByte then found <- i
+            i <- i + 1
+        found
+
+    let parseDecimalInt (s: string) : Result<int, string> =
+        let b = strToBytes s
+        if b.Length = 0 || b.Length > 15 then
+            Error $"Invalid integer '{s}'"
+        else
+            let mutable acc = 0
+            let mutable ok = true
+            let mutable i = 0
+            while i < b.Length && ok do
+                let c = b.[i]
+                if c < 48 || c > 57 then
+                    ok <- false
+                else
+                    let d = c - 48
+                    if acc > 100000000000000 then
+                        ok <- false
+                    else
+                        acc <- acc * 10 + d
+                i <- i + 1
+            if ok then Ok acc
+            else Error $"Invalid non-negative integer '{s}'"
+
+    let hexNibble (n: int) (upper: bool) : int =
+        let v = n &&& 15
+        if v < 10 then 48 + v
+        elif upper then 55 + v
+        else 87 + v
+
+    let hexEncodeCore (data: ReadOnlyView<int>) (upper: bool) : string =
+        let n = View.length data
+        let out : int array = Array.zeroCreate (n * 2)
+        let mutable i = 0
+        while i < n do
+            let v = data.[i] &&& 255
+            out.[i * 2] <- hexNibble (v >>> 4) upper
+            out.[i * 2 + 1] <- hexNibble (v &&& 15) upper
+            i <- i + 1
+        String.fromBytes out
+
+    let hexEncodeLower (data: ReadOnlyView<int>) : string =
+        hexEncodeCore data false
+
+    let hexEncodeUpper (data: ReadOnlyView<int>) : string =
+        hexEncodeCore data true
+
+    let hexEncodeColonUpper (data: ReadOnlyView<int>) : string =
+        let n = View.length data
+        if n = 0 then ""
+        else
+            let out : int array = Array.zeroCreate (n * 3 - 1)
+            let mutable pos = 0
+            let mutable i = 0
+            while i < n do
+                if i > 0 then
+                    out.[pos] <- 58
+                    pos <- pos + 1
+                let v = data.[i] &&& 255
+                out.[pos] <- hexNibble (v >>> 4) true
+                out.[pos + 1] <- hexNibble (v &&& 15) true
+                pos <- pos + 2
+                i <- i + 1
+            String.fromBytes out
+
+    let decodeHexDigit (c: int) : int =
+        if c >= 48 && c <= 57 then c - 48
+        elif c >= 65 && c <= 70 then c - 55
+        elif c >= 97 && c <= 102 then c - 87
+        else -1
+
+    let hexDecode (s: string) : Result<int array, string> =
+        let sb = strToBytes s
+        // Strip optional colons (for OpenSSL colon-hex compatibility) only if valid hex digits remain
+        let clean : int array = Array.zeroCreate sb.Length
+        let mutable clen = 0
+        let mutable bad = false
+        let mutable i = 0
+        while i < sb.Length && not bad do
+            let c = sb.[i]
+            if c = 58 then
+                ()
+            elif decodeHexDigit c >= 0 then
+                clean.[clen] <- c
+                clen <- clen + 1
+            else
+                bad <- true
+            i <- i + 1
+        if bad || (clen &&& 1) <> 0 then
+            zeroizeBytes clean
+            Error "Invalid hexadecimal input"
+        else
+            let outLen = clen / 2
+            let out : int array = Array.zeroCreate outLen
+            let mutable j = 0
+            while j < outLen do
+                let hi = decodeHexDigit clean.[j * 2]
+                let lo = decodeHexDigit clean.[j * 2 + 1]
+                out.[j] <- (hi <<< 4) ||| lo
+                j <- j + 1
+            zeroizeBytes clean
+            Ok out
+
+    let base64Encode (data: ReadOnlyView<int>) (wrap64: bool) : string =
+        let n = View.length data
+        if n = 0 then ""
+        else
+            let groups = (n + 2) / 3
+            let rawChars = groups * 4
+            let extraNl = if wrap64 then (rawChars / 64) + 2 else 0
+            let out : int array = Array.zeroCreate (rawChars + extraNl)
+            let mutable pos = 0
+            let mutable lineCol = 0
+            let mutable i = 0
+            while i < n do
+                let b0 = data.[i] &&& 255
+                let has1 = i + 1 < n
+                let has2 = i + 2 < n
+                let b1 = if has1 then data.[i + 1] &&& 255 else 0
+                let b2 = if has2 then data.[i + 2] &&& 255 else 0
+                let triple = (b0 <<< 16) ||| (b1 <<< 8) ||| b2
+                let c0 = b64Chars.[(triple >>> 18) &&& 63]
+                let c1 = b64Chars.[(triple >>> 12) &&& 63]
+                let c2 = if has1 then b64Chars.[(triple >>> 6) &&& 63] else 61
+                let c3 = if has2 then b64Chars.[triple &&& 63] else 61
+                out.[pos] <- c0; pos <- pos + 1; lineCol <- lineCol + 1
+                out.[pos] <- c1; pos <- pos + 1; lineCol <- lineCol + 1
+                out.[pos] <- c2; pos <- pos + 1; lineCol <- lineCol + 1
+                out.[pos] <- c3; pos <- pos + 1; lineCol <- lineCol + 1
+                if wrap64 && lineCol = 64 && i + 3 < n then
+                    out.[pos] <- 10
+                    pos <- pos + 1
+                    lineCol <- 0
+                i <- i + 3
+            let exact : int array = Array.zeroCreate pos
+            let mutable k = 0
+            while k < pos do
+                exact.[k] <- out.[k]
+                k <- k + 1
+            String.fromBytes exact
+
+    let readAllFromFd (fd: int) (maxBytes: int) : Result<int array, string> =
+        if maxBytes <= 0 || maxBytes > maxCliFileBytes then
+            Error "Invalid read buffer bound"
+        else
+            let acc : int array = Array.zeroCreate maxBytes
+            let chunk : int array = Array.zeroCreate IO_CHUNK
+            let mutable total = 0
+            let mutable eof = false
+            let mutable errMsg = ""
+            let mutable eintr = 0
+            while not eof && errMsg.Length = 0 do
+                let n = c_read fd chunk IO_CHUNK
+                if n > 0 then
+                    eintr <- 0
+                    if total + n > maxBytes then
+                        errMsg <- $"Input exceeds maximum bounded size ({maxBytes} bytes)"
+                    else
+                        let mutable i = 0
+                        while i < n do
+                            acc.[total + i] <- chunk.[i] &&& 255
+                            i <- i + 1
+                        total <- total + n
+                elif n = 0 then
+                    eof <- true
+                else
+                    if readErrno () = EINTR && eintr < MAX_EINTR_RETRIES then
+                        eintr <- eintr + 1
+                    else
+                        errMsg <- "I/O read failure"
+            zeroizeBytes chunk
+            if errMsg.Length > 0 then
+                zeroizeBytes acc
+                Error errMsg
+            else
+                let out : int array = Array.zeroCreate total
+                let mutable i = 0
+                while i < total do
+                    out.[i] <- acc.[i]
+                    i <- i + 1
+                zeroizeBytes acc
+                Ok out
+
+    let readInputBytes (pathOpt: string) (maxBytes: int) : Result<int array, string> =
+        if pathOpt.Length = 0 || pathOpt = "-" then
+            readAllFromFd 0 maxBytes
+        else
+            match c_fopen pathOpt "rb" with
+            | None -> Error $"Cannot open input file '{pathOpt}'"
+            | Some fh ->
+                let fd = c_fileno fh
+                let res : Result<int array, string> =
+                    if fd < 0 then Error $"Invalid file descriptor for '{pathOpt}'"
+                    else readAllFromFd fd maxBytes
+                let _ = c_fclose fh
+                res
+
+    let writeAllToFd (fd: int) (data: ReadOnlyView<int>) : Result<unit, string> =
+        let total = View.length data
+        let chunk : int array = Array.zeroCreate IO_CHUNK
+        let mutable off = 0
+        let mutable errMsg = ""
+        let mutable eintr = 0
+        while off < total && errMsg.Length = 0 do
+            let rem = total - off
+            let take = if rem > IO_CHUNK then IO_CHUNK else rem
+            let mutable i = 0
+            while i < take do
+                chunk.[i] <- data.[off + i] &&& 255
+                i <- i + 1
+            let w =
+                if take > 0 && take <= chunk.Length then c_write fd chunk take
+                else -1
+            if w > 0 then
+                eintr <- 0
+                off <- off + w
+            elif w = 0 then
+                errMsg <- "Short zero-byte write failure"
+            else
+                if readErrno () = EINTR && eintr < MAX_EINTR_RETRIES then
+                    eintr <- eintr + 1
+                else
+                    errMsg <- "I/O write failure"
+        zeroizeBytes chunk
+        if errMsg.Length > 0 then Error errMsg
+        else Ok ()
+
+    let writeOutputBytes (pathOpt: string) (data: ReadOnlyView<int>) (isSecret: bool) : Result<unit, string> =
+        if pathOpt.Length = 0 || pathOpt = "-" then
+            writeAllToFd 1 data
+        else
+            let mutable preErr = ""
+            if isSecret then
+                // Unlink any pre-existing path or symlink first so creat(0600) enforces fresh 0600 permissions.
+                // Refuse to overwrite if unlink fails for any reason other than ENOENT (errno=2).
+                let uRc = c_unlink pathOpt
+                if uRc <> 0 && readErrno () <> 2 then
+                    preErr <- $"Refusing to write secret output '{pathOpt}': unable to unlink existing path safely"
+            if preErr.Length > 0 then
+                Error preErr
+            else
+                let mode = if isSecret then MODE_SECRET_0600 else MODE_PUBLIC_0644
+                let fd = c_creat pathOpt mode
+                if fd < 0 then
+                    Error $"Cannot create output file '{pathOpt}'"
+                else
+                    let res = writeAllToFd fd data
+                    let closeRc = c_close fd
+                    match res with
+                    | Ok () when closeRc = 0 -> Ok ()
+                    | Ok () ->
+                        if isSecret then
+                            let _ = c_unlink pathOpt
+                            ()
+                        Error $"I/O close failure on '{pathOpt}'"
+                    | Error e ->
+                        if isSecret then
+                            let _ = c_unlink pathOpt
+                            ()
+                        Error e
+
+    let writeOutputString (pathOpt: string) (text: string) (isSecret: bool) : Result<unit, string> =
+        let b = strToBytes text
+        let res = writeOutputBytes pathOpt (View.asReadOnly (View.ofArray b)) isSecret
+        if isSecret then zeroizeBytes b
+        res
+
+    let parseProfileName (name: string) : Result<SecurityProfile, string> =
+        let low = toLowerAscii name
+        if low = "default-pq" || low = "default" || low = "defaultpq" then Ok ProfileDefaultPq
+        elif low = "pure-pq" || low = "purepq" then Ok ProfilePurePq
+        elif low = "pq-strict" || low = "pqstrict" then Ok ProfilePqStrict
+        elif low = "cnsa-2.0" || low = "cnsa20" || low = "cnsa2.0" then Ok ProfileCnsa20
+        elif low = "nist-interop" || low = "nist-general-interop" then Ok ProfileNistGeneralInterop
+        else Error $"Unknown security profile '{name}' (expected: default-pq, pure-pq, pq-strict, cnsa-2.0, nist-interop)"
+
+    let tryConsumePolicyFlag (opts: PolicyOptions) (args: string array) (idx: int) : Result<int * PolicyOptions, string> =
+        if idx < 0 || idx >= args.Length then
+            Error "Policy flag index out of bounds"
+        else
+        let a = args.[idx]
+        if a = "--pq-pure" || a = "-pq-pure" then
+            Ok (idx + 1, { opts with Profile = ProfilePurePq })
+        elif a = "--cnsa-2.0" || a = "-cnsa-2.0" then
+            Ok (idx + 1, { opts with Profile = ProfileCnsa20 })
+        elif a = "--pq-strict" || a = "-pq-strict" then
+            Ok (idx + 1, { opts with Profile = ProfilePqStrict })
+        elif a = "--profile" || a = "-profile" then
+            if idx + 1 >= args.Length then
+                Error "Missing value for --profile"
+            else
+                match parseProfileName args.[idx + 1] with
+                | Error e -> Error e
+                | Ok prof -> Ok (idx + 2, { opts with Profile = prof })
+        elif a = "--allow-aes128" || a = "-allow-aes128" then
+            Ok (idx + 1, { opts with AllowAes128 = true })
+        elif a = "--allow-unauthenticated" || a = "-allow-unauthenticated" then
+            Ok (idx + 1, { opts with AllowUnauthenticatedModes = true })
+        elif a = "--allow-legacy-cbc-decrypt" || a = "-allow-legacy-cbc-decrypt" then
+            Ok (idx + 1, { opts with AllowLegacyCbcDecrypt = true })
+        elif a = "--allow-non-crypto-checksums" || a = "-allow-non-crypto-checksums" then
+            Ok (idx + 1, { opts with AllowNonCryptoChecksums = true })
+        else
+            Ok (idx, opts)
+
+    let isTierRedAlgName (name: string) : bool =
+        let low = toLowerAscii name
+        low = "rsa" || low = "rsa-pss" || low = "rsassa-pss"
+        || low = "ec" || low = "ecdsa" || low = "ecdh"
+        || low = "ed25519" || low = "ed448" || low = "x25519" || low = "x448"
+        || low = "dsa" || low = "dh" || low = "dhx"
+        || low = "prime256v1" || low = "secp256r1" || low = "p-256" || low = "p256"
+        || low = "secp384r1" || low = "p-384" || low = "p384"
+        || low = "secp521r1" || low = "p-521" || low = "p521"
+        || low = "secp256r1mlkem768" || low = "secp384r1mlkem1024"
+        || low = "ml-kem-512" || low = "mlkem512"
+        || low = "des" || low = "des3" || low = "des-ede3" || low = "des-ede3-cbc"
+        || low = "rc4" || low = "rc2" || low = "bf" || low = "blowfish"
+        || low = "aes-128-ecb" || low = "aes-192-ecb" || low = "aes-256-ecb"
+        || low = "aes-128-cbc" || low = "aes-192-cbc"
+
+    let checkTierRedFlag (arg: string) (nextArg: string) : option<string> =
+        let low = toLowerAscii arg
+        if low = "-tls1" || low = "-tls1_1" || low = "-tls1_2" || low = "-ssl2" || low = "-ssl3" || low = "-no_tls1_3" then
+            Some $"Protocol option '{arg}' is Tier Red (permanently excluded by SAFESSL-ADL-00: SafeSSL enforces TLS 1.3 only)"
+        elif low = "-rsa" || low = "-ecparam" || low = "-dsa" || low = "-dhparam" then
+            Some $"Classical public-key option '{arg}' is Tier Red (permanently retired by SAFESSL-ADL-00 / SAFESSL-ADL-01)"
+        elif low = "-engine" then
+            Some "Dynamic ENGINE loading ('-engine') is Tier Red (permanently excluded by SAFESSL-ADL-00)"
+        elif low = "-des" || low = "-des3" || low = "-des-ede3" || low = "-des-ede3-cbc"
+             || low = "-rc4" || low = "-rc2" || low = "-bf" || low = "-bf-cbc"
+             || low = "-aes-128-ecb" || low = "-aes-192-ecb" || low = "-aes-256-ecb"
+             || low = "-aes-128-cbc" || low = "-aes-192-cbc" then
+            Some $"Symmetric cipher '{arg}' is Tier Red (permanently excluded by SAFESSL-ADL-00 three-tier primitive rubric)"
+        elif (low = "-name" || low = "-curve") && isTierRedAlgName nextArg then
+            Some $"Classical curve '{nextArg}' is Tier Red (permanently retired by SAFESSL-ADL-00 / SAFESSL-ADL-01)"
+        else
+            None
+
+    let emitTierRedRefusal (subject: string) (detail: string) : int =
+        Console.ewriteln $"SAFESSL_POLICY_ERROR [TIER_RED] ({subject}): {detail} [SafeSSL three-tier primitive rubric: SAFESSL-ADL-00 / SAFESSL-ADL-01 / SAFESSL-ADL-10]"
+        cliExitPolicyRefused
+
+    let emitPolicyError (ctx: string) (pe: PolicyError) : int =
+        let msg =
+            match pe with
+            | ErrLegacyClassicalKeyRetired ->
+                "TIER_RED_LEGACY_CLASSICAL_KEY_RETIRED: classical public-key algorithm/curve retired under SAFESSL-ADL-01"
+            | ErrTierRedPermanentlyExcluded ->
+                "TIER_RED_PERMANENTLY_EXCLUDED: primitive or protocol permanently excluded under SAFESSL-ADL-00"
+            | ErrAmberOptInRequired ->
+                "TIER_AMBER_OPT_IN_REQUIRED: Tier Amber primitive requires explicit opt-in flag under SAFESSL-ADL-10"
+            | ErrBlockedByProfile ->
+                "PROFILE_BLOCKED: primitive disallowed by active security profile (CNSA-2.0 / PQ-STRICT / PURE-PQ)"
+            | ErrProhibitedForUsageRole ->
+                "ROLE_PROHIBITED: primitive prohibited for requested cryptographic usage role under SAFESSL-ADL-10"
+            | ErrHybridDisabledInPurePq ->
+                "HYBRID_DISABLED_IN_PURE_PQ: hybrid key exchange disabled under pure-PQ / PQ-strict profile (SAFESSL-ADL-04)"
+        Console.ewriteln $"SAFESSL_POLICY_ERROR ({ctx}): {msg} [SafeSSL three-tier primitive rubric]"
+        cliExitPolicyRefused
+
+    let emitAmberWarning (w: WarningCode) : unit =
+        let tag = Symmetric.warningCodeString w
+        if tag.Length > 0 then
+            let adv = Symmetric.warningAdvisory w
+            Console.ewriteln $"{tag}: {adv}"
+
+    let pqSigAlgName (alg: PqSignatureAlg) : string =
+        match alg with
+        | AlgMlDsa44 -> "ML-DSA-44"
+        | AlgMlDsa65 -> "ML-DSA-65"
+        | AlgMlDsa87 -> "ML-DSA-87"
+        | AlgSlhDsaSha2_128s -> "SLH-DSA-SHA2-128s"
+        | AlgSlhDsaSha2_128f -> "SLH-DSA-SHA2-128f"
+        | AlgSlhDsaSha2_192s -> "SLH-DSA-SHA2-192s"
+        | AlgSlhDsaSha2_192f -> "SLH-DSA-SHA2-192f"
+        | AlgSlhDsaSha2_256s -> "SLH-DSA-SHA2-256s"
+        | AlgSlhDsaSha2_256f -> "SLH-DSA-SHA2-256f"
+        | AlgSlhDsaShake_128s -> "SLH-DSA-SHAKE-128s"
+        | AlgSlhDsaShake_128f -> "SLH-DSA-SHAKE-128f"
+        | AlgSlhDsaShake_192s -> "SLH-DSA-SHAKE-192s"
+        | AlgSlhDsaShake_192f -> "SLH-DSA-SHAKE-192f"
+        | AlgSlhDsaShake_256s -> "SLH-DSA-SHAKE-256s"
+        | AlgSlhDsaShake_256f -> "SLH-DSA-SHAKE-256f"
+        | AlgFnDsa512 -> "FN-DSA-512"
+        | AlgFnDsa1024 -> "FN-DSA-1024"
+
+    let pkcsAlgName (alg: PkcsKeyAlg) : string =
+        match alg with
+        | KeyMlKem768 -> "ML-KEM-768"
+        | KeyMlKem1024 -> "ML-KEM-1024"
+        | KeySignature s -> pqSigAlgName s
+
+    let parsePkcsAlgName (name: string) : Result<PkcsKeyAlg, string> =
+        let low = toLowerAscii name
+        if low = "ml-kem-768" || low = "mlkem768" then Ok KeyMlKem768
+        elif low = "ml-kem-1024" || low = "mlkem1024" then Ok KeyMlKem1024
+        elif low = "ml-dsa-44" || low = "mldsa44" then Ok (KeySignature AlgMlDsa44)
+        elif low = "ml-dsa-65" || low = "mldsa65" then Ok (KeySignature AlgMlDsa65)
+        elif low = "ml-dsa-87" || low = "mldsa87" then Ok (KeySignature AlgMlDsa87)
+        elif low = "slh-dsa-sha2-128s" then Ok (KeySignature AlgSlhDsaSha2_128s)
+        elif low = "slh-dsa-sha2-128f" then Ok (KeySignature AlgSlhDsaSha2_128f)
+        elif low = "slh-dsa-sha2-192s" then Ok (KeySignature AlgSlhDsaSha2_192s)
+        elif low = "slh-dsa-sha2-192f" then Ok (KeySignature AlgSlhDsaSha2_192f)
+        elif low = "slh-dsa-sha2-256s" then Ok (KeySignature AlgSlhDsaSha2_256s)
+        elif low = "slh-dsa-sha2-256f" then Ok (KeySignature AlgSlhDsaSha2_256f)
+        elif low = "slh-dsa-shake-128s" then Ok (KeySignature AlgSlhDsaShake_128s)
+        elif low = "slh-dsa-shake-128f" then Ok (KeySignature AlgSlhDsaShake_128f)
+        elif low = "slh-dsa-shake-192s" then Ok (KeySignature AlgSlhDsaShake_192s)
+        elif low = "slh-dsa-shake-192f" then Ok (KeySignature AlgSlhDsaShake_192f)
+        elif low = "slh-dsa-shake-256s" then Ok (KeySignature AlgSlhDsaShake_256s)
+        elif low = "slh-dsa-shake-256f" then Ok (KeySignature AlgSlhDsaShake_256f)
+        elif low = "fn-dsa-512" || low = "fndsa512" || low = "falcon-512" then Ok (KeySignature AlgFnDsa512)
+        elif low = "fn-dsa-1024" || low = "fndsa1024" || low = "falcon-1024" then Ok (KeySignature AlgFnDsa1024)
+        else Error $"Unsupported key algorithm '{name}'"
+
+    let encodeSpkiDerInto (alg: PkcsKeyAlg) (pk: ReadOnlyView<int>) (outDer: View<int>) : Result<int, string> =
+        let expLen = Pkcs.expectedPublicKeyBytesOf alg
+        if View.length pk <> expLen then
+            Error $"Invalid public key length for {pkcsAlgName alg}: expected {expLen}, got {View.length pk}"
+        else
+            let oidBuf : int array = Array.zeroCreate 32
+            match Pkcs.writeAlgOidBytesInto alg (View.ofArray oidBuf) with
+            | Error _ -> Error "Failed to encode algorithm OID"
+            | Ok oidLen ->
+                let oidV = View.asReadOnly (View.slice 0 (oidLen - 1) (View.ofArray oidBuf))
+                match DerCodec.initWriter 64 with
+                | Error _ -> Error "Failed to initialize OID writer"
+                | Ok oidW ->
+                    match DerCodec.writeOidBytes oidW oidV with
+                    | Error _ -> DerCodec.zeroizeWriter oidW; Error "Failed to write OID TLV"
+                    | Ok () ->
+                        let oidTlvLen = DerCodec.writerLength oidW
+                        let oidTlv : int array = Array.zeroCreate oidTlvLen
+                        let copyOid = DerCodec.copyWriterInto oidW (View.ofArray oidTlv)
+                        DerCodec.zeroizeWriter oidW
+                        match copyOid with
+                        | Error _ -> Error "Failed to copy OID TLV"
+                        | Ok _ ->
+                            match DerCodec.initWriter (expLen + 128) with
+                            | Error _ -> Error "Failed to initialize SPKI body writer"
+                            | Ok bodyW ->
+                                let r1 = DerCodec.writeSequence bodyW (View.asReadOnly (View.ofArray oidTlv))
+                                let r2 : Result<unit, Asn1Error> =
+                                    match r1 with
+                                    | Error e -> Error e
+                                    | Ok () -> DerCodec.writeBitString bodyW 0 pk
+                                match r2 with
+                                | Error _ -> DerCodec.zeroizeWriter bodyW; Error "Failed to write SPKI fields"
+                                | Ok () ->
+                                    let bodyLen = DerCodec.writerLength bodyW
+                                    let bodyBuf : int array = Array.zeroCreate bodyLen
+                                    let copyBody = DerCodec.copyWriterInto bodyW (View.ofArray bodyBuf)
+                                    DerCodec.zeroizeWriter bodyW
+                                    match copyBody with
+                                    | Error _ -> Error "Failed to copy SPKI body"
+                                    | Ok _ ->
+                                        match DerCodec.initWriter (bodyLen + 16) with
+                                        | Error _ -> Error "Failed to initialize SPKI outer writer"
+                                        | Ok outW ->
+                                            let rw = DerCodec.writeSequence outW (View.asReadOnly (View.ofArray bodyBuf))
+                                            let res =
+                                                match rw with
+                                                | Error _ -> Error "Failed to wrap SPKI SEQUENCE"
+                                                | Ok () ->
+                                                    match DerCodec.copyWriterInto outW outDer with
+                                                    | Error _ -> Error "Output buffer too small for SPKI DER"
+                                                    | Ok n -> Ok n
+                                            DerCodec.zeroizeWriter outW
+                                            res
+
+    let encodeSpkiPemInto (alg: PkcsKeyAlg) (pk: ReadOnlyView<int>) (outPem: View<int>) : Result<int, string> =
+        let derBuf : int array = Array.zeroCreate 4096
+        match encodeSpkiDerInto alg pk (View.ofArray derBuf) with
+        | Error e -> Error e
+        | Ok derLen ->
+            let lbl = strToBytes "PUBLIC KEY"
+            let derV = View.asReadOnly (View.slice 0 (derLen - 1) (View.ofArray derBuf))
+            match PemCodec.pemEncodeInto (View.asReadOnly (View.ofArray lbl)) derV outPem with
+            | Error _ -> Error "Output buffer too small for SPKI PEM"
+            | Ok pemLen -> Ok pemLen
+
+    let decodeSpkiDer (opts: PolicyOptions) (der: ReadOnlyView<int>) : Result<ParsedSpki, string> =
+        match Asn1.initDecoderForSlice der with
+        | Error _ -> Error "Invalid SPKI DER octets"
+        | Ok dec ->
+            match DerCodec.enterSequence dec with
+            | Error _ -> Asn1.retireDecoder dec; Error "Expected SPKI outer SEQUENCE"
+            | Ok bodyDec ->
+                let outerTailOk =
+                    match Asn1.remaining dec with
+                    | Ok 0 -> true
+                    | _ -> false
+                if not outerTailOk then
+                    Asn1.retireDecoder bodyDec; Asn1.retireDecoder dec
+                    Error "Trailing bytes after SPKI SEQUENCE"
+                else
+                    match DerCodec.enterSequence bodyDec with
+                    | Error _ -> Asn1.retireDecoder bodyDec; Asn1.retireDecoder dec; Error "Expected SPKI AlgorithmIdentifier"
+                    | Ok algDec ->
+                        match DerCodec.readOid algDec with
+                        | Error _ -> Asn1.retireDecoder algDec; Asn1.retireDecoder bodyDec; Asn1.retireDecoder dec; Error "Expected SPKI algorithm OID"
+                        | Ok oidTok ->
+                            let algRemOk =
+                                match Asn1.remaining algDec with
+                                | Ok 0 -> true
+                                | _ -> false
+                            if not algRemOk then
+                                Asn1.retireDecoder algDec; Asn1.retireDecoder bodyDec; Asn1.retireDecoder dec
+                                Error "PQ SPKI AlgorithmIdentifier MUST omit parameters"
+                            else
+                                let algRes = Pkcs.classifyPkcsAlgorithmOid algDec oidTok
+                                match algRes with
+                                | Error (PkcsPolicyRejected pe) ->
+                                    Asn1.retireDecoder algDec; Asn1.retireDecoder bodyDec; Asn1.retireDecoder dec
+                                    Error $"SPKI policy rejected (code={Pkcs.pkcsErrCode (PkcsPolicyRejected pe)})"
+                                | Error _ ->
+                                    Asn1.retireDecoder algDec; Asn1.retireDecoder bodyDec; Asn1.retireDecoder dec
+                                    Error "Unsupported or Tier Red SPKI algorithm OID"
+                                | Ok alg ->
+                                    match Pkcs.checkKeyAlgorithm opts alg with
+                                    | Error _ ->
+                                        Asn1.retireDecoder algDec; Asn1.retireDecoder bodyDec; Asn1.retireDecoder dec
+                                        Error $"SPKI algorithm {pkcsAlgName alg} disallowed by active security profile"
+                                    | Ok _ ->
+                                        match DerCodec.readBitString bodyDec with
+                                        | Error _ ->
+                                            Asn1.retireDecoder bodyDec; Asn1.retireDecoder dec
+                                            Error "Expected SPKI subjectPublicKey BIT STRING"
+                                        | Ok bsTok ->
+                                            let tailOk =
+                                                match Asn1.remaining bodyDec with
+                                                | Ok 0 -> true
+                                                | _ -> false
+                                            let expLen = Pkcs.expectedPublicKeyBytesOf alg
+                                            if not tailOk || bsTok.UnusedBits <> 0 || bsTok.BytesLength <> expLen then
+                                                Asn1.retireDecoder bodyDec; Asn1.retireDecoder dec
+                                                Error "Malformed SPKI subjectPublicKey BIT STRING"
+                                            else
+                                                let pkArr : int array = Array.zeroCreate expLen
+                                                let copyRes = Asn1.copyBoundRangeInto bodyDec bsTok.BytesStart expLen (View.ofArray pkArr)
+                                                Asn1.retireDecoder bodyDec
+                                                Asn1.retireDecoder dec
+                                                match copyRes with
+                                                | Error _ -> Error "Failed to copy SPKI public key bytes"
+                                                | Ok _ -> Ok { Alg = alg; PublicKey = pkArr }
+
+    let hasPemPrefix (raw: ReadOnlyView<int>) : bool =
+        let n = View.length raw
+        if n < 11 then false
+        else
+            raw.[0] = 45 && raw.[1] = 45 && raw.[2] = 45 && raw.[3] = 45 && raw.[4] = 45
+            && raw.[5] = 66 && raw.[6] = 69 && raw.[7] = 71 && raw.[8] = 73 && raw.[9] = 78 && raw.[10] = 32
+
+    let decodePemOrDerWithLabel (raw: ReadOnlyView<int>) (inform: string) (pemLabel: string) (maxDer: int) : Result<int array, string> =
+        let fmt = toLowerAscii inform
+        let usePem =
+            if fmt = "pem" then true
+            elif fmt = "der" then false
+            else hasPemPrefix raw
+        if not usePem then
+            let n = View.length raw
+            if n <= 0 || n > maxDer then
+                Error "DER input empty or exceeds maximum length"
+            else
+                let out : int array = Array.zeroCreate n
+                let mutable i = 0
+                while i < n do
+                    out.[i] <- raw.[i] &&& 255
+                    i <- i + 1
+                Ok out
+        else
+            let lbl = strToBytes pemLabel
+            let derBuf : int array = Array.zeroCreate maxDer
+            match PemCodec.pemDecodeInto raw (View.asReadOnly (View.ofArray lbl)) (View.ofArray derBuf) with
+            | Error _ ->
+                zeroizeBytes derBuf
+                Error $"Invalid PEM input (expected label '{pemLabel}')"
+            | Ok derLen ->
+                let out : int array = Array.zeroCreate derLen
+                let mutable i = 0
+                while i < derLen do
+                    out.[i] <- derBuf.[i]
+                    i <- i + 1
+                zeroizeBytes derBuf
+                Ok out
+
+    let decodeSpkiPemOrDer (opts: PolicyOptions) (raw: ReadOnlyView<int>) : Result<ParsedSpki, string> =
+        match decodePemOrDerWithLabel raw "auto" "PUBLIC KEY" 4096 with
+        | Error e -> Error e
+        | Ok der -> decodeSpkiDer opts (View.asReadOnly (View.ofArray der))

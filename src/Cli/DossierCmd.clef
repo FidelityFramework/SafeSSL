@@ -1,0 +1,348 @@
+///{ SafeSSL.Cli.DossierCmd: offline Proof Substantiation Dossier (`clef.dossier.v1`)
+     inspector and cryptographic signature verifier (`safessl dossier inspect|verify`,
+     SafeSSL#13, SAFESSL-ADL-03, SAFESSL-ADL-09).
+     - Strict bounded flat scanner over raw JSON bytes (zero recursion, zero heap trees).
+     - Validates real `clef.dossier.v1` JSON fields emitted by `clef compile --emit-dossier`:
+       schema == "clef.dossier.v1", admissionVerdict in {"admitted", "admitted_with_open_assumptions"}
+       (or strictly "admitted" + obligationsPending == 0 under --strict),
+       obligationsViolated == 0, contractsRefuted == 0, contractsUnsettled == 0,
+       and presence of "guarantees" array.
+     - Optionally verifies offline PQ release signature (ML-DSA / SLH-DSA / FN-DSA)
+       over the exact raw dossier file bytes via SafeSSL.Pkix.X509Verify.
+     Signature-sealed, gradeZero.
+}///
+module SafeSSL.Cli.DossierCmd
+
+open SafeSSL.Policy.Policy
+open SafeSSL.Pkix.Pkix
+open SafeSSL.Pkix.PkixOids
+open SafeSSL.Pkix.X509Verify
+open SafeSSL.Pkcs.Pkcs
+open SafeSSL.Cli.CliCommon
+
+type ParsedDossierSummary = {
+    Schema: string
+    AdmissionVerdict: string
+    ObligationsTotal: int
+    ObligationsStatic: int
+    ObligationsSolver: int
+    ObligationsPending: int
+    ObligationsViolated: int
+    ContractsTotal: int
+    ContractsProved: int
+    ContractsRefuted: int
+    ContractsUnsettled: int
+    ExternAssumptions: int
+    HasGuarantees: bool
+}
+
+signature
+    val cmdDossier (args: string array) : int
+end
+module DossierCmd : gradeZero =
+    let isWs (c: int) : bool =
+        c = 32 || c = 9 || c = 10 || c = 13
+
+    let skipWs (buf: ReadOnlyView<int>) (pos: int) : int =
+        let n = View.length buf
+        let mutable p = pos
+        while p < n && isWs buf.[p] do
+            p <- p + 1
+        p
+
+    // Find `"key"` followed by optional whitespace and `:` outside string values; returns index after `:`.
+    let findJsonKeyValueStart (buf: ReadOnlyView<int>) (key: string) : int =
+        let n = View.length buf
+        let kb = CliCommon.strToBytes key
+        let klen = kb.Length
+        let mutable i = 0
+        let mutable found = -1
+        let mutable inStr = false
+        while i < n && found = -1 do
+            let c = buf.[i]
+            if not inStr then
+                if c = 34 then
+                    if i + 1 + klen < n && buf.[i + 1 + klen] = 34 then
+                        let mutable eq = true
+                        let mutable j = 0
+                        while j < klen && eq do
+                            if buf.[i + 1 + j] <> kb.[j] then eq <- false
+                            j <- j + 1
+                        if eq then
+                            let afterQuote = skipWs buf (i + 2 + klen)
+                            if afterQuote < n && buf.[afterQuote] = 58 then
+                                found <- skipWs buf (afterQuote + 1)
+                    if found = -1 then
+                        inStr <- true
+                        i <- i + 1
+                else
+                    i <- i + 1
+            else
+                if c = 92 && i + 1 < n then
+                    i <- i + 2
+                elif c = 34 then
+                    inStr <- false
+                    i <- i + 1
+                else
+                    i <- i + 1
+        found
+
+    let parseJsonStringAt (buf: ReadOnlyView<int>) (pos: int) : Result<string, string> =
+        let n = View.length buf
+        if pos < 0 || pos >= n || buf.[pos] <> 34 then
+            Error "Expected JSON string value"
+        else
+            let mutable p = pos + 1
+            let out : int array = Array.zeroCreate 256
+            let mutable olen = 0
+            let mutable closed = false
+            let mutable bad = false
+            while p < n && not closed && not bad do
+                let c = buf.[p]
+                if c = 34 then
+                    closed <- true
+                elif c = 92 || c < 32 then
+                    bad <- true
+                elif olen >= 256 then
+                    bad <- true
+                else
+                    out.[olen] <- c
+                    olen <- olen + 1
+                    p <- p + 1
+            if not closed || bad then Error "Malformed JSON string value"
+            else
+                let exact : int array = Array.zeroCreate olen
+                let mutable k = 0
+                while k < olen do exact.[k] <- out.[k]; k <- k + 1
+                Ok (String.fromBytes exact)
+
+    let parseJsonIntAt (buf: ReadOnlyView<int>) (pos: int) : Result<int, string> =
+        let n = View.length buf
+        if pos < 0 || pos >= n then
+            Error "Expected JSON integer value"
+        else
+            let mutable p = pos
+            let mutable acc = 0
+            let mutable digits = 0
+            while p < n && buf.[p] >= 48 && buf.[p] <= 57 && digits < 15 do
+                acc <- acc * 10 + (buf.[p] - 48)
+                digits <- digits + 1
+                p <- p + 1
+            if digits = 0 then
+                Error "Expected non-negative JSON integer"
+            else
+                let after = skipWs buf p
+                if after < n && (buf.[after] = 44 || buf.[after] = 125 || buf.[after] = 93) then
+                    Ok acc
+                else
+                    Error "Malformed JSON integer delimiter"
+
+    let parseReqIntField (buf: ReadOnlyView<int>) (key: string) : Result<int, string> =
+        let pos = findJsonKeyValueStart buf key
+        if pos < 0 then Error $"Missing required summary field '{key}'"
+        else parseJsonIntAt buf pos
+
+    let parseOptIntField (buf: ReadOnlyView<int>) (key: string) : Result<int, string> =
+        let pos = findJsonKeyValueStart buf key
+        if pos < 0 then Ok 0
+        else parseJsonIntAt buf pos
+
+    let hasNonEmptyFalsifiedArray (buf: ReadOnlyView<int>) : bool =
+        let pos = findJsonKeyValueStart buf "falsified"
+        if pos < 0 || pos >= View.length buf || buf.[pos] <> 91 then false
+        else
+            let next = skipWs buf (pos + 1)
+            next < View.length buf && buf.[next] <> 93
+
+    let hasDisallowedStatus (buf: ReadOnlyView<int>) (badVal: string) : bool =
+        let n = View.length buf
+        let kb = CliCommon.strToBytes badVal
+        let klen = kb.Length
+        let mutable i = 0
+        let mutable hit = false
+        while i + klen <= n && not hit do
+            let mutable eq = true
+            let mutable j = 0
+            while j < klen && eq do
+                if buf.[i + j] <> kb.[j] then eq <- false
+                j <- j + 1
+            if eq then hit <- true
+            i <- i + 1
+        hit
+
+    let parseDossierJson (buf: ReadOnlyView<int>) : Result<ParsedDossierSummary, string> =
+        let n = View.length buf
+        let s0 = skipWs buf 0
+        let mutable lastIdx = n - 1
+        while lastIdx >= 0 && isWs buf.[lastIdx] do
+            lastIdx <- lastIdx - 1
+        if s0 >= n || buf.[s0] <> 123 || lastIdx < s0 || buf.[lastIdx] <> 125 then
+            Error "Dossier is not a complete JSON object"
+        elif hasNonEmptyFalsifiedArray buf then
+            Error "Dossier contains non-empty 'falsified' array"
+        elif hasDisallowedStatus buf "\"status\":\"refuted\"" || hasDisallowedStatus buf "\"status\": \"refuted\""
+             || hasDisallowedStatus buf "\"status\":\"violated\"" || hasDisallowedStatus buf "\"status\": \"violated\"" then
+            Error "Dossier contains refuted or violated guarantee status"
+        else
+            let schemaPos = findJsonKeyValueStart buf "schema"
+            let verdictPos = findJsonKeyValueStart buf "admissionVerdict"
+            let guarPos = findJsonKeyValueStart buf "guarantees"
+            if schemaPos < 0 || verdictPos < 0 || guarPos < 0 then
+                Error "Missing required clef.dossier.v1 fields (schema, admissionVerdict, guarantees)"
+            else
+                match parseJsonStringAt buf schemaPos with
+                | Error e -> Error $"Invalid schema field: {e}"
+                | Ok schemaStr ->
+                    match parseJsonStringAt buf verdictPos with
+                    | Error e -> Error $"Invalid admissionVerdict field: {e}"
+                    | Ok verdictStr ->
+                        match parseReqIntField buf "obligationsTotal", parseReqIntField buf "obligationsStatic", parseReqIntField buf "obligationsSolver", parseReqIntField buf "obligationsPending", parseReqIntField buf "obligationsViolated" with
+                        | Ok obTot, Ok obStat, Ok obSolv, Ok obPend, Ok violCnt ->
+                            match parseReqIntField buf "contractsTotal", parseReqIntField buf "contractsProved", parseReqIntField buf "contractsRefuted", parseReqIntField buf "contractsUnsettled", parseOptIntField buf "externAssumptions" with
+                            | Ok cTot, Ok cProv, Ok refCnt, Ok cUnset, Ok extAssump ->
+                                if obStat + obSolv + obPend + violCnt <> obTot then
+                                    Error $"Inconsistent obligation summary counts ({obStat}+{obSolv}+{obPend}+{violCnt} <> {obTot})"
+                                elif cProv + refCnt + cUnset <> cTot then
+                                    Error $"Inconsistent contract summary counts ({cProv}+{refCnt}+{cUnset} <> {cTot})"
+                                else
+                                    let hasGuar = guarPos >= 0 && guarPos < n && buf.[guarPos] = 91
+                                    Ok {
+                                        Schema = schemaStr
+                                        AdmissionVerdict = verdictStr
+                                        ObligationsTotal = obTot
+                                        ObligationsStatic = obStat
+                                        ObligationsSolver = obSolv
+                                        ObligationsPending = obPend
+                                        ObligationsViolated = violCnt
+                                        ContractsTotal = cTot
+                                        ContractsProved = cProv
+                                        ContractsRefuted = refCnt
+                                        ContractsUnsettled = cUnset
+                                        ExternAssumptions = extAssump
+                                        HasGuarantees = hasGuar
+                                    }
+                            | Error e, _, _, _, _ -> Error e
+                            | _, Error e, _, _, _ -> Error e
+                            | _, _, Error e, _, _ -> Error e
+                            | _, _, _, Error e, _ -> Error e
+                            | _, _, _, _, Error e -> Error e
+                        | Error e, _, _, _, _ -> Error e
+                        | _, Error e, _, _, _ -> Error e
+                        | _, _, Error e, _, _ -> Error e
+                        | _, _, _, Error e, _ -> Error e
+                        | _, _, _, _, Error e -> Error e
+
+    let cmdDossier (args: string array) : int =
+        let mutable opts = Policy.defaultOptions
+        let mutable subCmd = ""
+        let mutable dossierPath = ""
+        let mutable sigPath = ""
+        let mutable pubKeyPath = ""
+        let mutable strictZeroPending = false
+        let mutable i = 1
+        let mutable errCode = 0
+        while i < args.Length && errCode = 0 do
+            let a = args.[i]
+            let low = CliCommon.toLowerAscii a
+            let nxt = if i + 1 < args.Length then args.[i + 1] else ""
+            match CliCommon.checkTierRedFlag a nxt with
+            | Some reason -> errCode <- CliCommon.emitTierRedRefusal "dossier" reason
+            | None ->
+                match CliCommon.tryConsumePolicyFlag opts args i with
+                | Error e -> Console.ewriteln $"safessl dossier: {e}"; errCode <- CliCommon.cliExitError
+                | Ok (ni, nopts) ->
+                    if ni <> i then
+                        opts <- nopts; i <- ni
+                    elif (low = "inspect" || low = "verify") && subCmd.Length = 0 then
+                        subCmd <- low; i <- i + 1
+                    elif low = "--strict" || low = "--require-zero-pending" then
+                        strictZeroPending <- true; i <- i + 1
+                    elif (low = "--sig" || low = "-sig") && i + 1 < args.Length then
+                        sigPath <- args.[i + 1]; i <- i + 2
+                    elif (low = "--pubkey" || low = "-pubkey") && i + 1 < args.Length then
+                        pubKeyPath <- args.[i + 1]; i <- i + 2
+                    elif not (CliCommon.strStartsWith a "-") && dossierPath.Length = 0 then
+                        dossierPath <- a; i <- i + 1
+                    else
+                        Console.ewriteln $"safessl dossier: unknown option '{a}'"
+                        errCode <- CliCommon.cliExitError
+        if errCode <> 0 then errCode
+        elif (subCmd <> "inspect" && subCmd <> "verify") || dossierPath.Length = 0 then
+            Console.ewriteln "Usage: safessl dossier (inspect|verify) <dossier.json> [--strict] [--sig <sig.bin> --pubkey <pubkey.pem|der>]"
+            CliCommon.cliExitError
+        else
+            match CliCommon.readInputBytes dossierPath CliCommon.maxCliFileBytes with
+            | Error e -> Console.ewriteln $"safessl dossier: {e}"; CliCommon.cliExitError
+            | Ok raw ->
+                let rv = View.asReadOnly (View.ofArray raw)
+                match parseDossierJson rv with
+                | Error e -> Console.ewriteln $"safessl dossier: {e}"; CliCommon.cliExitError
+                | Ok summary ->
+                    if subCmd = "inspect" then
+                        Console.writeln $"schema: {summary.Schema}"
+                        Console.writeln $"admissionVerdict: {summary.AdmissionVerdict}"
+                        Console.writeln $"obligationsTotal: {summary.ObligationsTotal}"
+                        Console.writeln $"obligationsStatic: {summary.ObligationsStatic}"
+                        Console.writeln $"obligationsSolver: {summary.ObligationsSolver}"
+                        Console.writeln $"obligationsPending: {summary.ObligationsPending}"
+                        Console.writeln $"obligationsViolated: {summary.ObligationsViolated}"
+                        Console.writeln $"contractsTotal: {summary.ContractsTotal}"
+                        Console.writeln $"contractsProved: {summary.ContractsProved}"
+                        Console.writeln $"contractsRefuted: {summary.ContractsRefuted}"
+                        Console.writeln $"contractsUnsettled: {summary.ContractsUnsettled}"
+                        Console.writeln $"externAssumptions: {summary.ExternAssumptions}"
+                        Console.writeln $"hasGuarantees: {summary.HasGuarantees}"
+                        CliCommon.cliExitOk
+                    else
+                        let verdictOk =
+                            if strictZeroPending then
+                                summary.AdmissionVerdict = "admitted" && summary.ObligationsPending = 0
+                            else
+                                summary.AdmissionVerdict = "admitted" || summary.AdmissionVerdict = "admitted_with_open_assumptions"
+                        if summary.Schema <> "clef.dossier.v1" then
+                            Console.ewriteln $"safessl dossier verify: unsupported schema '{summary.Schema}' (expected 'clef.dossier.v1')"
+                            CliCommon.cliExitError
+                        elif not verdictOk then
+                            Console.ewriteln $"safessl dossier verify: dossier verdict failed (admissionVerdict='{summary.AdmissionVerdict}', pending={summary.ObligationsPending}, strict={strictZeroPending})"
+                            CliCommon.cliExitError
+                        elif summary.ObligationsViolated <> 0 then
+                            Console.ewriteln $"safessl dossier verify: FAILED ({summary.ObligationsViolated} violated obligations)"
+                            CliCommon.cliExitError
+                        elif summary.ContractsRefuted <> 0 then
+                            Console.ewriteln $"safessl dossier verify: FAILED ({summary.ContractsRefuted} refuted contracts)"
+                            CliCommon.cliExitError
+                        elif summary.ContractsUnsettled <> 0 then
+                            Console.ewriteln $"safessl dossier verify: FAILED ({summary.ContractsUnsettled} unsettled contracts)"
+                            CliCommon.cliExitError
+                        elif not summary.HasGuarantees then
+                            Console.ewriteln "safessl dossier verify: FAILED (missing guarantees array)"
+                            CliCommon.cliExitError
+                        elif (sigPath.Length > 0 && pubKeyPath.Length = 0) || (sigPath.Length = 0 && pubKeyPath.Length > 0) then
+                            Console.ewriteln "safessl dossier verify: --sig and --pubkey must be provided together"
+                            CliCommon.cliExitError
+                        elif sigPath.Length > 0 then
+                            match CliCommon.readInputBytes pubKeyPath 65536 with
+                            | Error e -> Console.ewriteln $"safessl dossier verify: {e}"; CliCommon.cliExitError
+                            | Ok pkRaw ->
+                                match CliCommon.decodeSpkiPemOrDer opts (View.asReadOnly (View.ofArray pkRaw)) with
+                                | Error e -> Console.ewriteln $"safessl dossier verify: {e}"; CliCommon.cliExitError
+                                | Ok spki ->
+                                    match spki.Alg with
+                                    | KeySignature sigAlg ->
+                                        match CliCommon.readInputBytes sigPath 65536 with
+                                        | Error e -> Console.ewriteln $"safessl dossier verify: {e}"; CliCommon.cliExitError
+                                        | Ok sigBytes ->
+                                            match X509Verify.verifyRawPqSignature opts sigAlg (View.asReadOnly (View.ofArray spki.PublicKey)) rv (View.asReadOnly (View.ofArray sigBytes)) with
+                                            | Error (PkixPolicyRejected pe) -> CliCommon.emitPolicyError "dossier verify" pe
+                                            | Error PkixLegacyClassicalKeyRetired -> CliCommon.emitPolicyError "dossier verify" ErrLegacyClassicalKeyRetired
+                                            | Error _ ->
+                                                Console.ewriteln "safessl dossier verify: PQ signature verification FAILED"
+                                                CliCommon.cliExitError
+                                            | Ok () ->
+                                                Console.writeln $"Dossier Cryptographically Verified OK (schema={summary.Schema}, verdict={summary.AdmissionVerdict}, violated=0, refuted=0, sig={CliCommon.pqSigAlgName sigAlg})"
+                                                CliCommon.cliExitOk
+                                    | _ ->
+                                        CliCommon.emitPolicyError "dossier verify" ErrProhibitedForUsageRole
+                        else
+                            Console.writeln $"Dossier Structure Verified OK (UNSIGNED; pass --sig and --pubkey for PQ cryptographic attestation; schema={summary.Schema}, verdict={summary.AdmissionVerdict}, violated=0, refuted=0, static={summary.ObligationsStatic}, pending={summary.ObligationsPending})"
+                            CliCommon.cliExitOk
