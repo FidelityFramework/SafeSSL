@@ -1,0 +1,1487 @@
+module SafeSSL.Tls13KeyScheduleTests
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Sha256
+open Fidelity.Cryptography.Hash.Sha384
+open Fidelity.Cryptography.Mac.HmacSha384
+open SafeSSL.Policy.Policy
+open SafeSSL.Tls13.RecordLayer
+open SafeSSL.Tls13.KeySchedule
+
+let counts : int array = Array.zeroCreate 2
+
+let expect (name: string) (cond: bool) : unit =
+    if cond then
+        counts.[0] <- counts.[0] + 1
+    else
+        counts.[1] <- counts.[1] + 1
+        Console.writeln $"FAIL: {name}"
+
+let toRo (arr: int array) : ReadOnlyView<int> =
+    View.asReadOnly (View.ofArray arr)
+
+let makePattern (seed: int) (len: int) : int array =
+    let arr : int array = Array.zeroCreate len
+    let mutable i = 0
+    while i < len do
+        arr.[i] <- (seed * 31 + i * 17 + 7) &&& 255
+        i <- i + 1
+    arr
+
+let fillPoison (arr: int array) : unit =
+    let mutable i = 0
+    while i < arr.Length do
+        arr.[i] <- 0xA5
+        i <- i + 1
+
+let isAllZero (arr: int array) : bool =
+    let mutable i = 0
+    let mutable acc = 0
+    while i < arr.Length do
+        acc <- acc ||| arr.[i]
+        i <- i + 1
+    acc = 0
+
+let sliceEqualsArr (buf: int array) (len: int) (expected: int array) : bool =
+    if len <> expected.Length then
+        false
+    else
+        let mutable i = 0
+        let mutable ok = true
+        while i < len && ok do
+            if buf.[i] <> expected.[i] then
+                ok <- false
+            i <- i + 1
+        ok
+
+let hexVal (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 97 && c <= 102 then c - 97 + 10
+    elif c >= 65 && c <= 70 then c - 65 + 10
+    else -1
+
+let decodeHexStrict (hex: string) : option<int array> =
+    let n = String.length hex
+    if (n &&& 1) <> 0 then
+        None
+    else
+        let outLen = n >>> 1
+        let out : int array = Array.zeroCreate outLen
+        let mutable i = 0
+        let mutable ok = true
+        while i < outLen && ok do
+            let hi = hexVal (int hex.[i * 2])
+            let lo = hexVal (int hex.[i * 2 + 1])
+            if hi < 0 || lo < 0 then
+                ok <- false
+            else
+                out.[i] <- (hi <<< 4) ||| lo
+            i <- i + 1
+        if ok then Some out else None
+
+let decodeHexOrEmpty (hex: string) : option<int array> =
+    if hex = "EMPTY" || String.length hex = 0 then
+        Some (Array.zeroCreate 0)
+    else
+        decodeHexStrict hex
+
+let hexDigit (v: int) : string =
+    match v &&& 15 with
+    | 0 -> "0" | 1 -> "1" | 2 -> "2" | 3 -> "3"
+    | 4 -> "4" | 5 -> "5" | 6 -> "6" | 7 -> "7"
+    | 8 -> "8" | 9 -> "9" | 10 -> "a" | 11 -> "b"
+    | 12 -> "c" | 13 -> "d" | 14 -> "e" | _ -> "f"
+
+let encodeHexSlice (arr: int array) (len: int) : string =
+    let mutable s = ""
+    let mutable i = 0
+    while i < len do
+        let b = arr.[i] &&& 255
+        s <- s + hexDigit (b >>> 4) + hexDigit (b &&& 15)
+        i <- i + 1
+    s
+
+let parseDecInt (s: string) : option<int> =
+    let n = String.length s
+    if n = 0 then
+        None
+    else
+        let mutable i = 0
+        let mutable acc = 0
+        let mutable ok = true
+        while i < n && ok do
+            let ch = int s.[i]
+            if ch < 48 || ch > 57 then
+                ok <- false
+            else
+                acc <- acc * 10 + (ch - 48)
+            i <- i + 1
+        if ok then Some acc else None
+
+let asciiBytes (s: string) : int array =
+    let n = String.length s
+    let out : int array = Array.zeroCreate n
+    let mutable i = 0
+    while i < n do
+        out.[i] <- (int s.[i]) &&& 255
+        i <- i + 1
+    out
+
+let concatTwo (a: int array) (b: int array) : int array =
+    let out : int array = Array.zeroCreate (a.Length + b.Length)
+    let mutable i = 0
+    while i < a.Length do
+        out.[i] <- a.[i]
+        i <- i + 1
+    i <- 0
+    while i < b.Length do
+        out.[a.Length + i] <- b.[i]
+        i <- i + 1
+    out
+
+let cloneFlipByte (src: int array) (idx: int) : int array =
+    let out : int array = Array.zeroCreate src.Length
+    let mutable i = 0
+    while i < src.Length do
+        out.[i] <- src.[i]
+        i <- i + 1
+    out.[idx] <- (out.[idx] ^^^ 1) &&& 255
+    out
+
+let amberAes128Opts : PolicyOptions = {
+    Profile = ProfileNistGeneralInterop
+    AllowAes128 = true
+    AllowUnauthenticatedModes = false
+    AllowLegacyCbcDecrypt = false
+    AllowNonCryptoChecksums = false
+}
+
+let cnsaWithAes128Opts : PolicyOptions = {
+    Profile = ProfileCnsa20
+    AllowAes128 = true
+    AllowUnauthenticatedModes = false
+    AllowLegacyCbcDecrypt = false
+    AllowNonCryptoChecksums = false
+}
+
+let pqStrictWithAes128Opts : PolicyOptions = {
+    Profile = ProfilePqStrict
+    AllowAes128 = true
+    AllowUnauthenticatedModes = false
+    AllowLegacyCbcDecrypt = false
+    AllowNonCryptoChecksums = false
+}
+
+let purePqWithAes128Opts : PolicyOptions = {
+    Profile = ProfilePurePq
+    AllowAes128 = true
+    AllowUnauthenticatedModes = false
+    AllowLegacyCbcDecrypt = false
+    AllowNonCryptoChecksums = false
+}
+
+let expectHexEq (name: string) (buf: int array) (len: int) (wantHex: string) : unit =
+    match decodeHexStrict wantHex with
+    | Some want -> expect name (sliceEqualsArr buf len want)
+    | None -> expect name false
+
+let expectKsErr (name: string) (wantCode: int) (wantAlert: int) (res: Result<'a, KeyScheduleError>) : unit =
+    match res with
+    | Error e ->
+        expect name (KeySchedule.ksErrCode e = wantCode && KeySchedule.ksAlertCode e = wantAlert)
+    | Ok _ ->
+        expect name false
+
+let runPolicyAndParameterTests () : unit =
+    let defOpts = Policy.defaultOptions
+    let cnsaOpts = Policy.cnsa20Options
+
+    expect "param.aes256GcmSha384Dims" (
+        KeySchedule.hashLengthForSuite SuiteAes256GcmSha384 = 48
+        && KeySchedule.keyLengthForSuite SuiteAes256GcmSha384 = 32
+        && KeySchedule.ivLengthForSuite SuiteAes256GcmSha384 = 12)
+    expect "param.chaCha20Sha256Dims" (
+        KeySchedule.hashLengthForSuite SuiteChaCha20Poly1305Sha256 = 32
+        && KeySchedule.keyLengthForSuite SuiteChaCha20Poly1305Sha256 = 32
+        && KeySchedule.ivLengthForSuite SuiteChaCha20Poly1305Sha256 = 12)
+    expect "param.aes128GcmSha256Dims" (
+        KeySchedule.hashLengthForSuite SuiteAes128GcmSha256 = 32
+        && KeySchedule.keyLengthForSuite SuiteAes128GcmSha256 = 16
+        && KeySchedule.ivLengthForSuite SuiteAes128GcmSha256 = 12)
+
+    match KeySchedule.createKeySchedule defOpts SuiteAes256GcmSha384 with
+    | Ok ks ->
+        let adm = KeySchedule.ksAdmission ks
+        expect "policy.defaultAdmitsAes256GcmSha384" (adm.Tier = TierGreen && adm.Warning = WarnNone && KeySchedule.ksWarningTag ks = "")
+        KeySchedule.retireKeySchedule ks
+    | Error _ -> expect "policy.defaultAdmitsAes256GcmSha384" false
+
+    match KeySchedule.createKeySchedule defOpts SuiteChaCha20Poly1305Sha256 with
+    | Ok ks ->
+        let adm = KeySchedule.ksAdmission ks
+        expect "policy.defaultAdmitsChaCha20Sha256" (adm.Tier = TierGreen && adm.Warning = WarnNone && KeySchedule.ksWarningTag ks = "")
+        KeySchedule.retireKeySchedule ks
+    | Error _ -> expect "policy.defaultAdmitsChaCha20Sha256" false
+
+    match KeySchedule.createKeySchedule cnsaOpts SuiteAes256GcmSha384 with
+    | Ok ks ->
+        expect "policy.cnsaAdmitsAes256GcmSha384" true
+        KeySchedule.retireKeySchedule ks
+    | Error _ -> expect "policy.cnsaAdmitsAes256GcmSha384" false
+
+    expectKsErr "policy.cnsaBlocksChaCha20" 101 71 (KeySchedule.createKeySchedule cnsaOpts SuiteChaCha20Poly1305Sha256)
+    expectKsErr "policy.defaultBlocksAes128" 104 40 (KeySchedule.createKeySchedule defOpts SuiteAes128GcmSha256)
+    expectKsErr "policy.cnsaBlocksAes128WithOptIn" 101 71 (KeySchedule.createKeySchedule cnsaWithAes128Opts SuiteAes128GcmSha256)
+    expectKsErr "policy.pqStrictBlocksAes128WithOptIn" 101 71 (KeySchedule.createKeySchedule pqStrictWithAes128Opts SuiteAes128GcmSha256)
+    expectKsErr "policy.purePqBlocksAes128WithOptIn" 101 71 (KeySchedule.createKeySchedule purePqWithAes128Opts SuiteAes128GcmSha256)
+
+    match KeySchedule.createKeySchedule amberAes128Opts SuiteAes128GcmSha256 with
+    | Ok ks ->
+        let adm = KeySchedule.ksAdmission ks
+        expect "policy.amberOptInAes128Warning" (adm.Tier = TierAmber && adm.Warning = WarnReducedSymmetricMargin && KeySchedule.ksWarningTag ks = "SAFESSL_WARN_REDUCED_SYMMETRIC_MARGIN")
+        KeySchedule.retireKeySchedule ks
+    | Error _ -> expect "policy.amberOptInAes128Warning" false
+
+// Exact byte-for-byte vectors from OpenSSL test/tls13secretstest.c (draft-ietf-tls-tls13-vectors-06)
+let runOpenSslTls13SecretsDraft06Test () : unit =
+    let emptyPsk : int array = Array.zeroCreate 0
+    match decodeHexStrict "c6c918ad2f4199d5598eaf0116cb7a5c2c14cb54781218888db7030dd50d5e6d",
+          decodeHexStrict "f8c19e8c77c03879bbc8eb6d56e00dd5d86ef55927eefc08e1b002b6ece05dbf",
+          decodeHexStrict "8151d1464c1b55533623b9c2246a6a0e6e7e185063e14afdaff0b6e1c61a8642",
+          KeySchedule.createKeySchedule amberAes128Opts SuiteAes128GcmSha256 with
+    | Some hsStartHash, Some hsFullHash, Some ecdheSecret, Ok ks ->
+        let buf32 : int array = Array.zeroCreate 32
+        let key16 : int array = Array.zeroCreate 16
+        let iv12 : int array = Array.zeroCreate 12
+
+        // 1. Early Secret
+        let rEarly = KeySchedule.advanceToEarlySecret ks (toRo emptyPsk)
+        let rCopyEarly = KeySchedule.copyEarlySecretInto ks (View.ofArray buf32)
+        expect "rfc8448.earlySecretAdvance" (match rEarly, rCopyEarly with | Ok (), Ok 32 -> true | _ -> false)
+        expectHexEq "rfc8448.earlySecretExact" buf32 32 "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a"
+
+        // 2. Handshake Secret -> immediately zeroes EarlySecret!
+        let rHs = KeySchedule.advanceToHandshakeSecret ks (toRo ecdheSecret)
+        let earlyZeroAfterHs = KeySchedule.ksEarlySecretZeroed ks
+        let rCopyHs = KeySchedule.copyHandshakeSecretInto ks (View.ofArray buf32)
+        expect "rfc8448.hsSecretAndEarlyZeroed" (match rHs, rCopyHs with | Ok (), Ok 32 -> earlyZeroAfterHs && KeySchedule.ksScratchZeroed ks | _ -> false)
+        expectHexEq "rfc8448.handshakeSecretExact" buf32 32 "5b4f965df03c682c46e6ee86c311636615a1d2bbb24345c25205953c879e8d06"
+
+        // 3. Handshake traffic secrets + keys + IVs
+        let rHts = KeySchedule.deriveHandshakeTrafficSecrets ks (toRo hsStartHash)
+        expect "rfc8448.deriveHtsOk" (match rHts with | Ok () -> true | Error _ -> false)
+
+        let _ = KeySchedule.copyHandshakeTrafficSecretInto ks RoleClient (View.ofArray buf32)
+        expectHexEq "rfc8448.clientHtsExact" buf32 32 "e2e23207bd93fb7fe4fc2e297afeab160e522b5ab75d64a86e75bcac3f3e5103"
+        let _ = KeySchedule.deriveHandshakeTrafficKeyIvInto ks RoleClient (View.ofArray key16) (View.ofArray iv12)
+        expectHexEq "rfc8448.clientHtsKeyExact" key16 16 "2679a43e1d76784034ea1797d5ad2649"
+        expectHexEq "rfc8448.clientHtsIvExact" iv12 12 "5482405290dd0d2f81c0d942"
+
+        let _ = KeySchedule.copyHandshakeTrafficSecretInto ks RoleServer (View.ofArray buf32)
+        expectHexEq "rfc8448.serverHtsExact" buf32 32 "3b7a839c239ef2bf0b7305a0e0c4e5a8c6c69330a753b308f5e3a83aa2ef6979"
+        let _ = KeySchedule.deriveHandshakeTrafficKeyIvInto ks RoleServer (View.ofArray key16) (View.ofArray iv12)
+        expectHexEq "rfc8448.serverHtsKeyExact" key16 16 "c66cb1aec519df44c91e10995511ac8b"
+        expectHexEq "rfc8448.serverHtsIvExact" iv12 12 "f7f6884c4981716c2d0d29a4"
+
+        // 4. Master Secret -> immediately zeroes HandshakeSecret, ClientHsTrafficSecret, ServerHsTrafficSecret!
+        let rMs = KeySchedule.advanceToMasterSecret ks
+        let hsZeroAfterMs = KeySchedule.ksHandshakeSecretsZeroed ks
+        let rCopyMs = KeySchedule.copyMasterSecretInto ks (View.ofArray buf32)
+        expect "rfc8448.masterSecretAndHsZeroed" (match rMs, rCopyMs with | Ok (), Ok 32 -> hsZeroAfterMs && KeySchedule.ksScratchZeroed ks | _ -> false)
+        expectHexEq "rfc8448.masterSecretExact" buf32 32 "5c79d169424e262b563203627be4eb51033f588c43c9ce0373372dbcbc0185a7"
+
+        // 5. Application traffic secrets + keys + IVs
+        let rAts = KeySchedule.deriveApplicationTrafficSecrets ks (toRo hsFullHash)
+        expect "rfc8448.deriveAtsOk" (match rAts with | Ok () -> true | Error _ -> false)
+
+        let _ = KeySchedule.copyApplicationTrafficSecretInto ks RoleClient (View.ofArray buf32)
+        expectHexEq "rfc8448.clientAtsExact" buf32 32 "e2f0db6a82e88280fc26f73c89854ee8615e25df28b2207962fa782226b23626"
+        let _ = KeySchedule.deriveApplicationTrafficKeyIvInto ks RoleClient (View.ofArray key16) (View.ofArray iv12)
+        expectHexEq "rfc8448.clientAtsKeyExact" key16 16 "88b96ad686c84be55ace18a59cce5c87"
+        expectHexEq "rfc8448.clientAtsIvExact" iv12 12 "b99dc58cd5ff5ab082fdad19"
+
+        let _ = KeySchedule.copyApplicationTrafficSecretInto ks RoleServer (View.ofArray buf32)
+        expectHexEq "rfc8448.serverAtsExact" buf32 32 "5b73b108d9ac1b9b0c8248ca3926ec6e7bc47e411706963987ec11435d305719"
+        let _ = KeySchedule.deriveApplicationTrafficKeyIvInto ks RoleServer (View.ofArray key16) (View.ofArray iv12)
+        expectHexEq "rfc8448.serverAtsKeyExact" key16 16 "a688ebb5ac826d6f42d45c0cc44b9b7d"
+        expectHexEq "rfc8448.serverAtsIvExact" iv12 12 "c1cad4425a438b5de714830a"
+
+        // 6. Retire erases every secret buffer
+        KeySchedule.retireKeySchedule ks
+        expect "rfc8448.retireErasesAll" (KeySchedule.ksIsRetired ks && KeySchedule.ksAllSecretsZeroed ks)
+    | _ ->
+        expect "rfc8448.earlySecretAdvance" false
+
+// Official published RFC 8448 §3 (Simple 1-RTT Handshake) verbatim from raw handshake messages
+let runRfc8448Section3Test () : unit =
+    let chHex = "010000c00303cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece7000006130113031302010000910000000b0009000006736572766572ff01000100000a00140012001d0017001800190100010101020103010400230000003300260024001d002099381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202002d00020101001c00024001"
+    let shHex = "020000560303a6af06a4121860dc5e6e60249cd34c95930c8ac5cb1434dac155772ed3e2692800130100002e00330024001d0020c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f002b00020304"
+    let eeHex = "080000240022000a00140012001d00170018001901000101010201030104001c0002400100000000"
+    let certHex = "0b0001b9000001b50001b0308201ac30820115a003020102020102300d06092a864886f70d01010b0500300e310c300a06035504031303727361301e170d3136303733303031323335395a170d3236303733303031323335395a300e310c300a0603550403130372736130819f300d06092a864886f70d010101050003818d0030818902818100b4bb498f8279303d980836399b36c6988c0c68de55e1bdb826d3901a2461eafd2de49a91d015abbc9a95137ace6c1af19eaa6af98c7ced43120998e187a80ee0ccb0524b1b018c3e0b63264d449a6d38e22a5fda430846748030530ef0461c8ca9d9efbfae8ea6d1d03e2bd193eff0ab9a8002c47428a6d35a8d88d79f7f1e3f0203010001a31a301830090603551d1304023000300b0603551d0f0404030205a0300d06092a864886f70d01010b05000381810085aad2a0e5b9276b908c65f73a7267170618a54c5f8a7b337d2df7a594365417f2eae8f8a58c8f8172f9319cf36b7fd6c55b80f21a03015156726096fd335e5e67f2dbf102702e608ccae6bec1fc63a42a99be5c3eb7107c3c54e9b9eb2bd5203b1c3b84e0a8b2f759409ba3eac9d91d402dcc0cc8f8961229ac9187b42b4de10000"
+    let cvHex = "0f000084080400805a747c5d88fa9bd2e55ab085a61015b7211f824cd484145ab3ff52f1fda8477b0b7abc90db78e2d33a5c141a078653fa6bef780c5ea248eeaaa785c4f394cab6d30bbe8d4859ee511f602957b15411ac027671459e46445c9ea58c181e818e95b8c3fb0bf3278409d3be152a3da5043e063dda65cdf5aea20d53dfacd42f74f3"
+    let sfMsgHex = "140000209b9b141d906337fbd2cbdce71df4deda4ab42c309572cb7fffee5454b78f0718"
+    let cfMsgHex = "14000020a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61"
+    let dheHex = "8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d"
+    match decodeHexStrict chHex, decodeHexStrict shHex, decodeHexStrict eeHex, decodeHexStrict certHex, decodeHexStrict cvHex, decodeHexStrict sfMsgHex, decodeHexStrict cfMsgHex, decodeHexStrict dheHex, KeySchedule.createKeySchedule amberAes128Opts SuiteAes128GcmSha256, KeySchedule.createTranscript amberAes128Opts SuiteAes128GcmSha256 with
+    | Some ch, Some sh, Some ee, Some cert, Some cv, Some sfMsg, Some cfMsg, Some dhe, Ok ks, Ok ts ->
+        let buf32 : int array = Array.zeroCreate 32
+        let h32 : int array = Array.zeroCreate 32
+        let emptyPsk : int array = Array.zeroCreate 0
+
+        let _ = KeySchedule.transcriptUpdate ts (toRo ch)
+        let _ = KeySchedule.transcriptUpdate ts (toRo sh)
+        let _ = KeySchedule.transcriptSnapshotInto ts (View.ofArray h32)
+        expectHexEq "rfc8448s3.transcriptChSh" h32 32 "860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8"
+
+        let _ = KeySchedule.advanceToEarlySecret ks (toRo emptyPsk)
+        let _ = KeySchedule.copyEarlySecretInto ks (View.ofArray buf32)
+        expectHexEq "rfc8448s3.earlySecret" buf32 32 "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a"
+
+        let _ = KeySchedule.advanceToHandshakeSecret ks (toRo dhe)
+        let _ = KeySchedule.copyHandshakeSecretInto ks (View.ofArray buf32)
+        expectHexEq "rfc8448s3.handshakeSecret" buf32 32 "1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac"
+
+        let _ = KeySchedule.deriveHandshakeTrafficSecrets ks (toRo h32)
+        let _ = KeySchedule.copyHandshakeTrafficSecretInto ks RoleClient (View.ofArray buf32)
+        expectHexEq "rfc8448s3.clientHsTraffic" buf32 32 "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21"
+        let _ = KeySchedule.copyHandshakeTrafficSecretInto ks RoleServer (View.ofArray buf32)
+        expectHexEq "rfc8448s3.serverHsTraffic" buf32 32 "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38"
+
+        let _ = KeySchedule.deriveHandshakeFinishedKeyInto ks RoleServer (View.ofArray buf32)
+        expectHexEq "rfc8448s3.serverFinishedKey" buf32 32 "008d3b66f816ea559f96b537e885c31fc068bf492c652f01f288a1d8cdc19fc8"
+
+        let _ = KeySchedule.transcriptUpdate ts (toRo ee)
+        let _ = KeySchedule.transcriptUpdate ts (toRo cert)
+        let _ = KeySchedule.transcriptUpdate ts (toRo cv)
+        let _ = KeySchedule.transcriptSnapshotInto ts (View.ofArray h32)
+        let _ = KeySchedule.computeHandshakeFinishedInto ks RoleServer (toRo h32) (View.ofArray buf32)
+        expectHexEq "rfc8448s3.serverFinishedVerifyData" buf32 32 "9b9b141d906337fbd2cbdce71df4deda4ab42c309572cb7fffee5454b78f0718"
+
+        let _ = KeySchedule.transcriptUpdate ts (toRo sfMsg)
+        let _ = KeySchedule.transcriptSnapshotInto ts (View.ofArray h32)
+        expectHexEq "rfc8448s3.transcriptChSf" h32 32 "9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13"
+
+        let _ = KeySchedule.deriveHandshakeFinishedKeyInto ks RoleClient (View.ofArray buf32)
+        expectHexEq "rfc8448s3.clientFinishedKey" buf32 32 "b80ad01015fb2f0bd65ff7d4da5d6bf83f84821d1f87fdc7d3c75b5a7b42d9c4"
+        let _ = KeySchedule.computeHandshakeFinishedInto ks RoleClient (toRo h32) (View.ofArray buf32)
+        expectHexEq "rfc8448s3.clientFinishedVerifyData" buf32 32 "a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61"
+
+        let _ = KeySchedule.advanceToMasterSecret ks
+        let _ = KeySchedule.copyMasterSecretInto ks (View.ofArray buf32)
+        expectHexEq "rfc8448s3.masterSecret" buf32 32 "18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919"
+
+        let _ = KeySchedule.deriveApplicationTrafficSecrets ks (toRo h32)
+        let _ = KeySchedule.copyApplicationTrafficSecretInto ks RoleClient (View.ofArray buf32)
+        expectHexEq "rfc8448s3.clientApTraffic" buf32 32 "9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5"
+        let _ = KeySchedule.copyApplicationTrafficSecretInto ks RoleServer (View.ofArray buf32)
+        expectHexEq "rfc8448s3.serverApTraffic" buf32 32 "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643"
+        let _ = KeySchedule.copyExporterMasterSecretInto ks (View.ofArray buf32)
+        expectHexEq "rfc8448s3.exporterMaster" buf32 32 "fe22f881176eda18eb8f44529e6792c50c9a3f89452f68d8ae311b4309d3cf50"
+
+        let _ = KeySchedule.transcriptUpdate ts (toRo cfMsg)
+        let _ = KeySchedule.transcriptSnapshotInto ts (View.ofArray h32)
+        expectHexEq "rfc8448s3.transcriptChCf" h32 32 "209145a96ee8e2a122ff810047cc952684658d6049e86429426db87c54ad143d"
+
+        let _ = KeySchedule.deriveResumptionMasterSecret ks (toRo h32)
+        let _ = KeySchedule.copyResumptionMasterSecretInto ks (View.ofArray buf32)
+        let nonce00 : int array = [ 0; 0 ]
+        let pskOut : int array = Array.zeroCreate 32
+        let _ = KeySchedule.deriveResumptionPskInto ks (toRo nonce00) (View.ofArray pskOut)
+        expect "rfc8448s3.resumptionMasterAndPsk" (
+            (match decodeHexStrict "7df235f2031d2a051287d02b0241b0bfdaf86cc856231f2d5aba46c434ec196c" with | Some w -> sliceEqualsArr buf32 32 w | None -> false)
+            && (match decodeHexStrict "4ecd0eb6ec3b4d87f5d6028f922ca4c5851a277fd41311c9e62d2c9492e1c4f3" with | Some w -> sliceEqualsArr pskOut 32 w | None -> false))
+
+        KeySchedule.retireKeySchedule ks
+        KeySchedule.retireTranscript ts
+    | _ ->
+        expect "rfc8448s3.transcriptChSh" false
+
+// Official published RFC 8448 §5 (HelloRetryRequest) verbatim from raw CH1/HRR/CH2/SH..CF messages
+let runRfc8448Section5HrrTest () : unit =
+    let ch1Hex = "010000b00303b0b1c5a5aa37c5919f2ed1d5c6fff7fcb7849716945a2b8cee9258a346677b6f000006130113031302010000810000000b0009000006736572766572ff01000100000a00080006001d00170018003300260024001d0020e8e8e3f3b93a25ed97a14a7dcacb8a272c6288e585c6484d05262fcad062ad1f002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202002d00020101001c00024001"
+    let hrrHex = "020000ac0303cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c001301000084003300020017002c0074007271dcd04bb88bc3189119398a00000000eefafc76c146b823b096f8aacad365dd0030953f4edf625636e5f21bb2e23fcc654b1b5b40318d10d137abcbb87574e36e8a1f025f7dfa5d6e50781b5eda4aa15b0c8be778257d16aa3030e9e7841dd9e4c0342267e8ca0caf571fb2b7cff0f934b0002b00020304"
+    let ch2Hex = "010001fc0303b0b1c5a5aa37c5919f2ed1d5c6fff7fcb7849716945a2b8cee9258a346677b6f000006130113031302010001cd0000000b0009000006736572766572ff01000100000a00080006001d001700180033004700450017004104a6da7392ec591e17abfd535964b99894d13befb221b3def2ebe3830eac8f0151812677c4d6d2237e85cf01d6910cfb83954e76ba7352830534159897e8065780002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202002c0074007271dcd04bb88bc3189119398a00000000eefafc76c146b823b096f8aacad365dd0030953f4edf625636e5f21bb2e23fcc654b1b5b40318d10d137abcbb87574e36e8a1f025f7dfa5d6e50781b5eda4aa15b0c8be778257d16aa3030e9e7841dd9e4c0342267e8ca0caf571fb2b7cff0f934b0002d00020101001c00024001001500af00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    let shHex = "020000770303bb341d847fd789c47c387172dc0c9bf147fccacb5043d86ca4c598d3ff571b9800130100004f003300450017004104583e054b7a66672ae020ad9d2686fcc85b5ad41a134a0f03ee72b893052bd85b4c8de6776f5b04ac07d83540eab3e3d9c547bc6528c4317d294686093a6cad7d002b00020304"
+    let eeHex = "080000180016000a0008000600170018001d001c0002400100000000"
+    let certHex = "0b0001b9000001b50001b0308201ac30820115a003020102020102300d06092a864886f70d01010b0500300e310c300a06035504031303727361301e170d3136303733303031323335395a170d3236303733303031323335395a300e310c300a0603550403130372736130819f300d06092a864886f70d010101050003818d0030818902818100b4bb498f8279303d980836399b36c6988c0c68de55e1bdb826d3901a2461eafd2de49a91d015abbc9a95137ace6c1af19eaa6af98c7ced43120998e187a80ee0ccb0524b1b018c3e0b63264d449a6d38e22a5fda430846748030530ef0461c8ca9d9efbfae8ea6d1d03e2bd193eff0ab9a8002c47428a6d35a8d88d79f7f1e3f0203010001a31a301830090603551d1304023000300b0603551d0f0404030205a0300d06092a864886f70d01010b05000381810085aad2a0e5b9276b908c65f73a7267170618a54c5f8a7b337d2df7a594365417f2eae8f8a58c8f8172f9319cf36b7fd6c55b80f21a03015156726096fd335e5e67f2dbf102702e608ccae6bec1fc63a42a99be5c3eb7107c3c54e9b9eb2bd5203b1c3b84e0a8b2f759409ba3eac9d91d402dcc0cc8f8961229ac9187b42b4de10000"
+    let cvHex = "0f0000840804008033ab13d4462707231b5dcae6c8190b63d1dabc74f28c395370da0b07e5b83066d0246a31acd95df475bfd799a4a70d33ad93d3a317a9b2c0d237a5685b219e774112e391a247607d1aeff1bbd0a39f382ee1a5fe88ae99ec59228e6497e45d48ce275a6d5ef40d169fb6f9d33b052ed3dcdd6b5a48baafffbcb290128415bd38"
+    let sfMsgHex = "140000208863e6bfb0420a927fa27f34336a70ae426e968e3eb884945b96856dba3976d1"
+    let cfMsgHex = "1400002023f52fdb0709a55bd7f79b991f25484087bcfd4d4380b12326a52a28b2e368e1"
+    let dheHex = "c142ce13ca11b5c2233652e63ad3d97844f1621fbfb9de69d547dc8fedeabeb4"
+    match decodeHexStrict ch1Hex, decodeHexStrict hrrHex, decodeHexStrict ch2Hex, decodeHexStrict shHex, decodeHexStrict eeHex, decodeHexStrict certHex, decodeHexStrict cvHex, decodeHexStrict sfMsgHex, decodeHexStrict cfMsgHex, decodeHexStrict dheHex, KeySchedule.createKeySchedule amberAes128Opts SuiteAes128GcmSha256, KeySchedule.createTranscript amberAes128Opts SuiteAes128GcmSha256 with
+    | Some ch1, Some hrr, Some ch2, Some sh, Some ee, Some cert, Some cv, Some sfMsg, Some cfMsg, Some dhe, Ok ks, Ok ts ->
+        let buf32 : int array = Array.zeroCreate 32
+        let h32 : int array = Array.zeroCreate 32
+        let emptyPsk : int array = Array.zeroCreate 0
+
+        let _ = KeySchedule.transcriptUpdate ts (toRo ch1)
+        let _ = KeySchedule.transcriptReplaceWithMessageHash ts
+        let _ = KeySchedule.transcriptUpdate ts (toRo hrr)
+        let _ = KeySchedule.transcriptUpdate ts (toRo ch2)
+        let _ = KeySchedule.transcriptUpdate ts (toRo sh)
+        let _ = KeySchedule.transcriptSnapshotInto ts (View.ofArray h32)
+        expectHexEq "rfc8448s5.hrrTranscriptCh1ToSh" h32 32 "8aa8e828ec2f8a884fec95a3139de01c15a3daa7ff5bfc3f4bfcc21b438d7bf8"
+
+        let _ = KeySchedule.advanceToEarlySecret ks (toRo emptyPsk)
+        let _ = KeySchedule.advanceToHandshakeSecret ks (toRo dhe)
+        let _ = KeySchedule.copyHandshakeSecretInto ks (View.ofArray buf32)
+        expectHexEq "rfc8448s5.handshakeSecret" buf32 32 "ce022e5e6e81e50736d773f2d3adfce8220d049bf510f0dbfac927ef4243b148"
+
+        let _ = KeySchedule.deriveHandshakeTrafficSecrets ks (toRo h32)
+        let _ = KeySchedule.copyHandshakeTrafficSecretInto ks RoleClient (View.ofArray buf32)
+        expectHexEq "rfc8448s5.clientHsTraffic" buf32 32 "158aa7ab8855073582b41d674b4055cabcc534728f659314861b4e08e2011566"
+        let _ = KeySchedule.copyHandshakeTrafficSecretInto ks RoleServer (View.ofArray buf32)
+        expectHexEq "rfc8448s5.serverHsTraffic" buf32 32 "3403e781e2af7b6508da28574f6e95a1abf162de83a97927c37672a4a0cef8a1"
+
+        let _ = KeySchedule.transcriptUpdate ts (toRo ee)
+        let _ = KeySchedule.transcriptUpdate ts (toRo cert)
+        let _ = KeySchedule.transcriptUpdate ts (toRo cv)
+        let _ = KeySchedule.transcriptSnapshotInto ts (View.ofArray h32)
+        let _ = KeySchedule.computeHandshakeFinishedInto ks RoleServer (toRo h32) (View.ofArray buf32)
+        expectHexEq "rfc8448s5.serverFinishedVerifyData" buf32 32 "8863e6bfb0420a927fa27f34336a70ae426e968e3eb884945b96856dba3976d1"
+
+        let _ = KeySchedule.transcriptUpdate ts (toRo sfMsg)
+        let _ = KeySchedule.transcriptSnapshotInto ts (View.ofArray h32)
+        expectHexEq "rfc8448s5.hrrTranscriptCh1ToSf" h32 32 "50f63cbf36b0dd049e7a0ba27d6455745ea2aaac54bb167f9950b2b7ce9509da"
+
+        let _ = KeySchedule.computeHandshakeFinishedInto ks RoleClient (toRo h32) (View.ofArray buf32)
+        expectHexEq "rfc8448s5.clientFinishedVerifyData" buf32 32 "23f52fdb0709a55bd7f79b991f25484087bcfd4d4380b12326a52a28b2e368e1"
+
+        let _ = KeySchedule.advanceToMasterSecret ks
+        let _ = KeySchedule.copyMasterSecretInto ks (View.ofArray buf32)
+        expectHexEq "rfc8448s5.masterSecret" buf32 32 "1131545d0baf79ddce9b87f06945781a57dd18ef378dcd2060f8f9a569027ed8"
+
+        let _ = KeySchedule.deriveApplicationTrafficSecrets ks (toRo h32)
+        let _ = KeySchedule.copyApplicationTrafficSecretInto ks RoleClient (View.ofArray buf32)
+        expectHexEq "rfc8448s5.clientApTraffic" buf32 32 "75ecf4b972525aa0dcd057c9944d4cd5d82671d8843141d7dc2a4ff15a21dc51"
+        let _ = KeySchedule.copyApplicationTrafficSecretInto ks RoleServer (View.ofArray buf32)
+        expectHexEq "rfc8448s5.serverApTraffic" buf32 32 "5c74f87df04225db0f8209c9de6429e49435fdefa7cad61864874d12f31cfc8d"
+        let _ = KeySchedule.copyExporterMasterSecretInto ks (View.ofArray buf32)
+        expectHexEq "rfc8448s5.exporterMaster" buf32 32 "7c06d3ae106a3a374ace4837b3985cac67780a6e2c5c04b58319d584df09d223"
+
+        let _ = KeySchedule.transcriptUpdate ts (toRo cfMsg)
+        let _ = KeySchedule.transcriptSnapshotInto ts (View.ofArray h32)
+        expectHexEq "rfc8448s5.hrrTranscriptCh1ToCf" h32 32 "0e8b349158b855fdcd0c11dbbc4e83e43caa6e483c6c65df53151888e50165f4"
+
+        let _ = KeySchedule.deriveResumptionMasterSecret ks (toRo h32)
+        let _ = KeySchedule.copyResumptionMasterSecretInto ks (View.ofArray buf32)
+        expectHexEq "rfc8448s5.resumptionMaster" buf32 32 "09170c6d472721566f9cf99b08699daff561ec8fb22d5a32c3f94ce009b69975"
+
+        KeySchedule.retireKeySchedule ks
+        KeySchedule.retireTranscript ts
+    | _ ->
+        expect "rfc8448s5.hrrTranscriptCh1ToSh" false
+
+// Exact NIST ACVP SHA-384 & SHA-256 session vectors from OpenSSL evpkdf_tls13_kdf.txt
+// driving BOTH Tier Green 256-bit suites (TLS_AES_256_GCM_SHA384 & TLS_CHACHA20_POLY1305_SHA256)
+// plus KeyUpdate ratcheting coupled directly into SafeSSL.Tls13.RecordLayer!
+let runAcvp256BitSuitesAndKeyUpdateTests () : unit =
+    let cnsaOpts = Policy.cnsa20Options
+    let defOpts = Policy.defaultOptions
+
+    // 1. Official ACVP SHA-384 session (evpkdf_tls13_kdf.txt lines 2528-2622) on TLS_AES_256_GCM_SHA384 (CNSA-2.0)
+    match decodeHexStrict "69ebe2a6f0cbc6bda4f1fca02786df58a9abde209e15ca02ed167ecdaabaf78c26",
+          decodeHexStrict "53d60b426068e463f9d09308a007d0ef27bc8d2001f045afa2d7a3888d47b1d774ab3e7102ab901065b8e242dac6722d",
+          decodeHexStrict "fbb73fd2d7c15c8ce25627f3ca7d61d1facebcfb6f9386c692479521a96973499ec24db280a12fc7bb83bfe32dc0a9ca",
+          decodeHexStrict "37543f85f9c51e29d5bf1efeb8e82d35633fc1e53a6947453f579cbf3424e036b2d287b068079f9852cb2ed0b1577f65",
+          KeySchedule.createKeySchedule cnsaOpts SuiteAes256GcmSha384 with
+    | Some dhe384, Some hsHash384, Some sfHash384, Some cfHash384, Ok ks384 ->
+        let buf48 : int array = Array.zeroCreate 48
+        let emptyPsk : int array = Array.zeroCreate 0
+        let _ = KeySchedule.advanceToEarlySecret ks384 (toRo emptyPsk)
+        let _ = KeySchedule.copyEarlySecretInto ks384 (View.ofArray buf48)
+        expectHexEq "acvp384.earlySecret" buf48 48 "7ee8206f5570023e6dc7519eb1073bc4e791ad37b5c382aa10ba18e2357e716971f9362f2c2fe2a76bfd78dfec4ea9b5"
+
+        let _ = KeySchedule.advanceToHandshakeSecret ks384 (toRo dhe384)
+        let earlyZero384 = KeySchedule.ksEarlySecretZeroed ks384
+        let _ = KeySchedule.copyHandshakeSecretInto ks384 (View.ofArray buf48)
+        expect "acvp384.earlyZeroedAfterHs" earlyZero384
+        expectHexEq "acvp384.handshakeSecret" buf48 48 "19ff34d4b42a1a7066b34d60e3bfde4458eba1efd3fcd6ef1971824ca56468c1fb2cd35acc7e3ffbe95b3e59855c0b15"
+
+        let _ = KeySchedule.deriveHandshakeTrafficSecrets ks384 (toRo hsHash384)
+        let _ = KeySchedule.copyHandshakeTrafficSecretInto ks384 RoleClient (View.ofArray buf48)
+        expectHexEq "acvp384.clientHsTraffic" buf48 48 "c087814576d3a18ec8cf9d7e0fd4e720f0e32cada8bbfc59d048376d57334ac6847dc2f2e642fcd5f100e187d728c626"
+        let _ = KeySchedule.copyHandshakeTrafficSecretInto ks384 RoleServer (View.ofArray buf48)
+        expectHexEq "acvp384.serverHsTraffic" buf48 48 "0d6a7b15387fb7d8a748a07ddd4b6dc3ed9854410cb6c18515d013a8b0496cb3df1bbad7fa4ca64bec04e42362315269"
+
+        // Finished compute + verify at EpochHandshake (SHA-384)
+        let finServer : int array = Array.zeroCreate 48
+        let rFinS = KeySchedule.computeHandshakeFinishedInto ks384 RoleServer (toRo hsHash384) (View.ofArray finServer)
+        let rVerS = KeySchedule.verifyHandshakeFinished ks384 RoleServer (toRo hsHash384) (toRo finServer)
+        expect "acvp384.serverFinishedVerifyOk" (match rFinS, rVerS with | Ok 48, Ok () -> true | _ -> false)
+
+        let _ = KeySchedule.advanceToMasterSecret ks384
+        let hsZero384 = KeySchedule.ksHandshakeSecretsZeroed ks384
+        let _ = KeySchedule.copyMasterSecretInto ks384 (View.ofArray buf48)
+        expect "acvp384.hsZeroedAfterMaster" hsZero384
+        expectHexEq "acvp384.masterSecret" buf48 48 "5fc2bcd2dc4427578c82386ec0a44b5837da7a7560ec9890609b0ce626d79263364adddeedb046b494da9daed06c2de8"
+
+        let _ = KeySchedule.deriveApplicationTrafficSecrets ks384 (toRo sfHash384)
+        let _ = KeySchedule.copyApplicationTrafficSecretInto ks384 RoleClient (View.ofArray buf48)
+        expectHexEq "acvp384.clientApTraffic0" buf48 48 "eb4e606e2198835b8733a026ef1c97bd7a8df3da598f32494ebc5809cf697c7999e0154c56399a60ec20b705d50ed9e0"
+        let _ = KeySchedule.copyApplicationTrafficSecretInto ks384 RoleServer (View.ofArray buf48)
+        expectHexEq "acvp384.serverApTraffic0" buf48 48 "580bb4a16e81ba7b21b1ae7688037bd76684dd8e5e1e9254732685acdcd44dd1a1ce8126815fcdb42f47ac6d8ac7d4b0"
+        let _ = KeySchedule.copyExporterMasterSecretInto ks384 (View.ofArray buf48)
+        expectHexEq "acvp384.exporterMasterSecret" buf48 48 "caa396d3f1b8bfce67752855df1b5150b34613f74d6f02d6f1c3d07cf1f64b1c69d8e4cb129de293de5addca635467c9"
+
+        let _ = KeySchedule.deriveResumptionMasterSecret ks384 (toRo cfHash384)
+        let _ = KeySchedule.copyResumptionMasterSecretInto ks384 (View.ofArray buf48)
+        expectHexEq "acvp384.resumptionMasterSecret" buf48 48 "0cd8131737f5411766ae31c739a8cf9c6156623c7e8a61960b368469db3df24be159f0dc3ea33489db810edfa38798bc"
+        // Verify MasterSecret bytes are zeroed in memory immediately after deriveResumptionMasterSecret!
+        let masterZeroAfterRes = KeySchedule.ksMasterSecretZeroed ks384
+
+        // End-to-end KeyUpdate ratcheting (gen 0 -> gen 1 -> gen 2) driving RecordLayer AES-256-GCM!
+        let k0 : int array = Array.zeroCreate 32
+        let iv0 : int array = Array.zeroCreate 12
+        let k1 : int array = Array.zeroCreate 32
+        let iv1 : int array = Array.zeroCreate 12
+        let s0 : int array = Array.zeroCreate 48
+        let s1 : int array = Array.zeroCreate 48
+        let s2 : int array = Array.zeroCreate 48
+        let _ = KeySchedule.copyApplicationTrafficSecretInto ks384 RoleClient (View.ofArray s0)
+        let _ = KeySchedule.deriveApplicationTrafficKeyIvInto ks384 RoleClient (View.ofArray k0) (View.ofArray iv0)
+        let rGen1 = KeySchedule.ratchetApplicationTrafficSecret ks384 RoleClient
+        let supZeroAfterGen1 = KeySchedule.ksSupersededAppTrafficZeroed ks384
+        let _ = KeySchedule.copyApplicationTrafficSecretInto ks384 RoleClient (View.ofArray s1)
+        let _ = KeySchedule.deriveApplicationTrafficKeyIvInto ks384 RoleClient (View.ofArray k1) (View.ofArray iv1)
+        let rGen2 = KeySchedule.ratchetApplicationTrafficSecret ks384 RoleClient
+        let supZeroAfterGen2 = KeySchedule.ksSupersededAppTrafficZeroed ks384
+        let _ = KeySchedule.copyApplicationTrafficSecretInto ks384 RoleClient (View.ofArray s2)
+        let srvS0 : int array = Array.zeroCreate 48
+        let srvS1 : int array = Array.zeroCreate 48
+        let _ = KeySchedule.copyApplicationTrafficSecretInto ks384 RoleServer (View.ofArray srvS0)
+        let rSrvGen1 = KeySchedule.ratchetApplicationTrafficSecret ks384 RoleServer
+        let supZeroAfterSrv = KeySchedule.ksSupersededAppTrafficZeroed ks384
+        let _ = KeySchedule.copyApplicationTrafficSecretInto ks384 RoleServer (View.ofArray srvS1)
+        expect "keyupdate384.generationsDistinctAndMonotonic" (
+            (match rGen1, rGen2, rSrvGen1 with | Ok 1, Ok 2, Ok 1 -> true | _ -> false)
+            && supZeroAfterGen1
+            && supZeroAfterGen2
+            && supZeroAfterSrv
+            && KeySchedule.ksClientAppGeneration ks384 = 2
+            && KeySchedule.ksServerAppGeneration ks384 = 1
+            && not (sliceEqualsArr s0 48 s1)
+            && not (sliceEqualsArr s1 48 s2)
+            && not (sliceEqualsArr srvS0 48 srvS1)
+            && not (sliceEqualsArr k0 32 k1)
+            && KeySchedule.ksScratchZeroed ks384)
+        // Attempting to read superseded MasterSecret fails closed AND permanently retires ks384 (SAFESSL-ADL-07/08)!
+        let msCopyAfterRes = KeySchedule.copyMasterSecretInto ks384 (View.ofArray buf48)
+        expect "acvp384.masterErasedAfterResMaster" (
+            masterZeroAfterRes
+            && (match msCopyAfterRes with | Error KsInvalidStateTransition -> true | _ -> false)
+            && KeySchedule.ksIsRetired ks384
+            && KeySchedule.ksAllSecretsZeroed ks384)
+
+        // Couple gen-0 and gen-1 traffic keys directly into RecordLayer encrypt/rekey/decrypt!
+        match RecordLayer.createRecordState cnsaOpts SuiteAes256GcmSha384 (toRo k0) (toRo iv0),
+              RecordLayer.createRecordState cnsaOpts SuiteAes256GcmSha384 (toRo k0) (toRo iv0) with
+        | Ok enc, Ok dec ->
+            let msg = makePattern 91 40
+            let wire : int array = Array.zeroCreate 128
+            let pt : int array = Array.zeroCreate 128
+            let ok0 =
+                match RecordLayer.encryptRecordInto enc cnsaOpts ContentApplicationData (toRo msg) 0 (View.ofArray wire) with
+                | Ok er ->
+                    match RecordLayer.decryptRecordInto dec cnsaOpts (View.slice 0 (er.BytesWritten - 1) (toRo wire)) (View.ofArray pt) with
+                    | Ok dr -> sliceEqualsArr pt dr.BytesWritten msg
+                    | Error _ -> false
+                | Error _ -> false
+            let ok1 =
+                match RecordLayer.rekeyRecordState enc cnsaOpts (toRo k1) (toRo iv1),
+                      RecordLayer.rekeyRecordState dec cnsaOpts (toRo k1) (toRo iv1) with
+                | Ok _, Ok _ ->
+                    match RecordLayer.encryptRecordInto enc cnsaOpts ContentApplicationData (toRo msg) 2 (View.ofArray wire) with
+                    | Ok er ->
+                        match RecordLayer.decryptRecordInto dec cnsaOpts (View.slice 0 (er.BytesWritten - 1) (toRo wire)) (View.ofArray pt) with
+                        | Ok dr -> dr.PaddingBytes = 2 && sliceEqualsArr pt dr.BytesWritten msg
+                        | Error _ -> false
+                    | Error _ -> false
+                | _ -> false
+            expect "keyupdate384.recordLayerCouplingOk" (ok0 && ok1)
+            RecordLayer.retireRecordState enc
+            RecordLayer.retireRecordState dec
+        | _ -> expect "keyupdate384.recordLayerCouplingOk" false
+
+        KeySchedule.retireKeySchedule ks384
+        expect "acvp384.retireAllZero" (KeySchedule.ksAllSecretsZeroed ks384)
+    | _ ->
+        expect "acvp384.earlySecret" false
+
+    // 2. Official ACVP SHA-256 session with non-zero PSK (evpkdf_tls13_kdf.txt lines 18-80) on TLS_CHACHA20_POLY1305_SHA256
+    match decodeHexStrict "f8af6aea2d397baf2948a25b2834200692cff17eee9165e4e27babee9edefd05",
+          decodeHexStrict "8e27fad32236cb11bb497eb878d636c3f1599f5ffdfae784cbf73e74746769d4",
+          decodeHexStrict "78d80b86fb9b089fb73375e51ae5bcfd742df4cadbd84dea0aaa0ac9d07ba6dc",
+          KeySchedule.createKeySchedule defOpts SuiteChaCha20Poly1305Sha256 with
+    | Some psk256, Some dhe256, Some hsHash256, Ok ks256 ->
+        let buf32 : int array = Array.zeroCreate 32
+        let _ = KeySchedule.advanceToEarlySecret ks256 (toRo psk256)
+        let _ = KeySchedule.copyEarlySecretInto ks256 (View.ofArray buf32)
+        expectHexEq "acvp256.earlySecretPsk" buf32 32 "153b6394a9c03cf3f5accc6e455a7693281138a1bcfa3803c26735dd1194d216"
+
+        let _ = KeySchedule.advanceToHandshakeSecret ks256 (toRo dhe256)
+        let _ = KeySchedule.copyHandshakeSecretInto ks256 (View.ofArray buf32)
+        expectHexEq "acvp256.handshakeSecret" buf32 32 "cbb0740fd37e5eff32b76cf88511eb83fc9694da4130ca48de754c7f80f561bd"
+
+        let _ = KeySchedule.deriveHandshakeTrafficSecrets ks256 (toRo hsHash256)
+        let _ = KeySchedule.copyHandshakeTrafficSecretInto ks256 RoleClient (View.ofArray buf32)
+        expectHexEq "acvp256.clientHsTraffic" buf32 32 "c2451ee08fd221331f3dabada534393ed1fc8f5983afa251c1d004ec94e823a2"
+        let _ = KeySchedule.copyHandshakeTrafficSecretInto ks256 RoleServer (View.ofArray buf32)
+        expectHexEq "acvp256.serverHsTraffic" buf32 32 "40eefbf66cb79c41c9ee1bf0be7f41696da165e7e69628ca8e342fee51827abd"
+
+        // Derive ChaCha20 32-byte key + 12-byte IV and verify RecordLayer round-trip
+        let kCc : int array = Array.zeroCreate 32
+        let ivCc : int array = Array.zeroCreate 12
+        let _ = KeySchedule.deriveHandshakeTrafficKeyIvInto ks256 RoleServer (View.ofArray kCc) (View.ofArray ivCc)
+        match RecordLayer.createRecordState defOpts SuiteChaCha20Poly1305Sha256 (toRo kCc) (toRo ivCc),
+              RecordLayer.createRecordState defOpts SuiteChaCha20Poly1305Sha256 (toRo kCc) (toRo ivCc) with
+        | Ok enc, Ok dec ->
+            let hsMsg = makePattern 92 29
+            let wire : int array = Array.zeroCreate 128
+            let pt : int array = Array.zeroCreate 128
+            let ok =
+                match RecordLayer.encryptRecordInto enc defOpts ContentHandshake (toRo hsMsg) 0 (View.ofArray wire) with
+                | Ok er ->
+                    match RecordLayer.decryptRecordInto dec defOpts (View.slice 0 (er.BytesWritten - 1) (toRo wire)) (View.ofArray pt) with
+                    | Ok dr -> dr.ContentType = ContentHandshake && sliceEqualsArr pt dr.BytesWritten hsMsg
+                    | Error _ -> false
+                | Error _ -> false
+            expect "acvp256.chaCha20RecordLayerCoupling" ok
+            RecordLayer.retireRecordState enc
+            RecordLayer.retireRecordState dec
+        | _ -> expect "acvp256.chaCha20RecordLayerCoupling" false
+
+        KeySchedule.retireKeySchedule ks256
+    | _ ->
+        expect "acvp256.earlySecretPsk" false
+
+let runTranscriptAndHrrTests () : unit =
+    let defOpts = Policy.defaultOptions
+    let cnsaOpts = Policy.cnsa20Options
+    // 1. Streaming SHA-256 across 55B/56B/64B block boundaries matches one-shot Sha256.hashViewInto byte-for-byte
+    let msgA = makePattern 101 55
+    let msgB = makePattern 102 1
+    let msgC = makePattern 103 64
+    let msgD = makePattern 104 73
+    let full256 = concatTwo (concatTwo msgA msgB) (concatTwo msgC msgD)
+    match KeySchedule.createTranscript defOpts SuiteChaCha20Poly1305Sha256 with
+    | Error _ ->
+        expect "transcript.sha256MultiChunkAndNonDestructiveSnapshot" false
+        expect "transcript.retireZeroizesAndBlocks" false
+    | Ok ts256 ->
+        let snapMid : int array = Array.zeroCreate 32
+        let snap256 : int array = Array.zeroCreate 32
+        let ref256 : int array = Array.zeroCreate 32
+        let refMid : int array = Array.zeroCreate 32
+        let _ = KeySchedule.transcriptUpdate ts256 (toRo msgA)
+        let _ = KeySchedule.transcriptUpdate ts256 (toRo msgB)
+        let _ = KeySchedule.transcriptSnapshotInto ts256 (View.ofArray snapMid)
+        let _ = Sha256.hashViewInto (toRo (concatTwo msgA msgB)) (View.ofArray refMid)
+        let _ = KeySchedule.transcriptUpdate ts256 (toRo msgC)
+        let _ = KeySchedule.transcriptUpdate ts256 (toRo msgD)
+        let _ = KeySchedule.transcriptSnapshotInto ts256 (View.ofArray snap256)
+        let _ = Sha256.hashViewInto (toRo full256) (View.ofArray ref256)
+        expect "transcript.sha256MultiChunkAndNonDestructiveSnapshot" (
+            sliceEqualsArr snapMid 32 refMid
+            && sliceEqualsArr snap256 32 ref256
+            && KeySchedule.transcriptTotalBytes ts256 = full256.Length)
+        KeySchedule.retireTranscript ts256
+        let afterRetireOut : int array = Array.zeroCreate 32
+        fillPoison afterRetireOut
+        let rSnapAfter = KeySchedule.transcriptSnapshotInto ts256 (View.ofArray afterRetireOut)
+        expect "transcript.retireZeroizesAndBlocks" (
+            KeySchedule.transcriptIsRetired ts256
+            && KeySchedule.transcriptStateZeroed ts256
+            && (match rSnapAfter with | Error KsScheduleRetired -> true | _ -> false)
+            && isAllZero afterRetireOut)
+
+    // 2. Streaming SHA-384 across 128B block boundaries matches one-shot Sha384.sha384Into
+    let m384a = makePattern 105 111
+    let m384b = makePattern 106 17
+    let m384c = makePattern 107 140
+    let full384 = concatTwo (concatTwo m384a m384b) m384c
+    match KeySchedule.createTranscript cnsaOpts SuiteAes256GcmSha384 with
+    | Error _ ->
+        expect "transcript.sha384MultiChunkMatchesOneShot" false
+        expect "transcript.sha384RetireZeroizesAndDiscriminates" false
+    | Ok ts384 ->
+        let snap384 : int array = Array.zeroCreate 48
+        let ref384 : int array = Array.zeroCreate 48
+        let _ = KeySchedule.transcriptUpdate ts384 (toRo m384a)
+        let _ = KeySchedule.transcriptUpdate ts384 (toRo m384b)
+        let _ = KeySchedule.transcriptUpdate ts384 (toRo m384c)
+        let _ = KeySchedule.transcriptSnapshotInto ts384 (View.ofArray snap384)
+        let _ = Sha384.sha384Into (toRo full384) (View.ofArray ref384)
+        expect "transcript.sha384MultiChunkMatchesOneShot" (
+            sliceEqualsArr snap384 48 ref384
+            && KeySchedule.transcriptTotalBytes ts384 = full384.Length)
+        let ts384NonZeroBefore = not (KeySchedule.transcriptStateZeroed ts384)
+        KeySchedule.retireTranscript ts384
+        expect "transcript.sha384RetireZeroizesAndDiscriminates" (
+            ts384NonZeroBefore
+            && KeySchedule.transcriptIsRetired ts384
+            && KeySchedule.transcriptStateZeroed ts384)
+
+    // 3. RFC 8446 §4.4.1 HelloRetryRequest synthetic message_hash compression (BOTH SHA-384 and SHA-256!)
+    let ch1 = makePattern 110 90
+    let hrr = makePattern 111 45
+    let ch2 = makePattern 112 96
+    let sh = makePattern 113 60
+
+    // 3a. SHA-384 HRR + duplicate HRR negative
+    match KeySchedule.createTranscript cnsaOpts SuiteAes256GcmSha384 with
+    | Error _ ->
+        expect "transcript.hrrSyntheticMessageHashSha384" false
+        expect "transcript.duplicateHrrRejectedAndRetires" false
+    | Ok tsHrr384 ->
+        let _ = KeySchedule.transcriptUpdate tsHrr384 (toRo ch1)
+        let rRep384 = KeySchedule.transcriptReplaceWithMessageHash tsHrr384
+        let _ = KeySchedule.transcriptUpdate tsHrr384 (toRo hrr)
+        let _ = KeySchedule.transcriptUpdate tsHrr384 (toRo ch2)
+        let _ = KeySchedule.transcriptUpdate tsHrr384 (toRo sh)
+        let gotHrr384 : int array = Array.zeroCreate 48
+        let _ = KeySchedule.transcriptSnapshotInto tsHrr384 (View.ofArray gotHrr384)
+        let ch1Dig384 : int array = Array.zeroCreate 48
+        let _ = Sha384.sha384Into (toRo ch1) (View.ofArray ch1Dig384)
+        let hdr384 : int array = [ 254; 0; 0; 48 ]
+        let syn384 = concatTwo (concatTwo hdr384 ch1Dig384) (concatTwo hrr (concatTwo ch2 sh))
+        let expHrr384 : int array = Array.zeroCreate 48
+        let _ = Sha384.sha384Into (toRo syn384) (View.ofArray expHrr384)
+        expect "transcript.hrrSyntheticMessageHashSha384" (
+            (match rRep384 with | Ok () -> true | Error _ -> false)
+            && KeySchedule.transcriptHrrApplied tsHrr384
+            && sliceEqualsArr gotHrr384 48 expHrr384)
+        let rDup = KeySchedule.transcriptReplaceWithMessageHash tsHrr384
+        expect "transcript.duplicateHrrRejectedAndRetires" (
+            (match rDup with | Error KsDuplicateHelloRetryRequest -> KeySchedule.ksErrCode KsDuplicateHelloRetryRequest = 708 && KeySchedule.ksAlertCode KsDuplicateHelloRetryRequest = 10 | _ -> false)
+            && KeySchedule.transcriptIsRetired tsHrr384)
+
+    // 3b. SHA-256 HRR
+    match KeySchedule.createTranscript defOpts SuiteChaCha20Poly1305Sha256 with
+    | Error _ -> expect "transcript.hrrSyntheticMessageHashSha256" false
+    | Ok tsHrr256 ->
+        let _ = KeySchedule.transcriptUpdate tsHrr256 (toRo ch1)
+        let rRep256 = KeySchedule.transcriptReplaceWithMessageHash tsHrr256
+        let _ = KeySchedule.transcriptUpdate tsHrr256 (toRo hrr)
+        let _ = KeySchedule.transcriptUpdate tsHrr256 (toRo ch2)
+        let _ = KeySchedule.transcriptUpdate tsHrr256 (toRo sh)
+        let gotHrr256 : int array = Array.zeroCreate 32
+        let _ = KeySchedule.transcriptSnapshotInto tsHrr256 (View.ofArray gotHrr256)
+        let ch1Dig256 : int array = Array.zeroCreate 32
+        let _ = Sha256.hashViewInto (toRo ch1) (View.ofArray ch1Dig256)
+        let hdr256 : int array = [ 254; 0; 0; 32 ]
+        let syn256 = concatTwo (concatTwo hdr256 ch1Dig256) (concatTwo hrr (concatTwo ch2 sh))
+        let expHrr256 : int array = Array.zeroCreate 32
+        let _ = Sha256.hashViewInto (toRo syn256) (View.ofArray expHrr256)
+        expect "transcript.hrrSyntheticMessageHashSha256" (
+            (match rRep256 with | Ok () -> true | Error _ -> false)
+            && KeySchedule.transcriptHrrApplied tsHrr256
+            && sliceEqualsArr gotHrr256 32 expHrr256)
+        KeySchedule.retireTranscript tsHrr256
+
+    // 4. Negative controls on TranscriptState: empty HRR, invalid octet, small snapshot buffer
+    match KeySchedule.createTranscript defOpts SuiteChaCha20Poly1305Sha256 with
+    | Error _ -> expect "transcript.emptyHrrRejected" false
+    | Ok tsEmpty ->
+        let rEmptyHrr = KeySchedule.transcriptReplaceWithMessageHash tsEmpty
+        expect "transcript.emptyHrrRejected" (
+            (match rEmptyHrr with | Error KsInvalidStateTransition -> true | _ -> false)
+            && KeySchedule.transcriptIsRetired tsEmpty)
+
+    match KeySchedule.createTranscript defOpts SuiteChaCha20Poly1305Sha256 with
+    | Error _ -> expect "transcript.invalidOctetRetires" false
+    | Ok tsBadOct ->
+        let badBytes : int array = [ 1; 2; 256; 4 ]
+        let rBadOct = KeySchedule.transcriptUpdate tsBadOct (toRo badBytes)
+        expect "transcript.invalidOctetRetires" (
+            (match rBadOct with | Error KsInvalidOctet -> true | _ -> false)
+            && KeySchedule.transcriptIsRetired tsBadOct
+            && KeySchedule.transcriptStateZeroed tsBadOct)
+
+    match KeySchedule.createTranscript cnsaOpts SuiteAes256GcmSha384 with
+    | Error _ -> expect "transcript.snapshotSmallBufRetires" false
+    | Ok tsSmall ->
+        let _ = KeySchedule.transcriptUpdate tsSmall (toRo ch1)
+        let smallSnap : int array = Array.zeroCreate 16
+        fillPoison smallSnap
+        let rSmallSnap = KeySchedule.transcriptSnapshotInto tsSmall (View.ofArray smallSnap)
+        expect "transcript.snapshotSmallBufRetires" (
+            (match rSmallSnap with | Error KsBufferTooSmall -> true | _ -> false)
+            && isAllZero smallSnap
+            && KeySchedule.transcriptIsRetired tsSmall
+            && KeySchedule.transcriptStateZeroed tsSmall)
+
+let runFinishedExporterResumptionAndNegativeTests () : unit =
+    let cnsaOpts = Policy.cnsa20Options
+    let defOpts = Policy.defaultOptions
+    let emptyPsk : int array = Array.zeroCreate 0
+    let ss48 = makePattern 121 48
+    let th48 = makePattern 122 48
+    let sfTh48 = makePattern 123 48
+    let cfTh48 = makePattern 124 48
+
+    // 1. Positive Finished + Exporter + Resumption PSK (SHA-384)
+    match KeySchedule.createKeySchedule cnsaOpts SuiteAes256GcmSha384 with
+    | Ok ks ->
+        let _ = KeySchedule.advanceToEarlySecret ks (toRo emptyPsk)
+        let _ = KeySchedule.advanceToHandshakeSecret ks (toRo ss48)
+        let _ = KeySchedule.deriveHandshakeTrafficSecrets ks (toRo th48)
+
+        let cliFin : int array = Array.zeroCreate 48
+        let srvFin : int array = Array.zeroCreate 48
+        let rC = KeySchedule.computeHandshakeFinishedInto ks RoleClient (toRo th48) (View.ofArray cliFin)
+        let rS = KeySchedule.computeHandshakeFinishedInto ks RoleServer (toRo th48) (View.ofArray srvFin)
+        expect "finished.clientServerDistinctAndVerify" (
+            (match rC, rS with | Ok 48, Ok 48 -> true | _ -> false)
+            && not (sliceEqualsArr cliFin 48 srvFin)
+            && (match KeySchedule.verifyHandshakeFinished ks RoleClient (toRo th48) (toRo cliFin) with | Ok () -> true | Error _ -> false)
+            && (match KeySchedule.verifyHandshakeFinished ks RoleServer (toRo th48) (toRo srvFin) with | Ok () -> true | Error _ -> false))
+
+        let _ = KeySchedule.advanceToMasterSecret ks
+        let _ = KeySchedule.deriveApplicationTrafficSecrets ks (toRo sfTh48)
+        let _ = KeySchedule.deriveResumptionMasterSecret ks (toRo cfTh48)
+
+        // Exporter (RFC 8446 §7.5): distinct contexts and labels yield distinct outputs
+        let expLbl1 = asciiBytes "EXPORTER-test-label-1"
+        let expLbl2 = asciiBytes "EXPORTER-test-label-2"
+        let expCtx1 = asciiBytes "channel-binding-ctx"
+        let expCtxEmpty : int array = Array.zeroCreate 0
+        let expOut1 : int array = Array.zeroCreate 32
+        let expOut2 : int array = Array.zeroCreate 32
+        let expOut3 : int array = Array.zeroCreate 32
+        let rE1 = KeySchedule.deriveExporterInto ks (toRo expLbl1) (toRo expCtx1) (View.ofArray expOut1)
+        let rE2 = KeySchedule.deriveExporterInto ks (toRo expLbl2) (toRo expCtx1) (View.ofArray expOut2)
+        let rE3 = KeySchedule.deriveExporterInto ks (toRo expLbl1) (toRo expCtxEmpty) (View.ofArray expOut3)
+        expect "exporter.domainSeparatedAndScratchZeroed" (
+            (match rE1, rE2, rE3 with | Ok 32, Ok 32, Ok 32 -> true | _ -> false)
+            && not (sliceEqualsArr expOut1 32 expOut2)
+            && not (sliceEqualsArr expOut1 32 expOut3)
+            && KeySchedule.ksScratchZeroed ks)
+
+        // Resumption PSK (RFC 8446 §4.6.1) feeds into a fresh resumption session EarlySecret!
+        let nonce1 : int array = [ 0; 1 ]
+        let nonce2 : int array = [ 0; 2 ]
+        let psk1 : int array = Array.zeroCreate 48
+        let psk2 : int array = Array.zeroCreate 48
+        let rP1 = KeySchedule.deriveResumptionPskInto ks (toRo nonce1) (View.ofArray psk1)
+        let rP2 = KeySchedule.deriveResumptionPskInto ks (toRo nonce2) (View.ofArray psk2)
+        let nextEarlyOk =
+            match KeySchedule.createKeySchedule cnsaOpts SuiteAes256GcmSha384 with
+            | Ok ks2 ->
+                let r = KeySchedule.advanceToEarlySecret ks2 (toRo psk1)
+                KeySchedule.retireKeySchedule ks2
+                match r with | Ok () -> true | Error _ -> false
+            | Error _ -> false
+        expect "resumption.pskDistinctPerNonceAndFeedsEarly" (
+            (match rP1, rP2 with | Ok 48, Ok 48 -> true | _ -> false)
+            && not (sliceEqualsArr psk1 48 psk2)
+            && nextEarlyOk)
+
+        // Exporter empty label on active schedule MUST reject, zeroize outBuf, AND permanently retire ks (ADL-07)!
+        let badExpOut : int array = Array.zeroCreate 32
+        fillPoison badExpOut
+        let rBadLbl = KeySchedule.deriveExporterInto ks (toRo expCtxEmpty) (toRo expCtx1) (View.ofArray badExpOut)
+        expect "exporter.emptyLabelRejectedZeroizesOut" (
+            (match rBadLbl with | Error KsInvalidLabel -> KeySchedule.ksErrCode KsInvalidLabel = 704 && KeySchedule.ksAlertCode KsInvalidLabel = 47 | _ -> false)
+            && isAllZero badExpOut
+            && KeySchedule.ksIsRetired ks
+            && KeySchedule.ksAllSecretsZeroed ks)
+    | Error _ ->
+        expect "finished.clientServerDistinctAndVerify" false
+
+    // 2. Negative Finished controls (mismatched transcript hash, wrong label, 1-bit flipped MAC, wrong length):
+    //    EVERY ONE must fail with KsFinishedVerifyFailed (709 / alert 51 decrypt_error) AND retire + zeroize state!
+    match KeySchedule.createKeySchedule cnsaOpts SuiteAes256GcmSha384 with
+    | Ok ks ->
+        let _ = KeySchedule.advanceToEarlySecret ks (toRo emptyPsk)
+        let _ = KeySchedule.advanceToHandshakeSecret ks (toRo ss48)
+        let _ = KeySchedule.deriveHandshakeTrafficSecrets ks (toRo th48)
+        let srvFin : int array = Array.zeroCreate 48
+        let _ = KeySchedule.computeHandshakeFinishedInto ks RoleServer (toRo th48) (View.ofArray srvFin)
+        let wrongHash = cloneFlipByte th48 0
+        let rBadHash = KeySchedule.verifyHandshakeFinished ks RoleServer (toRo wrongHash) (toRo srvFin)
+        expect "neg.finishedMismatchedTranscriptHashRetires" (
+            (match rBadHash with | Error KsFinishedVerifyFailed -> KeySchedule.ksErrCode KsFinishedVerifyFailed = 709 && KeySchedule.ksAlertCode KsFinishedVerifyFailed = 51 | _ -> false)
+            && KeySchedule.ksIsRetired ks
+            && KeySchedule.ksAllSecretsZeroed ks)
+    | Error _ -> expect "neg.finishedMismatchedTranscriptHashRetires" false
+
+    match KeySchedule.createKeySchedule cnsaOpts SuiteAes256GcmSha384 with
+    | Ok ks ->
+        let _ = KeySchedule.advanceToEarlySecret ks (toRo emptyPsk)
+        let _ = KeySchedule.advanceToHandshakeSecret ks (toRo ss48)
+        let _ = KeySchedule.deriveHandshakeTrafficSecrets ks (toRo th48)
+        // Isolated single-step wrong-label control: derive key with "bad fin" instead of "finished",
+        // then compute HMAC-SHA384(wrongFinKey, th48) directly (exact same HMAC step, ONLY label differs)!
+        let srvSec : int array = Array.zeroCreate 48
+        let copyOk = match KeySchedule.copyHandshakeTrafficSecretInto ks RoleServer (View.ofArray srvSec) with | Ok 48 -> true | _ -> false
+        let wrongFinKey : int array = Array.zeroCreate 48
+        let expOk = match KeySchedule.hkdfExpandLabelForSuiteInto cnsaOpts SuiteAes256GcmSha384 (toRo srvSec) (toRo (asciiBytes "bad fin")) (toRo emptyPsk) (View.ofArray wrongFinKey) with | Ok r -> r.BytesWritten = 48 | _ -> false
+        let wrongMac : int array = Array.zeroCreate 48
+        let macOk = match HmacSha384.computeInto (toRo wrongFinKey) (toRo th48) (View.ofArray wrongMac) with | Ok () -> true | Error _ -> false
+        let rWrongLbl = KeySchedule.verifyHandshakeFinished ks RoleServer (toRo th48) (toRo wrongMac)
+        expect "neg.finishedWrongLabelRetires" (
+            copyOk
+            && expOk
+            && macOk
+            && (match rWrongLbl with | Error KsFinishedVerifyFailed -> true | _ -> false)
+            && KeySchedule.ksIsRetired ks
+            && KeySchedule.ksAllSecretsZeroed ks)
+    | Error _ -> expect "neg.finishedWrongLabelRetires" false
+
+    match KeySchedule.createKeySchedule defOpts SuiteChaCha20Poly1305Sha256 with
+    | Ok ks ->
+        let ss32 = makePattern 131 32
+        let th32 = makePattern 132 32
+        let _ = KeySchedule.advanceToEarlySecret ks (toRo emptyPsk)
+        let _ = KeySchedule.advanceToHandshakeSecret ks (toRo ss32)
+        let _ = KeySchedule.deriveHandshakeTrafficSecrets ks (toRo th32)
+        let cliFin : int array = Array.zeroCreate 32
+        let _ = KeySchedule.computeHandshakeFinishedInto ks RoleClient (toRo th32) (View.ofArray cliFin)
+        let flippedFin = cloneFlipByte cliFin 31
+        let rFlip = KeySchedule.verifyHandshakeFinished ks RoleClient (toRo th32) (toRo flippedFin)
+        expect "neg.finishedSingleBitFlipRetires" (
+            (match rFlip with | Error KsFinishedVerifyFailed -> true | _ -> false)
+            && KeySchedule.ksIsRetired ks
+            && KeySchedule.ksAllSecretsZeroed ks)
+    | Error _ -> expect "neg.finishedSingleBitFlipRetires" false
+
+    match KeySchedule.createKeySchedule defOpts SuiteChaCha20Poly1305Sha256 with
+    | Ok ks ->
+        let ss32 = makePattern 133 32
+        let th32 = makePattern 134 32
+        let _ = KeySchedule.advanceToEarlySecret ks (toRo emptyPsk)
+        let _ = KeySchedule.advanceToHandshakeSecret ks (toRo ss32)
+        let _ = KeySchedule.deriveHandshakeTrafficSecrets ks (toRo th32)
+        let shortFin = makePattern 135 31
+        let rShort = KeySchedule.verifyHandshakeFinished ks RoleClient (toRo th32) (toRo shortFin)
+        expect "neg.finishedWrongLenRetires" (
+            (match rShort with | Error KsFinishedVerifyFailed -> true | _ -> false)
+            && KeySchedule.ksIsRetired ks
+            && KeySchedule.ksAllSecretsZeroed ks)
+    | Error _ -> expect "neg.finishedWrongLenRetires" false
+
+    // 3. Monotonic state machine & invalid-input negative controls
+    match KeySchedule.createKeySchedule cnsaOpts SuiteAes256GcmSha384 with
+    | Ok ks ->
+        let r = KeySchedule.advanceToHandshakeSecret ks (toRo ss48)
+        expect "neg.hsBeforeEarlyRetires" ((match r with | Error KsInvalidStateTransition -> true | _ -> false) && KeySchedule.ksIsRetired ks && KeySchedule.ksAllSecretsZeroed ks)
+    | Error _ -> expect "neg.hsBeforeEarlyRetires" false
+
+    match KeySchedule.createKeySchedule cnsaOpts SuiteAes256GcmSha384 with
+    | Ok ks ->
+        let _ = KeySchedule.advanceToEarlySecret ks (toRo emptyPsk)
+        let r = KeySchedule.advanceToMasterSecret ks
+        expect "neg.masterBeforeHsRetires" ((match r with | Error KsInvalidStateTransition -> true | _ -> false) && KeySchedule.ksIsRetired ks && KeySchedule.ksAllSecretsZeroed ks)
+    | Error _ -> expect "neg.masterBeforeHsRetires" false
+
+    match KeySchedule.createKeySchedule cnsaOpts SuiteAes256GcmSha384 with
+    | Ok ks ->
+        let badPsk = makePattern 140 36
+        let r = KeySchedule.advanceToEarlySecret ks (toRo badPsk)
+        expect "neg.wrongPskLenRetires" ((match r with | Error KsInvalidSecretLength -> true | _ -> false) && KeySchedule.ksIsRetired ks && KeySchedule.ksAllSecretsZeroed ks)
+    | Error _ -> expect "neg.wrongPskLenRetires" false
+
+    match KeySchedule.createKeySchedule cnsaOpts SuiteAes256GcmSha384 with
+    | Ok ks ->
+        let _ = KeySchedule.advanceToEarlySecret ks (toRo emptyPsk)
+        let r = KeySchedule.advanceToHandshakeSecret ks (toRo emptyPsk)
+        expect "neg.emptySharedSecretRetires" ((match r with | Error KsInvalidSecretLength -> true | _ -> false) && KeySchedule.ksIsRetired ks && KeySchedule.ksAllSecretsZeroed ks)
+    | Error _ -> expect "neg.emptySharedSecretRetires" false
+
+    match KeySchedule.createKeySchedule cnsaOpts SuiteAes256GcmSha384 with
+    | Ok ks ->
+        let _ = KeySchedule.advanceToEarlySecret ks (toRo emptyPsk)
+        let _ = KeySchedule.advanceToHandshakeSecret ks (toRo ss48)
+        let _ = KeySchedule.deriveHandshakeTrafficSecrets ks (toRo th48)
+        let rDupHs = KeySchedule.deriveHandshakeTrafficSecrets ks (toRo th48)
+        expect "neg.doubleDeriveHsTrafficRetires" ((match rDupHs with | Error KsInvalidStateTransition -> true | _ -> false) && KeySchedule.ksIsRetired ks && KeySchedule.ksAllSecretsZeroed ks)
+    | Error _ -> expect "neg.doubleDeriveHsTrafficRetires" false
+
+    match KeySchedule.createKeySchedule cnsaOpts SuiteAes256GcmSha384 with
+    | Ok ks ->
+        let _ = KeySchedule.advanceToEarlySecret ks (toRo emptyPsk)
+        let _ = KeySchedule.advanceToHandshakeSecret ks (toRo ss48)
+        let _ = KeySchedule.advanceToMasterSecret ks
+        let rRatchetEarly = KeySchedule.ratchetApplicationTrafficSecret ks RoleClient
+        expect "neg.ratchetBeforeAppDerivedRetires" ((match rRatchetEarly with | Error KsInvalidStateTransition -> true | _ -> false) && KeySchedule.ksIsRetired ks && KeySchedule.ksAllSecretsZeroed ks)
+    | Error _ -> expect "neg.ratchetBeforeAppDerivedRetires" false
+
+    // Superseded secret copy rejected, zeroizes poisoned caller buffer, AND retires schedule (SAFESSL-ADL-07)
+    match KeySchedule.createKeySchedule cnsaOpts SuiteAes256GcmSha384 with
+    | Ok ks ->
+        let _ = KeySchedule.advanceToEarlySecret ks (toRo emptyPsk)
+        let _ = KeySchedule.advanceToHandshakeSecret ks (toRo ss48)
+        let poisoned : int array = Array.zeroCreate 48
+        fillPoison poisoned
+        let rOld = KeySchedule.copyEarlySecretInto ks (View.ofArray poisoned)
+        expect "neg.copySupersededEarlyRejectedZeroizes" (
+            (match rOld with | Error KsInvalidStateTransition -> true | _ -> false)
+            && isAllZero poisoned
+            && KeySchedule.ksIsRetired ks
+            && KeySchedule.ksAllSecretsZeroed ks)
+    | Error _ -> expect "neg.copySupersededEarlyRejectedZeroizes" false
+
+    // Post-retire transition returns KsScheduleRetired
+    match KeySchedule.createKeySchedule cnsaOpts SuiteAes256GcmSha384 with
+    | Ok ks ->
+        KeySchedule.retireKeySchedule ks
+        let rPost = KeySchedule.advanceToEarlySecret ks (toRo emptyPsk)
+        expect "neg.postRetireAdvanceBlocked" (match rPost with | Error KsScheduleRetired -> true | _ -> false)
+    | Error _ -> expect "neg.postRetireAdvanceBlocked" false
+
+    // Stateless policy enforcement (SAFESSL-ADL-10): DefaultPq rejects Amber AES-128 on ALL stateless entrypoints & createTranscript!
+    let sec32 = makePattern 140 32
+    let out32p : int array = Array.zeroCreate 32
+    let key16p : int array = Array.zeroCreate 16
+    let iv12p : int array = Array.zeroCreate 12
+    fillPoison out32p
+    fillPoison key16p
+    fillPoison iv12p
+    let rPolExt = KeySchedule.hkdfExtractForSuiteInto defOpts SuiteAes128GcmSha256 (toRo sec32) (toRo sec32) (View.ofArray out32p)
+    let rPolExp = KeySchedule.hkdfExpandLabelForSuiteInto defOpts SuiteAes128GcmSha256 (toRo sec32) (toRo (asciiBytes "key")) (toRo emptyPsk) (View.ofArray out32p)
+    let rPolDer = KeySchedule.deriveSecretWithHashInto defOpts SuiteAes128GcmSha256 (toRo sec32) (toRo (asciiBytes "derived")) (toRo sec32) (View.ofArray out32p)
+    let rPolKiv = KeySchedule.deriveTrafficKeyIvForSuiteInto defOpts SuiteAes128GcmSha256 (toRo sec32) (View.ofArray key16p) (View.ofArray iv12p)
+    let rPolFk = KeySchedule.deriveFinishedKeyForSuiteInto defOpts SuiteAes128GcmSha256 (toRo sec32) (View.ofArray out32p)
+    let rPolCf = KeySchedule.computeFinishedVerifyDataForSuiteInto defOpts SuiteAes128GcmSha256 (toRo sec32) (toRo sec32) (View.ofArray out32p)
+    let rPolVf = KeySchedule.verifyFinishedVerifyDataForSuite defOpts SuiteAes128GcmSha256 (toRo sec32) (toRo sec32) (toRo sec32)
+    let rPolTs = KeySchedule.createTranscript defOpts SuiteAes128GcmSha256
+    let isPolAmberErr (r: Result<'a, KeyScheduleError>) : bool =
+        match r with | Error e -> KeySchedule.ksErrCode e = 104 && KeySchedule.ksAlertCode e = 40 | Ok _ -> false
+    expect "neg.statelessPolicyBlocksAmberAes128" (
+        isPolAmberErr rPolExt
+        && isPolAmberErr rPolExp
+        && isPolAmberErr rPolDer
+        && isPolAmberErr rPolKiv
+        && isPolAmberErr rPolFk
+        && isPolAmberErr rPolCf
+        && isPolAmberErr rPolVf
+        && isPolAmberErr rPolTs
+        && isAllZero out32p
+        && isAllZero key16p
+        && isAllZero iv12p)
+
+    // SAFESSL-ADL-10: Opt-in Amber AES-128 MUST propagate AdmissionOutcome + WarningTag across ALL 7 stateless entrypoints and createTranscript!
+    let isAmberStateless (r: Result<StatelessKsResult, KeyScheduleError>) : bool =
+        match r with
+        | Ok sr -> sr.Admission.Tier = TierAmber && sr.Admission.Warning = WarnReducedSymmetricMargin && sr.WarningTag = "SAFESSL_WARN_REDUCED_SYMMETRIC_MARGIN"
+        | Error _ -> false
+    let isAmberAdm (r: Result<AdmissionOutcome, KeyScheduleError>) : bool =
+        match r with
+        | Ok adm -> adm.Tier = TierAmber && adm.Warning = WarnReducedSymmetricMargin && Symmetric.warningCodeString adm.Warning = "SAFESSL_WARN_REDUCED_SYMMETRIC_MARGIN"
+        | Error _ -> false
+    let finAmb : int array = Array.zeroCreate 32
+    let rAmbExt = KeySchedule.hkdfExtractForSuiteInto amberAes128Opts SuiteAes128GcmSha256 (toRo sec32) (toRo sec32) (View.ofArray out32p)
+    let rAmbExp = KeySchedule.hkdfExpandLabelForSuiteInto amberAes128Opts SuiteAes128GcmSha256 (toRo sec32) (toRo (asciiBytes "key")) (toRo emptyPsk) (View.ofArray out32p)
+    let rAmbDer = KeySchedule.deriveSecretWithHashInto amberAes128Opts SuiteAes128GcmSha256 (toRo sec32) (toRo (asciiBytes "derived")) (toRo sec32) (View.ofArray out32p)
+    let rAmbKiv = KeySchedule.deriveTrafficKeyIvForSuiteInto amberAes128Opts SuiteAes128GcmSha256 (toRo sec32) (View.ofArray key16p) (View.ofArray iv12p)
+    let rAmbFk = KeySchedule.deriveFinishedKeyForSuiteInto amberAes128Opts SuiteAes128GcmSha256 (toRo sec32) (View.ofArray out32p)
+    let rAmbCf = KeySchedule.computeFinishedVerifyDataForSuiteInto amberAes128Opts SuiteAes128GcmSha256 (toRo sec32) (toRo sec32) (View.ofArray finAmb)
+    let rAmbVf = KeySchedule.verifyFinishedVerifyDataForSuite amberAes128Opts SuiteAes128GcmSha256 (toRo sec32) (toRo sec32) (toRo finAmb)
+    let tsAmbOk =
+        match KeySchedule.createTranscript amberAes128Opts SuiteAes128GcmSha256 with
+        | Ok tsA ->
+            let adm = KeySchedule.transcriptAdmission tsA
+            let ok = adm.Tier = TierAmber && adm.Warning = WarnReducedSymmetricMargin && KeySchedule.transcriptWarningTag tsA = "SAFESSL_WARN_REDUCED_SYMMETRIC_MARGIN"
+            KeySchedule.retireTranscript tsA
+            ok
+        | Error _ -> false
+    expect "policy.statelessAndTranscriptPreserveAmberWarning" (
+        isAmberStateless rAmbExt
+        && isAmberStateless rAmbExp
+        && isAmberStateless rAmbDer
+        && isAmberAdm rAmbKiv
+        && isAmberStateless rAmbFk
+        && isAmberStateless rAmbCf
+        && isAmberAdm rAmbVf
+        && tsAmbOk)
+
+    // Unapproved 11-byte key EXTRACT_ONLY vector (evpkdf_tls13_kdf.txt:5007-5013) fails closed in BOTH stateless & stateful paths!
+    match decodeHexStrict "0102030405060708090a0b", KeySchedule.createKeySchedule defOpts SuiteChaCha20Poly1305Sha256 with
+    | Some key11, Ok ks11 ->
+        let outPrk11 : int array = Array.zeroCreate 32
+        fillPoison outPrk11
+        let rExt11 = KeySchedule.hkdfExtractForSuiteInto defOpts SuiteChaCha20Poly1305Sha256 (toRo emptyPsk) (toRo key11) (View.ofArray outPrk11)
+        let rState11 = KeySchedule.advanceToEarlySecret ks11 (toRo key11)
+        expect "neg.extractRejectsUnapproved11ByteKey" (
+            (match rExt11 with | Error KsInvalidSecretLength -> true | _ -> false)
+            && isAllZero outPrk11
+            && (match rState11 with | Error KsInvalidSecretLength -> true | _ -> false)
+            && KeySchedule.ksIsRetired ks11
+            && KeySchedule.ksAllSecretsZeroed ks11)
+    | _ -> expect "neg.extractRejectsUnapproved11ByteKey" false
+
+    // Stateless HKDF-Expand-Label & Exporter/Resumption boundary negatives
+    let sec48 = makePattern 141 48
+    let out32 : int array = Array.zeroCreate 32
+    fillPoison out32
+    expectKsErr "neg.expandEmptyLabelRefused" 704 47 (KeySchedule.hkdfExpandLabelForSuiteInto cnsaOpts SuiteAes256GcmSha384 (toRo sec48) (toRo emptyPsk) (toRo emptyPsk) (View.ofArray out32))
+    let longCtx = makePattern 142 256
+    expectKsErr "neg.expandOver255CtxRefused" 703 80 (KeySchedule.hkdfExpandLabelForSuiteInto cnsaOpts SuiteAes256GcmSha384 (toRo sec48) (toRo (asciiBytes "key")) (toRo longCtx) (View.ofArray out32))
+    let badOctSec = makePattern 143 48
+    badOctSec.[5] <- 256
+    expectKsErr "neg.expandInvalidOctetRefused" 705 50 (KeySchedule.hkdfExpandLabelForSuiteInto cnsaOpts SuiteAes256GcmSha384 (toRo badOctSec) (toRo (asciiBytes "key")) (toRo emptyPsk) (View.ofArray out32))
+    let tinyBuf : int array = Array.zeroCreate 16
+    expectKsErr "neg.deriveSecretSmallOutRefused" 706 80 (KeySchedule.deriveSecretWithHashInto cnsaOpts SuiteAes256GcmSha384 (toRo sec48) (toRo (asciiBytes "derived")) (toRo th48) (View.ofArray tinyBuf))
+    let badHash32 = makePattern 144 32
+    let out48 : int array = Array.zeroCreate 48
+    expectKsErr "neg.deriveSecretBadHashLenRefused" 703 80 (KeySchedule.deriveSecretWithHashInto cnsaOpts SuiteAes256GcmSha384 (toRo sec48) (toRo (asciiBytes "derived")) (toRo badHash32) (View.ofArray out48))
+
+    // ADL-07 retirement on deriveResumptionPskInto, computeHandshakeFinishedInto, deriveTrafficKeyIvInto, deriveHandshakeFinishedKeyInto
+    match KeySchedule.createKeySchedule cnsaOpts SuiteAes256GcmSha384 with
+    | Ok ks ->
+        let _ = KeySchedule.advanceToEarlySecret ks (toRo emptyPsk)
+        let _ = KeySchedule.advanceToHandshakeSecret ks (toRo ss48)
+        let _ = KeySchedule.advanceToMasterSecret ks
+        let _ = KeySchedule.deriveApplicationTrafficSecrets ks (toRo sfTh48)
+        let pskOut : int array = Array.zeroCreate 48
+        fillPoison pskOut
+        let nonce : int array = [ 0; 1 ]
+        let rPskEarly = KeySchedule.deriveResumptionPskInto ks (toRo nonce) (View.ofArray pskOut)
+        expect "neg.resumptionPskBeforeResMasterRefused" (
+            (match rPskEarly with | Error KsInvalidStateTransition -> true | _ -> false)
+            && isAllZero pskOut
+            && KeySchedule.ksIsRetired ks
+            && KeySchedule.ksAllSecretsZeroed ks)
+    | Error _ -> expect "neg.resumptionPskBeforeResMasterRefused" false
+
+    match KeySchedule.createKeySchedule cnsaOpts SuiteAes256GcmSha384 with
+    | Ok ks ->
+        let _ = KeySchedule.advanceToEarlySecret ks (toRo emptyPsk)
+        let _ = KeySchedule.advanceToHandshakeSecret ks (toRo ss48)
+        let finOut : int array = Array.zeroCreate 48
+        fillPoison finOut
+        let rFinEarly = KeySchedule.computeHandshakeFinishedInto ks RoleServer (toRo th48) (View.ofArray finOut)
+        expect "neg.computeFinishedWrongStateRetires" (
+            (match rFinEarly with | Error KsInvalidStateTransition -> true | _ -> false)
+            && isAllZero finOut
+            && KeySchedule.ksIsRetired ks
+            && KeySchedule.ksAllSecretsZeroed ks)
+    | Error _ -> expect "neg.computeFinishedWrongStateRetires" false
+
+    match KeySchedule.createKeySchedule cnsaOpts SuiteAes256GcmSha384 with
+    | Ok ks ->
+        let _ = KeySchedule.advanceToEarlySecret ks (toRo emptyPsk)
+        let _ = KeySchedule.advanceToHandshakeSecret ks (toRo ss48)
+        let kOut : int array = Array.zeroCreate 32
+        let ivOut : int array = Array.zeroCreate 12
+        fillPoison kOut
+        fillPoison ivOut
+        let rKivEarly = KeySchedule.deriveHandshakeTrafficKeyIvInto ks RoleClient (View.ofArray kOut) (View.ofArray ivOut)
+        expect "neg.deriveTrafficKeyIvWrongStateRetires" (
+            (match rKivEarly with | Error KsInvalidStateTransition -> true | _ -> false)
+            && isAllZero kOut
+            && isAllZero ivOut
+            && KeySchedule.ksIsRetired ks
+            && KeySchedule.ksAllSecretsZeroed ks)
+    | Error _ -> expect "neg.deriveTrafficKeyIvWrongStateRetires" false
+
+    match KeySchedule.createKeySchedule cnsaOpts SuiteAes256GcmSha384 with
+    | Ok ks ->
+        let _ = KeySchedule.advanceToEarlySecret ks (toRo emptyPsk)
+        let _ = KeySchedule.advanceToHandshakeSecret ks (toRo ss48)
+        let fkOut : int array = Array.zeroCreate 48
+        fillPoison fkOut
+        let rFkEarly = KeySchedule.deriveHandshakeFinishedKeyInto ks RoleClient (View.ofArray fkOut)
+        expect "neg.deriveFinishedKeyWrongStateRetires" (
+            (match rFkEarly with | Error KsInvalidStateTransition -> true | _ -> false)
+            && isAllZero fkOut
+            && KeySchedule.ksIsRetired ks
+            && KeySchedule.ksAllSecretsZeroed ks)
+    | Error _ -> expect "neg.deriveFinishedKeyWrongStateRetires" false
+
+let parseSuiteArg (s: string) : option<TlsCipherSuite> =
+    if s = "aes256gcm" then Some SuiteAes256GcmSha384
+    elif s = "chacha20" then Some SuiteChaCha20Poly1305Sha256
+    elif s = "aes128gcm" then Some SuiteAes128GcmSha256
+    else None
+
+let parseProfileArg (s: string) : option<PolicyOptions> =
+    if s = "default" then Some Policy.defaultOptions
+    elif s = "cnsa20" then Some Policy.cnsa20Options
+    elif s = "amber128" then Some amberAes128Opts
+    elif s = "cnsa20_amber128" then Some cnsaWithAes128Opts
+    else None
+
+let checkOk (r: Result<'a, KeyScheduleError>) : bool =
+    match r with | Ok _ -> true | Error _ -> false
+
+let runSessionAppPhase
+    (ks: KeyScheduleState)
+    (ts: TranscriptState)
+    (hlen: int)
+    (klen: int)
+    (hSf: int array)
+    (sfHdr: int array)
+    (cFin: int array)
+    (expLbl: int array)
+    (expCtx: int array)
+    (tNonce: int array) : int =
+    let msBuf : int array = Array.zeroCreate hlen
+    let cAp0 : int array = Array.zeroCreate hlen
+    let sAp0 : int array = Array.zeroCreate hlen
+    let cAp0Key : int array = Array.zeroCreate klen
+    let cAp0Iv : int array = Array.zeroCreate 12
+    let sAp0Key : int array = Array.zeroCreate klen
+    let sAp0Iv : int array = Array.zeroCreate 12
+    let cAp1 : int array = Array.zeroCreate hlen
+    let cAp1Key : int array = Array.zeroCreate klen
+    let cAp1Iv : int array = Array.zeroCreate 12
+    let expMaster : int array = Array.zeroCreate hlen
+    let resMaster : int array = Array.zeroCreate hlen
+    let hCf : int array = Array.zeroCreate hlen
+    let expOut : int array = Array.zeroCreate 32
+    let resPsk : int array = Array.zeroCreate hlen
+    let ok1 =
+        checkOk (KeySchedule.copyMasterSecretInto ks (View.ofArray msBuf))
+        && checkOk (KeySchedule.deriveApplicationTrafficSecrets ks (toRo hSf))
+        && checkOk (KeySchedule.copyApplicationTrafficSecretInto ks RoleClient (View.ofArray cAp0))
+        && checkOk (KeySchedule.copyApplicationTrafficSecretInto ks RoleServer (View.ofArray sAp0))
+        && checkOk (KeySchedule.deriveApplicationTrafficKeyIvInto ks RoleClient (View.ofArray cAp0Key) (View.ofArray cAp0Iv))
+        && checkOk (KeySchedule.deriveApplicationTrafficKeyIvInto ks RoleServer (View.ofArray sAp0Key) (View.ofArray sAp0Iv))
+        && checkOk (KeySchedule.copyExporterMasterSecretInto ks (View.ofArray expMaster))
+    let resDerivedOk =
+        ok1
+        && checkOk (KeySchedule.transcriptUpdate ts (toRo sfHdr))
+        && checkOk (KeySchedule.transcriptUpdate ts (toRo cFin))
+        && checkOk (KeySchedule.transcriptSnapshotInto ts (View.ofArray hCf))
+        && checkOk (KeySchedule.deriveResumptionMasterSecret ks (toRo hCf))
+    let mz = if KeySchedule.ksMasterSecretZeroed ks then 1 else 0
+    let ok2 =
+        resDerivedOk
+        && checkOk (KeySchedule.copyResumptionMasterSecretInto ks (View.ofArray resMaster))
+        && checkOk (KeySchedule.ratchetApplicationTrafficSecret ks RoleClient)
+        && checkOk (KeySchedule.copyApplicationTrafficSecretInto ks RoleClient (View.ofArray cAp1))
+        && checkOk (KeySchedule.deriveApplicationTrafficKeyIvInto ks RoleClient (View.ofArray cAp1Key) (View.ofArray cAp1Iv))
+        && checkOk (KeySchedule.deriveExporterInto ks (toRo expLbl) (toRo expCtx) (View.ofArray expOut))
+        && checkOk (KeySchedule.deriveResumptionPskInto ks (toRo tNonce) (View.ofArray resPsk))
+    if ok2 then
+        Console.writeln $"MASTER={encodeHexSlice msBuf hlen}"
+        Console.writeln $"C_AP0={encodeHexSlice cAp0 hlen}"
+        Console.writeln $"S_AP0={encodeHexSlice sAp0 hlen}"
+        Console.writeln $"C_AP0_KEY={encodeHexSlice cAp0Key klen} C_AP0_IV={encodeHexSlice cAp0Iv 12}"
+        Console.writeln $"S_AP0_KEY={encodeHexSlice sAp0Key klen} S_AP0_IV={encodeHexSlice sAp0Iv 12}"
+        Console.writeln $"C_AP1={encodeHexSlice cAp1 hlen}"
+        Console.writeln $"C_AP1_KEY={encodeHexSlice cAp1Key klen} C_AP1_IV={encodeHexSlice cAp1Iv 12}"
+        Console.writeln $"EXP_MASTER={encodeHexSlice expMaster hlen}"
+        Console.writeln $"RES_MASTER={encodeHexSlice resMaster hlen}"
+        Console.writeln $"EXPORTER={encodeHexSlice expOut 32}"
+        Console.writeln $"RES_PSK={encodeHexSlice resPsk hlen}"
+        mz
+    else
+        -1
+
+let runSessionCli
+    (opts: PolicyOptions)
+    (suite: TlsCipherSuite)
+    (psk: int array)
+    (ss: int array)
+    (ch1: int array)
+    (hrrArg: string)
+    (ch2Arg: string)
+    (sh: int array)
+    (eeToCv: int array)
+    (expLbl: int array)
+    (expCtx: int array)
+    (tNonce: int array) : int =
+    match KeySchedule.createKeySchedule opts suite, KeySchedule.createTranscript opts suite with
+    | Error e, _ ->
+        Console.writeln $"KS_ERR {KeySchedule.ksErrCode e} {KeySchedule.ksAlertCode e} {KeySchedule.ksErrTag e}"
+        1
+    | _, Error e ->
+        Console.writeln $"KS_ERR {KeySchedule.ksErrCode e} {KeySchedule.ksAlertCode e} {KeySchedule.ksErrTag e}"
+        1
+    | Ok ks, Ok ts ->
+        let hlen = KeySchedule.hashLengthForSuite suite
+        let klen = KeySchedule.keyLengthForSuite suite
+        let hChSh : int array = Array.zeroCreate hlen
+        let earlyBuf : int array = Array.zeroCreate hlen
+        let hsBuf : int array = Array.zeroCreate hlen
+        let cHsBuf : int array = Array.zeroCreate hlen
+        let sHsBuf : int array = Array.zeroCreate hlen
+        let cHsKey : int array = Array.zeroCreate klen
+        let cHsIv : int array = Array.zeroCreate 12
+        let sHsKey : int array = Array.zeroCreate klen
+        let sHsIv : int array = Array.zeroCreate 12
+        let hCv : int array = Array.zeroCreate hlen
+        let sFin : int array = Array.zeroCreate hlen
+        let hSf : int array = Array.zeroCreate hlen
+        let cFin : int array = Array.zeroCreate hlen
+        let sfHdr : int array = [ 20; 0; 0; hlen ]
+
+        let hrrOk =
+            checkOk (KeySchedule.transcriptUpdate ts (toRo ch1))
+            && (if hrrArg = "NONE" then true
+                else
+                    match decodeHexStrict hrrArg, decodeHexStrict ch2Arg with
+                    | Some hrrBytes, Some ch2Bytes ->
+                        checkOk (KeySchedule.transcriptReplaceWithMessageHash ts)
+                        && checkOk (KeySchedule.transcriptUpdate ts (toRo hrrBytes))
+                        && checkOk (KeySchedule.transcriptUpdate ts (toRo ch2Bytes))
+                    | _ -> false)
+            && checkOk (KeySchedule.transcriptUpdate ts (toRo sh))
+            && checkOk (KeySchedule.transcriptSnapshotInto ts (View.ofArray hChSh))
+        let hsOk =
+            hrrOk
+            && checkOk (KeySchedule.advanceToEarlySecret ks (toRo psk))
+            && checkOk (KeySchedule.copyEarlySecretInto ks (View.ofArray earlyBuf))
+            && checkOk (KeySchedule.advanceToHandshakeSecret ks (toRo ss))
+        let ez = if KeySchedule.ksEarlySecretZeroed ks then 1 else 0
+        let hsOk2 =
+            hsOk
+            && checkOk (KeySchedule.copyHandshakeSecretInto ks (View.ofArray hsBuf))
+            && checkOk (KeySchedule.deriveHandshakeTrafficSecrets ks (toRo hChSh))
+            && checkOk (KeySchedule.copyHandshakeTrafficSecretInto ks RoleClient (View.ofArray cHsBuf))
+            && checkOk (KeySchedule.copyHandshakeTrafficSecretInto ks RoleServer (View.ofArray sHsBuf))
+            && checkOk (KeySchedule.deriveHandshakeTrafficKeyIvInto ks RoleClient (View.ofArray cHsKey) (View.ofArray cHsIv))
+            && checkOk (KeySchedule.deriveHandshakeTrafficKeyIvInto ks RoleServer (View.ofArray sHsKey) (View.ofArray sHsIv))
+            && checkOk (KeySchedule.transcriptUpdate ts (toRo eeToCv))
+            && checkOk (KeySchedule.transcriptSnapshotInto ts (View.ofArray hCv))
+            && checkOk (KeySchedule.computeHandshakeFinishedInto ks RoleServer (toRo hCv) (View.ofArray sFin))
+        let sFinVer = if hsOk2 && checkOk (KeySchedule.verifyHandshakeFinished ks RoleServer (toRo hCv) (toRo sFin)) then 1 else 0
+        let cfOk =
+            hsOk2
+            && sFinVer = 1
+            && checkOk (KeySchedule.transcriptUpdate ts (toRo sfHdr))
+            && checkOk (KeySchedule.transcriptUpdate ts (toRo sFin))
+            && checkOk (KeySchedule.transcriptSnapshotInto ts (View.ofArray hSf))
+            && checkOk (KeySchedule.computeHandshakeFinishedInto ks RoleClient (toRo hSf) (View.ofArray cFin))
+        let cFinVer = if cfOk && checkOk (KeySchedule.verifyHandshakeFinished ks RoleClient (toRo hSf) (toRo cFin)) then 1 else 0
+        let msOk = cfOk && cFinVer = 1 && checkOk (KeySchedule.advanceToMasterSecret ks)
+        let hsz = if KeySchedule.ksHandshakeSecretsZeroed ks then 1 else 0
+        if not msOk then
+            KeySchedule.retireKeySchedule ks
+            KeySchedule.retireTranscript ts
+            Console.writeln "KS_ERR 701 10 KS_INVALID_STATE_TRANSITION"
+            1
+        else
+            let wtag = if String.length (KeySchedule.ksWarningTag ks) = 0 then "NONE" else KeySchedule.ksWarningTag ks
+            Console.writeln $"H_CH_SH={encodeHexSlice hChSh hlen}"
+            Console.writeln $"EARLY={encodeHexSlice earlyBuf hlen}"
+            Console.writeln $"HS={encodeHexSlice hsBuf hlen}"
+            Console.writeln $"C_HS={encodeHexSlice cHsBuf hlen}"
+            Console.writeln $"S_HS={encodeHexSlice sHsBuf hlen}"
+            Console.writeln $"C_HS_KEY={encodeHexSlice cHsKey klen} C_HS_IV={encodeHexSlice cHsIv 12}"
+            Console.writeln $"S_HS_KEY={encodeHexSlice sHsKey klen} S_HS_IV={encodeHexSlice sHsIv 12}"
+            Console.writeln $"S_FIN={encodeHexSlice sFin hlen}"
+            Console.writeln $"C_FIN={encodeHexSlice cFin hlen}"
+            let mz = runSessionAppPhase ks ts hlen klen hSf sfHdr cFin expLbl expCtx tNonce
+            Console.writeln $"WARN={wtag} ZERO={ez},{hsz},{mz} FIN_VER={sFinVer},{cFinVer}"
+            KeySchedule.retireKeySchedule ks
+            KeySchedule.retireTranscript ts
+            if mz = 1 && KeySchedule.ksAllSecretsZeroed ks && KeySchedule.transcriptStateZeroed ts then 0 else 1
+
+let runCliMode (args: string array) : int =
+    let cmd = args.[0]
+    let defOpts = Policy.defaultOptions
+    if cmd = "--acvp-extract" && args.Length = 5 then
+        // --acvp-extract <suite> <saltHex|EMPTY> <keyHex|EMPTY> <derivedLabelHex|NONE>
+        match parseSuiteArg args.[1], decodeHexOrEmpty args.[2], decodeHexOrEmpty args.[3] with
+        | Some suite, Some saltIn, Some keyIn ->
+            let hlen = KeySchedule.hashLengthForSuite suite
+            let zeroBuf : int array = Array.zeroCreate hlen
+            let ikm = if keyIn.Length = 0 then zeroBuf else keyIn
+            let outPrk : int array = Array.zeroCreate hlen
+            if args.[4] = "NONE" || saltIn.Length = 0 then
+                let salt = if saltIn.Length = 0 then zeroBuf else saltIn
+                match KeySchedule.hkdfExtractForSuiteInto defOpts suite (toRo salt) (toRo ikm) (View.ofArray outPrk) with
+                | Ok sr ->
+                    Console.writeln $"EXTRACT_OK {encodeHexSlice outPrk sr.BytesWritten}"
+                    0
+                | Error e ->
+                    Console.writeln $"KS_ERR {KeySchedule.ksErrCode e} {KeySchedule.ksAlertCode e} {KeySchedule.ksErrTag e}"
+                    1
+            else
+                match decodeHexStrict args.[4] with
+                | Some lbl ->
+                    let emptyHash : int array = Array.zeroCreate hlen
+                    let emptyArr : int array = Array.zeroCreate 0
+                    let hOk =
+                        if hlen = 48 then
+                            match Sha384.sha384Into (toRo emptyArr) (View.ofArray emptyHash) with | Ok () -> true | Error _ -> false
+                        else
+                            match Sha256.hashViewInto (toRo emptyArr) (View.ofArray emptyHash) with | Ok () -> true | Error _ -> false
+                    if not hOk then
+                        Console.writeln "KS_ERR 720 80 KS_CRYPTO_ERROR"
+                        1
+                    else
+                        let derived : int array = Array.zeroCreate hlen
+                        match KeySchedule.deriveSecretWithHashInto defOpts suite (toRo saltIn) (toRo lbl) (toRo emptyHash) (View.ofArray derived) with
+                        | Error e ->
+                            Console.writeln $"KS_ERR {KeySchedule.ksErrCode e} {KeySchedule.ksAlertCode e} {KeySchedule.ksErrTag e}"
+                            1
+                        | Ok _ ->
+                            match KeySchedule.hkdfExtractForSuiteInto defOpts suite (toRo derived) (toRo ikm) (View.ofArray outPrk) with
+                            | Ok sr ->
+                                Octets.zeroize (View.ofArray derived)
+                                Console.writeln $"EXTRACT_OK {encodeHexSlice outPrk sr.BytesWritten}"
+                                0
+                            | Error e ->
+                                Octets.zeroize (View.ofArray derived)
+                                Console.writeln $"KS_ERR {KeySchedule.ksErrCode e} {KeySchedule.ksAlertCode e} {KeySchedule.ksErrTag e}"
+                                1
+                | None ->
+                    Console.writeln "CLI_USAGE_ERR"
+                    1
+        | _ ->
+            Console.writeln "CLI_USAGE_ERR"
+            1
+    elif cmd = "--acvp-expand" && args.Length = 6 then
+        // --acvp-expand <suite> <secretHex> <labelHex> <contextHex|EMPTY> <outLen>
+        match parseSuiteArg args.[1], decodeHexStrict args.[2], decodeHexStrict args.[3], decodeHexOrEmpty args.[4], parseDecInt args.[5] with
+        | Some suite, Some sec, Some lbl, Some ctx, Some outLen ->
+            let outBuf : int array = Array.zeroCreate outLen
+            match KeySchedule.hkdfExpandLabelForSuiteInto defOpts suite (toRo sec) (toRo lbl) (toRo ctx) (View.ofArray outBuf) with
+            | Ok sr ->
+                Console.writeln $"EXPAND_OK {encodeHexSlice outBuf sr.BytesWritten}"
+                0
+            | Error e ->
+                Console.writeln $"KS_ERR {KeySchedule.ksErrCode e} {KeySchedule.ksAlertCode e} {KeySchedule.ksErrTag e}"
+                1
+        | _ ->
+            Console.writeln "CLI_USAGE_ERR"
+            1
+    elif cmd = "--session" && args.Length = 13 then
+        // --session <profile> <suite> <psk|EMPTY> <sharedSecret> <ch1> <hrr|NONE> <ch2|NONE> <sh> <eeToCv> <expLblHex> <expCtx|EMPTY> <ticketNonce>
+        match parseProfileArg args.[1], parseSuiteArg args.[2], decodeHexOrEmpty args.[3], decodeHexStrict args.[4], decodeHexStrict args.[5], decodeHexStrict args.[8], decodeHexStrict args.[9], decodeHexStrict args.[10], decodeHexOrEmpty args.[11], decodeHexStrict args.[12] with
+        | Some opts, Some suite, Some psk, Some ss, Some ch1, Some sh, Some eeToCv, Some expLbl, Some expCtx, Some tNonce ->
+            runSessionCli opts suite psk ss ch1 args.[6] args.[7] sh eeToCv expLbl expCtx tNonce
+        | _ ->
+            Console.writeln "CLI_USAGE_ERR"
+            1
+    elif cmd = "--verify-finished" && args.Length = 5 then
+        // --verify-finished <suite> <baseSecretHex> <transcriptHashHex> <peerVerifyDataHex>
+        match parseSuiteArg args.[1], decodeHexStrict args.[2], decodeHexStrict args.[3], decodeHexStrict args.[4] with
+        | Some suite, Some sec, Some th, Some peer ->
+            match KeySchedule.verifyFinishedVerifyDataForSuite defOpts suite (toRo sec) (toRo th) (toRo peer) with
+            | Ok _ ->
+                Console.writeln "FIN_OK"
+                0
+            | Error e ->
+                Console.writeln $"KS_ERR {KeySchedule.ksErrCode e} {KeySchedule.ksAlertCode e} {KeySchedule.ksErrTag e}"
+                1
+        | _ ->
+            Console.writeln "CLI_USAGE_ERR"
+            1
+    else
+        Console.writeln "CLI_USAGE_ERR"
+        1
+
+[<EntryPoint>]
+let main (args: string array) : int =
+    if args.Length > 0 then
+        runCliMode args
+    else
+        runPolicyAndParameterTests ()
+        runOpenSslTls13SecretsDraft06Test ()
+        runRfc8448Section3Test ()
+        runRfc8448Section5HrrTest ()
+        runAcvp256BitSuitesAndKeyUpdateTests ()
+        runTranscriptAndHrrTests ()
+        runFinishedExporterResumptionAndNegativeTests ()
+        let expected = 121
+        let p = counts.[0]
+        let f = counts.[1]
+        Console.writeln $"Tls13KeyScheduleTests: {p} passed, {f} failed, expected={expected}"
+        if f = 0 && p = expected then 0 else 1
