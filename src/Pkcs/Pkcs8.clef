@@ -1,0 +1,1477 @@
+///{ SafeSSL.Pkcs.Pkcs8: Post-quantum PKCS#8 (OneAsymmetricKey, RFC 5958) codec covering:
+     - ML-KEM-768/1024 (RFC 9935 CHOICE: seed [0], expandedKey OCTET STRING, both SEQUENCE)
+     - ML-DSA-44/65/87 (RFC 9881 CHOICE: seed [0], expandedKey OCTET STRING, both SEQUENCE)
+     - SLH-DSA all 12 parameter sets (RFC 9909 raw 4*n OCTET STRING with PK.root consistency check)
+     - FN-DSA-512/1024 (FIPS 206 IPD 1281/2305-byte packed (f,g,F) with mod-q public-key derivation check)
+     Enforces canonical DER, ABSENT AlgorithmIdentifier parameters, policy admission via SafeSSL.Policy,
+     cryptographic seed-to-expanded and optional [1] publicKey consistency checks, strict RFC 7468
+     "PRIVATE KEY" PEM armor/de-armor, and deterministic zeroization of all secret material on every exit.
+     Signature-sealed, gradeZero.
+}///
+module SafeSSL.Pkcs.Pkcs8
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Shake
+open Fidelity.Cryptography.Kem.Contracts
+open Fidelity.Cryptography.Kem.MlKem
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.FnDsaVerify
+open Fidelity.Cryptography.Signature.MlDsa
+open Fidelity.Cryptography.Signature.SlhDsa
+open Fidelity.Cryptography.Signature.FnDsaFixedPoint
+open SafeSSL.Policy.Policy
+open SafeSSL.Asn1.Asn1
+open SafeSSL.Asn1.DerCodec
+open SafeSSL.Asn1.PemCodec
+open SafeSSL.Pkix.PkixOids
+open SafeSSL.Pkcs.Pkcs
+
+signature
+    type DecodedPkcs8Key
+    val decodedAlgorithm (k: DecodedPkcs8Key) : PkcsKeyAlg
+    val decodedFormat (k: DecodedPkcs8Key) : Pkcs8KeyFormat
+    val decodedVersion (k: DecodedPkcs8Key) : int
+    val hasSeed (k: DecodedPkcs8Key) : bool
+    val hasPublicKey (k: DecodedPkcs8Key) : bool
+    val hasEmbeddedPublicKey (k: DecodedPkcs8Key) : bool
+    val seedLength (k: DecodedPkcs8Key) : int
+    val expandedKeyLength (k: DecodedPkcs8Key) : int
+    val publicKeyLength (k: DecodedPkcs8Key) : int
+    val copySeedInto (k: DecodedPkcs8Key) (dst: View<int>) : Result<int, PkcsError>
+    val copyExpandedKeyInto (k: DecodedPkcs8Key) (dst: View<int>) : Result<int, PkcsError>
+    val copyPublicKeyInto (k: DecodedPkcs8Key) (dst: View<int>) : Result<int, PkcsError>
+    val zeroizePkcs8Key (k: DecodedPkcs8Key) : unit
+    val decodePkcs8Der (opts: PolicyOptions) (der: ReadOnlyView<int>) : Result<DecodedPkcs8Key, PkcsError>
+    val decodePkcs8Pem (opts: PolicyOptions) (pem: ReadOnlyView<int>) : Result<DecodedPkcs8Key, PkcsError>
+    val encodeMlKemPkcs8DerInto
+        (opts: PolicyOptions)
+        (is1024: bool)
+        (fmt: Pkcs8KeyFormat)
+        (seed64: ReadOnlyView<int>)
+        (expandedDk: ReadOnlyView<int>)
+        (includePublicKey: bool)
+        (outDer: View<int>) : Result<int, PkcsError>
+    val encodeMlDsaPkcs8DerInto
+        (opts: PolicyOptions)
+        (param: MlDsaParameterSet)
+        (fmt: Pkcs8KeyFormat)
+        (seed32: ReadOnlyView<int>)
+        (expandedSk: ReadOnlyView<int>)
+        (includePublicKey: bool)
+        (outDer: View<int>) : Result<int, PkcsError>
+    val encodeSlhDsaPkcs8DerInto
+        (opts: PolicyOptions)
+        (alg: PqSignatureAlg)
+        (rawSk: ReadOnlyView<int>)
+        (includePublicKey: bool)
+        (outDer: View<int>) : Result<int, PkcsError>
+    val encodeFnDsaPkcs8DerInto
+        (opts: PolicyOptions)
+        (param: FnDsaParameterSet)
+        (f: ReadOnlyView<int>)
+        (g: ReadOnlyView<int>)
+        (bigF: ReadOnlyView<int>)
+        (includePublicKey: bool)
+        (outDer: View<int>) : Result<int, PkcsError>
+    val encodePkcs8PemFromDerInto (der: ReadOnlyView<int>) (outPem: View<int>) : Result<int, PkcsError>
+    val decodePkcs8PemToDerInto (pem: ReadOnlyView<int>) (outDer: View<int>) : Result<int, PkcsError>
+end
+module Pkcs8 : gradeZero =
+    // "PRIVATE KEY" (11 ASCII bytes)
+    let pemLabelPrivateKey : int array = [ 80; 82; 73; 86; 65; 84; 69; 32; 75; 69; 89 ]
+
+    type DecodedPkcs8Key = {
+        Alg: PkcsKeyAlg
+        Format: Pkcs8KeyFormat
+        Version: int
+        HasSeedFlag: bool
+        HasPublicKeyFlag: bool
+        HasEmbeddedPkFlag: bool
+        SeedBuf: int array
+        ExpandedBuf: int array
+        PublicKeyBuf: int array
+    }
+
+    let decodedAlgorithm (k: DecodedPkcs8Key) : PkcsKeyAlg = k.Alg
+    let decodedFormat (k: DecodedPkcs8Key) : Pkcs8KeyFormat = k.Format
+    let decodedVersion (k: DecodedPkcs8Key) : int = k.Version
+    let hasSeed (k: DecodedPkcs8Key) : bool = k.HasSeedFlag
+    let hasPublicKey (k: DecodedPkcs8Key) : bool = k.HasPublicKeyFlag
+    let hasEmbeddedPublicKey (k: DecodedPkcs8Key) : bool = k.HasEmbeddedPkFlag
+    let seedLength (k: DecodedPkcs8Key) : int = k.SeedBuf.Length
+    let expandedKeyLength (k: DecodedPkcs8Key) : int = k.ExpandedBuf.Length
+    let publicKeyLength (k: DecodedPkcs8Key) : int = k.PublicKeyBuf.Length
+
+    let zeroizePkcs8Key (k: DecodedPkcs8Key) : unit =
+        Octets.zeroize (View.ofArray k.SeedBuf)
+        Octets.zeroize (View.ofArray k.ExpandedBuf)
+        Octets.zeroize (View.ofArray k.PublicKeyBuf)
+
+    let copyBufStrict (src: int array) (dst: View<int>) : Result<int, PkcsError> =
+        let n = src.Length
+        if n <= 0 then
+            Octets.zeroize dst
+            Error PkcsInvalidLength
+        elif View.length dst < n then
+            Octets.zeroize dst
+            Error PkcsBufferTooSmall
+        else
+            let mutable i = 0
+            while i < n do
+                dst.[i] <- src.[i]
+                i <- i + 1
+            Ok n
+
+    let copySeedInto (k: DecodedPkcs8Key) (dst: View<int>) : Result<int, PkcsError> =
+        if not k.HasSeedFlag then
+            Octets.zeroize dst
+            Error PkcsInvalidLength
+        else
+            copyBufStrict k.SeedBuf dst
+
+    let copyExpandedKeyInto (k: DecodedPkcs8Key) (dst: View<int>) : Result<int, PkcsError> =
+        copyBufStrict k.ExpandedBuf dst
+
+    let copyPublicKeyInto (k: DecodedPkcs8Key) (dst: View<int>) : Result<int, PkcsError> =
+        if not k.HasPublicKeyFlag then
+            Octets.zeroize dst
+            Error PkcsInvalidLength
+        else
+            copyBufStrict k.PublicKeyBuf dst
+
+    let isAllZeroArr (a: int array) : bool =
+        let mutable acc = 0
+        let mutable i = 0
+        while i < a.Length do
+            acc <- acc ||| a.[i]
+            i <- i + 1
+        acc = 0
+
+    let failRetirePkcs8 (dec: FlatDecoder) (e: PkcsError) : Result<DecodedPkcs8Key, PkcsError> =
+        Asn1.retireDecoder dec
+        if not (Asn1.isRetiredAndZeroized dec) then
+            Error (PkcsAsn1Error Asn1DecoderRetired)
+        else
+            Error e
+
+    // Compare two bound TLV ranges in dec lexicographically; returns true iff prev < cur strictly.
+    let boundTlvStrictlyLess (dec: FlatDecoder) (offA: int) (lenA: int) (offB: int) (lenB: int) : Result<bool, Asn1Error> =
+        let minLen = if lenA < lenB then lenA else lenB
+        let mutable i = 0
+        let mutable decided = false
+        let mutable less = false
+        let mutable hasErr = false
+        let mutable errVal = Asn1MalformedTag
+        while i < minLen && not decided && not hasErr do
+            match Asn1.byteAt dec (offA + i), Asn1.byteAt dec (offB + i) with
+            | Ok a, Ok b ->
+                if a < b then
+                    decided <- true
+                    less <- true
+                elif a > b then
+                    decided <- true
+                    less <- false
+            | Error ae, _ ->
+                hasErr <- true
+                errVal <- ae
+            | _, Error ae ->
+                hasErr <- true
+                errVal <- ae
+            i <- i + 1
+        if hasErr then Error errVal
+        elif decided then Ok less
+        else Ok (lenA < lenB)
+
+    // Validate optional RFC 5958 [0] IMPLICIT Attributes (canonical SET OF Attribute SEQUENCE { OID, SET OF ANY },
+    // strict ascending lexicographical TLV order per X.690 §11.6, and no duplicate OIDs).
+    let validateAttributesContainer (attrDec: FlatDecoder) : Result<unit, PkcsError> =
+        let oidOffs : int array = Array.zeroCreate 16
+        let oidLens : int array = Array.zeroCreate 16
+        let mutable count = 0
+        let mutable prevTlvOff = -1
+        let mutable prevTlvLen = 0
+        let mutable hasErr = false
+        let mutable errVal = PkcsMalformedKey
+        let mutable cont = true
+        while cont && not hasErr do
+            match Asn1.remaining attrDec with
+            | Error ae ->
+                hasErr <- true
+                errVal <- PkcsAsn1Error ae
+            | Ok rem ->
+                if rem = 0 then
+                    cont <- false
+                elif count >= Pkcs.maxPkcsAttributes then
+                    hasErr <- true
+                    errVal <- PkcsMalformedKey
+                else
+                    let scanRes : Result<DerSpan, Asn1Error> =
+                        match Asn1.createSiblingScan attrDec with
+                        | Error ae -> Error ae
+                        | Ok sc -> DerCodec.readTlv sc
+                    match scanRes with
+                    | Error ae ->
+                        hasErr <- true
+                        errVal <- PkcsAsn1Error ae
+                    | Ok tlvSp ->
+                        let curOff = tlvSp.HeaderStart
+                        let curLen = (tlvSp.ValueStart - tlvSp.HeaderStart) + tlvSp.ValueLength
+                        let orderOk : Result<bool, Asn1Error> =
+                            if prevTlvOff < 0 then Ok true
+                            else boundTlvStrictlyLess attrDec prevTlvOff prevTlvLen curOff curLen
+                        match orderOk with
+                        | Error ae ->
+                            hasErr <- true
+                            errVal <- PkcsAsn1Error ae
+                        | Ok false ->
+                            hasErr <- true
+                            errVal <- PkcsAsn1Error Asn1NonCanonicalSetOrder
+                        | Ok true ->
+                            prevTlvOff <- curOff
+                            prevTlvLen <- curLen
+                            match DerCodec.enterSequence attrDec with
+                            | Error ae ->
+                                hasErr <- true
+                                errVal <- PkcsAsn1Error ae
+                            | Ok aSeq ->
+                                match DerCodec.readOid aSeq with
+                                | Error ae ->
+                                    hasErr <- true
+                                    errVal <- PkcsAsn1Error ae
+                                | Ok oidTok ->
+                                    let sp = DerCodec.oidSpan oidTok
+                                    let mutable dup = false
+                                    let mutable di = 0
+                                    while di < count && not dup && not hasErr do
+                                        if oidLens.[di] = sp.ValueLength then
+                                            let mutable eq = true
+                                            let mutable bi = 0
+                                            while bi < sp.ValueLength && eq && not hasErr do
+                                                match Asn1.byteAt attrDec (oidOffs.[di] + bi), Asn1.byteAt attrDec (sp.ValueStart + bi) with
+                                                | Ok b1, Ok b2 ->
+                                                    if b1 <> b2 then eq <- false
+                                                | Error ae, _ ->
+                                                    hasErr <- true
+                                                    errVal <- PkcsAsn1Error ae
+                                                | _, Error ae ->
+                                                    hasErr <- true
+                                                    errVal <- PkcsAsn1Error ae
+                                                bi <- bi + 1
+                                            if not hasErr && eq then dup <- true
+                                        di <- di + 1
+                                    if hasErr then ()
+                                    elif dup then
+                                        hasErr <- true
+                                        errVal <- PkcsDuplicateAttribute
+                                    else
+                                        oidOffs.[count] <- sp.ValueStart
+                                        oidLens.[count] <- sp.ValueLength
+                                        count <- count + 1
+                                        match DerCodec.enterCanonicalSetOf aSeq with
+                                        | Error ae ->
+                                            hasErr <- true
+                                            errVal <- PkcsAsn1Error ae
+                                        | Ok valSet ->
+                                            let mutable vCount = 0
+                                            let mutable vCont = true
+                                            while vCont && not hasErr do
+                                                match Asn1.remaining valSet with
+                                                | Error ae ->
+                                                    hasErr <- true
+                                                    errVal <- PkcsAsn1Error ae
+                                                | Ok vr ->
+                                                    if vr = 0 then vCont <- false
+                                                    else
+                                                        match DerCodec.readTlv valSet with
+                                                        | Error ae ->
+                                                            hasErr <- true
+                                                            errVal <- PkcsAsn1Error ae
+                                                        | Ok valSp ->
+                                                            let vLen = (valSp.ValueStart - valSp.HeaderStart) + valSp.ValueLength
+                                                            let vBuf : int array = Array.zeroCreate vLen
+                                                            let cRes : Result<unit, PkcsError> =
+                                                                match Asn1.copyBoundRangeInto attrDec valSp.HeaderStart vLen (View.ofArray vBuf) with
+                                                                | Error ae -> Error (PkcsAsn1Error ae)
+                                                                | Ok _ ->
+                                                                    match DerCodec.validateCanonicalTlv (View.asReadOnly (View.ofArray vBuf)) with
+                                                                    | Error ae -> Error (PkcsAsn1Error ae)
+                                                                    | Ok () -> Ok ()
+                                                            Octets.zeroize (View.ofArray vBuf)
+                                                            match cRes with
+                                                            | Error pe ->
+                                                                hasErr <- true
+                                                                errVal <- pe
+                                                            | Ok () -> vCount <- vCount + 1
+                                            if not hasErr && vCount = 0 then
+                                                hasErr <- true
+                                                errVal <- PkcsMalformedKey
+                                            elif not hasErr then
+                                                match Asn1.expectEnd aSeq with
+                                                | Error ae ->
+                                                    hasErr <- true
+                                                    errVal <- PkcsAsn1Error ae
+                                                | Ok () -> ()
+        if hasErr then Error errVal
+        else
+            match Asn1.expectEnd attrDec with
+            | Error ae -> Error (PkcsAsn1Error ae)
+            | Ok () -> Ok ()
+
+    // FIPS 203 ML-KEM expanded decapsulation key consistency check:
+    // dk = dk_pke (384*k) || ek (EkBytes) || H(ek) (32) || z (32); verify SHA3-256(ek) == H(ek).
+    let verifyMlKemExpandedAndExtractEk (param: MlKemParameterSet) (dkArr: int array) (outEk: int array) : Result<unit, PkcsError> =
+        let sz = mlKemSizes param
+        let ekOff = 384 * sz.ModuleRankK
+        let hOff = ekOff + sz.EncapsulationKeyBytes
+        if dkArr.Length <> sz.DecapsulationKeyBytes || outEk.Length <> sz.EncapsulationKeyBytes then
+            Error PkcsInvalidLength
+        else
+            let mutable i = 0
+            while i < sz.EncapsulationKeyBytes do
+                outEk.[i] <- dkArr.[ekOff + i]
+                i <- i + 1
+            let computedH : int array = Array.zeroCreate 32
+            let storedH : int array = Array.zeroCreate 32
+            let mutable j = 0
+            while j < 32 do
+                storedH.[j] <- dkArr.[hOff + j]
+                j <- j + 1
+            let res : Result<unit, PkcsError> =
+                match Shake.sha3_256Into (View.asReadOnly (View.ofArray outEk)) (View.ofArray computedH) with
+                | Error _ -> Error PkcsCryptoFailed
+                | Ok () ->
+                    if Octets.constantTimeEqual (View.asReadOnly (View.ofArray computedH)) (View.asReadOnly (View.ofArray storedH)) then
+                        Ok ()
+                    else
+                        Error PkcsKeyConsistencyMismatch
+            Octets.zeroize (View.ofArray computedH)
+            Octets.zeroize (View.ofArray storedH)
+            res
+
+    // Decode ML-KEM inner RFC 9935 CHOICE:
+    //   [0] IMPLICIT OCTET STRING (64B seed) | OCTET STRING (dkLen) | SEQUENCE { OCTET STRING (64B), OCTET STRING (dkLen) }
+    let decodeMlKemInner (alg: PkcsKeyAlg) (param: MlKemParameterSet) (version: int) (innerBytes: int array) (hasEmbPk: bool) (embPk: int array) : Result<DecodedPkcs8Key, PkcsError> =
+        let sz = mlKemSizes param
+        match Asn1.initDecoderForSlice (View.asReadOnly (View.ofArray innerBytes)) with
+        | Error ae -> Error (PkcsAsn1Error ae)
+        | Ok dec ->
+            match DerCodec.peekTag dec with
+            | Error ae -> failRetirePkcs8 dec (PkcsAsn1Error ae)
+            | Ok None -> failRetirePkcs8 dec PkcsMalformedKey
+            | Ok (Some tag) ->
+                if tag.TagClass = DerCodec.classContext && not tag.Constructed && tag.TagNumber = 0 then
+                    match DerCodec.readContextImplicitPrimitive dec 0 with
+                    | Error ae -> failRetirePkcs8 dec (PkcsAsn1Error ae)
+                    | Ok sp ->
+                        match Asn1.expectEnd dec with
+                        | Error ae -> failRetirePkcs8 dec (PkcsAsn1Error ae)
+                        | Ok () ->
+                            if sp.ValueLength <> 64 then
+                                failRetirePkcs8 dec PkcsInvalidLength
+                            else
+                                let seedArr : int array = Array.zeroCreate 64
+                                match DerCodec.copySpanInto dec sp (View.ofArray seedArr) with
+                                | Error ae ->
+                                    Octets.zeroize (View.ofArray seedArr)
+                                    failRetirePkcs8 dec (PkcsAsn1Error ae)
+                                | Ok _ ->
+                                    let dV = View.slice 0 31 (View.asReadOnly (View.ofArray seedArr))
+                                    let zV = View.slice 32 63 (View.asReadOnly (View.ofArray seedArr))
+                                    let ekArr : int array = Array.zeroCreate sz.EncapsulationKeyBytes
+                                    let dkArr : int array = Array.zeroCreate sz.DecapsulationKeyBytes
+                                    match MlKem.keygenInternal param dV zV (View.ofArray ekArr) (View.ofArray dkArr) with
+                                    | Error _ ->
+                                        Octets.zeroize (View.ofArray seedArr)
+                                        Octets.zeroize (View.ofArray ekArr)
+                                        Octets.zeroize (View.ofArray dkArr)
+                                        failRetirePkcs8 dec PkcsCryptoFailed
+                                    | Ok () ->
+                                        if hasEmbPk && not (Octets.constantTimeEqual (View.asReadOnly (View.ofArray ekArr)) (View.asReadOnly (View.ofArray embPk))) then
+                                            Octets.zeroize (View.ofArray seedArr)
+                                            Octets.zeroize (View.ofArray ekArr)
+                                            Octets.zeroize (View.ofArray dkArr)
+                                            failRetirePkcs8 dec PkcsKeyConsistencyMismatch
+                                        else
+                                            Asn1.retireDecoder dec
+                                            if not (Asn1.isRetiredAndZeroized dec) then
+                                                Octets.zeroize (View.ofArray seedArr)
+                                                Octets.zeroize (View.ofArray ekArr)
+                                                Octets.zeroize (View.ofArray dkArr)
+                                                Error PkcsCryptoFailed
+                                            else
+                                                Ok {
+                                                    Alg = alg
+                                                    Format = Pkcs8FormatSeedOnly
+                                                    Version = version
+                                                    HasSeedFlag = true
+                                                    HasPublicKeyFlag = true
+                                                    HasEmbeddedPkFlag = hasEmbPk
+                                                    SeedBuf = seedArr
+                                                    ExpandedBuf = dkArr
+                                                    PublicKeyBuf = ekArr
+                                                }
+                elif tag.TagClass = DerCodec.classUniversal && not tag.Constructed && tag.TagNumber = DerCodec.tagNumOctetString then
+                    match DerCodec.readOctetString dec with
+                    | Error ae -> failRetirePkcs8 dec (PkcsAsn1Error ae)
+                    | Ok sp ->
+                        match Asn1.expectEnd dec with
+                        | Error ae -> failRetirePkcs8 dec (PkcsAsn1Error ae)
+                        | Ok () ->
+                            if sp.ValueLength <> sz.DecapsulationKeyBytes then
+                                failRetirePkcs8 dec PkcsInvalidLength
+                            else
+                                let dkArr : int array = Array.zeroCreate sz.DecapsulationKeyBytes
+                                let ekArr : int array = Array.zeroCreate sz.EncapsulationKeyBytes
+                                match DerCodec.copySpanInto dec sp (View.ofArray dkArr) with
+                                | Error ae ->
+                                    Octets.zeroize (View.ofArray dkArr)
+                                    Octets.zeroize (View.ofArray ekArr)
+                                    failRetirePkcs8 dec (PkcsAsn1Error ae)
+                                | Ok _ ->
+                                    match verifyMlKemExpandedAndExtractEk param dkArr ekArr with
+                                    | Error pe ->
+                                        Octets.zeroize (View.ofArray dkArr)
+                                        Octets.zeroize (View.ofArray ekArr)
+                                        failRetirePkcs8 dec pe
+                                    | Ok () ->
+                                        if hasEmbPk && not (Octets.constantTimeEqual (View.asReadOnly (View.ofArray ekArr)) (View.asReadOnly (View.ofArray embPk))) then
+                                            Octets.zeroize (View.ofArray dkArr)
+                                            Octets.zeroize (View.ofArray ekArr)
+                                            failRetirePkcs8 dec PkcsKeyConsistencyMismatch
+                                        else
+                                            Asn1.retireDecoder dec
+                                            if not (Asn1.isRetiredAndZeroized dec) then
+                                                Octets.zeroize (View.ofArray dkArr)
+                                                Octets.zeroize (View.ofArray ekArr)
+                                                Error PkcsCryptoFailed
+                                            else
+                                                let emptySeed : int array = Array.zeroCreate 0
+                                                Ok {
+                                                    Alg = alg
+                                                    Format = Pkcs8FormatExpandedOnly
+                                                    Version = version
+                                                    HasSeedFlag = false
+                                                    HasPublicKeyFlag = true
+                                                    HasEmbeddedPkFlag = hasEmbPk
+                                                    SeedBuf = emptySeed
+                                                    ExpandedBuf = dkArr
+                                                    PublicKeyBuf = ekArr
+                                                }
+                elif tag.TagClass = DerCodec.classUniversal && tag.Constructed && tag.TagNumber = DerCodec.tagNumSequence then
+                    match DerCodec.enterSequence dec with
+                    | Error ae -> failRetirePkcs8 dec (PkcsAsn1Error ae)
+                    | Ok bothDec ->
+                        match DerCodec.readOctetString bothDec, DerCodec.readOctetString bothDec with
+                        | Error ae, _ -> failRetirePkcs8 dec (PkcsAsn1Error ae)
+                        | _, Error ae -> failRetirePkcs8 dec (PkcsAsn1Error ae)
+                        | Ok seedSp, Ok dkSp ->
+                            match Asn1.expectEnd bothDec, Asn1.expectEnd dec with
+                            | Error ae, _ -> failRetirePkcs8 dec (PkcsAsn1Error ae)
+                            | _, Error ae -> failRetirePkcs8 dec (PkcsAsn1Error ae)
+                            | Ok (), Ok () ->
+                                if seedSp.ValueLength <> 64 || dkSp.ValueLength <> sz.DecapsulationKeyBytes then
+                                    failRetirePkcs8 dec PkcsInvalidLength
+                                else
+                                    let seedArr : int array = Array.zeroCreate 64
+                                    let encDk : int array = Array.zeroCreate sz.DecapsulationKeyBytes
+                                    let derDk : int array = Array.zeroCreate sz.DecapsulationKeyBytes
+                                    let ekArr : int array = Array.zeroCreate sz.EncapsulationKeyBytes
+                                    match DerCodec.copySpanInto dec seedSp (View.ofArray seedArr), DerCodec.copySpanInto dec dkSp (View.ofArray encDk) with
+                                    | Ok _, Ok _ ->
+                                        let dV = View.slice 0 31 (View.asReadOnly (View.ofArray seedArr))
+                                        let zV = View.slice 32 63 (View.asReadOnly (View.ofArray seedArr))
+                                        match MlKem.keygenInternal param dV zV (View.ofArray ekArr) (View.ofArray derDk) with
+                                        | Error _ ->
+                                            Octets.zeroize (View.ofArray seedArr)
+                                            Octets.zeroize (View.ofArray encDk)
+                                            Octets.zeroize (View.ofArray derDk)
+                                            Octets.zeroize (View.ofArray ekArr)
+                                            failRetirePkcs8 dec PkcsCryptoFailed
+                                        | Ok () ->
+                                            let dkMatch = Octets.constantTimeEqual (View.asReadOnly (View.ofArray derDk)) (View.asReadOnly (View.ofArray encDk))
+                                            Octets.zeroize (View.ofArray derDk)
+                                            let pkMatch =
+                                                if hasEmbPk then
+                                                    Octets.constantTimeEqual (View.asReadOnly (View.ofArray ekArr)) (View.asReadOnly (View.ofArray embPk))
+                                                else true
+                                            if not dkMatch || not pkMatch then
+                                                Octets.zeroize (View.ofArray seedArr)
+                                                Octets.zeroize (View.ofArray encDk)
+                                                Octets.zeroize (View.ofArray ekArr)
+                                                failRetirePkcs8 dec PkcsKeyConsistencyMismatch
+                                            else
+                                                Asn1.retireDecoder dec
+                                                if not (Asn1.isRetiredAndZeroized dec) then
+                                                    Octets.zeroize (View.ofArray seedArr)
+                                                    Octets.zeroize (View.ofArray encDk)
+                                                    Octets.zeroize (View.ofArray ekArr)
+                                                    Error PkcsCryptoFailed
+                                                else
+                                                    Ok {
+                                                        Alg = alg
+                                                        Format = Pkcs8FormatSeedAndExpanded
+                                                        Version = version
+                                                        HasSeedFlag = true
+                                                        HasPublicKeyFlag = true
+                                                        HasEmbeddedPkFlag = hasEmbPk
+                                                        SeedBuf = seedArr
+                                                        ExpandedBuf = encDk
+                                                        PublicKeyBuf = ekArr
+                                                    }
+                                    | _ ->
+                                        Octets.zeroize (View.ofArray seedArr)
+                                        Octets.zeroize (View.ofArray encDk)
+                                        Octets.zeroize (View.ofArray derDk)
+                                        Octets.zeroize (View.ofArray ekArr)
+                                        failRetirePkcs8 dec PkcsMalformedKey
+                else
+                    failRetirePkcs8 dec PkcsMalformedKey
+
+    // FIPS 204 ML-DSA expanded-only optional [1] publicKey check:
+    // sk = rho (32) || K (32) || tr (64) || ... where tr = SHAKE256(pk, 64).
+    let verifyMlDsaPublicKeyMatchesTr (skArr: int array) (pkArr: int array) : Result<unit, PkcsError> =
+        if skArr.Length < 128 || isAllZeroArr pkArr then
+            Error PkcsMalformedKey
+        else
+            let computedTr : int array = Array.zeroCreate 64
+            let storedTr : int array = Array.zeroCreate 64
+            let mutable i = 0
+            while i < 64 do
+                storedTr.[i] <- skArr.[64 + i]
+                i <- i + 1
+            let res : Result<unit, PkcsError> =
+                match Shake.shake256Into (View.asReadOnly (View.ofArray pkArr)) (View.ofArray computedTr) with
+                | Error _ -> Error PkcsCryptoFailed
+                | Ok () ->
+                    if Octets.constantTimeEqual (View.asReadOnly (View.ofArray computedTr)) (View.asReadOnly (View.ofArray storedTr)) then
+                        Ok ()
+                    else
+                        Error PkcsKeyConsistencyMismatch
+            Octets.zeroize (View.ofArray computedTr)
+            Octets.zeroize (View.ofArray storedTr)
+            res
+
+    // Decode ML-DSA inner RFC 9881 CHOICE:
+    //   [0] IMPLICIT OCTET STRING (32B seed) | OCTET STRING (skLen) | SEQUENCE { OCTET STRING (32B), OCTET STRING (skLen) }
+    let decodeMlDsaInner (alg: PkcsKeyAlg) (param: MlDsaParameterSet) (version: int) (innerBytes: int array) (hasEmbPk: bool) (embPk: int array) : Result<DecodedPkcs8Key, PkcsError> =
+        let p = mlDsaParamsOf param
+        match Asn1.initDecoderForSlice (View.asReadOnly (View.ofArray innerBytes)) with
+        | Error ae -> Error (PkcsAsn1Error ae)
+        | Ok dec ->
+            match DerCodec.peekTag dec with
+            | Error ae -> failRetirePkcs8 dec (PkcsAsn1Error ae)
+            | Ok None -> failRetirePkcs8 dec PkcsMalformedKey
+            | Ok (Some tag) ->
+                if tag.TagClass = DerCodec.classContext && not tag.Constructed && tag.TagNumber = 0 then
+                    match DerCodec.readContextImplicitPrimitive dec 0 with
+                    | Error ae -> failRetirePkcs8 dec (PkcsAsn1Error ae)
+                    | Ok sp ->
+                        match Asn1.expectEnd dec with
+                        | Error ae -> failRetirePkcs8 dec (PkcsAsn1Error ae)
+                        | Ok () ->
+                            if sp.ValueLength <> 32 then
+                                failRetirePkcs8 dec PkcsInvalidLength
+                            else
+                                let seedArr : int array = Array.zeroCreate 32
+                                match DerCodec.copySpanInto dec sp (View.ofArray seedArr) with
+                                | Error ae ->
+                                    Octets.zeroize (View.ofArray seedArr)
+                                    failRetirePkcs8 dec (PkcsAsn1Error ae)
+                                | Ok _ ->
+                                    let pkArr : int array = Array.zeroCreate p.PublicKeyBytes
+                                    let skArr : int array = Array.zeroCreate p.SecretKeyBytes
+                                    match MlDsa.keygenInternal param (View.asReadOnly (View.ofArray seedArr)) (View.ofArray pkArr) (View.ofArray skArr) with
+                                    | Error _ ->
+                                        Octets.zeroize (View.ofArray seedArr)
+                                        Octets.zeroize (View.ofArray pkArr)
+                                        Octets.zeroize (View.ofArray skArr)
+                                        failRetirePkcs8 dec PkcsCryptoFailed
+                                    | Ok () ->
+                                        if hasEmbPk && not (Octets.constantTimeEqual (View.asReadOnly (View.ofArray pkArr)) (View.asReadOnly (View.ofArray embPk))) then
+                                            Octets.zeroize (View.ofArray seedArr)
+                                            Octets.zeroize (View.ofArray pkArr)
+                                            Octets.zeroize (View.ofArray skArr)
+                                            failRetirePkcs8 dec PkcsKeyConsistencyMismatch
+                                        else
+                                            Asn1.retireDecoder dec
+                                            if not (Asn1.isRetiredAndZeroized dec) then
+                                                Octets.zeroize (View.ofArray seedArr)
+                                                Octets.zeroize (View.ofArray pkArr)
+                                                Octets.zeroize (View.ofArray skArr)
+                                                Error PkcsCryptoFailed
+                                            else
+                                                Ok {
+                                                    Alg = alg
+                                                    Format = Pkcs8FormatSeedOnly
+                                                    Version = version
+                                                    HasSeedFlag = true
+                                                    HasPublicKeyFlag = true
+                                                    HasEmbeddedPkFlag = hasEmbPk
+                                                    SeedBuf = seedArr
+                                                    ExpandedBuf = skArr
+                                                    PublicKeyBuf = pkArr
+                                                }
+                elif tag.TagClass = DerCodec.classUniversal && not tag.Constructed && tag.TagNumber = DerCodec.tagNumOctetString then
+                    match DerCodec.readOctetString dec with
+                    | Error ae -> failRetirePkcs8 dec (PkcsAsn1Error ae)
+                    | Ok sp ->
+                        match Asn1.expectEnd dec with
+                        | Error ae -> failRetirePkcs8 dec (PkcsAsn1Error ae)
+                        | Ok () ->
+                            if sp.ValueLength <> p.SecretKeyBytes then
+                                failRetirePkcs8 dec PkcsInvalidLength
+                            else
+                                let skArr : int array = Array.zeroCreate p.SecretKeyBytes
+                                match DerCodec.copySpanInto dec sp (View.ofArray skArr) with
+                                | Error ae ->
+                                    Octets.zeroize (View.ofArray skArr)
+                                    failRetirePkcs8 dec (PkcsAsn1Error ae)
+                                | Ok _ ->
+                                    let embCheck =
+                                        if hasEmbPk then verifyMlDsaPublicKeyMatchesTr skArr embPk
+                                        else Ok ()
+                                    match embCheck with
+                                    | Error pe ->
+                                        Octets.zeroize (View.ofArray skArr)
+                                        failRetirePkcs8 dec pe
+                                    | Ok () ->
+                                        Asn1.retireDecoder dec
+                                        if not (Asn1.isRetiredAndZeroized dec) then
+                                            Octets.zeroize (View.ofArray skArr)
+                                            Error PkcsCryptoFailed
+                                        else
+                                            let emptySeed : int array = Array.zeroCreate 0
+                                            let pkBuf : int array =
+                                                if hasEmbPk then
+                                                    let copyPk : int array = Array.zeroCreate embPk.Length
+                                                    let mutable k = 0
+                                                    while k < embPk.Length do
+                                                        copyPk.[k] <- embPk.[k]
+                                                        k <- k + 1
+                                                    copyPk
+                                                else Array.zeroCreate 0
+                                            Ok {
+                                                Alg = alg
+                                                Format = Pkcs8FormatExpandedOnly
+                                                Version = version
+                                                HasSeedFlag = false
+                                                HasPublicKeyFlag = hasEmbPk
+                                                HasEmbeddedPkFlag = hasEmbPk
+                                                SeedBuf = emptySeed
+                                                ExpandedBuf = skArr
+                                                PublicKeyBuf = pkBuf
+                                            }
+                elif tag.TagClass = DerCodec.classUniversal && tag.Constructed && tag.TagNumber = DerCodec.tagNumSequence then
+                    match DerCodec.enterSequence dec with
+                    | Error ae -> failRetirePkcs8 dec (PkcsAsn1Error ae)
+                    | Ok bothDec ->
+                        match DerCodec.readOctetString bothDec, DerCodec.readOctetString bothDec with
+                        | Error ae, _ -> failRetirePkcs8 dec (PkcsAsn1Error ae)
+                        | _, Error ae -> failRetirePkcs8 dec (PkcsAsn1Error ae)
+                        | Ok seedSp, Ok skSp ->
+                            match Asn1.expectEnd bothDec, Asn1.expectEnd dec with
+                            | Error ae, _ -> failRetirePkcs8 dec (PkcsAsn1Error ae)
+                            | _, Error ae -> failRetirePkcs8 dec (PkcsAsn1Error ae)
+                            | Ok (), Ok () ->
+                                if seedSp.ValueLength <> 32 || skSp.ValueLength <> p.SecretKeyBytes then
+                                    failRetirePkcs8 dec PkcsInvalidLength
+                                else
+                                    let seedArr : int array = Array.zeroCreate 32
+                                    let encSk : int array = Array.zeroCreate p.SecretKeyBytes
+                                    let derSk : int array = Array.zeroCreate p.SecretKeyBytes
+                                    let pkArr : int array = Array.zeroCreate p.PublicKeyBytes
+                                    match DerCodec.copySpanInto dec seedSp (View.ofArray seedArr), DerCodec.copySpanInto dec skSp (View.ofArray encSk) with
+                                    | Ok _, Ok _ ->
+                                        match MlDsa.keygenInternal param (View.asReadOnly (View.ofArray seedArr)) (View.ofArray pkArr) (View.ofArray derSk) with
+                                        | Error _ ->
+                                            Octets.zeroize (View.ofArray seedArr)
+                                            Octets.zeroize (View.ofArray encSk)
+                                            Octets.zeroize (View.ofArray derSk)
+                                            Octets.zeroize (View.ofArray pkArr)
+                                            failRetirePkcs8 dec PkcsCryptoFailed
+                                        | Ok () ->
+                                            let skMatch = Octets.constantTimeEqual (View.asReadOnly (View.ofArray derSk)) (View.asReadOnly (View.ofArray encSk))
+                                            Octets.zeroize (View.ofArray derSk)
+                                            let pkMatch =
+                                                if hasEmbPk then
+                                                    Octets.constantTimeEqual (View.asReadOnly (View.ofArray pkArr)) (View.asReadOnly (View.ofArray embPk))
+                                                else true
+                                            if not skMatch || not pkMatch then
+                                                Octets.zeroize (View.ofArray seedArr)
+                                                Octets.zeroize (View.ofArray encSk)
+                                                Octets.zeroize (View.ofArray pkArr)
+                                                failRetirePkcs8 dec PkcsKeyConsistencyMismatch
+                                            else
+                                                Asn1.retireDecoder dec
+                                                if not (Asn1.isRetiredAndZeroized dec) then
+                                                    Octets.zeroize (View.ofArray seedArr)
+                                                    Octets.zeroize (View.ofArray encSk)
+                                                    Octets.zeroize (View.ofArray pkArr)
+                                                    Error PkcsCryptoFailed
+                                                else
+                                                    Ok {
+                                                        Alg = alg
+                                                        Format = Pkcs8FormatSeedAndExpanded
+                                                        Version = version
+                                                        HasSeedFlag = true
+                                                        HasPublicKeyFlag = true
+                                                        HasEmbeddedPkFlag = hasEmbPk
+                                                        SeedBuf = seedArr
+                                                        ExpandedBuf = encSk
+                                                        PublicKeyBuf = pkArr
+                                                    }
+                                    | _ ->
+                                        Octets.zeroize (View.ofArray seedArr)
+                                        Octets.zeroize (View.ofArray encSk)
+                                        Octets.zeroize (View.ofArray derSk)
+                                        Octets.zeroize (View.ofArray pkArr)
+                                        failRetirePkcs8 dec PkcsMalformedKey
+                else
+                    failRetirePkcs8 dec PkcsMalformedKey
+
+    // Decode SLH-DSA raw 4*n bytes (RFC 9909) and verify PK.root consistency via SlhDsa.keygenInternal.
+    let decodeSlhDsaInner (alg: PkcsKeyAlg) (param: SlhDsaParameterSet) (version: int) (innerBytes: int array) (hasEmbPk: bool) (embPk: int array) : Result<DecodedPkcs8Key, PkcsError> =
+        let p = slhDsaParamsOf param
+        let n = p.N
+        if innerBytes.Length <> p.SecretKeyBytes then
+            Error PkcsInvalidLength
+        else
+            let rawV = View.asReadOnly (View.ofArray innerBytes)
+            let skSeed = View.slice 0 (n - 1) rawV
+            let skPrf = View.slice n (2 * n - 1) rawV
+            let pkSeed = View.slice (2 * n) (3 * n - 1) rawV
+            let derPk : int array = Array.zeroCreate p.PublicKeyBytes
+            let derSk : int array = Array.zeroCreate p.SecretKeyBytes
+            match SlhDsa.keygenInternal param skSeed skPrf pkSeed (View.ofArray derPk) (View.ofArray derSk) with
+            | Error _ ->
+                Octets.zeroize (View.ofArray derPk)
+                Octets.zeroize (View.ofArray derSk)
+                Error PkcsCryptoFailed
+            | Ok () ->
+                let skMatch = Octets.constantTimeEqual (View.asReadOnly (View.ofArray derSk)) rawV
+                let pkMatch =
+                    if hasEmbPk then
+                        Octets.constantTimeEqual (View.asReadOnly (View.ofArray derPk)) (View.asReadOnly (View.ofArray embPk))
+                    else true
+                if not skMatch || not pkMatch then
+                    Octets.zeroize (View.ofArray derPk)
+                    Octets.zeroize (View.ofArray derSk)
+                    Error PkcsKeyConsistencyMismatch
+                else
+                    let emptySeed : int array = Array.zeroCreate 0
+                    Ok {
+                        Alg = alg
+                        Format = Pkcs8FormatRawSlhDsa
+                        Version = version
+                        HasSeedFlag = false
+                        HasPublicKeyFlag = true
+                        HasEmbeddedPkFlag = hasEmbPk
+                        SeedBuf = emptySeed
+                        ExpandedBuf = derSk
+                        PublicKeyBuf = derPk
+                    }
+
+    // FIPS 206 IPD / Falcon signed bit-packing of n coefficients (bits in {5, 6, 8}; rejects -2^(bits-1)).
+    let packSignedPolyInto (poly: ReadOnlyView<int>) (n: int) (bits: int) (dst: int array) (dstOff: int) : bool =
+        let maxAbs = (1 <<< (bits - 1)) - 1
+        let mask = (1 <<< bits) - 1
+        let mutable ok = true
+        let mutable acc = 0
+        let mutable accBits = 0
+        let mutable outPos = dstOff
+        let mutable i = 0
+        while i < n && ok do
+            let c = poly.[i]
+            if c < -maxAbs || c > maxAbs then
+                ok <- false
+            else
+                let enc = c &&& mask
+                acc <- (acc <<< bits) ||| enc
+                accBits <- accBits + bits
+                while accBits >= 8 do
+                    accBits <- accBits - 8
+                    dst.[outPos] <- (acc >>> accBits) &&& 255
+                    outPos <- outPos + 1
+            i <- i + 1
+        ok && accBits = 0
+
+    let unpackSignedPolyFrom (src: int array) (srcOff: int) (n: int) (bits: int) (dst: int array) : bool =
+        let minForbidden = -(1 <<< (bits - 1))
+        let signBit = 1 <<< (bits - 1)
+        let mask = (1 <<< bits) - 1
+        let mutable ok = true
+        let mutable acc = 0
+        let mutable accBits = 0
+        let mutable inPos = srcOff
+        let mutable i = 0
+        while i < n && ok do
+            while accBits < bits do
+                acc <- (acc <<< 8) ||| (src.[inPos] &&& 255)
+                inPos <- inPos + 1
+                accBits <- accBits + 8
+            accBits <- accBits - bits
+            let raw = (acc >>> accBits) &&& mask
+            let signed = if (raw &&& signBit) <> 0 then raw - (1 <<< bits) else raw
+            if signed = minForbidden then
+                ok <- false
+            else
+                dst.[i] <- signed
+            i <- i + 1
+        ok
+
+    // Recover G from (f, g, F) via G = h * F (mod q = 12289) using Fidelity.Cryptography NTT,
+    // verify -127 <= G_i <= 127, and enforce exact integer NTRU equation f*G - g*F = q + all four
+    // ePrint 2026/1531 admissibility bounds via FnDsaFixedPoint.checkNtruKeyAdmissibility (SAFESSL-ADL-06).
+    let recoverAndVerifyFnDsaKey
+        (param: FnDsaParameterSet)
+        (f: ReadOnlyView<int>)
+        (g: ReadOnlyView<int>)
+        (bigF: ReadOnlyView<int>)
+        (outPk: View<int>) : Result<unit, PkcsError> =
+        let p = fnDsaParamsOf param
+        let n = p.N
+        let q = 12289
+        match FnDsaFixedPoint.derivePublicKeyInto param FnDsaIpdV1 f g outPk with
+        | Error _ ->
+            Octets.zeroize outPk
+            Error PkcsKeyConsistencyMismatch
+        | Ok () ->
+            let hNtt : int array = Array.zeroCreate n
+            let bigG : int array = Array.zeroCreate n
+            let res : Result<unit, PkcsError> =
+                match FnDsaVerify.decodePublicKey param FnDsaIpdV1 (View.asReadOnly outPk) (View.ofArray hNtt) with
+                | SignatureValid ->
+                    let mutable i = 0
+                    while i < n do
+                        let c = bigF.[i]
+                        bigG.[i] <- if c < 0 then c + q else c
+                        i <- i + 1
+                    match FnDsaVerify.nttForward param (View.ofArray bigG) with
+                    | SignatureValid ->
+                        let mutable j = 0
+                        while j < n do
+                            bigG.[j] <- (hNtt.[j] * bigG.[j]) % q
+                            j <- j + 1
+                        match FnDsaVerify.nttInverse param (View.ofArray bigG) with
+                        | SignatureValid ->
+                            let mutable k = 0
+                            while k < n do
+                                let v = bigG.[k]
+                                bigG.[k] <- if v > (q / 2) then v - q else v
+                                k <- k + 1
+                            match FnDsaFixedPoint.checkNtruKeyAdmissibility param f g bigF (View.asReadOnly (View.ofArray bigG)) with
+                            | NtruKeyAdmitted -> Ok ()
+                            | RejectNtruEquation | RejectNonInvertibleF -> Error PkcsKeyConsistencyMismatch
+                            | RejectGammaFg | RejectGammaHybrid | RejectGsNorm | RejectGammaFG | RejectGammaRoot -> Error PkcsFnDsaAdmissibilityRejected
+                            | RejectCoefficientBound -> Error PkcsMalformedKey
+                            | RejectInvalidDimension | RejectFfLdlFailed -> Error PkcsMalformedKey
+                        | _ -> Error PkcsKeyConsistencyMismatch
+                    | _ -> Error PkcsKeyConsistencyMismatch
+                | _ -> Error PkcsKeyConsistencyMismatch
+            Octets.zeroize (View.ofArray hNtt)
+            Octets.zeroize (View.ofArray bigG)
+            match res with
+            | Ok () -> Ok ()
+            | Error pe ->
+                Octets.zeroize outPk
+                Error pe
+
+    // Decode FN-DSA-512 (1281B, header 0x59, fgBits=6) / FN-DSA-1024 (2305B, header 0x5A, fgBits=5)
+    // and enforce full NTRU f*G - g*F = q + ePrint 2026/1531 admissibility + public key derivation.
+    let decodeFnDsaInner (alg: PkcsKeyAlg) (param: FnDsaParameterSet) (version: int) (innerBytes: int array) (hasEmbPk: bool) (embPk: int array) : Result<DecodedPkcs8Key, PkcsError> =
+        let p = fnDsaParamsOf param
+        let n = p.N
+        let fgBits = if n = 512 then 6 else 5
+        let expectedHeader = if n = 512 then 0x59 else 0x5A
+        let fgBytes = (n * fgBits) / 8
+        let expectedLen = 1 + fgBytes + fgBytes + n
+        if innerBytes.Length <> expectedLen then
+            Error PkcsInvalidLength
+        elif innerBytes.[0] <> expectedHeader then
+            Error PkcsMalformedKey
+        else
+            let fPoly : int array = Array.zeroCreate n
+            let gPoly : int array = Array.zeroCreate n
+            let bigFPoly : int array = Array.zeroCreate n
+            let u1 = unpackSignedPolyFrom innerBytes 1 n fgBits fPoly
+            let u2 = unpackSignedPolyFrom innerBytes (1 + fgBytes) n fgBits gPoly
+            let u3 = unpackSignedPolyFrom innerBytes (1 + 2 * fgBytes) n 8 bigFPoly
+            let pkArr : int array = Array.zeroCreate p.PublicKeyBytes
+            let res : Result<DecodedPkcs8Key, PkcsError> =
+                if not u1 || not u2 || not u3 then
+                    Error PkcsMalformedKey
+                else
+                    match recoverAndVerifyFnDsaKey param (View.asReadOnly (View.ofArray fPoly)) (View.asReadOnly (View.ofArray gPoly)) (View.asReadOnly (View.ofArray bigFPoly)) (View.ofArray pkArr) with
+                    | Error pe -> Error pe
+                    | Ok () ->
+                        if hasEmbPk && not (Octets.constantTimeEqual (View.asReadOnly (View.ofArray pkArr)) (View.asReadOnly (View.ofArray embPk))) then
+                            Error PkcsKeyConsistencyMismatch
+                        else
+                            let skCopy : int array = Array.zeroCreate expectedLen
+                            let mutable i = 0
+                            while i < expectedLen do
+                                skCopy.[i] <- innerBytes.[i]
+                                i <- i + 1
+                            let emptySeed : int array = Array.zeroCreate 0
+                            Ok {
+                                Alg = alg
+                                Format = Pkcs8FormatRawFnDsa
+                                Version = version
+                                HasSeedFlag = false
+                                HasPublicKeyFlag = true
+                                HasEmbeddedPkFlag = hasEmbPk
+                                SeedBuf = emptySeed
+                                ExpandedBuf = skCopy
+                                PublicKeyBuf = pkArr
+                            }
+            Octets.zeroize (View.ofArray fPoly)
+            Octets.zeroize (View.ofArray gPoly)
+            Octets.zeroize (View.ofArray bigFPoly)
+            match res with
+            | Ok k -> Ok k
+            | Error pe ->
+                Octets.zeroize (View.ofArray pkArr)
+                Error pe
+
+    // Dispatch decoded OneAsymmetricKey inner privateKey bytes to the algorithm-specific decoder.
+    let dispatchInnerDecode (alg: PkcsKeyAlg) (version: int) (innerBytes: int array) (hasEmbPk: bool) (embPk: int array) : Result<DecodedPkcs8Key, PkcsError> =
+        match alg with
+        | KeyMlKem768 -> decodeMlKemInner alg MlKem768Param version innerBytes hasEmbPk embPk
+        | KeyMlKem1024 -> decodeMlKemInner alg MlKem1024Param version innerBytes hasEmbPk embPk
+        | KeySignature s ->
+            match Pkcs.mapMlDsaParam s with
+            | Some mp -> decodeMlDsaInner alg mp version innerBytes hasEmbPk embPk
+            | None ->
+                match Pkcs.mapSlhDsaParam s with
+                | Some sp -> decodeSlhDsaInner alg sp version innerBytes hasEmbPk embPk
+                | None ->
+                    match Pkcs.mapFnDsaParam s with
+                    | Some fp -> decodeFnDsaInner alg fp version innerBytes hasEmbPk embPk
+                    | None -> Error PkcsUnsupportedAlgorithm
+
+    let decodePkcs8Der (opts: PolicyOptions) (der: ReadOnlyView<int>) : Result<DecodedPkcs8Key, PkcsError> =
+        let totalLen = View.length der
+        if totalLen <= 0 || totalLen > Pkcs.maxPkcs8DerBytes then
+            Error PkcsInvalidLength
+        elif not (Octets.allOctetsValid der) then
+            Error PkcsInvalidOctet
+        else
+            match Asn1.initDecoderForSlice der with
+            | Error ae -> Error (PkcsAsn1Error ae)
+            | Ok rootDec ->
+                match DerCodec.enterSequence rootDec with
+                | Error ae -> failRetirePkcs8 rootDec (PkcsAsn1Error ae)
+                | Ok seqDec ->
+                    // 1. version INTEGER { v1(0), v2(1) }
+                    match DerCodec.readNonNegativeSmallInt seqDec with
+                    | Error ae -> failRetirePkcs8 rootDec (PkcsAsn1Error ae)
+                    | Ok ver ->
+                        if ver <> 0 && ver <> 1 then
+                            failRetirePkcs8 rootDec PkcsUnsupportedVersion
+                        else
+                            // 2. privateKeyAlgorithm AlgorithmIdentifier (ABSENT parameters enforced!)
+                            match DerCodec.enterSequence seqDec with
+                            | Error ae -> failRetirePkcs8 rootDec (PkcsAsn1Error ae)
+                            | Ok algDec ->
+                                match DerCodec.readOid algDec with
+                                | Error ae -> failRetirePkcs8 rootDec (PkcsAsn1Error ae)
+                                | Ok oidTok ->
+                                    match Pkcs.classifyPkcsAlgorithmOid algDec oidTok with
+                                    | Error pe -> failRetirePkcs8 rootDec pe
+                                    | Ok alg ->
+                                        match Asn1.expectEnd algDec with
+                                        | Error _ -> failRetirePkcs8 rootDec PkcsMalformedKey
+                                        | Ok () ->
+                                            match Pkcs.checkKeyAlgorithm opts alg with
+                                            | Error pe -> failRetirePkcs8 rootDec pe
+                                            | Ok _ ->
+                                                // 3. privateKey OCTET STRING
+                                                match DerCodec.readOctetString seqDec with
+                                                | Error ae -> failRetirePkcs8 rootDec (PkcsAsn1Error ae)
+                                                | Ok privSp ->
+                                                    if privSp.ValueLength <= 0 then
+                                                        failRetirePkcs8 rootDec PkcsInvalidLength
+                                                    else
+                                                        // 4. Optional [0] IMPLICIT Attributes
+                                                        let attrRes : Result<unit, PkcsError> =
+                                                            match DerCodec.peekTag seqDec with
+                                                            | Error ae -> Error (PkcsAsn1Error ae)
+                                                            | Ok (Some t) ->
+                                                                if t.TagClass = DerCodec.classContext && t.Constructed && t.TagNumber = 0 then
+                                                                    match DerCodec.enterContextImplicitConstructed seqDec 0 with
+                                                                    | Error ae -> Error (PkcsAsn1Error ae)
+                                                                    | Ok aDec -> validateAttributesContainer aDec
+                                                                else Ok ()
+                                                            | Ok None -> Ok ()
+                                                        match attrRes with
+                                                        | Error pe -> failRetirePkcs8 rootDec pe
+                                                        | Ok () ->
+                                                            // 5. Optional [1] IMPLICIT BIT STRING publicKey (ONLY valid for version == 1!)
+                                                            let expectedPkLen = Pkcs.expectedPublicKeyBytesOf alg
+                                                            let embPkBuf : int array = Array.zeroCreate expectedPkLen
+                                                            let mutable hasEmbPk = false
+                                                            let pkParseRes : Result<unit, PkcsError> =
+                                                                match DerCodec.peekTag seqDec with
+                                                                | Error ae -> Error (PkcsAsn1Error ae)
+                                                                | Ok (Some t) ->
+                                                                    if t.TagClass = DerCodec.classContext && not t.Constructed && t.TagNumber = 1 then
+                                                                        if ver <> 1 then
+                                                                            Error PkcsMalformedKey
+                                                                        else
+                                                                            match DerCodec.readContextImplicitPrimitive seqDec 1 with
+                                                                            | Error ae -> Error (PkcsAsn1Error ae)
+                                                                            | Ok pkSp ->
+                                                                                if pkSp.ValueLength <> 1 + expectedPkLen then
+                                                                                    Error PkcsInvalidLength
+                                                                                else
+                                                                                    match Asn1.byteAt rootDec pkSp.ValueStart with
+                                                                                    | Error ae -> Error (PkcsAsn1Error ae)
+                                                                                    | Ok unusedBits ->
+                                                                                        if unusedBits <> 0 then
+                                                                                            Error PkcsMalformedKey
+                                                                                        else
+                                                                                            match Asn1.copyBoundRangeInto rootDec (pkSp.ValueStart + 1) expectedPkLen (View.ofArray embPkBuf) with
+                                                                                            | Error ae -> Error (PkcsAsn1Error ae)
+                                                                                            | Ok _ ->
+                                                                                                hasEmbPk <- true
+                                                                                                Ok ()
+                                                                    else
+                                                                        Error PkcsMalformedKey
+                                                                | Ok None -> Ok ()
+                                                            match pkParseRes with
+                                                            | Error pe ->
+                                                                Octets.zeroize (View.ofArray embPkBuf)
+                                                                failRetirePkcs8 rootDec pe
+                                                            | Ok () ->
+                                                                match Asn1.expectEnd seqDec, Asn1.expectEnd rootDec with
+                                                                | Error ae, _ ->
+                                                                    Octets.zeroize (View.ofArray embPkBuf)
+                                                                    failRetirePkcs8 rootDec (PkcsAsn1Error ae)
+                                                                | _, Error ae ->
+                                                                    Octets.zeroize (View.ofArray embPkBuf)
+                                                                    failRetirePkcs8 rootDec (PkcsAsn1Error ae)
+                                                                | Ok (), Ok () ->
+                                                                    let innerBuf : int array = Array.zeroCreate privSp.ValueLength
+                                                                    let res : Result<DecodedPkcs8Key, PkcsError> =
+                                                                        match DerCodec.copySpanInto rootDec privSp (View.ofArray innerBuf) with
+                                                                        | Error ae -> Error (PkcsAsn1Error ae)
+                                                                        | Ok _ -> dispatchInnerDecode alg ver innerBuf hasEmbPk embPkBuf
+                                                                    Octets.zeroize (View.ofArray innerBuf)
+                                                                    Octets.zeroize (View.ofArray embPkBuf)
+                                                                    Asn1.retireDecoder rootDec
+                                                                    if not (Asn1.isRetiredAndZeroized rootDec) then
+                                                                        match res with
+                                                                        | Ok k -> zeroizePkcs8Key k
+                                                                        | Error _ -> ()
+                                                                        Error PkcsCryptoFailed
+                                                                    else
+                                                                        res
+
+    // Wrap canonical OneAsymmetricKey DER around algorithm OID, inner privateKey bytes, and optional [1] publicKey.
+    let wrapOneAsymmetricKeyDerInto (alg: PkcsKeyAlg) (innerPrivBytes: ReadOnlyView<int>) (includePk: bool) (pkBytes: ReadOnlyView<int>) (outDer: View<int>) : Result<int, PkcsError> =
+        let oidBuf : int array = Array.zeroCreate 16
+        match Pkcs.writeAlgOidBytesInto alg (View.ofArray oidBuf) with
+        | Error pe ->
+            Octets.zeroize outDer
+            Error pe
+        | Ok oidLen ->
+            let cap = 64 + View.length innerPrivBytes + View.length pkBytes
+            match DerCodec.initWriter 32, DerCodec.initWriter cap, DerCodec.initWriter (cap + 16) with
+            | Ok algW, Ok bodyW, Ok outerW ->
+                let oidV = View.slice 0 (oidLen - 1) (View.asReadOnly (View.ofArray oidBuf))
+                let verBytes : int array = if includePk then [ 1 ] else [ 0 ]
+                let r1 = DerCodec.writeOidBytes algW oidV
+                let algTmp : int array = Array.zeroCreate 32
+                let r2 : Result<unit, Asn1Error> =
+                    match r1 with
+                    | Error ae -> Error ae
+                    | Ok () ->
+                        match DerCodec.copyWriterInto algW (View.ofArray algTmp) with
+                        | Error ae -> Error ae
+                        | Ok algLen ->
+                            let algV = View.slice 0 (algLen - 1) (View.asReadOnly (View.ofArray algTmp))
+                            match DerCodec.writeIntegerBytes bodyW (View.asReadOnly (View.ofArray verBytes)) with
+                            | Error ae -> Error ae
+                            | Ok () ->
+                                match DerCodec.writeSequence bodyW algV with
+                                | Error ae -> Error ae
+                                | Ok () ->
+                                    match DerCodec.writeOctetString bodyW innerPrivBytes with
+                                    | Error ae -> Error ae
+                                    | Ok () ->
+                                        if includePk then
+                                            let pkLen = View.length pkBytes
+                                            let bsBody : int array = Array.zeroCreate (1 + pkLen)
+                                            bsBody.[0] <- 0
+                                            let mutable bi = 0
+                                            while bi < pkLen do
+                                                bsBody.[1 + bi] <- pkBytes.[bi]
+                                                bi <- bi + 1
+                                            let wRes = DerCodec.writeContextImplicitPrimitive bodyW 1 (View.asReadOnly (View.ofArray bsBody))
+                                            Octets.zeroize (View.ofArray bsBody)
+                                            wRes
+                                        else Ok ()
+                let finalRes : Result<int, PkcsError> =
+                    match r2 with
+                    | Error ae -> Error (PkcsAsn1Error ae)
+                    | Ok () ->
+                        let bLen = DerCodec.writerLength bodyW
+                        let bodyTmp : int array = Array.zeroCreate bLen
+                        let cRes : Result<int, PkcsError> =
+                            match DerCodec.copyWriterInto bodyW (View.ofArray bodyTmp) with
+                            | Error ae -> Error (PkcsAsn1Error ae)
+                            | Ok _ ->
+                                match DerCodec.writeSequence outerW (View.asReadOnly (View.ofArray bodyTmp)) with
+                                | Error ae -> Error (PkcsAsn1Error ae)
+                                | Ok () ->
+                                    let outLen = DerCodec.writerLength outerW
+                                    if View.length outDer < outLen then Error PkcsBufferTooSmall
+                                    else
+                                        match DerCodec.copyWriterInto outerW outDer with
+                                        | Error ae -> Error (PkcsAsn1Error ae)
+                                        | Ok written -> Ok written
+                        Octets.zeroize (View.ofArray bodyTmp)
+                        cRes
+                DerCodec.zeroizeWriter algW
+                DerCodec.zeroizeWriter bodyW
+                DerCodec.zeroizeWriter outerW
+                Octets.zeroize (View.ofArray algTmp)
+                match finalRes with
+                | Ok n -> Ok n
+                | Error pe ->
+                    Octets.zeroize outDer
+                    Error pe
+            | _ ->
+                Octets.zeroize outDer
+                Error PkcsCryptoFailed
+
+    // Build inner CHOICE DER for ML-KEM or ML-DSA (seed [0] | expanded OCTET STRING | both SEQUENCE).
+    let encodeSeedOrExpandedChoiceInto (fmt: Pkcs8KeyFormat) (seedV: ReadOnlyView<int>) (expV: ReadOnlyView<int>) (outInner: View<int>) : Result<int, PkcsError> =
+        let cap = 32 + View.length seedV + View.length expV
+        match DerCodec.initWriter cap, DerCodec.initWriter (cap + 16) with
+        | Ok w1, Ok w2 ->
+            let res : Result<int, PkcsError> =
+                match fmt with
+                | Pkcs8FormatSeedOnly ->
+                    match DerCodec.writeContextImplicitPrimitive w1 0 seedV with
+                    | Error ae -> Error (PkcsAsn1Error ae)
+                    | Ok () ->
+                        let n = DerCodec.writerLength w1
+                        if View.length outInner < n then Error PkcsBufferTooSmall
+                        else
+                            match DerCodec.copyWriterInto w1 outInner with
+                            | Error ae -> Error (PkcsAsn1Error ae)
+                            | Ok written -> Ok written
+                | Pkcs8FormatExpandedOnly ->
+                    match DerCodec.writeOctetString w1 expV with
+                    | Error ae -> Error (PkcsAsn1Error ae)
+                    | Ok () ->
+                        let n = DerCodec.writerLength w1
+                        if View.length outInner < n then Error PkcsBufferTooSmall
+                        else
+                            match DerCodec.copyWriterInto w1 outInner with
+                            | Error ae -> Error (PkcsAsn1Error ae)
+                            | Ok written -> Ok written
+                | Pkcs8FormatSeedAndExpanded ->
+                    match DerCodec.writeOctetString w1 seedV, DerCodec.writeOctetString w1 expV with
+                    | Ok (), Ok () ->
+                        let bLen = DerCodec.writerLength w1
+                        let tmp : int array = Array.zeroCreate bLen
+                        let cRes : Result<int, PkcsError> =
+                            match DerCodec.copyWriterInto w1 (View.ofArray tmp) with
+                            | Error ae -> Error (PkcsAsn1Error ae)
+                            | Ok _ ->
+                                match DerCodec.writeSequence w2 (View.asReadOnly (View.ofArray tmp)) with
+                                | Error ae -> Error (PkcsAsn1Error ae)
+                                | Ok () ->
+                                    let n = DerCodec.writerLength w2
+                                    if View.length outInner < n then Error PkcsBufferTooSmall
+                                    else
+                                        match DerCodec.copyWriterInto w2 outInner with
+                                        | Error ae -> Error (PkcsAsn1Error ae)
+                                        | Ok written -> Ok written
+                        Octets.zeroize (View.ofArray tmp)
+                        cRes
+                    | _ -> Error PkcsMalformedKey
+                | _ -> Error PkcsMalformedKey
+            DerCodec.zeroizeWriter w1
+            DerCodec.zeroizeWriter w2
+            match res with
+            | Ok n -> Ok n
+            | Error pe ->
+                Octets.zeroize outInner
+                Error pe
+        | _ ->
+            Octets.zeroize outInner
+            Error PkcsCryptoFailed
+
+    let encodeMlKemPkcs8DerInto
+        (opts: PolicyOptions)
+        (is1024: bool)
+        (fmt: Pkcs8KeyFormat)
+        (seed64: ReadOnlyView<int>)
+        (expandedDk: ReadOnlyView<int>)
+        (includePublicKey: bool)
+        (outDer: View<int>) : Result<int, PkcsError> =
+        let alg = if is1024 then KeyMlKem1024 else KeyMlKem768
+        let param = if is1024 then MlKem1024Param else MlKem768Param
+        let sz = mlKemSizes param
+        match Pkcs.checkKeyAlgorithm opts alg with
+        | Error pe ->
+            Octets.zeroize outDer
+            Error pe
+        | Ok _ ->
+            let ekArr : int array = Array.zeroCreate sz.EncapsulationKeyBytes
+            let derDk : int array = Array.zeroCreate sz.DecapsulationKeyBytes
+            let innerBuf : int array = Array.zeroCreate (sz.DecapsulationKeyBytes + 96)
+            let res : Result<int, PkcsError> =
+                match fmt with
+                | Pkcs8FormatSeedOnly ->
+                    if View.length seed64 <> 64 then Error PkcsInvalidLength
+                    elif not (Octets.allOctetsValid seed64) then Error PkcsInvalidOctet
+                    else
+                        match MlKem.keygenInternal param (View.slice 0 31 seed64) (View.slice 32 63 seed64) (View.ofArray ekArr) (View.ofArray derDk) with
+                        | Error _ -> Error PkcsCryptoFailed
+                        | Ok () ->
+                            match encodeSeedOrExpandedChoiceInto fmt seed64 (View.asReadOnly (View.ofArray derDk)) (View.ofArray innerBuf) with
+                            | Error pe -> Error pe
+                            | Ok inLen ->
+                                let inV = View.slice 0 (inLen - 1) (View.asReadOnly (View.ofArray innerBuf))
+                                wrapOneAsymmetricKeyDerInto alg inV includePublicKey (View.asReadOnly (View.ofArray ekArr)) outDer
+                | Pkcs8FormatExpandedOnly ->
+                    if View.length expandedDk <> sz.DecapsulationKeyBytes then Error PkcsInvalidLength
+                    elif not (Octets.allOctetsValid expandedDk) then Error PkcsInvalidOctet
+                    else
+                        let mutable i = 0
+                        while i < sz.DecapsulationKeyBytes do
+                            derDk.[i] <- expandedDk.[i]
+                            i <- i + 1
+                        match verifyMlKemExpandedAndExtractEk param derDk ekArr with
+                        | Error pe -> Error pe
+                        | Ok () ->
+                            let emptyS : int array = Array.zeroCreate 0
+                            match encodeSeedOrExpandedChoiceInto fmt (View.asReadOnly (View.ofArray emptyS)) expandedDk (View.ofArray innerBuf) with
+                            | Error pe -> Error pe
+                            | Ok inLen ->
+                                let inV = View.slice 0 (inLen - 1) (View.asReadOnly (View.ofArray innerBuf))
+                                wrapOneAsymmetricKeyDerInto alg inV includePublicKey (View.asReadOnly (View.ofArray ekArr)) outDer
+                | Pkcs8FormatSeedAndExpanded ->
+                    if View.length seed64 <> 64 || View.length expandedDk <> sz.DecapsulationKeyBytes then Error PkcsInvalidLength
+                    elif not (Octets.allOctetsValid seed64) || not (Octets.allOctetsValid expandedDk) then Error PkcsInvalidOctet
+                    else
+                        match MlKem.keygenInternal param (View.slice 0 31 seed64) (View.slice 32 63 seed64) (View.ofArray ekArr) (View.ofArray derDk) with
+                        | Error _ -> Error PkcsCryptoFailed
+                        | Ok () ->
+                            if not (Octets.constantTimeEqual (View.asReadOnly (View.ofArray derDk)) expandedDk) then
+                                Error PkcsKeyConsistencyMismatch
+                            else
+                                match encodeSeedOrExpandedChoiceInto fmt seed64 expandedDk (View.ofArray innerBuf) with
+                                | Error pe -> Error pe
+                                | Ok inLen ->
+                                    let inV = View.slice 0 (inLen - 1) (View.asReadOnly (View.ofArray innerBuf))
+                                    wrapOneAsymmetricKeyDerInto alg inV includePublicKey (View.asReadOnly (View.ofArray ekArr)) outDer
+                | _ -> Error PkcsMalformedKey
+            Octets.zeroize (View.ofArray ekArr)
+            Octets.zeroize (View.ofArray derDk)
+            Octets.zeroize (View.ofArray innerBuf)
+            match res with
+            | Ok n -> Ok n
+            | Error pe ->
+                Octets.zeroize outDer
+                Error pe
+
+    let mlDsaKeyAlgOf (param: MlDsaParameterSet) : PkcsKeyAlg =
+        match param with
+        | MlDsa44Param -> KeySignature AlgMlDsa44
+        | MlDsa65Param -> KeySignature AlgMlDsa65
+        | MlDsa87Param -> KeySignature AlgMlDsa87
+
+    let encodeMlDsaPkcs8DerInto
+        (opts: PolicyOptions)
+        (param: MlDsaParameterSet)
+        (fmt: Pkcs8KeyFormat)
+        (seed32: ReadOnlyView<int>)
+        (expandedSk: ReadOnlyView<int>)
+        (includePublicKey: bool)
+        (outDer: View<int>) : Result<int, PkcsError> =
+        let alg = mlDsaKeyAlgOf param
+        let p = mlDsaParamsOf param
+        match Pkcs.checkKeyAlgorithm opts alg with
+        | Error pe ->
+            Octets.zeroize outDer
+            Error pe
+        | Ok _ ->
+            let pkArr : int array = Array.zeroCreate p.PublicKeyBytes
+            let derSk : int array = Array.zeroCreate p.SecretKeyBytes
+            let innerBuf : int array = Array.zeroCreate (p.SecretKeyBytes + 96)
+            let res : Result<int, PkcsError> =
+                match fmt with
+                | Pkcs8FormatSeedOnly ->
+                    if View.length seed32 <> 32 then Error PkcsInvalidLength
+                    elif not (Octets.allOctetsValid seed32) then Error PkcsInvalidOctet
+                    else
+                        match MlDsa.keygenInternal param seed32 (View.ofArray pkArr) (View.ofArray derSk) with
+                        | Error _ -> Error PkcsCryptoFailed
+                        | Ok () ->
+                            match encodeSeedOrExpandedChoiceInto fmt seed32 (View.asReadOnly (View.ofArray derSk)) (View.ofArray innerBuf) with
+                            | Error pe -> Error pe
+                            | Ok inLen ->
+                                let inV = View.slice 0 (inLen - 1) (View.asReadOnly (View.ofArray innerBuf))
+                                wrapOneAsymmetricKeyDerInto alg inV includePublicKey (View.asReadOnly (View.ofArray pkArr)) outDer
+                | Pkcs8FormatExpandedOnly ->
+                    if includePublicKey then
+                        // Expanded-only ML-DSA sk cannot derive t1 without seed; refuse inconsistent v2 publicKey request.
+                        Error PkcsMalformedKey
+                    elif View.length expandedSk <> p.SecretKeyBytes then Error PkcsInvalidLength
+                    elif not (Octets.allOctetsValid expandedSk) then Error PkcsInvalidOctet
+                    else
+                        let emptyS : int array = Array.zeroCreate 0
+                        match encodeSeedOrExpandedChoiceInto fmt (View.asReadOnly (View.ofArray emptyS)) expandedSk (View.ofArray innerBuf) with
+                        | Error pe -> Error pe
+                        | Ok inLen ->
+                            let inV = View.slice 0 (inLen - 1) (View.asReadOnly (View.ofArray innerBuf))
+                            wrapOneAsymmetricKeyDerInto alg inV false (View.asReadOnly (View.ofArray pkArr)) outDer
+                | Pkcs8FormatSeedAndExpanded ->
+                    if View.length seed32 <> 32 || View.length expandedSk <> p.SecretKeyBytes then Error PkcsInvalidLength
+                    elif not (Octets.allOctetsValid seed32) || not (Octets.allOctetsValid expandedSk) then Error PkcsInvalidOctet
+                    else
+                        match MlDsa.keygenInternal param seed32 (View.ofArray pkArr) (View.ofArray derSk) with
+                        | Error _ -> Error PkcsCryptoFailed
+                        | Ok () ->
+                            if not (Octets.constantTimeEqual (View.asReadOnly (View.ofArray derSk)) expandedSk) then
+                                Error PkcsKeyConsistencyMismatch
+                            else
+                                match encodeSeedOrExpandedChoiceInto fmt seed32 expandedSk (View.ofArray innerBuf) with
+                                | Error pe -> Error pe
+                                | Ok inLen ->
+                                    let inV = View.slice 0 (inLen - 1) (View.asReadOnly (View.ofArray innerBuf))
+                                    wrapOneAsymmetricKeyDerInto alg inV includePublicKey (View.asReadOnly (View.ofArray pkArr)) outDer
+                | _ -> Error PkcsMalformedKey
+            Octets.zeroize (View.ofArray pkArr)
+            Octets.zeroize (View.ofArray derSk)
+            Octets.zeroize (View.ofArray innerBuf)
+            match res with
+            | Ok n -> Ok n
+            | Error pe ->
+                Octets.zeroize outDer
+                Error pe
+
+    let encodeSlhDsaPkcs8DerInto
+        (opts: PolicyOptions)
+        (alg: PqSignatureAlg)
+        (rawSk: ReadOnlyView<int>)
+        (includePublicKey: bool)
+        (outDer: View<int>) : Result<int, PkcsError> =
+        match Pkcs.mapSlhDsaParam alg with
+        | None ->
+            Octets.zeroize outDer
+            Error PkcsUnsupportedAlgorithm
+        | Some param ->
+            let keyAlg = KeySignature alg
+            match Pkcs.checkKeyAlgorithm opts keyAlg with
+            | Error pe ->
+                Octets.zeroize outDer
+                Error pe
+            | Ok _ ->
+                let p = slhDsaParamsOf param
+                let n = p.N
+                if View.length rawSk <> p.SecretKeyBytes then
+                    Octets.zeroize outDer
+                    Error PkcsInvalidLength
+                elif not (Octets.allOctetsValid rawSk) then
+                    Octets.zeroize outDer
+                    Error PkcsInvalidOctet
+                else
+                    let derPk : int array = Array.zeroCreate p.PublicKeyBytes
+                    let derSk : int array = Array.zeroCreate p.SecretKeyBytes
+                    let skSeed = View.slice 0 (n - 1) rawSk
+                    let skPrf = View.slice n (2 * n - 1) rawSk
+                    let pkSeed = View.slice (2 * n) (3 * n - 1) rawSk
+                    let res : Result<int, PkcsError> =
+                        match SlhDsa.keygenInternal param skSeed skPrf pkSeed (View.ofArray derPk) (View.ofArray derSk) with
+                        | Error _ -> Error PkcsCryptoFailed
+                        | Ok () ->
+                            if not (Octets.constantTimeEqual (View.asReadOnly (View.ofArray derSk)) rawSk) then
+                                Error PkcsKeyConsistencyMismatch
+                            else
+                                wrapOneAsymmetricKeyDerInto keyAlg rawSk includePublicKey (View.asReadOnly (View.ofArray derPk)) outDer
+                    Octets.zeroize (View.ofArray derPk)
+                    Octets.zeroize (View.ofArray derSk)
+                    match res with
+                    | Ok written -> Ok written
+                    | Error pe ->
+                        Octets.zeroize outDer
+                        Error pe
+
+    let encodeFnDsaPkcs8DerInto
+        (opts: PolicyOptions)
+        (param: FnDsaParameterSet)
+        (f: ReadOnlyView<int>)
+        (g: ReadOnlyView<int>)
+        (bigF: ReadOnlyView<int>)
+        (includePublicKey: bool)
+        (outDer: View<int>) : Result<int, PkcsError> =
+        let keyAlg = match param with | FnDsa512Param -> KeySignature AlgFnDsa512 | FnDsa1024Param -> KeySignature AlgFnDsa1024
+        match Pkcs.checkKeyAlgorithm opts keyAlg with
+        | Error pe ->
+            Octets.zeroize outDer
+            Error pe
+        | Ok _ ->
+            let p = fnDsaParamsOf param
+            let n = p.N
+            if View.length f <> n || View.length g <> n || View.length bigF <> n then
+                Octets.zeroize outDer
+                Error PkcsInvalidLength
+            else
+                let fgBits = if n = 512 then 6 else 5
+                let hdr = if n = 512 then 0x59 else 0x5A
+                let fgBytes = (n * fgBits) / 8
+                let rawLen = 1 + fgBytes + fgBytes + n
+                let rawSk : int array = Array.zeroCreate rawLen
+                let pkArr : int array = Array.zeroCreate p.PublicKeyBytes
+                rawSk.[0] <- hdr
+                let p1 = packSignedPolyInto f n fgBits rawSk 1
+                let p2 = packSignedPolyInto g n fgBits rawSk (1 + fgBytes)
+                let p3 = packSignedPolyInto bigF n 8 rawSk (1 + 2 * fgBytes)
+                let res : Result<int, PkcsError> =
+                    if not p1 || not p2 || not p3 then
+                        Error PkcsMalformedKey
+                    else
+                        match recoverAndVerifyFnDsaKey param f g bigF (View.ofArray pkArr) with
+                        | Error pe -> Error pe
+                        | Ok () ->
+                            wrapOneAsymmetricKeyDerInto keyAlg (View.asReadOnly (View.ofArray rawSk)) includePublicKey (View.asReadOnly (View.ofArray pkArr)) outDer
+                Octets.zeroize (View.ofArray rawSk)
+                Octets.zeroize (View.ofArray pkArr)
+                match res with
+                | Ok written -> Ok written
+                | Error pe ->
+                    Octets.zeroize outDer
+                    Error pe
+
+    let encodePkcs8PemFromDerInto (der: ReadOnlyView<int>) (outPem: View<int>) : Result<int, PkcsError> =
+        match PemCodec.pemEncodeInto (View.asReadOnly (View.ofArray pemLabelPrivateKey)) der outPem with
+        | Ok n -> Ok n
+        | Error ae ->
+            Octets.zeroize outPem
+            Error (PkcsAsn1Error ae)
+
+    let decodePkcs8PemToDerInto (pem: ReadOnlyView<int>) (outDer: View<int>) : Result<int, PkcsError> =
+        match PemCodec.pemDecodeInto pem (View.asReadOnly (View.ofArray pemLabelPrivateKey)) outDer with
+        | Ok n -> Ok n
+        | Error ae ->
+            Octets.zeroize outDer
+            Error (PkcsAsn1Error ae)
+
+    let decodePkcs8Pem (opts: PolicyOptions) (pem: ReadOnlyView<int>) : Result<DecodedPkcs8Key, PkcsError> =
+        let derBuf : int array = Array.zeroCreate Pkcs.maxPkcs8DerBytes
+        let res : Result<DecodedPkcs8Key, PkcsError> =
+            match decodePkcs8PemToDerInto pem (View.ofArray derBuf) with
+            | Error pe -> Error pe
+            | Ok derLen ->
+                if derLen <= 0 then Error PkcsInvalidLength
+                else
+                    let derV = View.slice 0 (derLen - 1) (View.asReadOnly (View.ofArray derBuf))
+                    decodePkcs8Der opts derV
+        Octets.zeroize (View.ofArray derBuf)
+        res

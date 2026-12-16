@@ -90,6 +90,12 @@ signature
     val rawDerEquals (a: ParsedCertificate) (b: ParsedCertificate) : bool
     val validateNameDer (nameDer: ReadOnlyView<int>) : Result<unit, PkixError>
     val validateGeneralNames (gnContentDer: ReadOnlyView<int>) : Result<unit, PkixError>
+    val validateSanDer (extValDer: ReadOnlyView<int>) : Result<unit, PkixError>
+    val validateKeyUsageDer (extValDer: ReadOnlyView<int>) : Result<int, PkixError>
+    val validateEkuDer (extValDer: ReadOnlyView<int>) : Result<unit, PkixError>
+    val validateSkiDer (isCrit: bool) (extValDer: ReadOnlyView<int>) : Result<unit, PkixError>
+    val validateAkiDer (isCrit: bool) (extValDer: ReadOnlyView<int>) : Result<unit, PkixError>
+    val validateNameConstraintsDer (isCrit: bool) (extValDer: ReadOnlyView<int>) : Result<unit, PkixError>
 end
 module X509Parser : gradeZero =
     let maxCertificateBytes : int = 262144
@@ -776,19 +782,25 @@ module X509Parser : gradeZero =
                 buf.[i] <- nameDer.[i]
                 i <- i + 1
             let bufRo = View.asReadOnly (View.ofArray buf)
-            match Asn1.initDecoderForSlice bufRo with
-            | Error e -> Error (mapAsn1Err e)
-            | Ok rootDec ->
-                match parseName buf 0 rootDec with
-                | Error pe ->
+            let res : Result<unit, PkixError> =
+                match Asn1.initDecoderForSlice bufRo with
+                | Error e -> Error (mapAsn1Err e)
+                | Ok rootDec ->
+                    let r : Result<unit, PkixError> =
+                        match parseName buf 0 rootDec with
+                        | Error pe -> Error pe
+                        | Ok (_, _, rdnCount) ->
+                            if rdnCount <= 0 || not (expectEndOk rootDec) then
+                                Error PkixMalformedCertificate
+                            else
+                                Ok ()
                     Asn1.retireDecoder rootDec
-                    Error pe
-                | Ok (_, _, rdnCount) ->
-                    if rdnCount <= 0 || not (expectEndOk rootDec) then
-                        Asn1.retireDecoder rootDec
-                        Error PkixMalformedCertificate
+                    if not (Asn1.isRetiredAndZeroized rootDec) then
+                        Error (PkixAsn1Error Asn1DecoderRetired)
                     else
-                        Ok ()
+                        r
+            Octets.zeroize (View.ofArray buf)
+            res
 
     // RFC 5280 §4.1.2.5: UTCTime strictly 1950..2049, GeneralizedTime strictly >= 2050 (no fraction).
     let parseRfc5280Time (dec: FlatDecoder) : Result<DerTime, PkixError> =
@@ -898,9 +910,9 @@ module X509Parser : gradeZero =
                     | Error e -> Error (mapAsn1Err e)
                     | Ok dnWrap ->
                         match parseName rawBase baseOffset dnWrap with
-                        | Error _ ->
+                        | Error pe ->
                             Asn1.retireDecoder dec
-                            Error PkixMalformedExtension
+                            Error pe
                         | Ok (nStart, nLen, rdnCnt) ->
                             if rdnCnt <= 0 || not (expectEndOk dnWrap) then
                                 Asn1.retireDecoder dec
@@ -1044,149 +1056,173 @@ module X509Parser : gradeZero =
                         acc.Flags.[4] <- bcPl
                         Ok ()
 
-    let parseKeyUsageExt (rawCopy: int array) (evStart: int) (evView: ReadOnlyView<int>) (isCrit: bool) (acc: ExtAccum) : Result<unit, PkixError> =
-        match Asn1.initDecoderForSlice evView with
+    // RFC 5280 §4.2.1.3 canonical KeyUsage named BIT STRING validator (single-input ReadOnlyView<int>).
+    let validateKeyUsageDer (extValDer: ReadOnlyView<int>) : Result<int, PkixError> =
+        match Asn1.initDecoderForSlice extValDer with
         | Error _ -> Error PkixMalformedExtension
         | Ok kuRoot ->
-            match DerCodec.readBitString kuRoot with
-            | Error _ -> Error PkixMalformedExtension
-            | Ok kuBs ->
-                if not (expectEndOk kuRoot) || kuBs.BytesLength < 1 || kuBs.BytesLength > 2 then
-                    Error PkixMalformedExtension
-                else
-                    let b0 = rawCopy.[evStart + kuBs.BytesStart]
-                    let lastB = rawCopy.[evStart + kuBs.BytesStart + kuBs.BytesLength - 1]
-                    if (lastB &&& (1 <<< kuBs.UnusedBits)) = 0 then
-                        Error PkixMalformedExtension
-                    elif kuBs.BytesLength = 2 && (kuBs.UnusedBits <> 7 || lastB <> 0x80) then
+            let res : Result<int, PkixError> =
+                match DerCodec.readBitString kuRoot with
+                | Error _ -> Error PkixMalformedExtension
+                | Ok kuBs ->
+                    if not (expectEndOk kuRoot) || kuBs.BytesLength < 1 || kuBs.BytesLength > 2 then
                         Error PkixMalformedExtension
                     else
-                        let mutable m = 0
-                        if (b0 &&& 0x80) <> 0 then m <- m ||| PkixOids.kuDigitalSignature
-                        if (b0 &&& 0x40) <> 0 then m <- m ||| PkixOids.kuContentCommitment
-                        if (b0 &&& 0x20) <> 0 then m <- m ||| PkixOids.kuKeyEncipherment
-                        if (b0 &&& 0x10) <> 0 then m <- m ||| PkixOids.kuDataEncipherment
-                        if (b0 &&& 0x08) <> 0 then m <- m ||| PkixOids.kuKeyAgreement
-                        if (b0 &&& 0x04) <> 0 then m <- m ||| PkixOids.kuKeyCertSign
-                        if (b0 &&& 0x02) <> 0 then m <- m ||| PkixOids.kuCrlSign
-                        if (b0 &&& 0x01) <> 0 then m <- m ||| PkixOids.kuEncipherOnly
-                        if kuBs.BytesLength = 2 && (lastB &&& 0x80) <> 0 then m <- m ||| PkixOids.kuDecipherOnly
-                        if m = 0 then
-                            Error PkixMalformedExtension
-                        else
-                            acc.Flags.[5] <- 1
-                            acc.Flags.[6] <- if isCrit then 1 else 0
-                            acc.Flags.[7] <- m
-                            Ok ()
+                        match Asn1.byteAt kuRoot kuBs.BytesStart, Asn1.byteAt kuRoot (kuBs.BytesStart + kuBs.BytesLength - 1) with
+                        | Ok b0, Ok lastB ->
+                            if (lastB &&& (1 <<< kuBs.UnusedBits)) = 0 then
+                                Error PkixMalformedExtension
+                            elif kuBs.BytesLength = 2 && (kuBs.UnusedBits <> 7 || lastB <> 0x80) then
+                                Error PkixMalformedExtension
+                            else
+                                let mutable m = 0
+                                if (b0 &&& 0x80) <> 0 then m <- m ||| PkixOids.kuDigitalSignature
+                                if (b0 &&& 0x40) <> 0 then m <- m ||| PkixOids.kuContentCommitment
+                                if (b0 &&& 0x20) <> 0 then m <- m ||| PkixOids.kuKeyEncipherment
+                                if (b0 &&& 0x10) <> 0 then m <- m ||| PkixOids.kuDataEncipherment
+                                if (b0 &&& 0x08) <> 0 then m <- m ||| PkixOids.kuKeyAgreement
+                                if (b0 &&& 0x04) <> 0 then m <- m ||| PkixOids.kuKeyCertSign
+                                if (b0 &&& 0x02) <> 0 then m <- m ||| PkixOids.kuCrlSign
+                                if (b0 &&& 0x01) <> 0 then m <- m ||| PkixOids.kuEncipherOnly
+                                if kuBs.BytesLength = 2 && (lastB &&& 0x80) <> 0 then m <- m ||| PkixOids.kuDecipherOnly
+                                if m = 0 then Error PkixMalformedExtension
+                                else Ok m
+                        | _ -> Error PkixMalformedExtension
+            Asn1.retireDecoder kuRoot
+            if not (Asn1.isRetiredAndZeroized kuRoot) then
+                Error PkixMalformedExtension
+            else
+                res
+
+    let parseKeyUsageExt (rawCopy: int array) (evStart: int) (evView: ReadOnlyView<int>) (isCrit: bool) (acc: ExtAccum) : Result<unit, PkixError> =
+        match validateKeyUsageDer evView with
+        | Error pe -> Error pe
+        | Ok m ->
+            acc.Flags.[5] <- 1
+            acc.Flags.[6] <- if isCrit then 1 else 0
+            acc.Flags.[7] <- m
+            Ok ()
 
     let parseEkuExt (rawCopy: int array) (evStart: int) (evView: ReadOnlyView<int>) (isCrit: bool) (acc: ExtAccum) : Result<unit, PkixError> =
         match Asn1.initDecoderForSlice evView with
         | Error _ -> Error PkixMalformedExtension
         | Ok ekuRoot ->
-            match DerCodec.enterSequence ekuRoot with
-            | Error _ -> Error PkixMalformedExtension
-            | Ok ekuDec ->
-                if not (expectEndOk ekuRoot) then
-                    Error PkixMalformedExtension
-                else
-                    let seenStarts : int array = Array.zeroCreate 16
-                    let seenLens : int array = Array.zeroCreate 16
-                    let mutable ec = 0
-                    let mutable em = 0
-                    let mutable inEku = true
-                    let mutable errOpt : Option<PkixError> = None
-                    while inEku do
-                        match Asn1.remaining ekuDec with
-                        | Ok 0 -> inEku <- false
-                        | Error _ ->
-                            errOpt <- Some PkixMalformedExtension
-                            inEku <- false
-                        | Ok _ ->
-                            if ec >= 16 then
-                                errOpt <- Some PkixCapacityExceeded
+            let res : Result<unit, PkixError> =
+                match DerCodec.enterSequence ekuRoot with
+                | Error _ -> Error PkixMalformedExtension
+                | Ok ekuDec ->
+                    if not (expectEndOk ekuRoot) then
+                        Error PkixMalformedExtension
+                    else
+                        let seenStarts : int array = Array.zeroCreate 16
+                        let seenLens : int array = Array.zeroCreate 16
+                        let mutable ec = 0
+                        let mutable em = 0
+                        let mutable inEku = true
+                        let mutable errOpt : Option<PkixError> = None
+                        while inEku do
+                            match Asn1.remaining ekuDec with
+                            | Ok 0 -> inEku <- false
+                            | Error _ ->
+                                errOpt <- Some PkixMalformedExtension
                                 inEku <- false
-                            else
-                                match DerCodec.readOid ekuDec with
-                                | Error _ ->
-                                    errOpt <- Some PkixMalformedExtension
+                            | Ok _ ->
+                                if ec >= 16 then
+                                    errOpt <- Some PkixCapacityExceeded
                                     inEku <- false
-                                | Ok eTok ->
-                                    let sp = DerCodec.oidSpan eTok
-                                    let absStart = evStart + sp.ValueStart
-                                    let mutable dup = false
-                                    let mutable si = 0
-                                    while si < ec && not dup do
-                                        if rangesEqual rawCopy seenStarts.[si] seenLens.[si] absStart sp.ValueLength then
-                                            dup <- true
-                                        si <- si + 1
-                                    if dup then
+                                else
+                                    match DerCodec.readOid ekuDec with
+                                    | Error _ ->
                                         errOpt <- Some PkixMalformedExtension
                                         inEku <- false
-                                    else
-                                        seenStarts.[ec] <- absStart
-                                        seenLens.[ec] <- sp.ValueLength
-                                        ec <- ec + 1
-                                        match PkixOids.classifyEkuOid ekuDec eTok with
-                                        | Ok bit -> em <- em ||| bit
-                                        | Error _ ->
+                                    | Ok eTok ->
+                                        let sp = DerCodec.oidSpan eTok
+                                        let absStart = evStart + sp.ValueStart
+                                        let mutable dup = false
+                                        let mutable si = 0
+                                        while si < ec && not dup do
+                                            if rangesEqual rawCopy seenStarts.[si] seenLens.[si] absStart sp.ValueLength then
+                                                dup <- true
+                                            si <- si + 1
+                                        if dup then
                                             errOpt <- Some PkixMalformedExtension
                                             inEku <- false
-                    match errOpt with
-                    | Some pe -> Error pe
-                    | None ->
-                        if ec = 0 then Error PkixMalformedExtension
-                        else
-                            acc.Flags.[8] <- 1
-                            acc.Flags.[9] <- if isCrit then 1 else 0
-                            acc.Flags.[10] <- em
-                            Ok ()
+                                        else
+                                            seenStarts.[ec] <- absStart
+                                            seenLens.[ec] <- sp.ValueLength
+                                            ec <- ec + 1
+                                            match PkixOids.classifyEkuOid ekuDec eTok with
+                                            | Ok bit -> em <- em ||| bit
+                                            | Error _ ->
+                                                errOpt <- Some PkixMalformedExtension
+                                                inEku <- false
+                        match errOpt with
+                        | Some pe -> Error pe
+                        | None ->
+                            if ec = 0 then Error PkixMalformedExtension
+                            else
+                                acc.Flags.[8] <- 1
+                                acc.Flags.[9] <- if isCrit then 1 else 0
+                                acc.Flags.[10] <- em
+                                Ok ()
+            Asn1.retireDecoder ekuRoot
+            if not (Asn1.isRetiredAndZeroized ekuRoot) then
+                Error (PkixAsn1Error Asn1DecoderRetired)
+            else
+                res
 
     let parseSanExt (rawCopy: int array) (evStart: int) (evView: ReadOnlyView<int>) (isCrit: bool) (acc: ExtAccum) : Result<unit, PkixError> =
         match Asn1.initDecoderForSlice evView with
         | Error _ -> Error PkixMalformedExtension
         | Ok sanRoot ->
-            match DerCodec.enterSequence sanRoot with
-            | Error _ -> Error PkixMalformedExtension
-            | Ok sanDec ->
-                if not (expectEndOk sanRoot) then
-                    Error PkixMalformedExtension
-                else
-                    let mutable cnt = 0
-                    let mutable inSan = true
-                    let mutable errOpt : Option<PkixError> = None
-                    while inSan do
-                        match Asn1.remaining sanDec with
-                        | Ok 0 -> inSan <- false
-                        | Error _ ->
-                            errOpt <- Some PkixMalformedExtension
-                            inSan <- false
-                        | Ok _ ->
-                            if cnt >= maxSanEntries then
-                                errOpt <- Some PkixCapacityExceeded
+            let res : Result<unit, PkixError> =
+                match DerCodec.enterSequence sanRoot with
+                | Error _ -> Error PkixMalformedExtension
+                | Ok sanDec ->
+                    if not (expectEndOk sanRoot) then
+                        Error PkixMalformedExtension
+                    else
+                        let mutable cnt = 0
+                        let mutable inSan = true
+                        let mutable errOpt : Option<PkixError> = None
+                        while inSan do
+                            match Asn1.remaining sanDec with
+                            | Ok 0 -> inSan <- false
+                            | Error _ ->
+                                errOpt <- Some PkixMalformedExtension
                                 inSan <- false
-                            else
-                                match parseGeneralName rawCopy evStart false true sanDec with
-                                | Error pe ->
-                                    errOpt <- Some pe
+                            | Ok _ ->
+                                if cnt >= maxSanEntries then
+                                    errOpt <- Some PkixCapacityExceeded
                                     inSan <- false
-                                | Ok (gk, gs, gl) ->
-                                    if gk = 7 && gl <> 4 && gl <> 16 then
-                                        errOpt <- Some PkixMalformedExtension
+                                else
+                                    match parseGeneralName rawCopy evStart false true sanDec with
+                                    | Error pe ->
+                                        errOpt <- Some pe
                                         inSan <- false
-                                    else
-                                        acc.SanKinds.[cnt] <- gk
-                                        acc.SanStarts.[cnt] <- gs
-                                        acc.SanLens.[cnt] <- gl
-                                        cnt <- cnt + 1
-                    match errOpt with
-                    | Some pe -> Error pe
-                    | None ->
-                        if cnt = 0 then Error PkixMalformedExtension
-                        else
-                            acc.Flags.[11] <- 1
-                            acc.Flags.[12] <- if isCrit then 1 else 0
-                            acc.Flags.[13] <- cnt
-                            Ok ()
+                                    | Ok (gk, gs, gl) ->
+                                        if gk = 7 && gl <> 4 && gl <> 16 then
+                                            errOpt <- Some PkixMalformedExtension
+                                            inSan <- false
+                                        else
+                                            acc.SanKinds.[cnt] <- gk
+                                            acc.SanStarts.[cnt] <- gs
+                                            acc.SanLens.[cnt] <- gl
+                                            cnt <- cnt + 1
+                        match errOpt with
+                        | Some pe -> Error pe
+                        | None ->
+                            if cnt = 0 then Error PkixMalformedExtension
+                            else
+                                acc.Flags.[11] <- 1
+                                acc.Flags.[12] <- if isCrit then 1 else 0
+                                acc.Flags.[13] <- cnt
+                                Ok ()
+            Asn1.retireDecoder sanRoot
+            if not (Asn1.isRetiredAndZeroized sanRoot) then
+                Error (PkixAsn1Error Asn1DecoderRetired)
+            else
+                res
 
     let parseSkiExt (evStart: int) (evView: ReadOnlyView<int>) (isCrit: bool) (acc: ExtAccum) : Result<unit, PkixError> =
         if isCrit then
@@ -1195,16 +1231,22 @@ module X509Parser : gradeZero =
             match Asn1.initDecoderForSlice evView with
             | Error _ -> Error PkixMalformedExtension
             | Ok skiRoot ->
-                match DerCodec.readOctetString skiRoot with
-                | Error _ -> Error PkixMalformedExtension
-                | Ok skSp ->
-                    if not (expectEndOk skiRoot) || skSp.ValueLength < 1 || skSp.ValueLength > 64 then
-                        Error PkixMalformedExtension
-                    else
-                        acc.Flags.[14] <- 1
-                        acc.Flags.[15] <- evStart + skSp.ValueStart
-                        acc.Flags.[16] <- skSp.ValueLength
-                        Ok ()
+                let res : Result<unit, PkixError> =
+                    match DerCodec.readOctetString skiRoot with
+                    | Error _ -> Error PkixMalformedExtension
+                    | Ok skSp ->
+                        if not (expectEndOk skiRoot) || skSp.ValueLength < 1 || skSp.ValueLength > 64 then
+                            Error PkixMalformedExtension
+                        else
+                            acc.Flags.[14] <- 1
+                            acc.Flags.[15] <- evStart + skSp.ValueStart
+                            acc.Flags.[16] <- skSp.ValueLength
+                            Ok ()
+                Asn1.retireDecoder skiRoot
+                if not (Asn1.isRetiredAndZeroized skiRoot) then
+                    Error (PkixAsn1Error Asn1DecoderRetired)
+                else
+                    res
 
     // Single-input GeneralNames content DER validator (concatenated GeneralName TLVs).
     // Owns its own decoder-backed buffer at baseOffset=0 so caller buffer/offset/decoder cannot diverge,
@@ -1222,42 +1264,43 @@ module X509Parser : gradeZero =
                 buf.[ci] <- gnContentDer.[ci]
                 ci <- ci + 1
             let bufRo = View.asReadOnly (View.ofArray buf)
-            match Asn1.initDecoderForSlice bufRo with
-            | Error e -> Error (mapAsn1Err e)
-            | Ok gnDec ->
-                let mutable gCount = 0
-                let mutable errOpt : Option<PkixError> = None
-                let mutable inGn = true
-                while inGn && (match errOpt with | None -> true | Some _ -> false) do
-                    match Asn1.remaining gnDec with
-                    | Ok 0 -> inGn <- false
-                    | Ok _ ->
-                        if gCount >= 16 then
-                            Asn1.retireDecoder gnDec
-                            errOpt <- Some PkixCapacityExceeded
-                        else
-                            match parseGeneralName buf 0 false false gnDec with
-                            | Ok (gk, _, gl) ->
-                                if gk = 7 && gl <> 4 && gl <> 16 then
-                                    Asn1.retireDecoder gnDec
-                                    errOpt <- Some PkixMalformedExtension
-                                else
-                                    gCount <- gCount + 1
-                            | Error pe ->
-                                Asn1.retireDecoder gnDec
-                                errOpt <- Some pe
-                    | Error e ->
-                        Asn1.retireDecoder gnDec
-                        errOpt <- Some (mapAsn1Err e)
-                match errOpt with
-                | Some pe ->
+            let res : Result<unit, PkixError> =
+                match Asn1.initDecoderForSlice bufRo with
+                | Error e -> Error (mapAsn1Err e)
+                | Ok gnDec ->
+                    let mutable gCount = 0
+                    let mutable errOpt : Option<PkixError> = None
+                    let mutable inGn = true
+                    while inGn && (match errOpt with | None -> true | Some _ -> false) do
+                        match Asn1.remaining gnDec with
+                        | Ok 0 -> inGn <- false
+                        | Ok _ ->
+                            if gCount >= 16 then
+                                errOpt <- Some PkixCapacityExceeded
+                            else
+                                match parseGeneralName buf 0 false false gnDec with
+                                | Ok (gk, _, gl) ->
+                                    if gk = 7 && gl <> 4 && gl <> 16 then
+                                        errOpt <- Some PkixMalformedExtension
+                                    else
+                                        gCount <- gCount + 1
+                                | Error pe ->
+                                    errOpt <- Some pe
+                        | Error e ->
+                            errOpt <- Some (mapAsn1Err e)
+                    let r : Result<unit, PkixError> =
+                        match errOpt with
+                        | Some pe -> Error pe
+                        | None ->
+                            if gCount > 0 && expectEndOk gnDec then Ok ()
+                            else Error PkixMalformedExtension
                     Asn1.retireDecoder gnDec
-                    Error pe
-                | None ->
-                    if gCount > 0 && expectEndOk gnDec then Ok ()
+                    if not (Asn1.isRetiredAndZeroized gnDec) then
+                        Error (PkixAsn1Error Asn1DecoderRetired)
                     else
-                        Asn1.retireDecoder gnDec
-                        Error PkixMalformedExtension
+                        r
+            Octets.zeroize (View.ofArray buf)
+            res
 
     let parseAkiExt (rawCopy: int array) (evStart: int) (evView: ReadOnlyView<int>) (isCrit: bool) (acc: ExtAccum) : Result<unit, PkixError> =
         if isCrit then
@@ -1266,67 +1309,93 @@ module X509Parser : gradeZero =
             match Asn1.initDecoderForSlice evView with
             | Error _ -> Error PkixMalformedExtension
             | Ok akiRoot ->
-                match DerCodec.enterSequence akiRoot with
-                | Error _ -> Error PkixMalformedExtension
-                | Ok akiDec ->
-                    if not (expectEndOk akiRoot) then
-                        Error PkixMalformedExtension
-                    else
-                        let mutable akiFields = 0
-                        let mutable hasIssuer = false
-                        let mutable hasSerial = false
-                        let mutable ok = true
-                        let mutable keyStart = 0
-                        let mutable keyLen = 0
-                        match DerCodec.peekTag akiDec with
-                        | Ok (Some a0) when a0.TagClass = DerCodec.classContext && not a0.Constructed && a0.TagNumber = 0 ->
-                            match DerCodec.readContextImplicitPrimitive akiDec 0 with
-                            | Ok akSp when akSp.ValueLength >= 1 && akSp.ValueLength <= 64 ->
-                                keyStart <- evStart + akSp.ValueStart
-                                keyLen <- akSp.ValueLength
-                                akiFields <- akiFields + 1
-                            | _ -> ok <- false
-                        | Ok _ -> ()
-                        | Error _ -> ok <- false
-                        if ok then
+                let res : Result<unit, PkixError> =
+                    match DerCodec.enterSequence akiRoot with
+                    | Error _ -> Error PkixMalformedExtension
+                    | Ok akiDec ->
+                        if not (expectEndOk akiRoot) then
+                            Error PkixMalformedExtension
+                        else
+                            let mutable akiFields = 0
+                            let mutable hasIssuer = false
+                            let mutable hasSerial = false
+                            let mutable ok = true
+                            let mutable gnErrOpt : Option<PkixError> = None
+                            let mutable keyStart = 0
+                            let mutable keyLen = 0
                             match DerCodec.peekTag akiDec with
-                            | Ok (Some a1) when a1.TagClass = DerCodec.classContext && a1.Constructed && a1.TagNumber = 1 ->
-                                match DerCodec.enterContextImplicitConstructed akiDec 1 with
-                                | Error _ -> ok <- false
-                                | Ok gnDec ->
-                                    match Asn1.windowStart gnDec, Asn1.remaining gnDec with
-                                    | Ok gnWin, Ok gnLen when gnLen > 0 ->
-                                        let gnBuf : int array = Array.zeroCreate gnLen
-                                        match Asn1.copyBoundRangeInto gnDec gnWin gnLen (View.ofArray gnBuf) with
-                                        | Ok _ ->
-                                            match validateGeneralNames (View.asReadOnly (View.ofArray gnBuf)) with
-                                            | Ok () ->
-                                                hasIssuer <- true
-                                                akiFields <- akiFields + 1
-                                            | Error _ ->
-                                                ok <- false
-                                        | Error _ -> ok <- false
-                                    | _ -> ok <- false
-                            | Ok _ -> ()
-                            | Error _ -> ok <- false
-                        if ok then
-                            match DerCodec.peekTag akiDec with
-                            | Ok (Some a2) when a2.TagClass = DerCodec.classContext && not a2.Constructed && a2.TagNumber = 2 ->
-                                match DerCodec.readContextImplicitPrimitive akiDec 2 with
-                                | Ok sSp when isCanonicalPositiveSerial rawCopy (evStart + sSp.ValueStart) sSp.ValueLength ->
-                                    hasSerial <- true
+                            | Ok (Some a0) when a0.TagClass = DerCodec.classContext && not a0.Constructed && a0.TagNumber = 0 ->
+                                match DerCodec.readContextImplicitPrimitive akiDec 0 with
+                                | Ok akSp when akSp.ValueLength >= 1 && akSp.ValueLength <= 64 ->
+                                    keyStart <- evStart + akSp.ValueStart
+                                    keyLen <- akSp.ValueLength
                                     akiFields <- akiFields + 1
                                 | _ -> ok <- false
                             | Ok _ -> ()
                             | Error _ -> ok <- false
-                        // RFC 5280 §4.2.1.1: authorityCertIssuer and authorityCertSerialNumber MUST be both present or both absent.
-                        if not ok || akiFields = 0 || (hasIssuer <> hasSerial) || not (expectEndOk akiDec) then
-                            Error PkixMalformedExtension
-                        else
-                            acc.Flags.[17] <- 1
-                            acc.Flags.[18] <- keyStart
-                            acc.Flags.[19] <- keyLen
-                            Ok ()
+                            if ok then
+                                match DerCodec.peekTag akiDec with
+                                | Ok (Some a1) when a1.TagClass = DerCodec.classContext && a1.Constructed && a1.TagNumber = 1 ->
+                                    match DerCodec.enterContextImplicitConstructed akiDec 1 with
+                                    | Error ae ->
+                                        gnErrOpt <- Some (mapAsn1Err ae)
+                                        ok <- false
+                                    | Ok gnDec ->
+                                        match Asn1.windowStart gnDec, Asn1.remaining gnDec with
+                                        | Error ae, _ ->
+                                            gnErrOpt <- Some (mapAsn1Err ae)
+                                            ok <- false
+                                        | _, Error ae ->
+                                            gnErrOpt <- Some (mapAsn1Err ae)
+                                            ok <- false
+                                        | Ok gnWin, Ok gnLen ->
+                                            if gnLen <= 0 then
+                                                ok <- false
+                                            else
+                                                let gnBuf : int array = Array.zeroCreate gnLen
+                                                match Asn1.copyBoundRangeInto gnDec gnWin gnLen (View.ofArray gnBuf) with
+                                                | Ok _ ->
+                                                    match validateGeneralNames (View.asReadOnly (View.ofArray gnBuf)) with
+                                                    | Ok () ->
+                                                        hasIssuer <- true
+                                                        akiFields <- akiFields + 1
+                                                    | Error pe ->
+                                                        gnErrOpt <- Some pe
+                                                        ok <- false
+                                                | Error ae ->
+                                                    gnErrOpt <- Some (mapAsn1Err ae)
+                                                    ok <- false
+                                                Octets.zeroize (View.ofArray gnBuf)
+                                | Ok _ -> ()
+                                | Error ae ->
+                                    gnErrOpt <- Some (mapAsn1Err ae)
+                                    ok <- false
+                            if ok then
+                                match DerCodec.peekTag akiDec with
+                                | Ok (Some a2) when a2.TagClass = DerCodec.classContext && not a2.Constructed && a2.TagNumber = 2 ->
+                                    match DerCodec.readContextImplicitPrimitive akiDec 2 with
+                                    | Ok sSp when isCanonicalPositiveSerial rawCopy (evStart + sSp.ValueStart) sSp.ValueLength ->
+                                        hasSerial <- true
+                                        akiFields <- akiFields + 1
+                                    | _ -> ok <- false
+                                | Ok _ -> ()
+                                | Error _ -> ok <- false
+                            // RFC 5280 §4.2.1.1: authorityCertIssuer and authorityCertSerialNumber MUST be both present or both absent.
+                            match gnErrOpt with
+                            | Some pe -> Error pe
+                            | None ->
+                                if not ok || akiFields = 0 || (hasIssuer <> hasSerial) || not (expectEndOk akiDec) then
+                                    Error PkixMalformedExtension
+                                else
+                                    acc.Flags.[17] <- 1
+                                    acc.Flags.[18] <- keyStart
+                                    acc.Flags.[19] <- keyLen
+                                    Ok ()
+                Asn1.retireDecoder akiRoot
+                if not (Asn1.isRetiredAndZeroized akiRoot) then
+                    Error (PkixAsn1Error Asn1DecoderRetired)
+                else
+                    res
 
     let parseNameConstraintsExt (rawCopy: int array) (evStart: int) (evView: ReadOnlyView<int>) (isCrit: bool) (acc: ExtAccum) : Result<unit, PkixError> =
         if not isCrit then
@@ -1335,42 +1404,26 @@ module X509Parser : gradeZero =
             match Asn1.initDecoderForSlice evView with
             | Error _ -> Error PkixMalformedExtension
             | Ok ncRoot ->
-                match DerCodec.enterSequence ncRoot with
-                | Error _ -> Error PkixMalformedExtension
-                | Ok ncDec ->
-                    if not (expectEndOk ncRoot) then
-                        Error PkixMalformedExtension
-                    else
-                        let mutable pCnt = 0
-                        let mutable eCnt = 0
-                        let mutable errOpt : Option<PkixError> = None
-                        let mutable hasErr = false
-                        match DerCodec.peekTag ncDec with
-                        | Ok (Some n0) when n0.TagClass = DerCodec.classContext && n0.Constructed && n0.TagNumber = 0 ->
-                            match DerCodec.enterContextImplicitConstructed ncDec 0 with
-                            | Error _ ->
-                                errOpt <- Some PkixMalformedExtension
-                                hasErr <- true
-                            | Ok pDec ->
-                                match parseSubtrees rawCopy evStart pDec acc.PermKinds acc.PermStarts acc.PermLens with
-                                | Ok c -> pCnt <- c
-                                | Error pe ->
-                                    errOpt <- Some pe
-                                    hasErr <- true
-                        | Ok _ -> ()
-                        | Error _ ->
-                            errOpt <- Some PkixMalformedExtension
-                            hasErr <- true
-                        if not hasErr then
+                let res : Result<unit, PkixError> =
+                    match DerCodec.enterSequence ncRoot with
+                    | Error _ -> Error PkixMalformedExtension
+                    | Ok ncDec ->
+                        if not (expectEndOk ncRoot) then
+                            Error PkixMalformedExtension
+                        else
+                            let mutable pCnt = 0
+                            let mutable eCnt = 0
+                            let mutable errOpt : Option<PkixError> = None
+                            let mutable hasErr = false
                             match DerCodec.peekTag ncDec with
-                            | Ok (Some n1) when n1.TagClass = DerCodec.classContext && n1.Constructed && n1.TagNumber = 1 ->
-                                match DerCodec.enterContextImplicitConstructed ncDec 1 with
+                            | Ok (Some n0) when n0.TagClass = DerCodec.classContext && n0.Constructed && n0.TagNumber = 0 ->
+                                match DerCodec.enterContextImplicitConstructed ncDec 0 with
                                 | Error _ ->
                                     errOpt <- Some PkixMalformedExtension
                                     hasErr <- true
-                                | Ok eDec ->
-                                    match parseSubtrees rawCopy evStart eDec acc.ExclKinds acc.ExclStarts acc.ExclLens with
-                                    | Ok c -> eCnt <- c
+                                | Ok pDec ->
+                                    match parseSubtrees rawCopy evStart pDec acc.PermKinds acc.PermStarts acc.PermLens with
+                                    | Ok c -> pCnt <- c
                                     | Error pe ->
                                         errOpt <- Some pe
                                         hasErr <- true
@@ -1378,16 +1431,171 @@ module X509Parser : gradeZero =
                             | Error _ ->
                                 errOpt <- Some PkixMalformedExtension
                                 hasErr <- true
-                        match errOpt with
-                        | Some pe -> Error pe
-                        | None ->
-                            if (pCnt = 0 && eCnt = 0) || not (expectEndOk ncDec) then
-                                Error PkixMalformedExtension
-                            else
-                                acc.Flags.[20] <- 1
-                                acc.Flags.[21] <- pCnt
-                                acc.Flags.[22] <- eCnt
-                                Ok ()
+                            if not hasErr then
+                                match DerCodec.peekTag ncDec with
+                                | Ok (Some n1) when n1.TagClass = DerCodec.classContext && n1.Constructed && n1.TagNumber = 1 ->
+                                    match DerCodec.enterContextImplicitConstructed ncDec 1 with
+                                    | Error _ ->
+                                        errOpt <- Some PkixMalformedExtension
+                                        hasErr <- true
+                                    | Ok eDec ->
+                                        match parseSubtrees rawCopy evStart eDec acc.ExclKinds acc.ExclStarts acc.ExclLens with
+                                        | Ok c -> eCnt <- c
+                                        | Error pe ->
+                                            errOpt <- Some pe
+                                            hasErr <- true
+                                | Ok _ -> ()
+                                | Error _ ->
+                                    errOpt <- Some PkixMalformedExtension
+                                    hasErr <- true
+                            match errOpt with
+                            | Some pe -> Error pe
+                            | None ->
+                                if (pCnt = 0 && eCnt = 0) || not (expectEndOk ncDec) then
+                                    Error PkixMalformedExtension
+                                else
+                                    acc.Flags.[20] <- 1
+                                    acc.Flags.[21] <- pCnt
+                                    acc.Flags.[22] <- eCnt
+                                    Ok ()
+                Asn1.retireDecoder ncRoot
+                if not (Asn1.isRetiredAndZeroized ncRoot) then
+                    Error (PkixAsn1Error Asn1DecoderRetired)
+                else
+                    res
+
+    let validateSanDer (extValDer: ReadOnlyView<int>) : Result<unit, PkixError> =
+        let n = View.length extValDer
+        if n <= 0 || n > maxCertificateBytes then
+            Error PkixMalformedExtension
+        elif not (Octets.allOctetsValid extValDer) then
+            Error (PkixAsn1Error Asn1InvalidOctet)
+        else
+            let buf : int array = Array.zeroCreate n
+            let mutable i = 0
+            while i < n do
+                buf.[i] <- extValDer.[i]
+                i <- i + 1
+            let acc : ExtAccum = {
+                Flags = Array.zeroCreate 24
+                SanKinds = Array.zeroCreate maxSanEntries
+                SanStarts = Array.zeroCreate maxSanEntries
+                SanLens = Array.zeroCreate maxSanEntries
+                PermKinds = Array.zeroCreate 1
+                PermStarts = Array.zeroCreate 1
+                PermLens = Array.zeroCreate 1
+                ExclKinds = Array.zeroCreate 1
+                ExclStarts = Array.zeroCreate 1
+                ExclLens = Array.zeroCreate 1
+            }
+            let r = parseSanExt buf 0 (View.asReadOnly (View.ofArray buf)) false acc
+            Octets.zeroize (View.ofArray buf)
+            r
+
+    let validateEkuDer (extValDer: ReadOnlyView<int>) : Result<unit, PkixError> =
+        let n = View.length extValDer
+        if n <= 0 || n > maxCertificateBytes then
+            Error PkixMalformedExtension
+        elif not (Octets.allOctetsValid extValDer) then
+            Error (PkixAsn1Error Asn1InvalidOctet)
+        else
+            let buf : int array = Array.zeroCreate n
+            let mutable i = 0
+            while i < n do
+                buf.[i] <- extValDer.[i]
+                i <- i + 1
+            let acc : ExtAccum = {
+                Flags = Array.zeroCreate 24
+                SanKinds = Array.zeroCreate 1
+                SanStarts = Array.zeroCreate 1
+                SanLens = Array.zeroCreate 1
+                PermKinds = Array.zeroCreate 1
+                PermStarts = Array.zeroCreate 1
+                PermLens = Array.zeroCreate 1
+                ExclKinds = Array.zeroCreate 1
+                ExclStarts = Array.zeroCreate 1
+                ExclLens = Array.zeroCreate 1
+            }
+            let r = parseEkuExt buf 0 (View.asReadOnly (View.ofArray buf)) false acc
+            Octets.zeroize (View.ofArray buf)
+            r
+
+    let validateSkiDer (isCrit: bool) (extValDer: ReadOnlyView<int>) : Result<unit, PkixError> =
+        let n = View.length extValDer
+        if n <= 0 || n > maxCertificateBytes then
+            Error PkixMalformedExtension
+        elif not (Octets.allOctetsValid extValDer) then
+            Error (PkixAsn1Error Asn1InvalidOctet)
+        else
+            let acc : ExtAccum = {
+                Flags = Array.zeroCreate 24
+                SanKinds = Array.zeroCreate 1
+                SanStarts = Array.zeroCreate 1
+                SanLens = Array.zeroCreate 1
+                PermKinds = Array.zeroCreate 1
+                PermStarts = Array.zeroCreate 1
+                PermLens = Array.zeroCreate 1
+                ExclKinds = Array.zeroCreate 1
+                ExclStarts = Array.zeroCreate 1
+                ExclLens = Array.zeroCreate 1
+            }
+            parseSkiExt 0 extValDer isCrit acc
+
+    let validateAkiDer (isCrit: bool) (extValDer: ReadOnlyView<int>) : Result<unit, PkixError> =
+        let n = View.length extValDer
+        if n <= 0 || n > maxCertificateBytes then
+            Error PkixMalformedExtension
+        elif not (Octets.allOctetsValid extValDer) then
+            Error (PkixAsn1Error Asn1InvalidOctet)
+        else
+            let buf : int array = Array.zeroCreate n
+            let mutable i = 0
+            while i < n do
+                buf.[i] <- extValDer.[i]
+                i <- i + 1
+            let acc : ExtAccum = {
+                Flags = Array.zeroCreate 24
+                SanKinds = Array.zeroCreate 1
+                SanStarts = Array.zeroCreate 1
+                SanLens = Array.zeroCreate 1
+                PermKinds = Array.zeroCreate 1
+                PermStarts = Array.zeroCreate 1
+                PermLens = Array.zeroCreate 1
+                ExclKinds = Array.zeroCreate 1
+                ExclStarts = Array.zeroCreate 1
+                ExclLens = Array.zeroCreate 1
+            }
+            let r = parseAkiExt buf 0 (View.asReadOnly (View.ofArray buf)) isCrit acc
+            Octets.zeroize (View.ofArray buf)
+            r
+
+    let validateNameConstraintsDer (isCrit: bool) (extValDer: ReadOnlyView<int>) : Result<unit, PkixError> =
+        let n = View.length extValDer
+        if n <= 0 || n > maxCertificateBytes then
+            Error PkixMalformedExtension
+        elif not (Octets.allOctetsValid extValDer) then
+            Error (PkixAsn1Error Asn1InvalidOctet)
+        else
+            let buf : int array = Array.zeroCreate n
+            let mutable i = 0
+            while i < n do
+                buf.[i] <- extValDer.[i]
+                i <- i + 1
+            let acc : ExtAccum = {
+                Flags = Array.zeroCreate 24
+                SanKinds = Array.zeroCreate 1
+                SanStarts = Array.zeroCreate 1
+                SanLens = Array.zeroCreate 1
+                PermKinds = Array.zeroCreate 32
+                PermStarts = Array.zeroCreate 32
+                PermLens = Array.zeroCreate 32
+                ExclKinds = Array.zeroCreate 32
+                ExclStarts = Array.zeroCreate 32
+                ExclLens = Array.zeroCreate 32
+            }
+            let r = parseNameConstraintsExt buf 0 (View.asReadOnly (View.ofArray buf)) isCrit acc
+            Octets.zeroize (View.ofArray buf)
+            r
 
     let parseOneExtension
         (rawCopy: int array)

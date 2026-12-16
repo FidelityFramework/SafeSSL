@@ -1,0 +1,1271 @@
+///{ SafeSSL.Pkcs.Pkcs10: Post-quantum PKCS#10 Certificate Signing Request (CertificationRequest,
+     RFC 2986) generation, parsing, extensionRequest validation, and live self-signature verification
+     for ML-DSA (44/65/87), SLH-DSA (all 12 RFC 9909 parameter sets), and FN-DSA (512/1024).
+     - Enforces canonical DER, version=0, RFC 5280 Name validation via X509Parser.validateNameDer,
+       ABSENT AlgorithmIdentifier parameters, policy admission via SafeSSL.Policy, rejection of
+       classical keys (ErrLegacyClassicalKeyRetired) and KEM keys (ErrProhibitedForUsageRole),
+       canonical [0] IMPLICIT Attributes SET OF ordering, duplicate attribute/extension rejection,
+       and strict RFC 7468 "CERTIFICATE REQUEST" PEM armor/de-armor.
+     - Delegates cryptographic self-signature verification to SafeSSL.Pkix.X509Verify.verifyRawPqSignature
+       and signing directly to Fidelity.Cryptography (SAFESSL-ADL-06).
+     Signature-sealed, gradeZero.
+}///
+module SafeSSL.Pkcs.Pkcs10
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Shake
+open Fidelity.Cryptography.Random.Drbg
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.MlDsa
+open Fidelity.Cryptography.Signature.SlhDsa
+open Fidelity.Cryptography.Signature.FnDsaFixedPoint
+open SafeSSL.Policy.Policy
+open SafeSSL.Asn1.Asn1
+open SafeSSL.Asn1.DerCodec
+open SafeSSL.Asn1.PemCodec
+open SafeSSL.Pkix.Pkix
+open SafeSSL.Pkix.PkixOids
+open SafeSSL.Pkix.X509Parser
+open SafeSSL.Pkix.X509Verify
+open SafeSSL.Pkcs.Pkcs
+
+signature
+    type ParsedCsr
+    val csrAlgorithm (csr: ParsedCsr) : PqSignatureAlg
+    val csrSubjectLength (csr: ParsedCsr) : int
+    val csrPublicKeyLength (csr: ParsedCsr) : int
+    val csrSignatureLength (csr: ParsedCsr) : int
+    val csrAttributeCount (csr: ParsedCsr) : int
+    val csrRequestedExtensionCount (csr: ParsedCsr) : int
+    val copyCsrSubjectDerInto (csr: ParsedCsr) (dst: View<int>) : Result<int, PkcsError>
+    val copyCsrPublicKeyInto (csr: ParsedCsr) (dst: View<int>) : Result<int, PkcsError>
+    val copyCsrSignatureInto (csr: ParsedCsr) (dst: View<int>) : Result<int, PkcsError>
+    val parseAndVerifyCsrDer (opts: PolicyOptions) (csrDer: ReadOnlyView<int>) : Result<ParsedCsr, PkcsError>
+    val parseAndVerifyCsrPem (opts: PolicyOptions) (csrPem: ReadOnlyView<int>) : Result<ParsedCsr, PkcsError>
+    val buildCommonNameDerInto (cnUtf8: ReadOnlyView<int>) (outDer: View<int>) : Result<int, PkcsError>
+    val generateMlDsaCsrDerInto
+        (opts: PolicyOptions)
+        (param: MlDsaParameterSet)
+        (subjectDer: ReadOnlyView<int>)
+        (pk: ReadOnlyView<int>)
+        (sk: ReadOnlyView<int>)
+        (rnd32: ReadOnlyView<int>)
+        (extensionsDer: ReadOnlyView<int>)
+        (outDer: View<int>) : Result<int, PkcsError>
+    val generateSlhDsaCsrDerInto
+        (opts: PolicyOptions)
+        (alg: PqSignatureAlg)
+        (subjectDer: ReadOnlyView<int>)
+        (pk: ReadOnlyView<int>)
+        (sk: ReadOnlyView<int>)
+        (optRandN: ReadOnlyView<int>)
+        (extensionsDer: ReadOnlyView<int>)
+        (outDer: View<int>) : Result<int, PkcsError>
+    val generateFnDsaCsrDerInto
+        (opts: PolicyOptions)
+        (ek: FnDsaExpandedKey)
+        (drbg: CtrDrbgState)
+        (subjectDer: ReadOnlyView<int>)
+        (extensionsDer: ReadOnlyView<int>)
+        (outDer: View<int>) : Result<int, PkcsError>
+    val encodeCsrPemFromDerInto (der: ReadOnlyView<int>) (outPem: View<int>) : Result<int, PkcsError>
+    val decodeCsrPemToDerInto (pem: ReadOnlyView<int>) (outDer: View<int>) : Result<int, PkcsError>
+end
+module Pkcs10 : gradeZero =
+    // "CERTIFICATE REQUEST" (19 ASCII bytes)
+    let pemLabelCertReq : int array =
+        [ 67; 69; 82; 84; 73; 70; 73; 67; 65; 84; 69; 32; 82; 69; 81; 85; 69; 83; 84 ]
+    // PKCS#9 extensionRequest OID 1.2.840.113549.1.9.14
+    let oidExtensionRequest : int array = [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x09; 0x0E ]
+    // id-at-commonName OID 2.5.4.3
+    let oidCommonName : int array = [ 0x55; 0x04; 0x03 ]
+
+    type ParsedCsr = {
+        Alg: PqSignatureAlg
+        SubjectDer: int array
+        PublicKey: int array
+        Signature: int array
+        AttrCount: int
+        ReqExtCount: int
+    }
+
+    let csrAlgorithm (csr: ParsedCsr) : PqSignatureAlg = csr.Alg
+    let csrSubjectLength (csr: ParsedCsr) : int = csr.SubjectDer.Length
+    let csrPublicKeyLength (csr: ParsedCsr) : int = csr.PublicKey.Length
+    let csrSignatureLength (csr: ParsedCsr) : int = csr.Signature.Length
+    let csrAttributeCount (csr: ParsedCsr) : int = csr.AttrCount
+    let csrRequestedExtensionCount (csr: ParsedCsr) : int = csr.ReqExtCount
+
+    let copyCsrArr (src: int array) (dst: View<int>) : Result<int, PkcsError> =
+        let n = src.Length
+        if View.length dst < n then
+            Octets.zeroize dst
+            Error PkcsBufferTooSmall
+        else
+            let mutable i = 0
+            while i < n do
+                dst.[i] <- src.[i]
+                i <- i + 1
+            Ok n
+
+    let copyCsrSubjectDerInto (csr: ParsedCsr) (dst: View<int>) : Result<int, PkcsError> =
+        copyCsrArr csr.SubjectDer dst
+
+    let copyCsrPublicKeyInto (csr: ParsedCsr) (dst: View<int>) : Result<int, PkcsError> =
+        copyCsrArr csr.PublicKey dst
+
+    let copyCsrSignatureInto (csr: ParsedCsr) (dst: View<int>) : Result<int, PkcsError> =
+        copyCsrArr csr.Signature dst
+
+    let failRetireCsr (dec: FlatDecoder) (e: PkcsError) : Result<ParsedCsr, PkcsError> =
+        Asn1.retireDecoder dec
+        if not (Asn1.isRetiredAndZeroized dec) then
+            Error (PkcsAsn1Error Asn1DecoderRetired)
+        else
+            Error e
+
+    let failRetireUnit (dec: FlatDecoder) (e: PkcsError) : Result<unit, PkcsError> =
+        Asn1.retireDecoder dec
+        if not (Asn1.isRetiredAndZeroized dec) then
+            Error (PkcsAsn1Error Asn1DecoderRetired)
+        else
+            Error e
+
+    let failRetireInt (dec: FlatDecoder) (e: PkcsError) : Result<int, PkcsError> =
+        Asn1.retireDecoder dec
+        if not (Asn1.isRetiredAndZeroized dec) then
+            Error (PkcsAsn1Error Asn1DecoderRetired)
+        else
+            Error e
+
+    let mapPkixToPkcsError (pe: PkixError) : PkcsError =
+        match pe with
+        | PkixPolicyRejected polErr -> PkcsPolicyRejected polErr
+        | PkixLegacyClassicalKeyRetired -> PkcsPolicyRejected ErrLegacyClassicalKeyRetired
+        | PkixSignatureInvalid -> PkcsSignatureInvalid
+        | PkixAlgorithmMismatch -> PkcsAlgorithmMismatch
+        | PkixAsn1Error ae -> PkcsAsn1Error ae
+        | other -> PkcsPkixError other
+
+    let isAllZeroBytes (v: ReadOnlyView<int>) : bool =
+        let mutable acc = 0
+        let mutable i = 0
+        while i < View.length v do
+            acc <- acc ||| v.[i]
+            i <- i + 1
+        acc = 0
+
+    let boundTlvLess (dec: FlatDecoder) (offA: int) (lenA: int) (offB: int) (lenB: int) : Result<bool, Asn1Error> =
+        let minLen = if lenA < lenB then lenA else lenB
+        let mutable i = 0
+        let mutable decided = false
+        let mutable less = false
+        let mutable hasErr = false
+        let mutable errVal = Asn1MalformedTag
+        while i < minLen && not decided && not hasErr do
+            match Asn1.byteAt dec (offA + i), Asn1.byteAt dec (offB + i) with
+            | Ok a, Ok b ->
+                if a < b then
+                    decided <- true
+                    less <- true
+                elif a > b then
+                    decided <- true
+                    less <- false
+            | Error ae, _ ->
+                hasErr <- true
+                errVal <- ae
+            | _, Error ae ->
+                hasErr <- true
+                errVal <- ae
+            i <- i + 1
+        if hasErr then Error errVal
+        elif decided then Ok less
+        else Ok (lenA < lenB)
+
+    // Validate a single X.509v3 extension body inside a PKCS#10 extensionRequest (exhaustive across all ExtensionKind variants).
+    let validateSingleExtBody (kind: ExtensionKind) (isCrit: bool) (extValBytes: ReadOnlyView<int>) : Result<unit, PkcsError> =
+        match kind with
+        | ExtSubjectAltName ->
+            // Share RFC 5280 §4.2.1.6 SAN validation (wildcard DNS & 64-entry cap) with SafeSSL.Pkix.X509Parser.
+            match X509Parser.validateSanDer extValBytes with
+            | Ok () -> Ok ()
+            | Error pe -> Error (mapPkixToPkcsError pe)
+        | ExtBasicConstraints ->
+            match Asn1.initDecoderForSlice extValBytes with
+            | Error ae -> Error (PkcsAsn1Error ae)
+            | Ok d ->
+                match DerCodec.enterSequence d with
+                | Error ae -> failRetireUnit d (PkcsAsn1Error ae)
+                | Ok bcDec ->
+                    let mutable hasCa = false
+                    let mutable isCa = false
+                    let mutable hasErr = false
+                    let mutable errV = PkcsMalformedExtension
+                    match DerCodec.peekTag bcDec with
+                    | Error ae ->
+                        hasErr <- true
+                        errV <- PkcsAsn1Error ae
+                    | Ok (Some t) ->
+                        if t.TagClass = DerCodec.classUniversal && not t.Constructed && t.TagNumber = DerCodec.tagNumBoolean then
+                            match DerCodec.readBoolean bcDec with
+                            | Error ae ->
+                                hasErr <- true
+                                errV <- PkcsAsn1Error ae
+                            | Ok b ->
+                                if not b then
+                                    // X.690 §11.5 DEFAULT FALSE MUST NOT be encoded in canonical DER
+                                    hasErr <- true
+                                    errV <- PkcsAsn1Error Asn1NonCanonicalBoolean
+                                else
+                                    hasCa <- true
+                                    isCa <- true
+                    | Ok None -> ()
+                    if not hasErr then
+                        match DerCodec.peekTag bcDec with
+                        | Error ae ->
+                            hasErr <- true
+                            errV <- PkcsAsn1Error ae
+                        | Ok (Some t) ->
+                            if t.TagClass = DerCodec.classUniversal && not t.Constructed && t.TagNumber = DerCodec.tagNumInteger then
+                                if not isCa then
+                                    hasErr <- true
+                                    errV <- PkcsMalformedExtension
+                                else
+                                    match DerCodec.readNonNegativeSmallInt bcDec with
+                                    | Error ae ->
+                                        hasErr <- true
+                                        errV <- PkcsAsn1Error ae
+                                    | Ok _ -> ()
+                            else
+                                hasErr <- true
+                                errV <- PkcsMalformedExtension
+                        | Ok None -> ()
+                    if not hasErr then
+                        match Asn1.expectEnd bcDec, Asn1.expectEnd d with
+                        | Ok (), Ok () ->
+                            Asn1.retireDecoder d
+                            if not (Asn1.isRetiredAndZeroized d) then Error (PkcsAsn1Error Asn1DecoderRetired)
+                            else Ok ()
+                        | _ -> failRetireUnit d PkcsMalformedExtension
+                    else
+                        failRetireUnit d errV
+        | ExtKeyUsage ->
+            // Share canonical RFC 5280 §4.2.1.3 KeyUsage named-bit-string validation with SafeSSL.Pkix.X509Parser.
+            match X509Parser.validateKeyUsageDer extValBytes with
+            | Ok _ -> Ok ()
+            | Error _ -> Error PkcsMalformedExtension
+        | ExtExtendedKeyUsage ->
+            // Share RFC 5280 §4.2.1.12 EKU validation (duplicate OID & 16-entry cap) with SafeSSL.Pkix.X509Parser.
+            match X509Parser.validateEkuDer extValBytes with
+            | Ok () -> Ok ()
+            | Error pe -> Error (mapPkixToPkcsError pe)
+        | ExtSubjectKeyIdentifier ->
+            // Share RFC 5280 §4.2.1.2 SKI validation (non-critical & 1..64B cap) with SafeSSL.Pkix.X509Parser.
+            match X509Parser.validateSkiDer isCrit extValBytes with
+            | Ok () -> Ok ()
+            | Error pe -> Error (mapPkixToPkcsError pe)
+        | ExtAuthorityKeyIdentifier ->
+            // Share RFC 5280 §4.2.1.1 AuthorityKeyIdentifier schema & non-criticality check with SafeSSL.Pkix.X509Parser.
+            match X509Parser.validateAkiDer isCrit extValBytes with
+            | Ok () -> Ok ()
+            | Error pe -> Error (mapPkixToPkcsError pe)
+        | ExtNameConstraints ->
+            // Share RFC 5280 §4.2.1.10 NameConstraints schema & criticality check with SafeSSL.Pkix.X509Parser.
+            match X509Parser.validateNameConstraintsDer isCrit extValBytes with
+            | Ok () -> Ok ()
+            | Error pe -> Error (mapPkixToPkcsError pe)
+        | ExtUnknown ->
+            // Unknown extension: extnValue must contain a single fully canonical DER TLV.
+            match DerCodec.validateCanonicalTlv extValBytes with
+            | Error ae -> Error (PkcsAsn1Error ae)
+            | Ok () -> Ok ()
+
+    // Validate canonical DER Extensions ::= SEQUENCE OF Extension (non-empty, no duplicate extension OIDs,
+    // no canonical-violating critical=FALSE, valid standard extension values). Returns extension count.
+    let validateExtensionsDer (extsDer: ReadOnlyView<int>) : Result<int, PkcsError> =
+        match Asn1.initDecoderForSlice extsDer with
+        | Error ae -> Error (PkcsAsn1Error ae)
+        | Ok rootDec ->
+            match DerCodec.enterSequence rootDec with
+            | Error ae -> failRetireInt rootDec (PkcsAsn1Error ae)
+            | Ok seqDec ->
+                let oidOffs : int array = Array.zeroCreate 32
+                let oidLens : int array = Array.zeroCreate 32
+                let mutable count = 0
+                let mutable hasErr = false
+                let mutable errVal = PkcsMalformedExtension
+                let mutable cont = true
+                while cont && not hasErr do
+                    match Asn1.remaining seqDec with
+                    | Error ae ->
+                        hasErr <- true
+                        errVal <- PkcsAsn1Error ae
+                    | Ok r ->
+                        if r = 0 then cont <- false
+                        elif count >= 32 then
+                            hasErr <- true
+                            errVal <- PkcsMalformedExtension
+                        else
+                            match DerCodec.enterSequence seqDec with
+                            | Error ae ->
+                                hasErr <- true
+                                errVal <- PkcsAsn1Error ae
+                            | Ok extDec ->
+                                match DerCodec.readOid extDec with
+                                | Error ae ->
+                                    hasErr <- true
+                                    errVal <- PkcsAsn1Error ae
+                                | Ok oidTok ->
+                                    let sp = DerCodec.oidSpan oidTok
+                                    let mutable dup = false
+                                    let mutable di = 0
+                                    while di < count && not dup && not hasErr do
+                                        if oidLens.[di] = sp.ValueLength then
+                                            let mutable eq = true
+                                            let mutable bi = 0
+                                            while bi < sp.ValueLength && eq && not hasErr do
+                                                match Asn1.byteAt rootDec (oidOffs.[di] + bi), Asn1.byteAt rootDec (sp.ValueStart + bi) with
+                                                | Ok b1, Ok b2 -> if b1 <> b2 then eq <- false
+                                                | Error ae, _ ->
+                                                    hasErr <- true
+                                                    errVal <- PkcsAsn1Error ae
+                                                | _, Error ae ->
+                                                    hasErr <- true
+                                                    errVal <- PkcsAsn1Error ae
+                                                bi <- bi + 1
+                                            if not hasErr && eq then dup <- true
+                                        di <- di + 1
+                                    if hasErr then ()
+                                    elif dup then
+                                        hasErr <- true
+                                        errVal <- PkcsDuplicateExtension
+                                    else
+                                        oidOffs.[count] <- sp.ValueStart
+                                        oidLens.[count] <- sp.ValueLength
+                                        count <- count + 1
+                                        match PkixOids.classifyExtensionOid extDec oidTok with
+                                        | Error ae ->
+                                            hasErr <- true
+                                            errVal <- PkcsAsn1Error ae
+                                        | Ok extKind ->
+                                            // Optional critical BOOLEAN DEFAULT FALSE (reject encoded FALSE!)
+                                            let critRes : Result<bool, PkcsError> =
+                                                match DerCodec.peekTag extDec with
+                                                | Error ae -> Error (PkcsAsn1Error ae)
+                                                | Ok (Some t) ->
+                                                    if t.TagClass = DerCodec.classUniversal && not t.Constructed && t.TagNumber = DerCodec.tagNumBoolean then
+                                                        match DerCodec.readBoolean extDec with
+                                                        | Error ae -> Error (PkcsAsn1Error ae)
+                                                        | Ok false -> Error (PkcsAsn1Error Asn1NonCanonicalBoolean)
+                                                        | Ok true -> Ok true
+                                                    else Ok false
+                                                | Ok None -> Error PkcsMalformedExtension
+                                            match critRes with
+                                            | Error pe ->
+                                                hasErr <- true
+                                                errVal <- pe
+                                            | Ok isCrit ->
+                                                match DerCodec.readOctetString extDec with
+                                                | Error ae ->
+                                                    hasErr <- true
+                                                    errVal <- PkcsAsn1Error ae
+                                                | Ok valSp ->
+                                                    match Asn1.expectEnd extDec with
+                                                    | Error ae ->
+                                                        hasErr <- true
+                                                        errVal <- PkcsAsn1Error ae
+                                                    | Ok () ->
+                                                        if valSp.ValueLength <= 0 then
+                                                            hasErr <- true
+                                                            errVal <- PkcsMalformedExtension
+                                                        else
+                                                            let valBuf : int array = Array.zeroCreate valSp.ValueLength
+                                                            let bodyRes : Result<unit, PkcsError> =
+                                                                match DerCodec.copySpanInto rootDec valSp (View.ofArray valBuf) with
+                                                                | Error ae -> Error (PkcsAsn1Error ae)
+                                                                | Ok _ -> validateSingleExtBody extKind isCrit (View.asReadOnly (View.ofArray valBuf))
+                                                            Octets.zeroize (View.ofArray valBuf)
+                                                            match bodyRes with
+                                                            | Error pe ->
+                                                                hasErr <- true
+                                                                errVal <- pe
+                                                            | Ok () -> ()
+                if hasErr then
+                    failRetireInt rootDec errVal
+                elif count = 0 then
+                    failRetireInt rootDec PkcsMalformedExtension
+                else
+                    match Asn1.expectEnd seqDec, Asn1.expectEnd rootDec with
+                    | Ok (), Ok () ->
+                        Asn1.retireDecoder rootDec
+                        if not (Asn1.isRetiredAndZeroized rootDec) then Error (PkcsAsn1Error Asn1DecoderRetired)
+                        else Ok count
+                    | _ -> failRetireInt rootDec PkcsMalformedExtension
+
+    // Validate RFC 2986 [0] IMPLICIT Attributes SET OF Attribute; returns (attrCount, requestedExtCount).
+    let validateCsrAttributes (rootDec: FlatDecoder) (attrDec: FlatDecoder) : Result<int * int, PkcsError> =
+        let oidOffs : int array = Array.zeroCreate 16
+        let oidLens : int array = Array.zeroCreate 16
+        let extReqOidV = View.asReadOnly (View.ofArray oidExtensionRequest)
+        let mutable count = 0
+        let mutable reqExtCount = 0
+        let mutable prevTlvOff = -1
+        let mutable prevTlvLen = 0
+        let mutable hasErr = false
+        let mutable errVal = PkcsMalformedCsr
+        let mutable cont = true
+        while cont && not hasErr do
+            match Asn1.remaining attrDec with
+            | Error ae ->
+                hasErr <- true
+                errVal <- PkcsAsn1Error ae
+            | Ok rem ->
+                if rem = 0 then cont <- false
+                elif count >= Pkcs.maxPkcsAttributes then
+                    hasErr <- true
+                    errVal <- PkcsMalformedCsr
+                else
+                    let scanRes : Result<DerSpan, Asn1Error> =
+                        match Asn1.createSiblingScan attrDec with
+                        | Error ae -> Error ae
+                        | Ok sc -> DerCodec.readTlv sc
+                    match scanRes with
+                    | Error ae ->
+                        hasErr <- true
+                        errVal <- PkcsAsn1Error ae
+                    | Ok tlvSp ->
+                        let curOff = tlvSp.HeaderStart
+                        let curLen = (tlvSp.ValueStart - tlvSp.HeaderStart) + tlvSp.ValueLength
+                        let orderOk : Result<bool, Asn1Error> =
+                            if prevTlvOff < 0 then Ok true
+                            else boundTlvLess rootDec prevTlvOff prevTlvLen curOff curLen
+                        match orderOk with
+                        | Error ae ->
+                            hasErr <- true
+                            errVal <- PkcsAsn1Error ae
+                        | Ok false ->
+                            hasErr <- true
+                            errVal <- PkcsAsn1Error Asn1NonCanonicalSetOrder
+                        | Ok true ->
+                            prevTlvOff <- curOff
+                            prevTlvLen <- curLen
+                            match DerCodec.enterSequence attrDec with
+                            | Error ae ->
+                                hasErr <- true
+                                errVal <- PkcsAsn1Error ae
+                            | Ok aSeq ->
+                                match DerCodec.readOid aSeq with
+                                | Error ae ->
+                                    hasErr <- true
+                                    errVal <- PkcsAsn1Error ae
+                                | Ok oidTok ->
+                                    let sp = DerCodec.oidSpan oidTok
+                                    let mutable dup = false
+                                    let mutable di = 0
+                                    while di < count && not dup && not hasErr do
+                                        if oidLens.[di] = sp.ValueLength then
+                                            let mutable eq = true
+                                            let mutable bi = 0
+                                            while bi < sp.ValueLength && eq && not hasErr do
+                                                match Asn1.byteAt rootDec (oidOffs.[di] + bi), Asn1.byteAt rootDec (sp.ValueStart + bi) with
+                                                | Ok b1, Ok b2 -> if b1 <> b2 then eq <- false
+                                                | Error ae, _ ->
+                                                    hasErr <- true
+                                                    errVal <- PkcsAsn1Error ae
+                                                | _, Error ae ->
+                                                    hasErr <- true
+                                                    errVal <- PkcsAsn1Error ae
+                                                bi <- bi + 1
+                                            if not hasErr && eq then dup <- true
+                                        di <- di + 1
+                                    if hasErr then ()
+                                    elif dup then
+                                        hasErr <- true
+                                        errVal <- PkcsDuplicateAttribute
+                                    else
+                                        oidOffs.[count] <- sp.ValueStart
+                                        oidLens.[count] <- sp.ValueLength
+                                        count <- count + 1
+                                        match DerCodec.oidMatches aSeq oidTok extReqOidV with
+                                        | Error ae ->
+                                            hasErr <- true
+                                            errVal <- PkcsAsn1Error ae
+                                        | Ok isExtReq ->
+                                            match DerCodec.enterCanonicalSetOf aSeq with
+                                            | Error ae ->
+                                                hasErr <- true
+                                                errVal <- PkcsAsn1Error ae
+                                            | Ok valSet ->
+                                                if isExtReq then
+                                                    match DerCodec.readTlv valSet with
+                                                    | Error ae ->
+                                                        hasErr <- true
+                                                        errVal <- PkcsAsn1Error ae
+                                                    | Ok extsSp ->
+                                                        match Asn1.expectEnd valSet with
+                                                        | Error _ ->
+                                                            hasErr <- true
+                                                            errVal <- PkcsMalformedExtension
+                                                        | Ok () ->
+                                                            let extsLen = (extsSp.ValueStart - extsSp.HeaderStart) + extsSp.ValueLength
+                                                            let extsBuf : int array = Array.zeroCreate extsLen
+                                                            let eRes : Result<int, PkcsError> =
+                                                                match Asn1.copyBoundRangeInto rootDec extsSp.HeaderStart extsLen (View.ofArray extsBuf) with
+                                                                | Error ae -> Error (PkcsAsn1Error ae)
+                                                                | Ok _ -> validateExtensionsDer (View.asReadOnly (View.ofArray extsBuf))
+                                                            Octets.zeroize (View.ofArray extsBuf)
+                                                            match eRes with
+                                                            | Error pe ->
+                                                                hasErr <- true
+                                                                errVal <- pe
+                                                            | Ok nExt -> reqExtCount <- nExt
+                                                else
+                                                    let mutable vCnt = 0
+                                                    let mutable vCont = true
+                                                    while vCont && not hasErr do
+                                                        match Asn1.remaining valSet with
+                                                        | Error ae ->
+                                                            hasErr <- true
+                                                            errVal <- PkcsAsn1Error ae
+                                                        | Ok vr ->
+                                                            if vr = 0 then vCont <- false
+                                                            else
+                                                                match DerCodec.readTlv valSet with
+                                                                | Error ae ->
+                                                                    hasErr <- true
+                                                                    errVal <- PkcsAsn1Error ae
+                                                                | Ok valSp ->
+                                                                    let vLen = (valSp.ValueStart - valSp.HeaderStart) + valSp.ValueLength
+                                                                    let vBuf : int array = Array.zeroCreate vLen
+                                                                    let cRes : Result<unit, PkcsError> =
+                                                                        match Asn1.copyBoundRangeInto rootDec valSp.HeaderStart vLen (View.ofArray vBuf) with
+                                                                        | Error ae -> Error (PkcsAsn1Error ae)
+                                                                        | Ok _ ->
+                                                                            match DerCodec.validateCanonicalTlv (View.asReadOnly (View.ofArray vBuf)) with
+                                                                            | Error ae -> Error (PkcsAsn1Error ae)
+                                                                            | Ok () -> Ok ()
+                                                                    Octets.zeroize (View.ofArray vBuf)
+                                                                    match cRes with
+                                                                    | Error pe ->
+                                                                        hasErr <- true
+                                                                        errVal <- pe
+                                                                    | Ok () -> vCnt <- vCnt + 1
+                                                    if not hasErr && vCnt = 0 then
+                                                        hasErr <- true
+                                                        errVal <- PkcsMalformedCsr
+                                                if not hasErr then
+                                                    match Asn1.expectEnd aSeq with
+                                                    | Error ae ->
+                                                        hasErr <- true
+                                                        errVal <- PkcsAsn1Error ae
+                                                    | Ok () -> ()
+        if hasErr then Error errVal
+        else
+            match Asn1.expectEnd attrDec with
+            | Error ae -> Error (PkcsAsn1Error ae)
+            | Ok () -> Ok (count, reqExtCount)
+
+    // Parse CSR SPKI (AlgorithmIdentifier with ABSENT params + BIT STRING with 0 unused bits).
+    let parseCsrSpki (rootDec: FlatDecoder) (spkiDec: FlatDecoder) : Result<PqSignatureAlg * int array, PkcsError> =
+        match DerCodec.enterSequence spkiDec with
+        | Error ae -> Error (PkcsAsn1Error ae)
+        | Ok algDec ->
+            match DerCodec.readOid algDec with
+            | Error ae -> Error (PkcsAsn1Error ae)
+            | Ok oidTok ->
+                match Pkcs.classifyPkcsAlgorithmOid algDec oidTok with
+                | Error pe -> Error pe
+                | Ok keyAlg ->
+                    match keyAlg with
+                    | KeyMlKem768 -> Error (PkcsPolicyRejected ErrProhibitedForUsageRole)
+                    | KeyMlKem1024 -> Error (PkcsPolicyRejected ErrProhibitedForUsageRole)
+                    | KeySignature sigAlg ->
+                        match Asn1.expectEnd algDec with
+                        | Error _ -> Error PkcsMalformedCsr
+                        | Ok () ->
+                            match DerCodec.readBitString spkiDec with
+                            | Error ae -> Error (PkcsAsn1Error ae)
+                            | Ok bs ->
+                                match Asn1.expectEnd spkiDec with
+                                | Error ae -> Error (PkcsAsn1Error ae)
+                                | Ok () ->
+                                    let expLen = PkixOids.expectedPublicKeyBytes sigAlg
+                                    if bs.UnusedBits <> 0 || bs.BytesLength <> expLen then
+                                        Error PkcsInvalidLength
+                                    else
+                                        let pkArr : int array = Array.zeroCreate expLen
+                                        match Asn1.copyBoundRangeInto rootDec bs.BytesStart expLen (View.ofArray pkArr) with
+                                        | Error ae ->
+                                            Octets.zeroize (View.ofArray pkArr)
+                                            Error (PkcsAsn1Error ae)
+                                        | Ok _ ->
+                                            if PkixOids.isMlDsa sigAlg && isAllZeroBytes (View.asReadOnly (View.ofArray pkArr)) then
+                                                Octets.zeroize (View.ofArray pkArr)
+                                                Error PkcsMalformedKey
+                                            else
+                                                Ok (sigAlg, pkArr)
+
+    let parseAndVerifyCsrDer (opts: PolicyOptions) (csrDer: ReadOnlyView<int>) : Result<ParsedCsr, PkcsError> =
+        let totalLen = View.length csrDer
+        if totalLen <= 0 || totalLen > Pkcs.maxPkcs10DerBytes then
+            Error PkcsInvalidLength
+        elif not (Octets.allOctetsValid csrDer) then
+            Error PkcsInvalidOctet
+        else
+            match Asn1.initDecoderForSlice csrDer with
+            | Error ae -> Error (PkcsAsn1Error ae)
+            | Ok rootDec ->
+                match DerCodec.enterSequence rootDec with
+                | Error ae -> failRetireCsr rootDec (PkcsAsn1Error ae)
+                | Ok csrSeq ->
+                    // Capture exact raw CertificationRequestInfo TLV span before descending.
+                    let criScanRes : Result<DerSpan, Asn1Error> =
+                        match Asn1.createSiblingScan csrSeq with
+                        | Error ae -> Error ae
+                        | Ok sc -> DerCodec.readTlv sc
+                    match criScanRes with
+                    | Error ae -> failRetireCsr rootDec (PkcsAsn1Error ae)
+                    | Ok criSpan ->
+                        let criLen = (criSpan.ValueStart - criSpan.HeaderStart) + criSpan.ValueLength
+                        match DerCodec.enterSequence csrSeq with
+                        | Error ae -> failRetireCsr rootDec (PkcsAsn1Error ae)
+                        | Ok criDec ->
+                            // 1. version INTEGER { v1(0) }
+                            match DerCodec.readNonNegativeSmallInt criDec with
+                            | Error ae -> failRetireCsr rootDec (PkcsAsn1Error ae)
+                            | Ok ver ->
+                                if ver <> 0 then
+                                    failRetireCsr rootDec PkcsUnsupportedVersion
+                                else
+                                    // 2. subject Name (validate via X509Parser.validateNameDer)
+                                    match DerCodec.readTlv criDec with
+                                    | Error ae -> failRetireCsr rootDec (PkcsAsn1Error ae)
+                                    | Ok subjSpan ->
+                                        let subjLen = (subjSpan.ValueStart - subjSpan.HeaderStart) + subjSpan.ValueLength
+                                        let subjBuf : int array = Array.zeroCreate subjLen
+                                        match Asn1.copyBoundRangeInto rootDec subjSpan.HeaderStart subjLen (View.ofArray subjBuf) with
+                                        | Error ae ->
+                                            Octets.zeroize (View.ofArray subjBuf)
+                                            failRetireCsr rootDec (PkcsAsn1Error ae)
+                                        | Ok _ ->
+                                            match X509Parser.validateNameDer (View.asReadOnly (View.ofArray subjBuf)) with
+                                            | Error pe ->
+                                                Octets.zeroize (View.ofArray subjBuf)
+                                                failRetireCsr rootDec (mapPkixToPkcsError pe)
+                                            | Ok () ->
+                                                // 3. subjectPKInfo
+                                                match DerCodec.enterSequence criDec with
+                                                | Error ae ->
+                                                    Octets.zeroize (View.ofArray subjBuf)
+                                                    failRetireCsr rootDec (PkcsAsn1Error ae)
+                                                | Ok spkiDec ->
+                                                    match parseCsrSpki rootDec spkiDec with
+                                                    | Error pe ->
+                                                        Octets.zeroize (View.ofArray subjBuf)
+                                                        failRetireCsr rootDec pe
+                                                    | Ok (spkiAlg, pkArr) ->
+                                                        // 4. attributes [0] IMPLICIT Attributes (REQUIRED by RFC 2986)
+                                                        match DerCodec.enterContextImplicitConstructed criDec 0 with
+                                                        | Error ae ->
+                                                            Octets.zeroize (View.ofArray subjBuf)
+                                                            Octets.zeroize (View.ofArray pkArr)
+                                                            failRetireCsr rootDec (PkcsAsn1Error ae)
+                                                        | Ok attrDec ->
+                                                            match validateCsrAttributes rootDec attrDec with
+                                                            | Error pe ->
+                                                                Octets.zeroize (View.ofArray subjBuf)
+                                                                Octets.zeroize (View.ofArray pkArr)
+                                                                failRetireCsr rootDec pe
+                                                            | Ok (attrCount, reqExtCount) ->
+                                                                match Asn1.expectEnd criDec with
+                                                                | Error ae ->
+                                                                    Octets.zeroize (View.ofArray subjBuf)
+                                                                    Octets.zeroize (View.ofArray pkArr)
+                                                                    failRetireCsr rootDec (PkcsAsn1Error ae)
+                                                                | Ok () ->
+                                                                    // 5. signatureAlgorithm AlgorithmIdentifier (ABSENT params, MUST match spkiAlg)
+                                                                    match DerCodec.enterSequence csrSeq with
+                                                                    | Error ae ->
+                                                                        Octets.zeroize (View.ofArray subjBuf)
+                                                                        Octets.zeroize (View.ofArray pkArr)
+                                                                        failRetireCsr rootDec (PkcsAsn1Error ae)
+                                                                    | Ok sigAlgDec ->
+                                                                        match DerCodec.readOid sigAlgDec with
+                                                                        | Error ae ->
+                                                                            Octets.zeroize (View.ofArray subjBuf)
+                                                                            Octets.zeroize (View.ofArray pkArr)
+                                                                            failRetireCsr rootDec (PkcsAsn1Error ae)
+                                                                        | Ok sigOidTok ->
+                                                                            match Pkcs.classifyPkcsAlgorithmOid sigAlgDec sigOidTok with
+                                                                            | Error pe ->
+                                                                                Octets.zeroize (View.ofArray subjBuf)
+                                                                                Octets.zeroize (View.ofArray pkArr)
+                                                                                failRetireCsr rootDec pe
+                                                                            | Ok outerKeyAlg ->
+                                                                                match outerKeyAlg with
+                                                                                | KeyMlKem768 ->
+                                                                                    Octets.zeroize (View.ofArray subjBuf)
+                                                                                    Octets.zeroize (View.ofArray pkArr)
+                                                                                    failRetireCsr rootDec (PkcsPolicyRejected ErrProhibitedForUsageRole)
+                                                                                | KeyMlKem1024 ->
+                                                                                    Octets.zeroize (View.ofArray subjBuf)
+                                                                                    Octets.zeroize (View.ofArray pkArr)
+                                                                                    failRetireCsr rootDec (PkcsPolicyRejected ErrProhibitedForUsageRole)
+                                                                                | KeySignature sigAlg ->
+                                                                                    match Asn1.expectEnd sigAlgDec with
+                                                                                    | Error _ ->
+                                                                                        Octets.zeroize (View.ofArray subjBuf)
+                                                                                        Octets.zeroize (View.ofArray pkArr)
+                                                                                        failRetireCsr rootDec PkcsMalformedCsr
+                                                                                    | Ok () ->
+                                                                                        if PkixOids.pqAlgCode sigAlg <> PkixOids.pqAlgCode spkiAlg then
+                                                                                            Octets.zeroize (View.ofArray subjBuf)
+                                                                                            Octets.zeroize (View.ofArray pkArr)
+                                                                                            failRetireCsr rootDec PkcsAlgorithmMismatch
+                                                                                        else
+                                                                                            match Pkcs.checkKeyAlgorithm opts (KeySignature sigAlg) with
+                                                                                            | Error pe ->
+                                                                                                Octets.zeroize (View.ofArray subjBuf)
+                                                                                                Octets.zeroize (View.ofArray pkArr)
+                                                                                                failRetireCsr rootDec pe
+                                                                                            | Ok _ ->
+                                                                                                // 6. signature BIT STRING
+                                                                                                match DerCodec.readBitString csrSeq with
+                                                                                                | Error ae ->
+                                                                                                    Octets.zeroize (View.ofArray subjBuf)
+                                                                                                    Octets.zeroize (View.ofArray pkArr)
+                                                                                                    failRetireCsr rootDec (PkcsAsn1Error ae)
+                                                                                                | Ok sigBs ->
+                                                                                                    match Asn1.expectEnd csrSeq, Asn1.expectEnd rootDec with
+                                                                                                    | Ok (), Ok () ->
+                                                                                                        let expSigLen = PkixOids.expectedSignatureBytes sigAlg
+                                                                                                        if sigBs.UnusedBits <> 0 || sigBs.BytesLength <> expSigLen then
+                                                                                                            Octets.zeroize (View.ofArray subjBuf)
+                                                                                                            Octets.zeroize (View.ofArray pkArr)
+                                                                                                            failRetireCsr rootDec PkcsSignatureInvalid
+                                                                                                        else
+                                                                                                            let sigArr : int array = Array.zeroCreate expSigLen
+                                                                                                            let criArr : int array = Array.zeroCreate criLen
+                                                                                                            let vRes : Result<unit, PkixError> =
+                                                                                                                match Asn1.copyBoundRangeInto rootDec sigBs.BytesStart expSigLen (View.ofArray sigArr), Asn1.copyBoundRangeInto rootDec criSpan.HeaderStart criLen (View.ofArray criArr) with
+                                                                                                                | Ok _, Ok _ ->
+                                                                                                                    X509Verify.verifyRawPqSignature
+                                                                                                                        opts
+                                                                                                                        sigAlg
+                                                                                                                        (View.asReadOnly (View.ofArray pkArr))
+                                                                                                                        (View.asReadOnly (View.ofArray criArr))
+                                                                                                                        (View.asReadOnly (View.ofArray sigArr))
+                                                                                                                | _ -> Error PkixMalformedCertificate
+                                                                                                            Octets.zeroize (View.ofArray criArr)
+                                                                                                            match vRes with
+                                                                                                            | Error pe ->
+                                                                                                                Octets.zeroize (View.ofArray subjBuf)
+                                                                                                                Octets.zeroize (View.ofArray pkArr)
+                                                                                                                Octets.zeroize (View.ofArray sigArr)
+                                                                                                                failRetireCsr rootDec (mapPkixToPkcsError pe)
+                                                                                                            | Ok () ->
+                                                                                                                Asn1.retireDecoder rootDec
+                                                                                                                if not (Asn1.isRetiredAndZeroized rootDec) then
+                                                                                                                    Octets.zeroize (View.ofArray subjBuf)
+                                                                                                                    Octets.zeroize (View.ofArray pkArr)
+                                                                                                                    Octets.zeroize (View.ofArray sigArr)
+                                                                                                                    Error PkcsCryptoFailed
+                                                                                                                else
+                                                                                                                    Ok {
+                                                                                                                        Alg = sigAlg
+                                                                                                                        SubjectDer = subjBuf
+                                                                                                                        PublicKey = pkArr
+                                                                                                                        Signature = sigArr
+                                                                                                                        AttrCount = attrCount
+                                                                                                                        ReqExtCount = reqExtCount
+                                                                                                                    }
+                                                                                                    | _ ->
+                                                                                                        Octets.zeroize (View.ofArray subjBuf)
+                                                                                                        Octets.zeroize (View.ofArray pkArr)
+                                                                                                        failRetireCsr rootDec PkcsMalformedCsr
+
+    // Build canonical DER Name: SEQUENCE { SET { SEQUENCE { id-at-commonName, UTF8String(cnUtf8) } } }
+    // Aligns with X509Parser.validateNameDer (RFC 5280 Appendix A ub-common-name = 64 UTF-8 code points, zero NUL bytes).
+    let buildCommonNameDerInto (cnUtf8: ReadOnlyView<int>) (outDer: View<int>) : Result<int, PkcsError> =
+        let cnLen = View.length cnUtf8
+        if cnLen <= 0 || cnLen > 256 then
+            Octets.zeroize outDer
+            Error PkcsInvalidLength
+        elif not (Octets.allOctetsValid cnUtf8) then
+            Octets.zeroize outDer
+            Error PkcsInvalidOctet
+        else
+            let mutable hasNul = false
+            let mutable cpCount = 0
+            let mutable ci = 0
+            while ci < cnLen do
+                let b = cnUtf8.[ci]
+                if b = 0 then hasNul <- true
+                if (b &&& 0xC0) <> 0x80 then cpCount <- cpCount + 1
+                ci <- ci + 1
+            if hasNul then
+                Octets.zeroize outDer
+                Error PkcsInvalidOctet
+            elif cpCount < 1 || cpCount > 64 then
+                Octets.zeroize outDer
+                Error PkcsInvalidLength
+            else
+                let cap = cnLen + 64
+                match DerCodec.initWriter cap, DerCodec.initWriter cap, DerCodec.initWriter cap, DerCodec.initWriter cap with
+                | Ok atvW, Ok rdnW, Ok nameW, Ok outW ->
+                    let res : Result<int, PkcsError> =
+                        match DerCodec.writeOidBytes atvW (View.asReadOnly (View.ofArray oidCommonName)), DerCodec.writeUtf8String atvW cnUtf8 with
+                        | Ok (), Ok () ->
+                            let atvLen = DerCodec.writerLength atvW
+                            let atvTmp : int array = Array.zeroCreate atvLen
+                            let r1 : Result<int, PkcsError> =
+                                match DerCodec.copyWriterInto atvW (View.ofArray atvTmp) with
+                                | Error ae -> Error (PkcsAsn1Error ae)
+                                | Ok _ ->
+                                    match DerCodec.writeSequence rdnW (View.asReadOnly (View.ofArray atvTmp)) with
+                                    | Error ae -> Error (PkcsAsn1Error ae)
+                                    | Ok () ->
+                                        let rdnLen = DerCodec.writerLength rdnW
+                                        let rdnTmp : int array = Array.zeroCreate rdnLen
+                                        let r2 : Result<int, PkcsError> =
+                                            match DerCodec.copyWriterInto rdnW (View.ofArray rdnTmp) with
+                                            | Error ae -> Error (PkcsAsn1Error ae)
+                                            | Ok _ ->
+                                                match DerCodec.writeSet nameW (View.asReadOnly (View.ofArray rdnTmp)) with
+                                                | Error ae -> Error (PkcsAsn1Error ae)
+                                                | Ok () ->
+                                                    let nLen = DerCodec.writerLength nameW
+                                                    let nTmp : int array = Array.zeroCreate nLen
+                                                    let r3 : Result<int, PkcsError> =
+                                                        match DerCodec.copyWriterInto nameW (View.ofArray nTmp) with
+                                                        | Error ae -> Error (PkcsAsn1Error ae)
+                                                        | Ok _ ->
+                                                            match DerCodec.writeSequence outW (View.asReadOnly (View.ofArray nTmp)) with
+                                                            | Error ae -> Error (PkcsAsn1Error ae)
+                                                            | Ok () ->
+                                                                let finalLen = DerCodec.writerLength outW
+                                                                if View.length outDer < finalLen then Error PkcsBufferTooSmall
+                                                                else
+                                                                    match DerCodec.copyWriterInto outW outDer with
+                                                                    | Error ae -> Error (PkcsAsn1Error ae)
+                                                                    | Ok written -> Ok written
+                                                    Octets.zeroize (View.ofArray nTmp)
+                                                    r3
+                                        Octets.zeroize (View.ofArray rdnTmp)
+                                        r2
+                            Octets.zeroize (View.ofArray atvTmp)
+                            r1
+                        | _ -> Error PkcsMalformedCsr
+                    DerCodec.zeroizeWriter atvW
+                    DerCodec.zeroizeWriter rdnW
+                    DerCodec.zeroizeWriter nameW
+                    DerCodec.zeroizeWriter outW
+                    match res with
+                    | Ok n -> Ok n
+                    | Error pe ->
+                        Octets.zeroize outDer
+                        Error pe
+                | _ ->
+                    Octets.zeroize outDer
+                    Error PkcsCryptoFailed
+
+    // Build canonical CertificationRequestInfo DER bytes into outCri.
+    let buildCertificationRequestInfoInto
+        (alg: PqSignatureAlg)
+        (subjectDer: ReadOnlyView<int>)
+        (pk: ReadOnlyView<int>)
+        (extensionsDer: ReadOnlyView<int>)
+        (outCri: View<int>) : Result<int, PkcsError> =
+        match X509Parser.validateNameDer subjectDer with
+        | Error pe ->
+            Octets.zeroize outCri
+            Error (mapPkixToPkcsError pe)
+        | Ok () ->
+            let extCheck : Result<unit, PkcsError> =
+                if View.length extensionsDer > 0 then
+                    match validateExtensionsDer extensionsDer with
+                    | Ok _ -> Ok ()
+                    | Error pe -> Error pe
+                else Ok ()
+            match extCheck with
+            | Error pe ->
+                Octets.zeroize outCri
+                Error pe
+            | Ok () ->
+                let oidBuf : int array = Array.zeroCreate 16
+                match Pkcs.writeAlgOidBytesInto (KeySignature alg) (View.ofArray oidBuf) with
+                | Error pe ->
+                    Octets.zeroize outCri
+                    Error pe
+                | Ok oidLen ->
+                    let cap = 128 + View.length subjectDer + View.length pk + View.length extensionsDer
+                    match DerCodec.initWriter 32, DerCodec.initWriter (View.length pk + 64), DerCodec.initWriter (View.length extensionsDer + 64), DerCodec.initWriter (cap + 16) with
+                    | Ok algW, Ok spkiW, Ok attrW, Ok criOutW ->
+                        let oidV = View.slice 0 (oidLen - 1) (View.asReadOnly (View.ofArray oidBuf))
+                        let ver0 : int array = [ 0 ]
+                        let algTmp : int array = Array.zeroCreate 32
+                        let res : Result<int, PkcsError> =
+                            match DerCodec.writeOidBytes algW oidV with
+                            | Error ae -> Error (PkcsAsn1Error ae)
+                            | Ok () ->
+                                match DerCodec.copyWriterInto algW (View.ofArray algTmp) with
+                                | Error ae -> Error (PkcsAsn1Error ae)
+                                | Ok algLen ->
+                                    let algV = View.slice 0 (algLen - 1) (View.asReadOnly (View.ofArray algTmp))
+                                    match DerCodec.writeSequence spkiW algV, DerCodec.writeBitString spkiW 0 pk with
+                                    | Ok (), Ok () ->
+                                        let spkiLen = DerCodec.writerLength spkiW
+                                        let spkiTmp : int array = Array.zeroCreate spkiLen
+                                        let rSpki : Result<int, PkcsError> =
+                                            match DerCodec.copyWriterInto spkiW (View.ofArray spkiTmp) with
+                                            | Error ae -> Error (PkcsAsn1Error ae)
+                                            | Ok _ ->
+                                                // Write version=0, raw subject Name TLV (already validated!), SPKI SEQUENCE, and [0] IMPLICIT attributes.
+                                                // Note: DerCodec has no writeRawTlv, so build criBody via an explicit byte copy + DerCodec segments.
+                                                let verWRes = DerCodec.initWriter 8
+                                                let spkiWrapRes = DerCodec.initWriter (spkiLen + 16)
+                                                let attrWrapRes = DerCodec.initWriter (View.length extensionsDer + 96)
+                                                match verWRes, spkiWrapRes, attrWrapRes with
+                                                | Ok verW, Ok spkiWrapW, Ok attrWrapW ->
+                                                    let wStep : Result<unit, Asn1Error> =
+                                                        match DerCodec.writeIntegerBytes verW (View.asReadOnly (View.ofArray ver0)), DerCodec.writeSequence spkiWrapW (View.asReadOnly (View.ofArray spkiTmp)) with
+                                                        | Ok (), Ok () ->
+                                                            if View.length extensionsDer = 0 then
+                                                                let emptyA : int array = Array.zeroCreate 0
+                                                                DerCodec.writeContextImplicitConstructed attrWrapW 0 (View.asReadOnly (View.ofArray emptyA))
+                                                            else
+                                                                // extensionRequest Attribute ::= SEQUENCE { oidExtensionRequest, SET { extensionsDer } }
+                                                                match DerCodec.writeOidBytes attrW (View.asReadOnly (View.ofArray oidExtensionRequest)), DerCodec.writeSet attrW extensionsDer with
+                                                                | Ok (), Ok () ->
+                                                                    let aLen = DerCodec.writerLength attrW
+                                                                    let aTmp : int array = Array.zeroCreate aLen
+                                                                    let aR : Result<unit, Asn1Error> =
+                                                                        match DerCodec.copyWriterInto attrW (View.ofArray aTmp) with
+                                                                        | Error ae -> Error ae
+                                                                        | Ok _ ->
+                                                                            match DerCodec.initWriter (aLen + 16) with
+                                                                            | Error ae -> Error ae
+                                                                            | Ok attrSeqW ->
+                                                                                let sr : Result<unit, Asn1Error> =
+                                                                                    match DerCodec.writeSequence attrSeqW (View.asReadOnly (View.ofArray aTmp)) with
+                                                                                    | Error ae -> Error ae
+                                                                                    | Ok () ->
+                                                                                        let sLen = DerCodec.writerLength attrSeqW
+                                                                                        let sTmp : int array = Array.zeroCreate sLen
+                                                                                        let wr : Result<unit, Asn1Error> =
+                                                                                            match DerCodec.copyWriterInto attrSeqW (View.ofArray sTmp) with
+                                                                                            | Error ae -> Error ae
+                                                                                            | Ok _ -> DerCodec.writeContextImplicitConstructed attrWrapW 0 (View.asReadOnly (View.ofArray sTmp))
+                                                                                        Octets.zeroize (View.ofArray sTmp)
+                                                                                        wr
+                                                                                DerCodec.zeroizeWriter attrSeqW
+                                                                                sr
+                                                                    Octets.zeroize (View.ofArray aTmp)
+                                                                    aR
+                                                                | _ -> Error Asn1MalformedTag
+                                                        | _ -> Error Asn1MalformedTag
+                                                    let outR : Result<int, PkcsError> =
+                                                        match wStep with
+                                                        | Error ae -> Error (PkcsAsn1Error ae)
+                                                        | Ok () ->
+                                                            let vL = DerCodec.writerLength verW
+                                                            let sL = View.length subjectDer
+                                                            let kL = DerCodec.writerLength spkiWrapW
+                                                            let aL = DerCodec.writerLength attrWrapW
+                                                            let totalBody = vL + sL + kL + aL
+                                                            let bodyBuf : int array = Array.zeroCreate totalBody
+                                                            let vTmp : int array = Array.zeroCreate vL
+                                                            let kTmp : int array = Array.zeroCreate kL
+                                                            let aTmp : int array = Array.zeroCreate aL
+                                                            let cR : Result<int, PkcsError> =
+                                                                match DerCodec.copyWriterInto verW (View.ofArray vTmp), DerCodec.copyWriterInto spkiWrapW (View.ofArray kTmp), DerCodec.copyWriterInto attrWrapW (View.ofArray aTmp) with
+                                                                | Ok _, Ok _, Ok _ ->
+                                                                    let mutable p = 0
+                                                                    let mutable i = 0
+                                                                    while i < vL do bodyBuf.[p] <- vTmp.[i]; p <- p + 1; i <- i + 1
+                                                                    i <- 0
+                                                                    while i < sL do bodyBuf.[p] <- subjectDer.[i]; p <- p + 1; i <- i + 1
+                                                                    i <- 0
+                                                                    while i < kL do bodyBuf.[p] <- kTmp.[i]; p <- p + 1; i <- i + 1
+                                                                    i <- 0
+                                                                    while i < aL do bodyBuf.[p] <- aTmp.[i]; p <- p + 1; i <- i + 1
+                                                                    match DerCodec.writeSequence criOutW (View.asReadOnly (View.ofArray bodyBuf)) with
+                                                                    | Error ae -> Error (PkcsAsn1Error ae)
+                                                                    | Ok () ->
+                                                                        let n = DerCodec.writerLength criOutW
+                                                                        if View.length outCri < n then Error PkcsBufferTooSmall
+                                                                        else
+                                                                            match DerCodec.copyWriterInto criOutW outCri with
+                                                                            | Error ae -> Error (PkcsAsn1Error ae)
+                                                                            | Ok written -> Ok written
+                                                                | _ -> Error PkcsMalformedCsr
+                                                            Octets.zeroize (View.ofArray bodyBuf)
+                                                            Octets.zeroize (View.ofArray vTmp)
+                                                            Octets.zeroize (View.ofArray kTmp)
+                                                            Octets.zeroize (View.ofArray aTmp)
+                                                            cR
+                                                    DerCodec.zeroizeWriter verW
+                                                    DerCodec.zeroizeWriter spkiWrapW
+                                                    DerCodec.zeroizeWriter attrWrapW
+                                                    outR
+                                                | _ -> Error PkcsCryptoFailed
+                                        Octets.zeroize (View.ofArray spkiTmp)
+                                        rSpki
+                                    | _ -> Error PkcsMalformedCsr
+                        DerCodec.zeroizeWriter algW
+                        DerCodec.zeroizeWriter spkiW
+                        DerCodec.zeroizeWriter attrW
+                        DerCodec.zeroizeWriter criOutW
+                        Octets.zeroize (View.ofArray algTmp)
+                        match res with
+                        | Ok n -> Ok n
+                        | Error pe ->
+                            Octets.zeroize outCri
+                            Error pe
+                    | _ ->
+                        Octets.zeroize outCri
+                        Error PkcsCryptoFailed
+
+    // Wrap CertificationRequest SEQUENCE { criDer, sigAlgId, BIT STRING sigBytes } into outDer.
+    let wrapCsrDerInto (alg: PqSignatureAlg) (criDer: ReadOnlyView<int>) (sigBytes: ReadOnlyView<int>) (outDer: View<int>) : Result<int, PkcsError> =
+        let oidBuf : int array = Array.zeroCreate 16
+        match Pkcs.writeAlgOidBytesInto (KeySignature alg) (View.ofArray oidBuf) with
+        | Error pe ->
+            Octets.zeroize outDer
+            Error pe
+        | Ok oidLen ->
+            let cap = 64 + View.length sigBytes
+            match DerCodec.initWriter 32, DerCodec.initWriter cap, DerCodec.initWriter (View.length criDer + cap + 32) with
+            | Ok algW, Ok tailW, Ok outerW ->
+                let oidV = View.slice 0 (oidLen - 1) (View.asReadOnly (View.ofArray oidBuf))
+                let algTmp : int array = Array.zeroCreate 32
+                let res : Result<int, PkcsError> =
+                    match DerCodec.writeOidBytes algW oidV with
+                    | Error ae -> Error (PkcsAsn1Error ae)
+                    | Ok () ->
+                        match DerCodec.copyWriterInto algW (View.ofArray algTmp) with
+                        | Error ae -> Error (PkcsAsn1Error ae)
+                        | Ok algLen ->
+                            let algV = View.slice 0 (algLen - 1) (View.asReadOnly (View.ofArray algTmp))
+                            match DerCodec.writeSequence tailW algV, DerCodec.writeBitString tailW 0 sigBytes with
+                            | Ok (), Ok () ->
+                                let tLen = DerCodec.writerLength tailW
+                                let cLen = View.length criDer
+                                let bodyBuf : int array = Array.zeroCreate (cLen + tLen)
+                                let tTmp : int array = Array.zeroCreate tLen
+                                let cRes : Result<int, PkcsError> =
+                                    match DerCodec.copyWriterInto tailW (View.ofArray tTmp) with
+                                    | Error ae -> Error (PkcsAsn1Error ae)
+                                    | Ok _ ->
+                                        let mutable i = 0
+                                        while i < cLen do bodyBuf.[i] <- criDer.[i]; i <- i + 1
+                                        let mutable j = 0
+                                        while j < tLen do bodyBuf.[cLen + j] <- tTmp.[j]; j <- j + 1
+                                        match DerCodec.writeSequence outerW (View.asReadOnly (View.ofArray bodyBuf)) with
+                                        | Error ae -> Error (PkcsAsn1Error ae)
+                                        | Ok () ->
+                                            let outLen = DerCodec.writerLength outerW
+                                            if View.length outDer < outLen then Error PkcsBufferTooSmall
+                                            else
+                                                match DerCodec.copyWriterInto outerW outDer with
+                                                | Error ae -> Error (PkcsAsn1Error ae)
+                                                | Ok written -> Ok written
+                                Octets.zeroize (View.ofArray bodyBuf)
+                                Octets.zeroize (View.ofArray tTmp)
+                                cRes
+                            | _ -> Error PkcsMalformedCsr
+                DerCodec.zeroizeWriter algW
+                DerCodec.zeroizeWriter tailW
+                DerCodec.zeroizeWriter outerW
+                Octets.zeroize (View.ofArray algTmp)
+                match res with
+                | Ok n -> Ok n
+                | Error pe ->
+                    Octets.zeroize outDer
+                    Error pe
+            | _ ->
+                Octets.zeroize outDer
+                Error PkcsCryptoFailed
+
+    let mlDsaSigAlgOf (param: MlDsaParameterSet) : PqSignatureAlg =
+        match param with
+        | MlDsa44Param -> AlgMlDsa44
+        | MlDsa65Param -> AlgMlDsa65
+        | MlDsa87Param -> AlgMlDsa87
+
+    let generateMlDsaCsrDerInto
+        (opts: PolicyOptions)
+        (param: MlDsaParameterSet)
+        (subjectDer: ReadOnlyView<int>)
+        (pk: ReadOnlyView<int>)
+        (sk: ReadOnlyView<int>)
+        (rnd32: ReadOnlyView<int>)
+        (extensionsDer: ReadOnlyView<int>)
+        (outDer: View<int>) : Result<int, PkcsError> =
+        let alg = mlDsaSigAlgOf param
+        let p = mlDsaParamsOf param
+        match Pkcs.checkKeyAlgorithm opts (KeySignature alg) with
+        | Error pe ->
+            Octets.zeroize outDer
+            Error pe
+        | Ok _ ->
+            if View.length pk <> p.PublicKeyBytes || View.length sk <> p.SecretKeyBytes || View.length rnd32 <> 32 then
+                Octets.zeroize outDer
+                Error PkcsInvalidLength
+            elif not (Octets.allOctetsValid pk) || not (Octets.allOctetsValid sk) || not (Octets.allOctetsValid rnd32) then
+                Octets.zeroize outDer
+                Error PkcsInvalidOctet
+            else
+                // Verify pk matches sk's embedded tr = SHAKE256(pk, 64) at sk[64..127] (FIPS 204).
+                let compTr : int array = Array.zeroCreate 64
+                let trCheck : Result<unit, PkcsError> =
+                    match Shake.shake256Into pk (View.ofArray compTr) with
+                    | Error _ -> Error PkcsCryptoFailed
+                    | Ok () ->
+                        if Octets.constantTimeEqual (View.asReadOnly (View.ofArray compTr)) (View.slice 64 127 sk) then
+                            Ok ()
+                        else
+                            Error PkcsKeyConsistencyMismatch
+                Octets.zeroize (View.ofArray compTr)
+                match trCheck with
+                | Error pe ->
+                    Octets.zeroize outDer
+                    Error pe
+                | Ok () ->
+                    let criBuf : int array = Array.zeroCreate (256 + View.length subjectDer + p.PublicKeyBytes + View.length extensionsDer)
+                    let sigBuf : int array = Array.zeroCreate p.SignatureBytes
+                    let emptyCtx : int array = Array.zeroCreate 0
+                    let res : Result<int, PkcsError> =
+                        match buildCertificationRequestInfoInto alg subjectDer pk extensionsDer (View.ofArray criBuf) with
+                        | Error pe -> Error pe
+                        | Ok criLen ->
+                            let criV = View.slice 0 (criLen - 1) (View.asReadOnly (View.ofArray criBuf))
+                            match MlDsa.signPureInternal param sk criV (View.asReadOnly (View.ofArray emptyCtx)) rnd32 (View.ofArray sigBuf) with
+                            | Error _ -> Error PkcsCryptoFailed
+                            | Ok () -> wrapCsrDerInto alg criV (View.asReadOnly (View.ofArray sigBuf)) outDer
+                    Octets.zeroize (View.ofArray criBuf)
+                    Octets.zeroize (View.ofArray sigBuf)
+                    match res with
+                    | Ok n -> Ok n
+                    | Error pe ->
+                        Octets.zeroize outDer
+                        Error pe
+
+    let generateSlhDsaCsrDerInto
+        (opts: PolicyOptions)
+        (alg: PqSignatureAlg)
+        (subjectDer: ReadOnlyView<int>)
+        (pk: ReadOnlyView<int>)
+        (sk: ReadOnlyView<int>)
+        (optRandN: ReadOnlyView<int>)
+        (extensionsDer: ReadOnlyView<int>)
+        (outDer: View<int>) : Result<int, PkcsError> =
+        match Pkcs.mapSlhDsaParam alg with
+        | None ->
+            Octets.zeroize outDer
+            Error PkcsUnsupportedAlgorithm
+        | Some param ->
+            match Pkcs.checkKeyAlgorithm opts (KeySignature alg) with
+            | Error pe ->
+                Octets.zeroize outDer
+                Error pe
+            | Ok _ ->
+                let p = slhDsaParamsOf param
+                if View.length pk <> p.PublicKeyBytes || View.length sk <> p.SecretKeyBytes || (View.length optRandN <> 0 && View.length optRandN <> p.N) then
+                    Octets.zeroize outDer
+                    Error PkcsInvalidLength
+                elif not (Octets.allOctetsValid pk) || not (Octets.allOctetsValid sk) || not (Octets.allOctetsValid optRandN) then
+                    Octets.zeroize outDer
+                    Error PkcsInvalidOctet
+                elif not (Octets.constantTimeEqual pk (View.slice (2 * p.N) (4 * p.N - 1) sk)) then
+                    Octets.zeroize outDer
+                    Error PkcsKeyConsistencyMismatch
+                else
+                    let criBuf : int array = Array.zeroCreate (256 + View.length subjectDer + p.PublicKeyBytes + View.length extensionsDer)
+                    let sigBuf : int array = Array.zeroCreate p.SignatureBytes
+                    let emptyCtx : int array = Array.zeroCreate 0
+                    let res : Result<int, PkcsError> =
+                        match buildCertificationRequestInfoInto alg subjectDer pk extensionsDer (View.ofArray criBuf) with
+                        | Error pe -> Error pe
+                        | Ok criLen ->
+                            let criV = View.slice 0 (criLen - 1) (View.asReadOnly (View.ofArray criBuf))
+                            let optRandArg : Option<ReadOnlyView<int>> =
+                                if View.length optRandN = 0 then None else Some optRandN
+                            match SlhDsa.signPureInternal param sk criV (View.asReadOnly (View.ofArray emptyCtx)) optRandArg (View.ofArray sigBuf) with
+                            | Error _ -> Error PkcsCryptoFailed
+                            | Ok () -> wrapCsrDerInto alg criV (View.asReadOnly (View.ofArray sigBuf)) outDer
+                    Octets.zeroize (View.ofArray criBuf)
+                    Octets.zeroize (View.ofArray sigBuf)
+                    match res with
+                    | Ok n -> Ok n
+                    | Error pe ->
+                        Octets.zeroize outDer
+                        Error pe
+
+    let generateFnDsaCsrDerInto
+        (opts: PolicyOptions)
+        (ek: FnDsaExpandedKey)
+        (drbg: CtrDrbgState)
+        (subjectDer: ReadOnlyView<int>)
+        (extensionsDer: ReadOnlyView<int>)
+        (outDer: View<int>) : Result<int, PkcsError> =
+        let param = FnDsaFixedPoint.expandedKeyParam ek
+        let alg = match param with | FnDsa512Param -> AlgFnDsa512 | FnDsa1024Param -> AlgFnDsa1024
+        match Pkcs.checkKeyAlgorithm opts (KeySignature alg) with
+        | Error pe ->
+            Octets.zeroize outDer
+            Error pe
+        | Ok _ ->
+            let p = fnDsaParamsOf param
+            let pkBuf : int array = Array.zeroCreate p.PublicKeyBytes
+            let criBuf : int array = Array.zeroCreate (256 + View.length subjectDer + p.PublicKeyBytes + View.length extensionsDer)
+            let sigBuf : int array = Array.zeroCreate p.SignatureBytes
+            let emptyCtx : int array = Array.zeroCreate 0
+            let sc = FnDsaFixedPoint.createSignScratch param
+            let res : Result<int, PkcsError> =
+                match FnDsaFixedPoint.exportPublicKeyInto ek FnDsaIpdV1 (View.ofArray pkBuf) with
+                | Error _ -> Error PkcsCryptoFailed
+                | Ok () ->
+                    match buildCertificationRequestInfoInto alg subjectDer (View.asReadOnly (View.ofArray pkBuf)) extensionsDer (View.ofArray criBuf) with
+                    | Error pe -> Error pe
+                    | Ok criLen ->
+                        let criV = View.slice 0 (criLen - 1) (View.asReadOnly (View.ofArray criBuf))
+                        match FnDsaFixedPoint.signWithDrbgInto ek FnDsaIpdV1 drbg criV (View.asReadOnly (View.ofArray emptyCtx)) sc (View.ofArray sigBuf) with
+                        | Error _ -> Error PkcsCryptoFailed
+                        | Ok () -> wrapCsrDerInto alg criV (View.asReadOnly (View.ofArray sigBuf)) outDer
+            FnDsaFixedPoint.zeroizeSignScratch sc
+            Octets.zeroize (View.ofArray pkBuf)
+            Octets.zeroize (View.ofArray criBuf)
+            Octets.zeroize (View.ofArray sigBuf)
+            match res with
+            | Ok n -> Ok n
+            | Error pe ->
+                Octets.zeroize outDer
+                Error pe
+
+    let encodeCsrPemFromDerInto (der: ReadOnlyView<int>) (outPem: View<int>) : Result<int, PkcsError> =
+        match PemCodec.pemEncodeInto (View.asReadOnly (View.ofArray pemLabelCertReq)) der outPem with
+        | Ok n -> Ok n
+        | Error ae ->
+            Octets.zeroize outPem
+            Error (PkcsAsn1Error ae)
+
+    let decodeCsrPemToDerInto (pem: ReadOnlyView<int>) (outDer: View<int>) : Result<int, PkcsError> =
+        match PemCodec.pemDecodeInto pem (View.asReadOnly (View.ofArray pemLabelCertReq)) outDer with
+        | Ok n -> Ok n
+        | Error ae ->
+            Octets.zeroize outDer
+            Error (PkcsAsn1Error ae)
+
+    let parseAndVerifyCsrPem (opts: PolicyOptions) (csrPem: ReadOnlyView<int>) : Result<ParsedCsr, PkcsError> =
+        let derBuf : int array = Array.zeroCreate Pkcs.maxPkcs10DerBytes
+        let res : Result<ParsedCsr, PkcsError> =
+            match decodeCsrPemToDerInto csrPem (View.ofArray derBuf) with
+            | Error pe -> Error pe
+            | Ok derLen ->
+                if derLen <= 0 then Error PkcsInvalidLength
+                else
+                    let derV = View.slice 0 (derLen - 1) (View.asReadOnly (View.ofArray derBuf))
+                    parseAndVerifyCsrDer opts derV
+        Octets.zeroize (View.ofArray derBuf)
+        res

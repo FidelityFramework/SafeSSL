@@ -1,0 +1,1679 @@
+///{ SafeSSL.PkcsTests: Comprehensive PQ PKCS#8 (OneAsymmetricKey) and PKCS#10 (CSR)
+     self-contained controls and bidirectional OpenSSL 4.1.1 CLI oracle driver (SafeSSL#6).
+     All helpers are module top-level (avoiding clef#234 nested closures) and bounded <= 16
+     direct dynamic arrays per lexical block (Alex#78).
+}///
+module SafeSSL.PkcsTests
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Random.Drbg
+open Fidelity.Cryptography.Kem.Contracts
+open Fidelity.Cryptography.Kem.MlKem
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.MlDsa
+open Fidelity.Cryptography.Signature.SlhDsa
+open Fidelity.Cryptography.Signature.FnDsaFixedPoint
+open SafeSSL.Policy.Policy
+open SafeSSL.Asn1.Asn1
+open SafeSSL.Asn1.DerCodec
+open SafeSSL.Pkix.Pkix
+open SafeSSL.Pkix.PkixOids
+open SafeSSL.Pkix.X509Parser
+open SafeSSL.Pkcs.Pkcs
+open SafeSSL.Pkcs.Pkcs8
+open SafeSSL.Pkcs.Pkcs10
+
+let toRo (a: int array) : ReadOnlyView<int> =
+    View.asReadOnly (View.ofArray a)
+
+let slicePrefix (a: int array) (len: int) : ReadOnlyView<int> =
+    if len > 0 && len <= a.Length then View.slice 0 (len - 1) (toRo a)
+    else View.asReadOnly (View.ofArray (Array.zeroCreate 0))
+
+let makeDetBytes (tag: int) (n: int) : int array =
+    let out : int array = Array.zeroCreate n
+    let mutable i = 0
+    while i < n do
+        out.[i] <- (tag * 37 + i * 19 + 11) &&& 255
+        i <- i + 1
+    out
+
+let isAllZero (a: int array) : bool =
+    let mutable acc = 0
+    let mutable i = 0
+    while i < a.Length do
+        acc <- acc ||| a.[i]
+        i <- i + 1
+    acc = 0
+
+let fillPoison (a: int array) : unit =
+    let mutable i = 0
+    while i < a.Length do
+        a.[i] <- 0xAA
+        i <- i + 1
+
+let hexNibble (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 65 && c <= 70 then c - 55
+    elif c >= 97 && c <= 102 then c - 87
+    else -1
+
+let hexDecode (s: string) : Option<int array> =
+    let n = s.Length
+    if n = 0 || (n % 2) <> 0 then None
+    else
+        let out : int array = Array.zeroCreate (n / 2)
+        let mutable ok = true
+        let mutable i = 0
+        while i < n && ok do
+            let hi = hexNibble (int s.[i])
+            let lo = hexNibble (int s.[i + 1])
+            if hi < 0 || lo < 0 then ok <- false
+            else out.[i / 2] <- (hi <<< 4) ||| lo
+            i <- i + 2
+        if ok then Some out
+        else
+            Octets.zeroize (View.ofArray out)
+            None
+
+let hexToSigned8 (s: string) : Option<int array> =
+    match hexDecode s with
+    | None -> None
+    | Some raw ->
+        let out : int array = Array.zeroCreate raw.Length
+        let mutable i = 0
+        while i < raw.Length do
+            let b = raw.[i]
+            out.[i] <- if b >= 128 then b - 256 else b
+            i <- i + 1
+        Octets.zeroize (View.ofArray raw)
+        Some out
+
+let zeroizeOpt (opt: Option<int array>) : unit =
+    match opt with
+    | Some a -> Octets.zeroize (View.ofArray a)
+    | None -> ()
+
+let hexNib (v: int) : string =
+    match v with
+    | 0 -> "0" | 1 -> "1" | 2 -> "2" | 3 -> "3"
+    | 4 -> "4" | 5 -> "5" | 6 -> "6" | 7 -> "7"
+    | 8 -> "8" | 9 -> "9" | 10 -> "a" | 11 -> "b"
+    | 12 -> "c" | 13 -> "d" | 14 -> "e" | _ -> "f"
+
+let writeHexLine (a: int array) (len: int) : unit =
+    let mutable i = 0
+    while i < len do
+        let b = a.[i] &&& 255
+        Console.write (hexNib (b >>> 4))
+        Console.write (hexNib (b &&& 15))
+        i <- i + 1
+    Console.writeln ""
+
+let asciiBytes (s: string) : int array =
+    let raw = String.toBytes s
+    let out : int array = Array.zeroCreate raw.Length
+    let mutable i = 0
+    while i < raw.Length do
+        out.[i] <- int raw.[i]
+        i <- i + 1
+    out
+
+let fmtCode (f: Pkcs8KeyFormat) : string =
+    match f with
+    | Pkcs8FormatSeedOnly -> "seed"
+    | Pkcs8FormatExpandedOnly -> "expanded"
+    | Pkcs8FormatSeedAndExpanded -> "both"
+    | Pkcs8FormatRawSlhDsa -> "raw_slhdsa"
+    | Pkcs8FormatRawFnDsa -> "raw_fndsa"
+
+// Full typed PkixError equality (zero collapsed error-code projection).
+let exactPkixErrorEquals (a: PkixError) (b: PkixError) : bool =
+    match a, b with
+    | PkixPolicyRejected x, PkixPolicyRejected y -> x = y
+    | PkixLegacyClassicalKeyRetired, PkixLegacyClassicalKeyRetired -> true
+    | PkixUnsupportedAlgorithm, PkixUnsupportedAlgorithm -> true
+    | PkixMalformedCertificate, PkixMalformedCertificate -> true
+    | PkixMalformedAlgorithmParameters, PkixMalformedAlgorithmParameters -> true
+    | PkixAlgorithmMismatch, PkixAlgorithmMismatch -> true
+    | PkixMalformedPublicKey, PkixMalformedPublicKey -> true
+    | PkixMalformedValidity, PkixMalformedValidity -> true
+    | PkixMalformedExtension, PkixMalformedExtension -> true
+    | PkixDuplicateExtension, PkixDuplicateExtension -> true
+    | PkixUnknownCriticalExtension, PkixUnknownCriticalExtension -> true
+    | PkixChainDepthExceeded, PkixChainDepthExceeded -> true
+    | PkixSignatureInvalid, PkixSignatureInvalid -> true
+    | PkixCapacityExceeded, PkixCapacityExceeded -> true
+    | PkixAsn1Error x, PkixAsn1Error y -> x = y
+    | PkixCertificateExpired, PkixCertificateExpired -> true
+    | PkixCertificateNotYetValid, PkixCertificateNotYetValid -> true
+    | PkixHostnameMismatch, PkixHostnameMismatch -> true
+    | PkixNameConstraintViolation, PkixNameConstraintViolation -> true
+    | PkixPathLenExceeded, PkixPathLenExceeded -> true
+    | PkixPurposeViolation, PkixPurposeViolation -> true
+    | PkixUntrustedRoot, PkixUntrustedRoot -> true
+    | PkixCycleDetected, PkixCycleDetected -> true
+    | PkixCertificateRevoked, PkixCertificateRevoked -> true
+    | PkixMalformedCrl, PkixMalformedCrl -> true
+    | PkixCrlExpired, PkixCrlExpired -> true
+    | PkixMalformedOcsp, PkixMalformedOcsp -> true
+    | PkixOcspExpired, PkixOcspExpired -> true
+    | PkixOcspStatusUnknown, PkixOcspStatusUnknown -> true
+    | PkixMtcVerificationFailed, PkixMtcVerificationFailed -> true
+    | _ -> false
+
+// Full typed error equality (zero collapsed error-code projection).
+let exactPkcsErrorEquals (a: PkcsError) (b: PkcsError) : bool =
+    match a, b with
+    | PkcsAsn1Error x, PkcsAsn1Error y -> x = y
+    | PkcsPkixError x, PkcsPkixError y -> exactPkixErrorEquals x y
+    | PkcsPolicyRejected x, PkcsPolicyRejected y -> x = y
+    | PkcsUnsupportedVersion, PkcsUnsupportedVersion -> true
+    | PkcsUnsupportedAlgorithm, PkcsUnsupportedAlgorithm -> true
+    | PkcsAlgorithmMismatch, PkcsAlgorithmMismatch -> true
+    | PkcsMalformedKey, PkcsMalformedKey -> true
+    | PkcsMalformedCsr, PkcsMalformedCsr -> true
+    | PkcsKeyConsistencyMismatch, PkcsKeyConsistencyMismatch -> true
+    | PkcsInvalidLength, PkcsInvalidLength -> true
+    | PkcsInvalidOctet, PkcsInvalidOctet -> true
+    | PkcsBufferTooSmall, PkcsBufferTooSmall -> true
+    | PkcsDuplicateAttribute, PkcsDuplicateAttribute -> true
+    | PkcsDuplicateExtension, PkcsDuplicateExtension -> true
+    | PkcsMalformedExtension, PkcsMalformedExtension -> true
+    | PkcsSignatureInvalid, PkcsSignatureInvalid -> true
+    | PkcsCryptoFailed, PkcsCryptoFailed -> true
+    | PkcsFnDsaAdmissibilityRejected, PkcsFnDsaAdmissibilityRejected -> true
+    | _ -> false
+
+let isExactPkcsErr (expected: PkcsError) (res: Result<'T, PkcsError>) : bool =
+    match res with
+    | Ok _ -> false
+    | Error e -> exactPkcsErrorEquals e expected && Pkcs.pkcsErrCode e = Pkcs.pkcsErrCode expected
+
+let recordCheck (counts: int array) (name: string) (cond: bool) : unit =
+    if cond then
+        counts.[0] <- counts.[0] + 1
+    else
+        counts.[1] <- counts.[1] + 1
+        Console.writeln $"FAIL: {name}"
+
+let concatTwo (a: int array) (b: int array) : int array =
+    let out : int array = Array.zeroCreate (a.Length + b.Length)
+    let mutable i = 0
+    while i < a.Length do out.[i] <- a.[i]; i <- i + 1
+    i <- 0
+    while i < b.Length do out.[a.Length + i] <- b.[i]; i <- i + 1
+    out
+
+// Minimal DER TLV wrapper for crafting adversarial non-canonical fixtures (bypasses DerCodec canonical check).
+let wrapRawTagAndLen (tag: int) (body: int array) : int array =
+    let n = body.Length
+    let hdrLen = if n < 128 then 2 elif n < 256 then 3 else 4
+    let out : int array = Array.zeroCreate (hdrLen + n)
+    out.[0] <- tag
+    if n < 128 then out.[1] <- n
+    elif n < 256 then out.[1] <- 0x81; out.[2] <- n
+    else out.[1] <- 0x82; out.[2] <- (n >>> 8) &&& 255; out.[3] <- n &&& 255
+    let mutable i = 0
+    while i < n do out.[hdrLen + i] <- body.[i]; i <- i + 1
+    out
+
+// Helper: wrap arbitrary raw PKCS#8 OneAsymmetricKey for negative structural/OID tests (verifies every write/copy step).
+let buildCustomPkcs8Der (ver: int) (oidBytes: int array) (addNullParam: bool) (innerPriv: int array) (addPublicKeyBitStr: bool) (pkBytes: int array) : int array =
+    match DerCodec.initWriter 64, DerCodec.initWriter (256 + innerPriv.Length + pkBytes.Length), DerCodec.initWriter (320 + innerPriv.Length + pkBytes.Length) with
+    | Ok algW, Ok bodyW, Ok outW ->
+        let mutable ok = match DerCodec.writeOidBytes algW (toRo oidBytes) with | Ok () -> true | Error _ -> false
+        if ok && addNullParam then
+            ok <- match DerCodec.writeNull algW with | Ok () -> true | Error _ -> false
+        let algTmp : int array = Array.zeroCreate (DerCodec.writerLength algW)
+        if ok then ok <- match DerCodec.copyWriterInto algW (View.ofArray algTmp) with | Ok _ -> true | Error _ -> false
+        let verArr : int array = [ ver ]
+        if ok then ok <- match DerCodec.writeIntegerBytes bodyW (toRo verArr) with | Ok () -> true | Error _ -> false
+        if ok then ok <- match DerCodec.writeSequence bodyW (toRo algTmp) with | Ok () -> true | Error _ -> false
+        if ok then ok <- match DerCodec.writeOctetString bodyW (toRo innerPriv) with | Ok () -> true | Error _ -> false
+        if ok && addPublicKeyBitStr then
+            let bs : int array = Array.zeroCreate (1 + pkBytes.Length)
+            bs.[0] <- 0
+            let mutable i = 0
+            while i < pkBytes.Length do bs.[1 + i] <- pkBytes.[i]; i <- i + 1
+            ok <- match DerCodec.writeContextImplicitPrimitive bodyW 1 (toRo bs) with | Ok () -> true | Error _ -> false
+        let bodyTmp : int array = Array.zeroCreate (DerCodec.writerLength bodyW)
+        if ok then ok <- match DerCodec.copyWriterInto bodyW (View.ofArray bodyTmp) with | Ok _ -> true | Error _ -> false
+        if ok then ok <- match DerCodec.writeSequence outW (toRo bodyTmp) with | Ok () -> true | Error _ -> false
+        let res : int array = Array.zeroCreate (DerCodec.writerLength outW)
+        if ok then ok <- match DerCodec.copyWriterInto outW (View.ofArray res) with | Ok _ -> true | Error _ -> false
+        DerCodec.zeroizeWriter algW
+        DerCodec.zeroizeWriter bodyW
+        DerCodec.zeroizeWriter outW
+        Octets.zeroize (View.ofArray algTmp)
+        Octets.zeroize (View.ofArray bodyTmp)
+        if ok then res
+        else
+            Octets.zeroize (View.ofArray res)
+            Array.zeroCreate 0
+    | _ -> Array.zeroCreate 0
+
+// Helper: build valid DER Extensions SEQUENCE containing a DNS SAN extension (verifies every write/copy step).
+let buildSanExtensionsDer (dnsStr: string) (duplicate: bool) : int array =
+    let dnsBytes = asciiBytes dnsStr
+    match DerCodec.initWriter 128, DerCodec.initWriter 144, DerCodec.initWriter 200, DerCodec.initWriter 512, DerCodec.initWriter 544 with
+    | Ok gnW, Ok gnSeqW, Ok extW, Ok seqW, Ok outW ->
+        let mutable ok = match DerCodec.writeContextImplicitPrimitive gnW 2 (toRo dnsBytes) with | Ok () -> true | Error _ -> false
+        let gnTmp : int array = Array.zeroCreate (DerCodec.writerLength gnW)
+        if ok then ok <- match DerCodec.copyWriterInto gnW (View.ofArray gnTmp) with | Ok _ -> true | Error _ -> false
+        if ok then ok <- match DerCodec.writeSequence gnSeqW (toRo gnTmp) with | Ok () -> true | Error _ -> false
+        let gnSeqTmp : int array = Array.zeroCreate (DerCodec.writerLength gnSeqW)
+        if ok then ok <- match DerCodec.copyWriterInto gnSeqW (View.ofArray gnSeqTmp) with | Ok _ -> true | Error _ -> false
+        let sanOid : int array = [ 0x55; 0x1D; 0x11 ]
+        if ok then ok <- match DerCodec.writeOidBytes extW (toRo sanOid) with | Ok () -> true | Error _ -> false
+        if ok then ok <- match DerCodec.writeOctetString extW (toRo gnSeqTmp) with | Ok () -> true | Error _ -> false
+        let extTmp : int array = Array.zeroCreate (DerCodec.writerLength extW)
+        if ok then ok <- match DerCodec.copyWriterInto extW (View.ofArray extTmp) with | Ok _ -> true | Error _ -> false
+        if ok then ok <- match DerCodec.writeSequence seqW (toRo extTmp) with | Ok () -> true | Error _ -> false
+        if ok && duplicate then
+            ok <- match DerCodec.writeSequence seqW (toRo extTmp) with | Ok () -> true | Error _ -> false
+        let seqTmp : int array = Array.zeroCreate (DerCodec.writerLength seqW)
+        if ok then ok <- match DerCodec.copyWriterInto seqW (View.ofArray seqTmp) with | Ok _ -> true | Error _ -> false
+        if ok then ok <- match DerCodec.writeSequence outW (toRo seqTmp) with | Ok () -> true | Error _ -> false
+        let res : int array = Array.zeroCreate (DerCodec.writerLength outW)
+        if ok then ok <- match DerCodec.copyWriterInto outW (View.ofArray res) with | Ok _ -> true | Error _ -> false
+        if ok then res else Array.zeroCreate 0
+    | _ -> Array.zeroCreate 0
+
+// Top-level helpers for RFC 5958 [0] IMPLICIT Attributes controls (verifies every write/copy step).
+let buildAttrSeqWithVal (oid: int array) (valStr: string) : int array =
+    match DerCodec.initWriter 64, DerCodec.initWriter 80, DerCodec.initWriter 32 with
+    | Ok w1, Ok w2, Ok sw ->
+        let valBytes = asciiBytes valStr
+        let mutable ok = match DerCodec.writeUtf8String sw (toRo valBytes) with | Ok () -> true | Error _ -> false
+        let sTmp : int array = Array.zeroCreate (DerCodec.writerLength sw)
+        if ok then ok <- match DerCodec.copyWriterInto sw (View.ofArray sTmp) with | Ok _ -> true | Error _ -> false
+        if ok then ok <- match DerCodec.writeOidBytes w1 (toRo oid) with | Ok () -> true | Error _ -> false
+        if ok then ok <- match DerCodec.writeSetOf w1 (toRo sTmp) with | Ok () -> true | Error _ -> false
+        let aTmp : int array = Array.zeroCreate (DerCodec.writerLength w1)
+        if ok then ok <- match DerCodec.copyWriterInto w1 (View.ofArray aTmp) with | Ok _ -> true | Error _ -> false
+        if ok then ok <- match DerCodec.writeSequence w2 (toRo aTmp) with | Ok () -> true | Error _ -> false
+        let out : int array = Array.zeroCreate (DerCodec.writerLength w2)
+        if ok then ok <- match DerCodec.copyWriterInto w2 (View.ofArray out) with | Ok _ -> true | Error _ -> false
+        if ok then out else Array.zeroCreate 0
+    | _ -> Array.zeroCreate 0
+
+let buildRawAttrSeqWithNonCanonBool (oid: int array) : int array =
+    // SEQUENCE { OID, SET { BOOLEAN 0x01 (non-canonical!) } }
+    let oidTlv = wrapRawTagAndLen 0x06 oid
+    let badBool : int array = [ 0x01; 0x01; 0x01 ]
+    let setTlv = wrapRawTagAndLen 0x31 badBool
+    wrapRawTagAndLen 0x30 (concatTwo oidTlv setTlv)
+
+let wrapPkcs8WithRawAttrs (oidAlg: int array) (seedInner: int array) (attrsBody: int array) : int array =
+    let verTlv : int array = [ 0x02; 0x01; 0x00 ]
+    let algTlv = wrapRawTagAndLen 0x30 (wrapRawTagAndLen 0x06 oidAlg)
+    let privTlv = wrapRawTagAndLen 0x04 seedInner
+    let attrTlv = wrapRawTagAndLen 0xA0 attrsBody
+    let b1 = concatTwo verTlv algTlv
+    let b2 = concatTwo b1 privTlv
+    let b3 = concatTwo b2 attrTlv
+    wrapRawTagAndLen 0x30 b3
+
+// Build a validly ML-DSA-87 signed CSR with customizable subject DER, optional NULL AlgorithmIdentifier params, and raw [0] attributes.
+let buildSignedMlDsa87CsrCustom (pk87: int array) (sk87: int array) (subjSlice: int array) (spkiNullParam: bool) (sigAlgNullParam: bool) (rawAttrsBody: int array) : int array =
+    let oid87 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03; 0x13 ]
+    let oidTlv = wrapRawTagAndLen 0x06 oid87
+    let nullTlv : int array = [ 0x05; 0x00 ]
+    let spkiAlgTlv = wrapRawTagAndLen 0x30 (if spkiNullParam then concatTwo oidTlv nullTlv else oidTlv)
+    let sigAlgTlv = wrapRawTagAndLen 0x30 (if sigAlgNullParam then concatTwo oidTlv nullTlv else oidTlv)
+    let bsBody : int array = Array.zeroCreate (1 + pk87.Length)
+    bsBody.[0] <- 0
+    let mutable i = 0
+    while i < pk87.Length do bsBody.[1 + i] <- pk87.[i]; i <- i + 1
+    let spkiTlv = wrapRawTagAndLen 0x30 (concatTwo spkiAlgTlv (wrapRawTagAndLen 0x03 bsBody))
+    let verTlv : int array = [ 0x02; 0x01; 0x00 ]
+    let attrTlv = wrapRawTagAndLen 0xA0 rawAttrsBody
+    let cri = wrapRawTagAndLen 0x30 (concatTwo (concatTwo verTlv subjSlice) (concatTwo spkiTlv attrTlv))
+    let p87 = mlDsaParamsOf MlDsa87Param
+    let sig87 : int array = Array.zeroCreate p87.SignatureBytes
+    let emptyCtx : int array = Array.zeroCreate 0
+    let rnd32 = makeDetBytes 93 32
+    match MlDsa.signPureInternal MlDsa87Param (toRo sk87) (toRo cri) (toRo emptyCtx) (toRo rnd32) (View.ofArray sig87) with
+    | Error _ ->
+        Octets.zeroize (View.ofArray sig87)
+        Array.zeroCreate 0
+    | Ok () ->
+        let sigBs : int array = Array.zeroCreate (1 + sig87.Length)
+        sigBs.[0] <- 0
+        i <- 0
+        while i < sig87.Length do sigBs.[1 + i] <- sig87.[i]; i <- i + 1
+        wrapRawTagAndLen 0x30 (concatTwo cri (concatTwo sigAlgTlv (wrapRawTagAndLen 0x03 sigBs)))
+
+// Build a validly ML-DSA-87 signed CSR with arbitrary raw [0] IMPLICIT attribute body (for parse-side negative controls!).
+let buildSignedMlDsa87CsrWithRawAttr (pk87: int array) (sk87: int array) (rawAttrsBody: int array) : int array =
+    let cnDer : int array = Array.zeroCreate 128
+    let cnBytes = asciiBytes "parse-side-neg.test"
+    let cnLen = match Pkcs10.buildCommonNameDerInto (toRo cnBytes) (View.ofArray cnDer) with | Ok n -> n | Error _ -> 0
+    let subjSlice : int array = Array.zeroCreate cnLen
+    let mutable i = 0
+    while i < cnLen do subjSlice.[i] <- cnDer.[i]; i <- i + 1
+    buildSignedMlDsa87CsrCustom pk87 sk87 subjSlice false false rawAttrsBody
+
+let wrapExtReqAttrRaw (extsDer: int array) : int array =
+    let extReqOid : int array = [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x09; 0x0E ]
+    let oidTlv = wrapRawTagAndLen 0x06 extReqOid
+    let setTlv = wrapRawTagAndLen 0x31 extsDer
+    wrapRawTagAndLen 0x30 (concatTwo oidTlv setTlv)
+
+// 1. ML-KEM-768 and ML-KEM-1024 PKCS#8 positive + cryptographic encaps/decaps + zeroization controls.
+let runMlKemPkcs8Controls (counts: int array) : unit =
+    // Direct Asn1.retireDecoder BoundData zeroization control (Codex B1)
+    let rawSecret = makeDetBytes 99 64
+    let asn1ZeroOk =
+        match Asn1.initDecoderForSlice (toRo rawSecret) with
+        | Ok dec ->
+            let activeBefore = Asn1.isActive dec && not (Asn1.isRetiredAndZeroized dec)
+            Asn1.retireDecoder dec
+            activeBefore && not (Asn1.isActive dec) && Asn1.isRetiredAndZeroized dec
+        | Error _ -> false
+    recordCheck counts "asn1_retire_zeroizes_bound_data" asn1ZeroOk
+
+    let seed768 = makeDetBytes 71 64
+    let sz768 = mlKemSizes MlKem768Param
+    let ek768 : int array = Array.zeroCreate sz768.EncapsulationKeyBytes
+    let dk768 : int array = Array.zeroCreate sz768.DecapsulationKeyBytes
+    let kg768Ok = match MlKem.keygenInternal MlKem768Param (View.slice 0 31 (toRo seed768)) (View.slice 32 63 (toRo seed768)) (View.ofArray ek768) (View.ofArray dk768) with | Ok () -> true | Error _ -> false
+    recordCheck counts "mlkem768_keygen" kg768Ok
+
+    let derBuf : int array = Array.zeroCreate 8192
+    let pemBuf : int array = Array.zeroCreate 16384
+    match Pkcs8.encodeMlKemPkcs8DerInto Policy.defaultOptions false Pkcs8FormatSeedOnly (toRo seed768) (toRo dk768) false (View.ofArray derBuf) with
+    | Error _ -> recordCheck counts "mlkem768_seed_encode" false
+    | Ok nSeed ->
+        recordCheck counts "mlkem768_seed_encode" (nSeed > 0)
+        let derV = slicePrefix derBuf nSeed
+        let pemLen = match Pkcs8.encodePkcs8PemFromDerInto derV (View.ofArray pemBuf) with | Ok m -> m | Error _ -> 0
+        recordCheck counts "mlkem768_seed_pem_encode" (nSeed > 0 && pemLen > 0)
+        let pemV = slicePrefix pemBuf pemLen
+        match (if pemLen > 0 then Pkcs8.decodePkcs8Pem Policy.defaultOptions pemV else Error PkcsMalformedKey) with
+        | Error _ -> recordCheck counts "mlkem768_seed_pem_decode" false
+        | Ok k ->
+            let dkDec : int array = Array.zeroCreate sz768.DecapsulationKeyBytes
+            let ekDec : int array = Array.zeroCreate sz768.EncapsulationKeyBytes
+            let sDec : int array = Array.zeroCreate 64
+            let cpOk =
+                match Pkcs8.copySeedInto k (View.ofArray sDec), Pkcs8.copyExpandedKeyInto k (View.ofArray dkDec), Pkcs8.copyPublicKeyInto k (View.ofArray ekDec) with
+                | Ok 64, Ok dLen, Ok eLen ->
+                    dLen = sz768.DecapsulationKeyBytes && eLen = sz768.EncapsulationKeyBytes
+                    && Octets.constantTimeEqual (toRo sDec) (toRo seed768)
+                    && Octets.constantTimeEqual (toRo dkDec) (toRo dk768)
+                    && Octets.constantTimeEqual (toRo ekDec) (toRo ek768)
+                | _ -> false
+            recordCheck counts "mlkem768_seed_pem_decode" (Pkcs.pkcsAlgCode (Pkcs8.decodedAlgorithm k) = 768 && Pkcs8.decodedFormat k = Pkcs8FormatSeedOnly && cpOk)
+            let ct : int array = Array.zeroCreate sz768.CiphertextBytes
+            let ss1 : int array = Array.zeroCreate 32
+            let ss2 : int array = Array.zeroCreate 32
+            let m32 = makeDetBytes 77 32
+            let kemRt =
+                match MlKem.encapsInternal MlKem768Param (toRo ekDec) (toRo m32) (View.ofArray ct) (View.ofArray ss1), MlKem.decapsInternal MlKem768Param (toRo dkDec) (toRo ct) (View.ofArray ss2) with
+                | Ok (), Ok () -> Octets.constantTimeEqual (toRo ss1) (toRo ss2)
+                | _ -> false
+            recordCheck counts "mlkem768_decoded_kem_roundtrip" kemRt
+            Octets.zeroize (View.ofArray sDec)
+            Octets.zeroize (View.ofArray dkDec)
+            Octets.zeroize (View.ofArray ss1)
+            Octets.zeroize (View.ofArray ss2)
+            // Deterministic zeroization check across ALL THREE held key buffers (Seed, Expanded, PublicKey):
+            // Pre-poison destination buffers and require Ok <exactLen> so a failing copy can never pass!
+            Pkcs8.zeroizePkcs8Key k
+            let sAfter : int array = Array.zeroCreate 64
+            let dAfter : int array = Array.zeroCreate sz768.DecapsulationKeyBytes
+            let pAfter : int array = Array.zeroCreate sz768.EncapsulationKeyBytes
+            fillPoison sAfter
+            fillPoison dAfter
+            fillPoison pAfter
+            let sZeroOk = match Pkcs8.copySeedInto k (View.ofArray sAfter) with | Ok n -> n = 64 && isAllZero sAfter | Error _ -> false
+            let dZeroOk = match Pkcs8.copyExpandedKeyInto k (View.ofArray dAfter) with | Ok n -> n = sz768.DecapsulationKeyBytes && isAllZero dAfter | Error _ -> false
+            let pZeroOk = match Pkcs8.copyPublicKeyInto k (View.ofArray pAfter) with | Ok n -> n = sz768.EncapsulationKeyBytes && isAllZero pAfter | Error _ -> false
+            recordCheck counts "mlkem768_zeroize_clears_seed" sZeroOk
+            recordCheck counts "mlkem768_zeroize_clears_expanded" dZeroOk
+            recordCheck counts "mlkem768_zeroize_clears_pubkey" pZeroOk
+            Octets.zeroize (View.ofArray sAfter)
+            Octets.zeroize (View.ofArray dAfter)
+            Octets.zeroize (View.ofArray pAfter)
+        recordCheck counts "mlkem768_cnsa20_blocked" (isExactPkcsErr (PkcsPolicyRejected ErrBlockedByProfile) (Pkcs8.decodePkcs8Der Policy.cnsa20Options derV))
+
+    // ML-KEM-768 expanded-only + corrupted H(ek) negative
+    match Pkcs8.encodeMlKemPkcs8DerInto Policy.defaultOptions false Pkcs8FormatExpandedOnly (toRo seed768) (toRo dk768) false (View.ofArray derBuf) with
+    | Error _ -> recordCheck counts "mlkem768_expanded_rt" false
+    | Ok nExp ->
+        let derV = View.slice 0 (nExp - 1) (toRo derBuf)
+        let expOk =
+            match Pkcs8.decodePkcs8Der Policy.defaultOptions derV with
+            | Ok k ->
+                let ok = Pkcs8.decodedFormat k = Pkcs8FormatExpandedOnly && not (Pkcs8.hasSeed k) && Pkcs8.hasPublicKey k
+                Pkcs8.zeroizePkcs8Key k
+                ok
+            | Error _ -> false
+        recordCheck counts "mlkem768_expanded_rt" expOk
+        derBuf.[nExp - 40] <- derBuf.[nExp - 40] ^^^ 1
+        recordCheck counts "mlkem768_expanded_corrupt_h_ek" (isExactPkcsErr PkcsKeyConsistencyMismatch (Pkcs8.decodePkcs8Der Policy.defaultOptions (View.slice 0 (nExp - 1) (toRo derBuf))))
+
+    // ML-KEM-1024 both (seed+expanded) + v2 [1] publicKey under CNSA-2.0
+    let seed1024 = makeDetBytes 104 64
+    let sz1024 = mlKemSizes MlKem1024Param
+    let ek1024 : int array = Array.zeroCreate sz1024.EncapsulationKeyBytes
+    let dk1024 : int array = Array.zeroCreate sz1024.DecapsulationKeyBytes
+    let kg1024Ok = match MlKem.keygenInternal MlKem1024Param (View.slice 0 31 (toRo seed1024)) (View.slice 32 63 (toRo seed1024)) (View.ofArray ek1024) (View.ofArray dk1024) with | Ok () -> true | Error _ -> false
+    match Pkcs8.encodeMlKemPkcs8DerInto Policy.cnsa20Options true Pkcs8FormatSeedAndExpanded (toRo seed1024) (toRo dk1024) true (View.ofArray derBuf) with
+    | Error _ -> recordCheck counts "mlkem1024_both_v2_cnsa20" false
+    | Ok nBoth ->
+        let derV = View.slice 0 (nBoth - 1) (toRo derBuf)
+        let bothOk =
+            kg1024Ok &&
+            (match Pkcs8.decodePkcs8Der Policy.cnsa20Options derV with
+             | Ok k ->
+                 let ok = Pkcs.pkcsAlgCode (Pkcs8.decodedAlgorithm k) = 1024 && Pkcs8.decodedVersion k = 1 && Pkcs8.hasEmbeddedPublicKey k && Pkcs8.decodedFormat k = Pkcs8FormatSeedAndExpanded
+                 Pkcs8.zeroizePkcs8Key k
+                 ok
+             | Error _ -> false)
+        recordCheck counts "mlkem1024_both_v2_cnsa20" bothOk
+        derBuf.[nBoth - 1] <- derBuf.[nBoth - 1] ^^^ 1
+        recordCheck counts "mlkem1024_v2_pk_mismatch" (kg1024Ok && isExactPkcsErr PkcsKeyConsistencyMismatch (Pkcs8.decodePkcs8Der Policy.cnsa20Options (View.slice 0 (nBoth - 1) (toRo derBuf))))
+
+    // Corrupt expanded dk on encode both -> PkcsKeyConsistencyMismatch AND wipes poisoned outDer!
+    dk1024.[0] <- dk1024.[0] ^^^ 1
+    fillPoison derBuf
+    let badEncRes = Pkcs8.encodeMlKemPkcs8DerInto Policy.cnsa20Options true Pkcs8FormatSeedAndExpanded (toRo seed1024) (toRo dk1024) false (View.ofArray derBuf)
+    recordCheck counts "mlkem1024_both_mismatch_zeroizes_out" (kg1024Ok && isExactPkcsErr PkcsKeyConsistencyMismatch badEncRes && isAllZero derBuf)
+
+    // ML-KEM truncated seed (63 bytes) -> PkcsInvalidLength (guard truncKemDer.Length > 0 so empty input cannot pass!)
+    let truncKemSeed = makeDetBytes 63 63
+    let oidKem768 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x04; 0x02 ]
+    let truncKemInner = wrapRawTagAndLen 0x80 truncKemSeed
+    let emptyArr : int array = Array.zeroCreate 0
+    let truncKemDer = buildCustomPkcs8Der 0 oidKem768 false truncKemInner false emptyArr
+    recordCheck counts "mlkem768_neg_truncated_seed" (truncKemDer.Length > 0 && isExactPkcsErr PkcsInvalidLength (Pkcs8.decodePkcs8Der Policy.defaultOptions (toRo truncKemDer)))
+
+// 2. ML-DSA-44/65/87 PKCS#8 positive & negative controls.
+let runMlDsaPkcs8Controls (counts: int array) : unit =
+    let seed44 = makeDetBytes 44 32
+    let p44 = mlDsaParamsOf MlDsa44Param
+    let pk44 : int array = Array.zeroCreate p44.PublicKeyBytes
+    let sk44 : int array = Array.zeroCreate p44.SecretKeyBytes
+    let kg44Ok = match MlDsa.keygenInternal MlDsa44Param (toRo seed44) (View.ofArray pk44) (View.ofArray sk44) with | Ok () -> true | Error _ -> false
+
+    let derBuf : int array = Array.zeroCreate 10240
+    match Pkcs8.encodeMlDsaPkcs8DerInto Policy.defaultOptions MlDsa44Param Pkcs8FormatSeedOnly (toRo seed44) (toRo sk44) false (View.ofArray derBuf) with
+    | Error _ -> recordCheck counts "mldsa44_seed_rt" false
+    | Ok n ->
+        let derV = View.slice 0 (n - 1) (toRo derBuf)
+        let ok44 =
+            kg44Ok &&
+            (match Pkcs8.decodePkcs8Der Policy.defaultOptions derV with
+             | Ok k ->
+                 let skDec : int array = Array.zeroCreate p44.SecretKeyBytes
+                 let ok =
+                     Pkcs.pkcsAlgCode (Pkcs8.decodedAlgorithm k) = 17
+                     && Pkcs8.decodedFormat k = Pkcs8FormatSeedOnly
+                     && (match Pkcs8.copyExpandedKeyInto k (View.ofArray skDec) with | Ok m -> m = p44.SecretKeyBytes && Octets.constantTimeEqual (toRo skDec) (toRo sk44) | Error _ -> false)
+                 Octets.zeroize (View.ofArray skDec)
+                 Pkcs8.zeroizePkcs8Key k
+                 ok
+             | Error _ -> false)
+        recordCheck counts "mldsa44_seed_rt" ok44
+        recordCheck counts "mldsa44_cnsa20_blocked" (kg44Ok && isExactPkcsErr (PkcsPolicyRejected ErrBlockedByProfile) (Pkcs8.decodePkcs8Der Policy.cnsa20Options derV))
+
+    let seed87 = makeDetBytes 87 32
+    let p87 = mlDsaParamsOf MlDsa87Param
+    let pk87 : int array = Array.zeroCreate p87.PublicKeyBytes
+    let sk87 : int array = Array.zeroCreate p87.SecretKeyBytes
+    let kg87Ok = match MlDsa.keygenInternal MlDsa87Param (toRo seed87) (View.ofArray pk87) (View.ofArray sk87) with | Ok () -> true | Error _ -> false
+    match Pkcs8.encodeMlDsaPkcs8DerInto Policy.cnsa20Options MlDsa87Param Pkcs8FormatSeedAndExpanded (toRo seed87) (toRo sk87) true (View.ofArray derBuf) with
+    | Error _ -> recordCheck counts "mldsa87_both_v2_cnsa20" false
+    | Ok n ->
+        let derV = View.slice 0 (n - 1) (toRo derBuf)
+        let ok87 =
+            kg87Ok &&
+            (match Pkcs8.decodePkcs8Der Policy.cnsa20Options derV with
+             | Ok k ->
+                 let ok = Pkcs.pkcsAlgCode (Pkcs8.decodedAlgorithm k) = 19 && Pkcs8.decodedVersion k = 1 && Pkcs8.hasEmbeddedPublicKey k
+                 Pkcs8.zeroizePkcs8Key k
+                 ok
+             | Error _ -> false)
+        recordCheck counts "mldsa87_both_v2_cnsa20" ok87
+        // Flip 1 bit inside encoded expandedSk (offset 80, after seed so derived pk matches [1] publicKey) -> isolates skMatch!
+        derBuf.[80] <- derBuf.[80] ^^^ 1
+        recordCheck counts "mldsa87_both_seed_mismatch" (kg87Ok && isExactPkcsErr PkcsKeyConsistencyMismatch (Pkcs8.decodePkcs8Der Policy.cnsa20Options (View.slice 0 (n - 1) (toRo derBuf))))
+
+    let seed65 = makeDetBytes 65 32
+    let p65 = mlDsaParamsOf MlDsa65Param
+    let pk65 : int array = Array.zeroCreate p65.PublicKeyBytes
+    let sk65 : int array = Array.zeroCreate p65.SecretKeyBytes
+    let kg65Ok = match MlDsa.keygenInternal MlDsa65Param (toRo seed65) (View.ofArray pk65) (View.ofArray sk65) with | Ok () -> true | Error _ -> false
+    let expInner : int array =
+        match DerCodec.initWriter (p65.SecretKeyBytes + 16) with
+        | Ok expW ->
+            let r =
+                match DerCodec.writeOctetString expW (toRo sk65) with
+                | Error _ -> Array.zeroCreate 0
+                | Ok () ->
+                    let tmp : int array = Array.zeroCreate (DerCodec.writerLength expW)
+                    match DerCodec.copyWriterInto expW (View.ofArray tmp) with
+                    | Ok _ -> tmp
+                    | Error _ ->
+                        Octets.zeroize (View.ofArray tmp)
+                        Array.zeroCreate 0
+            DerCodec.zeroizeWriter expW
+            r
+        | Error _ -> Array.zeroCreate 0
+    let oid65 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03; 0x12 ]
+    let v2ExpDer = buildCustomPkcs8Der 1 oid65 false expInner true pk65
+    let expInnerLen = expInner.Length
+    Octets.zeroize (View.ofArray expInner)
+    let exp65Ok =
+        kg65Ok && expInnerLen > 0 && v2ExpDer.Length > 0 &&
+        (match Pkcs8.decodePkcs8Der Policy.defaultOptions (toRo v2ExpDer) with
+         | Ok k ->
+             let ok = Pkcs.pkcsAlgCode (Pkcs8.decodedAlgorithm k) = 18 && Pkcs8.decodedFormat k = Pkcs8FormatExpandedOnly && Pkcs8.hasEmbeddedPublicKey k
+             Pkcs8.zeroizePkcs8Key k
+             ok
+         | Error _ -> false)
+    recordCheck counts "mldsa65_expanded_v2_tr_ok" exp65Ok
+    if v2ExpDer.Length > 0 then
+        v2ExpDer.[v2ExpDer.Length - 1] <- v2ExpDer.[v2ExpDer.Length - 1] ^^^ 1
+    recordCheck counts "mldsa65_expanded_v2_tr_mismatch" (kg65Ok && v2ExpDer.Length > 0 && isExactPkcsErr PkcsKeyConsistencyMismatch (Pkcs8.decodePkcs8Der Policy.defaultOptions (toRo v2ExpDer)))
+    recordCheck counts "mldsa65_cnsa20_blocked" (kg65Ok && v2ExpDer.Length > 0 && isExactPkcsErr (PkcsPolicyRejected ErrBlockedByProfile) (Pkcs8.decodePkcs8Der Policy.cnsa20Options (toRo v2ExpDer)))
+    Octets.zeroize (View.ofArray v2ExpDer)
+
+// 3. SLH-DSA & FN-DSA PKCS#8 controls (including strict NTRU f*G - g*F = q refusal of invalid non-keys!).
+let runSlhAndFnDsaPkcs8Controls (counts: int array) : unit =
+    let pSlh = slhDsaParamsOf SlhDsaSha2_128f
+    let n16 = pSlh.N
+    let s1 = makeDetBytes 21 n16
+    let s2 = makeDetBytes 22 n16
+    let s3 = makeDetBytes 23 n16
+    let pkSlh : int array = Array.zeroCreate pSlh.PublicKeyBytes
+    let skSlh : int array = Array.zeroCreate pSlh.SecretKeyBytes
+    let kgSlhOk = match SlhDsa.keygenInternal SlhDsaSha2_128f (toRo s1) (toRo s2) (toRo s3) (View.ofArray pkSlh) (View.ofArray skSlh) with | Ok () -> true | Error _ -> false
+    let derBuf : int array = Array.zeroCreate 4096
+    match Pkcs8.encodeSlhDsaPkcs8DerInto Policy.defaultOptions AlgSlhDsaSha2_128f (toRo skSlh) true (View.ofArray derBuf) with
+    | Error _ -> recordCheck counts "slhdsa_128f_pkcs8_rt" false
+    | Ok n ->
+        let derV = View.slice 0 (n - 1) (toRo derBuf)
+        let okSlh =
+            kgSlhOk &&
+            (match Pkcs8.decodePkcs8Der Policy.defaultOptions derV with
+             | Ok k ->
+                 let ok = Pkcs.pkcsAlgCode (Pkcs8.decodedAlgorithm k) = 21 && Pkcs8.decodedFormat k = Pkcs8FormatRawSlhDsa && Pkcs8.hasEmbeddedPublicKey k
+                 Pkcs8.zeroizePkcs8Key k
+                 ok
+             | Error _ -> false)
+        recordCheck counts "slhdsa_128f_pkcs8_rt" okSlh
+        recordCheck counts "slhdsa_128f_cnsa20_blocked" (isExactPkcsErr (PkcsPolicyRejected ErrBlockedByProfile) (Pkcs8.decodePkcs8Der Policy.cnsa20Options derV))
+    // Encode v1 (no [1] publicKey so pkMatch cannot shadow skMatch) and flip last byte of PK.root -> decode-side root check!
+    match Pkcs8.encodeSlhDsaPkcs8DerInto Policy.defaultOptions AlgSlhDsaSha2_128f (toRo skSlh) false (View.ofArray derBuf) with
+    | Error _ -> recordCheck counts "slhdsa_128f_decode_root_mismatch" false
+    | Ok n1 ->
+        derBuf.[n1 - 1] <- derBuf.[n1 - 1] ^^^ 1
+        recordCheck counts "slhdsa_128f_decode_root_mismatch" (isExactPkcsErr PkcsKeyConsistencyMismatch (Pkcs8.decodePkcs8Der Policy.defaultOptions (View.slice 0 (n1 - 1) (toRo derBuf))))
+    // Tamper PK.root on encode -> PkcsKeyConsistencyMismatch
+    skSlh.[pSlh.SecretKeyBytes - 1] <- skSlh.[pSlh.SecretKeyBytes - 1] ^^^ 1
+    recordCheck counts "slhdsa_128f_root_mismatch" (isExactPkcsErr PkcsKeyConsistencyMismatch (Pkcs8.encodeSlhDsaPkcs8DerInto Policy.defaultOptions AlgSlhDsaSha2_128f (toRo skSlh) false (View.ofArray derBuf)))
+
+    // FN-DSA-512 & FN-DSA-1024 negative non-key controls (Claude Code B1: f=1,g=1,F=0 violates f*G - g*F = q and MUST be rejected!)
+    let f512 : int array = Array.zeroCreate 512
+    let g512 : int array = Array.zeroCreate 512
+    let bigF512 : int array = Array.zeroCreate 512
+    f512.[0] <- 1
+    g512.[0] <- 1
+    let fnDer : int array = Array.zeroCreate 4096
+    fillPoison fnDer
+    recordCheck counts "fndsa512_invalid_ntru_rejected" (isExactPkcsErr PkcsKeyConsistencyMismatch (Pkcs8.encodeFnDsaPkcs8DerInto Policy.defaultOptions FnDsa512Param (toRo f512) (toRo g512) (toRo bigF512) false (View.ofArray fnDer)) && isAllZero fnDer)
+    f512.[0] <- 0
+    recordCheck counts "fndsa512_noninvertible_f" (isExactPkcsErr PkcsKeyConsistencyMismatch (Pkcs8.encodeFnDsaPkcs8DerInto Policy.defaultOptions FnDsa512Param (toRo f512) (toRo g512) (toRo bigF512) false (View.ofArray fnDer)))
+    f512.[0] <- -32
+    recordCheck counts "fndsa512_forbidden_coeff" (isExactPkcsErr PkcsMalformedKey (Pkcs8.encodeFnDsaPkcs8DerInto Policy.defaultOptions FnDsa512Param (toRo f512) (toRo g512) (toRo bigF512) false (View.ofArray fnDer)))
+    let f1024 : int array = Array.zeroCreate 1024
+    let g1024 : int array = Array.zeroCreate 1024
+    let bigF1024 : int array = Array.zeroCreate 1024
+    f1024.[0] <- 1
+    g1024.[0] <- 1
+    let fn1024Der : int array = Array.zeroCreate 6144
+    recordCheck counts "fndsa1024_invalid_ntru_rejected" (isExactPkcsErr PkcsKeyConsistencyMismatch (Pkcs8.encodeFnDsaPkcs8DerInto Policy.defaultOptions FnDsa1024Param (toRo f1024) (toRo g1024) (toRo bigF1024) false (View.ofArray fn1024Der)))
+
+// 3b. FN-DSA-512 G-range & decode-side malformed-key controls (kept separate for Alex#78 <= 16 arrays).
+let runFnDsaDecodeAndRangeControls (counts: int array) : unit =
+    // Valid packed coeffs f=[1,0..], g=[10,0..], F=[20,0..] -> G = h*F = 200 > 127 -> PkcsMalformedKey (distinct from NTRU mismatch!).
+    let f512 : int array = Array.zeroCreate 512
+    let g512 : int array = Array.zeroCreate 512
+    let bigF512 : int array = Array.zeroCreate 512
+    f512.[0] <- 1
+    g512.[0] <- 10
+    bigF512.[0] <- 20
+    let fnDer : int array = Array.zeroCreate 4096
+    recordCheck counts "fndsa512_G_out_of_range_rejected" (isExactPkcsErr PkcsMalformedKey (Pkcs8.encodeFnDsaPkcs8DerInto Policy.defaultOptions FnDsa512Param (toRo f512) (toRo g512) (toRo bigF512) false (View.ofArray fnDer)))
+    let oidFn512 : int array = [ 0x2B; 0xCE; 0x0F; 0x03; 0x10 ]
+    let emptyArr : int array = Array.zeroCreate 0
+    // Decode-side wrong header byte (0x58 instead of 0x59) -> PkcsMalformedKey
+    let rawFn : int array = Array.zeroCreate 1281
+    rawFn.[0] <- 0x58
+    recordCheck counts "fndsa512_decode_wrong_header" (isExactPkcsErr PkcsMalformedKey (Pkcs8.decodePkcs8Der Policy.defaultOptions (toRo (buildCustomPkcs8Der 0 oidFn512 false rawFn false emptyArr))))
+    // Decode-side forbidden 6-bit coeff (-32 = 0b100000 in top 6 bits of rawFn.[1]) -> PkcsMalformedKey
+    rawFn.[0] <- 0x59
+    rawFn.[1] <- 0x80
+    recordCheck counts "fndsa512_decode_forbidden_coeff" (isExactPkcsErr PkcsMalformedKey (Pkcs8.decodePkcs8Der Policy.defaultOptions (toRo (buildCustomPkcs8Der 0 oidFn512 false rawFn false emptyArr))))
+    // Decode-side valid packed (f=[1,0..], g=[10,0..], F=[20,0..]) -> G = 200 > 127 -> PkcsMalformedKey
+    // 6-bit big-endian packing: f[0]=1 -> byte 1 = (1 <<< 2) = 0x04; g[0]=10 -> byte 385 = (10 <<< 2) = 0x28; F[0]=20 -> byte 769 = 20.
+    rawFn.[1] <- 0x04
+    rawFn.[385] <- 0x28
+    rawFn.[769] <- 20
+    recordCheck counts "fndsa512_decode_G_out_of_range" (isExactPkcsErr PkcsMalformedKey (Pkcs8.decodePkcs8Der Policy.defaultOptions (toRo (buildCustomPkcs8Der 0 oidFn512 false rawFn false emptyArr))))
+
+// 4. PKCS#8 structural, attribute, canonicality, zeroization, and policy negative controls.
+let runPkcs8NegativeControls (counts: int array) : unit =
+    let dummy32 = makeDetBytes 5 32
+    let emptyArr : int array = Array.zeroCreate 0
+    let oidRsa : int array = [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x01; 0x01 ]
+    recordCheck counts "pkcs8_neg_rsa_retired" (isExactPkcsErr (PkcsPolicyRejected ErrLegacyClassicalKeyRetired) (Pkcs8.decodePkcs8Der Policy.defaultOptions (toRo (buildCustomPkcs8Der 0 oidRsa false dummy32 false emptyArr))))
+    let oidEc : int array = [ 0x2A; 0x86; 0x48; 0xCE; 0x3D; 0x02; 0x01 ]
+    recordCheck counts "pkcs8_neg_ec_retired" (isExactPkcsErr (PkcsPolicyRejected ErrLegacyClassicalKeyRetired) (Pkcs8.decodePkcs8Der Policy.defaultOptions (toRo (buildCustomPkcs8Der 0 oidEc false dummy32 false emptyArr))))
+    let oidKem512 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x04; 0x01 ]
+    recordCheck counts "pkcs8_neg_mlkem512_excluded" (isExactPkcsErr (PkcsPolicyRejected ErrTierRedPermanentlyExcluded) (Pkcs8.decodePkcs8Der Policy.defaultOptions (toRo (buildCustomPkcs8Der 0 oidKem512 false dummy32 false emptyArr))))
+    let oidDsa44 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03; 0x11 ]
+    let seedInner = wrapRawTagAndLen 0x80 dummy32
+    recordCheck counts "pkcs8_neg_non_absent_params" (isExactPkcsErr PkcsMalformedKey (Pkcs8.decodePkcs8Der Policy.defaultOptions (toRo (buildCustomPkcs8Der 0 oidDsa44 true seedInner false emptyArr))))
+    recordCheck counts "pkcs8_neg_version_2" (isExactPkcsErr PkcsUnsupportedVersion (Pkcs8.decodePkcs8Der Policy.defaultOptions (toRo (buildCustomPkcs8Der 2 oidDsa44 false seedInner false emptyArr))))
+    let fakePk : int array = Array.zeroCreate 1312
+    recordCheck counts "pkcs8_neg_v0_with_publickey" (isExactPkcsErr PkcsMalformedKey (Pkcs8.decodePkcs8Der Policy.defaultOptions (toRo (buildCustomPkcs8Der 0 oidDsa44 false seedInner true fakePk))))
+    let truncSeed = makeDetBytes 6 31
+    let truncDsaDer = buildCustomPkcs8Der 0 oidDsa44 false (wrapRawTagAndLen 0x80 truncSeed) false emptyArr
+    recordCheck counts "pkcs8_neg_truncated_seed" (truncDsaDer.Length > 0 && isExactPkcsErr PkcsInvalidLength (Pkcs8.decodePkcs8Der Policy.defaultOptions (toRo truncDsaDer)))
+    let badPem = asciiBytes "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n"
+    recordCheck counts "pkcs8_neg_wrong_pem_label" (isExactPkcsErr (PkcsAsn1Error Asn1PemLabelMismatch) (Pkcs8.decodePkcs8Pem Policy.defaultOptions (toRo badPem)))
+    let tinyBuf : int array = Array.zeroCreate 8
+    fillPoison tinyBuf
+    let p44 = mlDsaParamsOf MlDsa44Param
+    let dummySk : int array = Array.zeroCreate p44.SecretKeyBytes
+    let smallRes = Pkcs8.encodeMlDsaPkcs8DerInto Policy.defaultOptions MlDsa44Param Pkcs8FormatSeedOnly (toRo dummy32) (toRo dummySk) false (View.ofArray tinyBuf)
+    recordCheck counts "pkcs8_neg_buf_too_small_zeroizes" (isExactPkcsErr PkcsBufferTooSmall smallRes && isAllZero tinyBuf)
+
+    // RFC 5958 [0] IMPLICIT Attributes controls (exact typed errors: duplicate, SET OF order, non-canonical generic value)
+    let attrOidA : int array = [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x09; 0x01 ]
+    let attrOidB : int array = [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x09; 0x02 ]
+    let a1 = buildAttrSeqWithVal attrOidA "a"
+    let a2 = buildAttrSeqWithVal attrOidB "a"
+    let a1Bigger = buildAttrSeqWithVal attrOidA "bb"
+    let okAttrRes =
+        match Pkcs8.decodePkcs8Der Policy.defaultOptions (toRo (wrapPkcs8WithRawAttrs oidDsa44 seedInner a1)) with
+        | Ok k -> Pkcs8.zeroizePkcs8Key k; true
+        | Error _ -> false
+    recordCheck counts "pkcs8_pos_valid_attr" okAttrRes
+    recordCheck counts "pkcs8_neg_dup_attr_oid" (isExactPkcsErr PkcsDuplicateAttribute (Pkcs8.decodePkcs8Der Policy.defaultOptions (toRo (wrapPkcs8WithRawAttrs oidDsa44 seedInner (concatTwo a1 a1Bigger)))))
+    recordCheck counts "pkcs8_neg_attr_non_canonical_order" (isExactPkcsErr (PkcsAsn1Error Asn1NonCanonicalSetOrder) (Pkcs8.decodePkcs8Der Policy.defaultOptions (toRo (wrapPkcs8WithRawAttrs oidDsa44 seedInner (concatTwo a2 a1)))))
+    let badBoolAttr = buildRawAttrSeqWithNonCanonBool attrOidA
+    recordCheck counts "pkcs8_neg_attr_non_canonical_value" (isExactPkcsErr (PkcsAsn1Error Asn1NonCanonicalBoolean) (Pkcs8.decodePkcs8Der Policy.defaultOptions (toRo (wrapPkcs8WithRawAttrs oidDsa44 seedInner badBoolAttr))))
+
+// 5. PKCS#10 CSR positive & negative controls (including parse-side extensionRequest, tampered signed extension, & canonical generic attr/ext values).
+let runPkcs10Controls (counts: int array) : unit =
+    let cnDer : int array = Array.zeroCreate 128
+    let cnBytes = asciiBytes "safessl-pq-csr.example"
+    let cnLen = match Pkcs10.buildCommonNameDerInto (toRo cnBytes) (View.ofArray cnDer) with | Ok n -> n | Error _ -> 0
+    recordCheck counts "pkcs10_build_cn_der" (cnLen > 0)
+    let subjV = slicePrefix cnDer cnLen
+    let emptyExt : int array = Array.zeroCreate 0
+    let sanExt = buildSanExtensionsDer "pq.safessl.test" false
+    let dupExt = buildSanExtensionsDer "pq.safessl.test" true
+    let badSanExt = buildSanExtensionsDer "bad host name!!" false
+
+    let seed87 = makeDetBytes 88 32
+    let rnd87 = makeDetBytes 89 32
+    let p87 = mlDsaParamsOf MlDsa87Param
+    let pk87 : int array = Array.zeroCreate p87.PublicKeyBytes
+    let sk87 : int array = Array.zeroCreate p87.SecretKeyBytes
+    let kgCsr87Ok = match MlDsa.keygenInternal MlDsa87Param (toRo seed87) (View.ofArray pk87) (View.ofArray sk87) with | Ok () -> true | Error _ -> false
+    let csrBuf : int array = Array.zeroCreate 16384
+    let pemBuf : int array = Array.zeroCreate 32768
+    match Pkcs10.generateMlDsaCsrDerInto Policy.cnsa20Options MlDsa87Param subjV (toRo pk87) (toRo sk87) (toRo rnd87) (toRo sanExt) (View.ofArray csrBuf) with
+    | Error _ -> recordCheck counts "pkcs10_mldsa87_gen_and_verify" false
+    | Ok nCsr ->
+        let csrV = slicePrefix csrBuf nCsr
+        let pemLen = match Pkcs10.encodeCsrPemFromDerInto csrV (View.ofArray pemBuf) with | Ok m -> m | Error _ -> 0
+        recordCheck counts "pkcs10_mldsa87_pem_encode" (kgCsr87Ok && nCsr > 0 && pemLen > 0)
+        let vOk =
+            cnLen > 0 && pemLen > 0 &&
+            (match Pkcs10.parseAndVerifyCsrPem Policy.cnsa20Options (slicePrefix pemBuf pemLen) with
+             | Ok parsed ->
+                 PkixOids.pqAlgCode (Pkcs10.csrAlgorithm parsed) = 19
+                 && Pkcs10.csrAttributeCount parsed = 1
+                 && Pkcs10.csrRequestedExtensionCount parsed = 1
+                 && Pkcs10.csrPublicKeyLength parsed = p87.PublicKeyBytes
+             | Error _ -> false)
+        recordCheck counts "pkcs10_mldsa87_gen_and_verify" vOk
+        // 1-bit tamper in signature (last byte) -> PkcsSignatureInvalid
+        csrBuf.[nCsr - 1] <- csrBuf.[nCsr - 1] ^^^ 1
+        recordCheck counts "pkcs10_mldsa87_tamper_sig" (isExactPkcsErr PkcsSignatureInvalid (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (View.slice 0 (nCsr - 1) (toRo csrBuf))))
+        // Restore sig, tamper subject byte -> PkcsSignatureInvalid
+        csrBuf.[nCsr - 1] <- csrBuf.[nCsr - 1] ^^^ 1
+        csrBuf.[25] <- csrBuf.[25] ^^^ 1
+        recordCheck counts "pkcs10_mldsa87_tamper_subject" (isExactPkcsErr PkcsSignatureInvalid (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (View.slice 0 (nCsr - 1) (toRo csrBuf))))
+        // Restore subject, tamper byte inside signed extensionRequest DNS SAN ("pq.safessl.test" -> "qq.safessl.test", still valid DNS, breaks signature!)
+        csrBuf.[25] <- csrBuf.[25] ^^^ 1
+        let mutable dnsIdx = -1
+        let mutable di = 0
+        while di + 6 < nCsr && dnsIdx = -1 do
+            if csrBuf.[di] = 112 && csrBuf.[di + 1] = 113 && csrBuf.[di + 2] = 46 && csrBuf.[di + 3] = 115 then
+                dnsIdx <- di
+            di <- di + 1
+        let extTamperOk =
+            if dnsIdx < 0 then false
+            else
+                csrBuf.[dnsIdx] <- 113 // 'p' -> 'q' (remains valid DNS syntax, breaks signature!)
+                isExactPkcsErr PkcsSignatureInvalid (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (View.slice 0 (nCsr - 1) (toRo csrBuf)))
+        recordCheck counts "pkcs10_mldsa87_tamper_signed_ext" extTamperOk
+
+    // Generator-side duplicate & malformed SAN checks (exact PkcsPkixError preservation!)
+    recordCheck counts "pkcs10_neg_dup_extension" (dupExt.Length > 0 && isExactPkcsErr PkcsDuplicateExtension (Pkcs10.generateMlDsaCsrDerInto Policy.defaultOptions MlDsa87Param subjV (toRo pk87) (toRo sk87) (toRo rnd87) (toRo dupExt) (View.ofArray csrBuf)))
+    recordCheck counts "pkcs10_neg_malformed_san_ext" (badSanExt.Length > 0 && isExactPkcsErr (PkcsPkixError PkixMalformedExtension) (Pkcs10.generateMlDsaCsrDerInto Policy.defaultOptions MlDsa87Param subjV (toRo pk87) (toRo sk87) (toRo rnd87) (toRo badSanExt) (View.ofArray csrBuf)))
+
+    // Parse-side live-signed CSR negative controls: duplicate extension, malformed SAN, non-canonical generic attr value, non-canonical unknown ext value!
+    let parseDupCsr = buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (wrapExtReqAttrRaw dupExt)
+    recordCheck counts "pkcs10_parse_neg_dup_ext" (parseDupCsr.Length > 0 && isExactPkcsErr PkcsDuplicateExtension (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo parseDupCsr)))
+    let parseBadSanCsr = buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (wrapExtReqAttrRaw badSanExt)
+    recordCheck counts "pkcs10_parse_neg_malformed_san" (parseBadSanCsr.Length > 0 && isExactPkcsErr (PkcsPkixError PkixMalformedExtension) (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo parseBadSanCsr)))
+    let attrOidA : int array = [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x09; 0x01 ]
+    let parseBadAttrCsr = buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (buildRawAttrSeqWithNonCanonBool attrOidA)
+    recordCheck counts "pkcs10_parse_neg_non_canon_attr_val" (parseBadAttrCsr.Length > 0 && isExactPkcsErr (PkcsAsn1Error Asn1NonCanonicalBoolean) (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo parseBadAttrCsr)))
+    // Unknown extension carrying non-canonical BOOLEAN 01 01 01 inside extnValue OCTET STRING
+    let unkExtOid : int array = [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x09; 0x2A ]
+    let badBool : int array = [ 0x01; 0x01; 0x01 ]
+    let unkExtSeq = wrapRawTagAndLen 0x30 (wrapRawTagAndLen 0x30 (concatTwo (wrapRawTagAndLen 0x06 unkExtOid) (wrapRawTagAndLen 0x04 badBool)))
+    let parseBadExtValCsr = buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (wrapExtReqAttrRaw unkExtSeq)
+    recordCheck counts "pkcs10_parse_neg_non_canon_ext_val" (parseBadExtValCsr.Length > 0 && isExactPkcsErr (PkcsAsn1Error Asn1NonCanonicalBoolean) (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo parseBadExtValCsr)))
+
+    // Mismatched (pk, sk) rejected with PkcsKeyConsistencyMismatch
+    pk87.[0] <- pk87.[0] ^^^ 1
+    recordCheck counts "pkcs10_neg_pk_sk_mismatch" (isExactPkcsErr PkcsKeyConsistencyMismatch (Pkcs10.generateMlDsaCsrDerInto Policy.defaultOptions MlDsa87Param subjV (toRo pk87) (toRo sk87) (toRo rnd87) (toRo emptyExt) (View.ofArray csrBuf)))
+
+    // SLH-DSA-SHA2-128f CSR generation + verification + CNSA-2.0 refusal + tamper
+    let pSlh = slhDsaParamsOf SlhDsaSha2_128f
+    let n16 = pSlh.N
+    let pkSlh : int array = Array.zeroCreate pSlh.PublicKeyBytes
+    let skSlh : int array = Array.zeroCreate pSlh.SecretKeyBytes
+    let kgCsrSlhOk = match SlhDsa.keygenInternal SlhDsaSha2_128f (toRo (makeDetBytes 31 n16)) (toRo (makeDetBytes 32 n16)) (toRo (makeDetBytes 33 n16)) (View.ofArray pkSlh) (View.ofArray skSlh) with | Ok () -> true | Error _ -> false
+    let slhCsr : int array = Array.zeroCreate 32768
+    let emptyRand : int array = Array.zeroCreate 0
+    match Pkcs10.generateSlhDsaCsrDerInto Policy.defaultOptions AlgSlhDsaSha2_128f subjV (toRo pkSlh) (toRo skSlh) (toRo emptyRand) (toRo emptyExt) (View.ofArray slhCsr) with
+    | Error _ -> recordCheck counts "pkcs10_slhdsa_128f_rt" false
+    | Ok nS ->
+        let slhV = View.slice 0 (nS - 1) (toRo slhCsr)
+        let okS =
+            kgCsrSlhOk &&
+            (match Pkcs10.parseAndVerifyCsrDer Policy.defaultOptions slhV with
+             | Ok p -> PkixOids.pqAlgCode (Pkcs10.csrAlgorithm p) = 21 && Pkcs10.csrAttributeCount p = 0
+             | Error _ -> false)
+        recordCheck counts "pkcs10_slhdsa_128f_rt" okS
+        recordCheck counts "pkcs10_slhdsa_128f_cnsa20_blocked" (isExactPkcsErr (PkcsPolicyRejected ErrBlockedByProfile) (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options slhV))
+        slhCsr.[nS - 1] <- slhCsr.[nS - 1] ^^^ 1
+        recordCheck counts "pkcs10_slhdsa_128f_tamper_sig" (isExactPkcsErr PkcsSignatureInvalid (Pkcs10.parseAndVerifyCsrDer Policy.defaultOptions (View.slice 0 (nS - 1) (toRo slhCsr))))
+    // SLH-DSA CSR mismatched (pk, sk) -> PkcsKeyConsistencyMismatch AND wipes poisoned slhCsr!
+    pkSlh.[0] <- pkSlh.[0] ^^^ 1
+    fillPoison slhCsr
+    recordCheck counts "pkcs10_neg_slhdsa_pk_sk_mismatch" (kgCsrSlhOk && isExactPkcsErr PkcsKeyConsistencyMismatch (Pkcs10.generateSlhDsaCsrDerInto Policy.defaultOptions AlgSlhDsaSha2_128f subjV (toRo pkSlh) (toRo skSlh) (toRo emptyRand) (toRo emptyExt) (View.ofArray slhCsr)) && isAllZero slhCsr)
+
+    let wrongLabelPem = asciiBytes "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"
+    recordCheck counts "pkcs10_neg_wrong_pem_label" (isExactPkcsErr (PkcsAsn1Error Asn1PemLabelMismatch) (Pkcs10.parseAndVerifyCsrPem Policy.defaultOptions (toRo wrongLabelPem)))
+
+// Helper: wrap single Extension SEQUENCE { OID, [critical], OCTET STRING(extVal) } inside Extensions SEQUENCE.
+let buildSingleExtSeqRaw (extOid: int array) (includeExplicitCritFalse: bool) (extValBytes: int array) : int array =
+    let oidTlv = wrapRawTagAndLen 0x06 extOid
+    let valTlv = wrapRawTagAndLen 0x04 extValBytes
+    let body =
+        if includeExplicitCritFalse then
+            let critFalse : int array = [ 0x01; 0x01; 0x00 ]
+            concatTwo (concatTwo oidTlv critFalse) valTlv
+        else
+            concatTwo oidTlv valTlv
+    wrapRawTagAndLen 0x30 (wrapRawTagAndLen 0x30 body)
+
+// 5b. PKCS#10 KeyUsage canonicality, CSR attribute/extension canonicality, and exact PkcsPkixError controls.
+let runPkcs10CanonicalAndExtControls (counts: int array) : unit =
+    let cnDer : int array = Array.zeroCreate 128
+    let cnBytes = asciiBytes "canon-csr.safessl.test"
+    let cnLen = match Pkcs10.buildCommonNameDerInto (toRo cnBytes) (View.ofArray cnDer) with | Ok n -> n | Error _ -> 0
+    let subjV = slicePrefix cnDer cnLen
+    let seed87 = makeDetBytes 94 32
+    let rnd87 = makeDetBytes 95 32
+    let p87 = mlDsaParamsOf MlDsa87Param
+    let pk87 : int array = Array.zeroCreate p87.PublicKeyBytes
+    let sk87 : int array = Array.zeroCreate p87.SecretKeyBytes
+    let kgCanonOk = match MlDsa.keygenInternal MlDsa87Param (toRo seed87) (View.ofArray pk87) (View.ofArray sk87) with | Ok () -> true | Error _ -> false
+    let csrBuf : int array = Array.zeroCreate 16384
+
+    // KeyUsage OID 2.5.29.15 (0x55 0x1D 0x0F)
+    let kuOid : int array = [ 0x55; 0x1D; 0x0F ]
+    // Valid canonical KeyUsage: BIT STRING unused=7, 0x80 (digitalSignature)
+    let kuValidExt = buildSingleExtSeqRaw kuOid false [ 0x03; 0x02; 0x07; 0x80 ]
+    let kuValidOk =
+        kgCanonOk &&
+        (match Pkcs10.generateMlDsaCsrDerInto Policy.cnsa20Options MlDsa87Param subjV (toRo pk87) (toRo sk87) (toRo rnd87) (toRo kuValidExt) (View.ofArray csrBuf) with
+         | Ok n ->
+             match Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (View.slice 0 (n - 1) (toRo csrBuf)) with
+             | Ok p -> Pkcs10.csrRequestedExtensionCount p = 1
+             | Error _ -> false
+         | Error _ -> false)
+    recordCheck counts "pkcs10_keyusage_valid_gen_and_verify" kuValidOk
+
+    // Non-canonical KeyUsage: trailing zero bits not stripped (unused=0, 0x80) -> PkcsMalformedExtension on both gen & live-signed parse!
+    let kuTrailZeroExt = buildSingleExtSeqRaw kuOid false [ 0x03; 0x02; 0x00; 0x80 ]
+    recordCheck counts "pkcs10_keyusage_trailing_zero_gen" (isExactPkcsErr PkcsMalformedExtension (Pkcs10.generateMlDsaCsrDerInto Policy.cnsa20Options MlDsa87Param subjV (toRo pk87) (toRo sk87) (toRo rnd87) (toRo kuTrailZeroExt) (View.ofArray csrBuf)))
+    recordCheck counts "pkcs10_keyusage_trailing_zero_parse" (isExactPkcsErr PkcsMalformedExtension (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo (buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (wrapExtReqAttrRaw kuTrailZeroExt)))))
+
+    // Invalid 2nd byte KeyUsage (unused=6, 0x80 0x40 -> bit 9 undefined!) -> PkcsMalformedExtension
+    let kuBad2ndExt = buildSingleExtSeqRaw kuOid false [ 0x03; 0x03; 0x06; 0x80; 0x40 ]
+    recordCheck counts "pkcs10_keyusage_bad_second_byte_parse" (isExactPkcsErr PkcsMalformedExtension (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo (buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (wrapExtReqAttrRaw kuBad2ndExt)))))
+
+    // All-zero KeyUsage (unused=7, 0x00 -> no bits set!) -> PkcsMalformedExtension
+    let kuZeroExt = buildSingleExtSeqRaw kuOid false [ 0x03; 0x02; 0x07; 0x00 ]
+    recordCheck counts "pkcs10_keyusage_all_zero_parse" (isExactPkcsErr PkcsMalformedExtension (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo (buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (wrapExtReqAttrRaw kuZeroExt)))))
+
+    // Live-signed CSR with out-of-order [0] IMPLICIT attributes -> PkcsAsn1Error Asn1NonCanonicalSetOrder
+    let attrOidA : int array = [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x09; 0x01 ]
+    let attrOidB : int array = [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x09; 0x02 ]
+    let a1 = buildAttrSeqWithVal attrOidA "a"
+    let a2 = buildAttrSeqWithVal attrOidB "a"
+    let a1Bigger = buildAttrSeqWithVal attrOidA "bb"
+    recordCheck counts "pkcs10_parse_neg_attr_set_order" (isExactPkcsErr (PkcsAsn1Error Asn1NonCanonicalSetOrder) (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo (buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (concatTwo a2 a1)))))
+    recordCheck counts "pkcs10_parse_neg_dup_attr_oid" (isExactPkcsErr PkcsDuplicateAttribute (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo (buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (concatTwo a1 a1Bigger)))))
+
+    // Live-signed CSR with explicit extension critical=FALSE -> PkcsAsn1Error Asn1NonCanonicalBoolean
+    let critFalseExt = buildSingleExtSeqRaw kuOid true [ 0x03; 0x02; 0x07; 0x80 ]
+    recordCheck counts "pkcs10_parse_neg_ext_critical_false" (isExactPkcsErr (PkcsAsn1Error Asn1NonCanonicalBoolean) (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo (buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (wrapExtReqAttrRaw critFalseExt)))))
+
+    // Live-signed CSR with BasicConstraints (2.5.29.19) explicit cA=FALSE -> PkcsAsn1Error Asn1NonCanonicalBoolean
+    let bcOid : int array = [ 0x55; 0x1D; 0x13 ]
+    let bcCaFalseExt = buildSingleExtSeqRaw bcOid false [ 0x30; 0x03; 0x01; 0x01; 0x00 ]
+    recordCheck counts "pkcs10_parse_neg_bc_ca_false" (isExactPkcsErr (PkcsAsn1Error Asn1NonCanonicalBoolean) (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo (buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (wrapExtReqAttrRaw bcCaFalseExt)))))
+
+    // Exact PkcsPkixError discrimination: malformed empty Subject Name (30 00) -> PkcsPkixError PkixMalformedCertificate
+    let badSubj : int array = [ 0x30; 0x00 ]
+    let emptyExt : int array = Array.zeroCreate 0
+    let badSubjRes = Pkcs10.generateMlDsaCsrDerInto Policy.cnsa20Options MlDsa87Param (toRo badSubj) (toRo pk87) (toRo sk87) (toRo rnd87) (toRo emptyExt) (View.ofArray csrBuf)
+    recordCheck counts "pkcs10_neg_malformed_subject_exact_pkix_err" (isExactPkcsErr (PkcsPkixError PkixMalformedCertificate) badSubjRes)
+
+// 5c. Cycle 4 targeted controls: writeAlgOidBytesInto zeroization, CN 64-cp/NUL alignment,
+// BasicConstraints pathLen without cA, CSR SPKI/sigAlg absent-parameter rules, and parse-side Subject validation.
+let runPkcs10Cycle4Controls (counts: int array) : unit =
+    // writeAlgOidBytesInto zeroizes poisoned caller buffer on PkcsBufferTooSmall (Codex B2)
+    let tinyOid : int array = Array.zeroCreate 4
+    fillPoison tinyOid
+    let oidSmallRes = Pkcs.writeAlgOidBytesInto (KeySignature AlgMlDsa44) (View.ofArray tinyOid)
+    recordCheck counts "pkcs_write_oid_buf_too_small_zeroizes" (isExactPkcsErr PkcsBufferTooSmall oidSmallRes && isAllZero tinyOid)
+
+    // buildCommonNameDerInto aligns with X509Parser.validateNameDer (1..64 UTF-8 code points, zero NUL bytes; Codex B4)
+    let cnOut : int array = Array.zeroCreate 128
+    let cn65 = asciiBytes "12345678901234567890123456789012345678901234567890123456789012345"
+    recordCheck counts "pkcs10_cn_65_cp_rejected" (isExactPkcsErr PkcsInvalidLength (Pkcs10.buildCommonNameDerInto (toRo cn65) (View.ofArray cnOut)))
+    let cnNul : int array = [ 97; 0; 98 ]
+    recordCheck counts "pkcs10_cn_nul_rejected" (isExactPkcsErr PkcsInvalidOctet (Pkcs10.buildCommonNameDerInto (toRo cnNul) (View.ofArray cnOut)))
+    let cn64 = asciiBytes "1234567890123456789012345678901234567890123456789012345678901234"
+    let cn64Ok =
+        match Pkcs10.buildCommonNameDerInto (toRo cn64) (View.ofArray cnOut) with
+        | Ok n ->
+            match X509Parser.validateNameDer (View.slice 0 (n - 1) (toRo cnOut)) with
+            | Ok () -> true
+            | Error _ -> false
+        | Error _ -> false
+    recordCheck counts "pkcs10_cn_64_cp_validates" cn64Ok
+
+    // Live-signed ML-DSA-87 CSR parse-side negatives: BC pathLen without cA, SPKI NULL param, sigAlg NULL param, malformed Subject
+    let seed87 = makeDetBytes 96 32
+    let p87 = mlDsaParamsOf MlDsa87Param
+    let pk87 : int array = Array.zeroCreate p87.PublicKeyBytes
+    let sk87 : int array = Array.zeroCreate p87.SecretKeyBytes
+    let kgC4Ok = match MlDsa.keygenInternal MlDsa87Param (toRo seed87) (View.ofArray pk87) (View.ofArray sk87) with | Ok () -> true | Error _ -> false
+    let bcOid : int array = [ 0x55; 0x1D; 0x13 ]
+    let bcPathLenNoCaExt = buildSingleExtSeqRaw bcOid false [ 0x30; 0x03; 0x02; 0x01; 0x00 ]
+    let bcNoCaCsr = buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (wrapExtReqAttrRaw bcPathLenNoCaExt)
+    recordCheck counts "pkcs10_parse_neg_bc_pathlen_without_ca" (kgC4Ok && bcNoCaCsr.Length > 0 && isExactPkcsErr PkcsMalformedExtension (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo bcNoCaCsr)))
+
+    let cnValid = asciiBytes "param-check.safessl.test"
+    let cnValidLen = match Pkcs10.buildCommonNameDerInto (toRo cnValid) (View.ofArray cnOut) with | Ok n -> n | Error _ -> 0
+    let validSubj : int array = Array.zeroCreate cnValidLen
+    let mutable vi = 0
+    while vi < cnValidLen do validSubj.[vi] <- cnOut.[vi]; vi <- vi + 1
+    let emptyAttrs : int array = Array.zeroCreate 0
+    let spkiNullCsr = buildSignedMlDsa87CsrCustom pk87 sk87 validSubj true false emptyAttrs
+    recordCheck counts "pkcs10_parse_neg_spki_null_param" (kgC4Ok && spkiNullCsr.Length > 0 && isExactPkcsErr PkcsMalformedCsr (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo spkiNullCsr)))
+    let sigAlgNullCsr = buildSignedMlDsa87CsrCustom pk87 sk87 validSubj false true emptyAttrs
+    recordCheck counts "pkcs10_parse_neg_sigalg_null_param" (kgC4Ok && sigAlgNullCsr.Length > 0 && isExactPkcsErr PkcsMalformedCsr (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo sigAlgNullCsr)))
+    let badSubjDer : int array = [ 0x30; 0x00 ]
+    let badSubjCsr = buildSignedMlDsa87CsrCustom pk87 sk87 badSubjDer false false emptyAttrs
+    recordCheck counts "pkcs10_parse_neg_malformed_subject" (kgC4Ok && badSubjCsr.Length > 0 && isExactPkcsErr (PkcsPkixError PkixMalformedCertificate) (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo badSubjCsr)))
+
+// 5d. Positive CSR controls for canonical 2-octet KeyUsage & BasicConstraints (cA=TRUE, pathLen=0) + SAN directoryName error preservation (Codex B3/B4).
+let runPkcs10PositiveExtControls (counts: int array) : unit =
+    let cnDer : int array = Array.zeroCreate 128
+    let cnBytes = asciiBytes "pos-ext-csr.safessl.test"
+    let cnLen = match Pkcs10.buildCommonNameDerInto (toRo cnBytes) (View.ofArray cnDer) with | Ok n -> n | Error _ -> 0
+    let subjV = slicePrefix cnDer cnLen
+    let seed87 = makeDetBytes 97 32
+    let rnd87 = makeDetBytes 98 32
+    let p87 = mlDsaParamsOf MlDsa87Param
+    let pk87 : int array = Array.zeroCreate p87.PublicKeyBytes
+    let sk87 : int array = Array.zeroCreate p87.SecretKeyBytes
+    let kgPosOk = match MlDsa.keygenInternal MlDsa87Param (toRo seed87) (View.ofArray pk87) (View.ofArray sk87) with | Ok () -> true | Error _ -> false
+    let csrBuf : int array = Array.zeroCreate 16384
+
+    // Canonical 2-octet KeyUsage: unused=7, bytes 0x80 0x80 (digitalSignature + decipherOnly)
+    let kuOid : int array = [ 0x55; 0x1D; 0x0F ]
+    let kuTwoOctetExt = buildSingleExtSeqRaw kuOid false [ 0x03; 0x03; 0x07; 0x80; 0x80 ]
+    let ku2Ok =
+        kgPosOk &&
+        (match Pkcs10.generateMlDsaCsrDerInto Policy.cnsa20Options MlDsa87Param subjV (toRo pk87) (toRo sk87) (toRo rnd87) (toRo kuTwoOctetExt) (View.ofArray csrBuf) with
+         | Ok n ->
+             match Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (View.slice 0 (n - 1) (toRo csrBuf)) with
+             | Ok p -> Pkcs10.csrRequestedExtensionCount p = 1
+             | Error _ -> false
+         | Error _ -> false)
+    recordCheck counts "pkcs10_keyusage_two_octet_valid_gen_and_verify" ku2Ok
+
+    // Canonical BasicConstraints: cA=TRUE (01 01 FF) + pathLenConstraint=0 (02 01 00)
+    let bcOid : int array = [ 0x55; 0x1D; 0x13 ]
+    let bcCaPathLenExt = buildSingleExtSeqRaw bcOid false [ 0x30; 0x06; 0x01; 0x01; 0xFF; 0x02; 0x01; 0x00 ]
+    let bcOk =
+        kgPosOk &&
+        (match Pkcs10.generateMlDsaCsrDerInto Policy.cnsa20Options MlDsa87Param subjV (toRo pk87) (toRo sk87) (toRo rnd87) (toRo bcCaPathLenExt) (View.ofArray csrBuf) with
+         | Ok n ->
+             match Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (View.slice 0 (n - 1) (toRo csrBuf)) with
+             | Ok p -> Pkcs10.csrRequestedExtensionCount p = 1
+             | Error _ -> false
+         | Error _ -> false)
+    recordCheck counts "pkcs10_bc_ca_true_pathlen_valid_gen_and_verify" bcOk
+
+    // SAN directoryName [4] exact nested error preservation (Codex B3):
+    // (a) Invalid UTF-8 (0xFF) inside CN UTF8String -> PkcsAsn1Error Asn1InvalidString
+    let sanOid : int array = [ 0x55; 0x1D; 0x11 ]
+    let badUtf8Name = wrapRawTagAndLen 0x30 (wrapRawTagAndLen 0x31 (wrapRawTagAndLen 0x30 (concatTwo (wrapRawTagAndLen 0x06 [ 0x55; 0x04; 0x03 ]) (wrapRawTagAndLen 0x0C [ 0xFF ]))))
+    let sanDirBadUtf8Ext = buildSingleExtSeqRaw sanOid false (wrapRawTagAndLen 0x30 (wrapRawTagAndLen 0xA4 badUtf8Name))
+    let sanDirBadUtf8Csr = buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (wrapExtReqAttrRaw sanDirBadUtf8Ext)
+    recordCheck counts "pkcs10_parse_neg_san_dirname_invalid_utf8" (kgPosOk && sanDirBadUtf8Csr.Length > 0 && isExactPkcsErr (PkcsAsn1Error Asn1InvalidString) (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo sanDirBadUtf8Csr)))
+    // (b) 65-char CN inside directoryName [4] -> PkcsPkixError PkixMalformedCertificate (discriminates from PkixMalformedExtension!)
+    let cn65Bytes = asciiBytes "12345678901234567890123456789012345678901234567890123456789012345"
+    let cn65Name = wrapRawTagAndLen 0x30 (wrapRawTagAndLen 0x31 (wrapRawTagAndLen 0x30 (concatTwo (wrapRawTagAndLen 0x06 [ 0x55; 0x04; 0x03 ]) (wrapRawTagAndLen 0x0C cn65Bytes))))
+    let sanDirCn65Ext = buildSingleExtSeqRaw sanOid false (wrapRawTagAndLen 0x30 (wrapRawTagAndLen 0xA4 cn65Name))
+    let sanDirCn65Csr = buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (wrapExtReqAttrRaw sanDirCn65Ext)
+    recordCheck counts "pkcs10_parse_neg_san_dirname_cn65_pkix_err" (kgPosOk && sanDirCn65Csr.Length > 0 && isExactPkcsErr (PkcsPkixError PkixMalformedCertificate) (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo sanDirCn65Csr)))
+
+// Helper: wrap single Extension with explicit critical=TRUE flag (for NameConstraints / critical AKI controls).
+let buildSingleCritTrueExtSeqRaw (extOid: int array) (extValBytes: int array) : int array =
+    let oidTlv = wrapRawTagAndLen 0x06 extOid
+    let critTrue : int array = [ 0x01; 0x01; 0xFF ]
+    let valTlv = wrapRawTagAndLen 0x04 extValBytes
+    wrapRawTagAndLen 0x30 (wrapRawTagAndLen 0x30 (concatTwo (concatTwo oidTlv critTrue) valTlv))
+
+// 5e. AKI & NameConstraints CSR extension schema controls (Codex Cycle 6).
+let runPkcs10AkiAndNcControls (counts: int array) : unit =
+    let cnDer : int array = Array.zeroCreate 128
+    let cnBytes = asciiBytes "aki-nc-csr.safessl.test"
+    let cnLen = match Pkcs10.buildCommonNameDerInto (toRo cnBytes) (View.ofArray cnDer) with | Ok n -> n | Error _ -> 0
+    let subjV = slicePrefix cnDer cnLen
+    let seed87 = makeDetBytes 99 32
+    let rnd87 = makeDetBytes 100 32
+    let p87 = mlDsaParamsOf MlDsa87Param
+    let pk87 : int array = Array.zeroCreate p87.PublicKeyBytes
+    let sk87 : int array = Array.zeroCreate p87.SecretKeyBytes
+    let kgOk = match MlDsa.keygenInternal MlDsa87Param (toRo seed87) (View.ofArray pk87) (View.ofArray sk87) with | Ok () -> true | Error _ -> false
+    let csrBuf : int array = Array.zeroCreate 16384
+
+    // AKI (2.5.29.35 = 0x55 0x1D 0x23): non-critical keyIdentifier [0] valid; critical AKI rejected (RFC 5280 §4.2.1.1)
+    let akiOid : int array = [ 0x55; 0x1D; 0x23 ]
+    let akiVal : int array = [ 0x30; 0x06; 0x80; 0x04; 0x01; 0x02; 0x03; 0x04 ]
+    let akiValidExt = buildSingleExtSeqRaw akiOid false akiVal
+    let akiOk =
+        kgOk &&
+        (match Pkcs10.generateMlDsaCsrDerInto Policy.cnsa20Options MlDsa87Param subjV (toRo pk87) (toRo sk87) (toRo rnd87) (toRo akiValidExt) (View.ofArray csrBuf) with
+         | Ok n ->
+             match Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (View.slice 0 (n - 1) (toRo csrBuf)) with
+             | Ok p -> Pkcs10.csrRequestedExtensionCount p = 1
+             | Error _ -> false
+         | Error _ -> false)
+    recordCheck counts "pkcs10_aki_valid_gen_and_verify" akiOk
+    let akiCritExt = buildSingleCritTrueExtSeqRaw akiOid akiVal
+    let akiCritCsr = buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (wrapExtReqAttrRaw akiCritExt)
+    recordCheck counts "pkcs10_aki_critical_rejected" (kgOk && akiCritCsr.Length > 0 && isExactPkcsErr (PkcsPkixError PkixMalformedExtension) (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo akiCritCsr)))
+
+    // NameConstraints (2.5.29.30 = 0x55 0x1D 0x1E): critical permittedSubtrees DNS ".safessl.test" valid; non-critical rejected (RFC 5280 §4.2.1.10)
+    let ncOid : int array = [ 0x55; 0x1D; 0x1E ]
+    let dnsSub = wrapRawTagAndLen 0x30 (wrapRawTagAndLen 0x82 (asciiBytes ".safessl.test"))
+    let ncVal = wrapRawTagAndLen 0x30 (wrapRawTagAndLen 0xA0 dnsSub)
+    let ncValidExt = buildSingleCritTrueExtSeqRaw ncOid ncVal
+    let ncOk =
+        kgOk &&
+        (match Pkcs10.generateMlDsaCsrDerInto Policy.cnsa20Options MlDsa87Param subjV (toRo pk87) (toRo sk87) (toRo rnd87) (toRo ncValidExt) (View.ofArray csrBuf) with
+         | Ok n ->
+             match Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (View.slice 0 (n - 1) (toRo csrBuf)) with
+             | Ok p -> Pkcs10.csrRequestedExtensionCount p = 1
+             | Error _ -> false
+         | Error _ -> false)
+    recordCheck counts "pkcs10_nc_valid_gen_and_verify" ncOk
+    let ncNonCritExt = buildSingleExtSeqRaw ncOid false ncVal
+    let ncNonCritCsr = buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (wrapExtReqAttrRaw ncNonCritExt)
+    recordCheck counts "pkcs10_nc_noncritical_rejected" (kgOk && cnLen > 0 && ncNonCritCsr.Length > 0 && isExactPkcsErr (PkcsPkixError PkixMalformedExtension) (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo ncNonCritCsr)))
+
+    // AKI body-schema negative: non-critical AKI with authorityCertIssuer [1] but missing authorityCertSerialNumber [2] -> PkixMalformedExtension
+    let akiIssuerOnlyVal = wrapRawTagAndLen 0x30 (wrapRawTagAndLen 0xA1 (wrapRawTagAndLen 0x82 (asciiBytes "ca.safessl.test")))
+    let akiIssuerOnlyExt = buildSingleExtSeqRaw akiOid false akiIssuerOnlyVal
+    let akiIssuerOnlyCsr = buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (wrapExtReqAttrRaw akiIssuerOnlyExt)
+    recordCheck counts "pkcs10_aki_issuer_without_serial_rejected" (kgOk && akiIssuerOnlyCsr.Length > 0 && isExactPkcsErr (PkcsPkixError PkixMalformedExtension) (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo akiIssuerOnlyCsr)))
+
+    // AKI GeneralNames error preservation: non-critical AKI with authorityCertIssuer directoryName 65-char CN -> PkcsPkixError PkixMalformedCertificate!
+    let cn65Bytes = asciiBytes "12345678901234567890123456789012345678901234567890123456789012345"
+    let cn65Name = wrapRawTagAndLen 0x30 (wrapRawTagAndLen 0x31 (wrapRawTagAndLen 0x30 (concatTwo (wrapRawTagAndLen 0x06 [ 0x55; 0x04; 0x03 ]) (wrapRawTagAndLen 0x0C cn65Bytes))))
+    let akiBadDnVal = wrapRawTagAndLen 0x30 (concatTwo (wrapRawTagAndLen 0xA1 (wrapRawTagAndLen 0xA4 cn65Name)) [ 0x82; 0x01; 0x01 ])
+    let akiBadDnExt = buildSingleExtSeqRaw akiOid false akiBadDnVal
+    let akiBadDnCsr = buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (wrapExtReqAttrRaw akiBadDnExt)
+    recordCheck counts "pkcs10_aki_issuer_dirname_cn65_preserves_err" (kgOk && akiBadDnCsr.Length > 0 && isExactPkcsErr (PkcsPkixError PkixMalformedCertificate) (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo akiBadDnCsr)))
+
+    // NameConstraints body-schema negative: critical empty SEQUENCE {} -> PkixMalformedExtension
+    let ncEmptyVal : int array = [ 0x30; 0x00 ]
+    let ncEmptyExt = buildSingleCritTrueExtSeqRaw ncOid ncEmptyVal
+    let ncEmptyCsr = buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (wrapExtReqAttrRaw ncEmptyExt)
+    recordCheck counts "pkcs10_nc_empty_seq_rejected" (kgOk && ncEmptyCsr.Length > 0 && isExactPkcsErr (PkcsPkixError PkixMalformedExtension) (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo ncEmptyCsr)))
+
+// 5f. SKI & EKU CSR extension schema controls (Cycle 8: non-criticality, 64B cap, EKU duplicate rejection).
+let runPkcs10SkiAndEkuControls (counts: int array) : unit =
+    let cnDer : int array = Array.zeroCreate 128
+    let cnBytes = asciiBytes "ski-eku-csr.safessl.test"
+    let cnLen = match Pkcs10.buildCommonNameDerInto (toRo cnBytes) (View.ofArray cnDer) with | Ok n -> n | Error _ -> 0
+    let subjV = slicePrefix cnDer cnLen
+    let seed87 = makeDetBytes 101 32
+    let rnd87 = makeDetBytes 102 32
+    let p87 = mlDsaParamsOf MlDsa87Param
+    let pk87 : int array = Array.zeroCreate p87.PublicKeyBytes
+    let sk87 : int array = Array.zeroCreate p87.SecretKeyBytes
+    let kgOk = match MlDsa.keygenInternal MlDsa87Param (toRo seed87) (View.ofArray pk87) (View.ofArray sk87) with | Ok () -> true | Error _ -> false
+    let csrBuf : int array = Array.zeroCreate 16384
+
+    // SKI (2.5.29.14 = 0x55 0x1D 0x0E): non-critical 20B valid; critical rejected; 65B rejected
+    let skiOid : int array = [ 0x55; 0x1D; 0x0E ]
+    let ski20Val = wrapRawTagAndLen 0x04 (makeDetBytes 7 20)
+    let skiValidExt = buildSingleExtSeqRaw skiOid false ski20Val
+    let skiOk =
+        kgOk && cnLen > 0 &&
+        (match Pkcs10.generateMlDsaCsrDerInto Policy.cnsa20Options MlDsa87Param subjV (toRo pk87) (toRo sk87) (toRo rnd87) (toRo skiValidExt) (View.ofArray csrBuf) with
+         | Ok n ->
+             match Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (slicePrefix csrBuf n) with
+             | Ok p -> Pkcs10.csrRequestedExtensionCount p = 1
+             | Error _ -> false
+         | Error _ -> false)
+    recordCheck counts "pkcs10_ski_valid_gen_and_verify" skiOk
+    let skiCritExt = buildSingleCritTrueExtSeqRaw skiOid ski20Val
+    let skiCritCsr = buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (wrapExtReqAttrRaw skiCritExt)
+    recordCheck counts "pkcs10_ski_critical_rejected" (kgOk && skiCritCsr.Length > 0 && isExactPkcsErr (PkcsPkixError PkixMalformedExtension) (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo skiCritCsr)))
+    let ski65Val = wrapRawTagAndLen 0x04 (makeDetBytes 8 65)
+    let ski65Ext = buildSingleExtSeqRaw skiOid false ski65Val
+    let ski65Csr = buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (wrapExtReqAttrRaw ski65Ext)
+    recordCheck counts "pkcs10_ski_over_64_rejected" (kgOk && ski65Csr.Length > 0 && isExactPkcsErr (PkcsPkixError PkixMalformedExtension) (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo ski65Csr)))
+
+    // EKU (2.5.29.37 = 0x55 0x1D 0x25): valid [id-kp-serverAuth] accepted; duplicate OID rejected
+    let ekuOid : int array = [ 0x55; 0x1D; 0x25 ]
+    let kpSrvOid = wrapRawTagAndLen 0x06 [ 0x2B; 0x06; 0x01; 0x05; 0x05; 0x07; 0x03; 0x01 ]
+    let ekuValidExt = buildSingleExtSeqRaw ekuOid false (wrapRawTagAndLen 0x30 kpSrvOid)
+    let ekuOk =
+        kgOk && cnLen > 0 &&
+        (match Pkcs10.generateMlDsaCsrDerInto Policy.cnsa20Options MlDsa87Param subjV (toRo pk87) (toRo sk87) (toRo rnd87) (toRo ekuValidExt) (View.ofArray csrBuf) with
+         | Ok n ->
+             match Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (slicePrefix csrBuf n) with
+             | Ok p -> Pkcs10.csrRequestedExtensionCount p = 1
+             | Error _ -> false
+         | Error _ -> false)
+    recordCheck counts "pkcs10_eku_valid_gen_and_verify" ekuOk
+    let ekuDupExt = buildSingleExtSeqRaw ekuOid false (wrapRawTagAndLen 0x30 (concatTwo kpSrvOid kpSrvOid))
+    let ekuDupCsr = buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (wrapExtReqAttrRaw ekuDupExt)
+    recordCheck counts "pkcs10_eku_dup_oid_rejected" (kgOk && ekuDupCsr.Length > 0 && isExactPkcsErr (PkcsPkixError PkixMalformedExtension) (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo ekuDupCsr)))
+
+// Helper: build Extensions SEQUENCE containing a SAN extension with N repeated DNS entries (for 17-entry / 65-entry parity controls).
+let buildMultiDnsSanExtRaw (count: int) : int array =
+    let sanOid : int array = [ 0x55; 0x1D; 0x11 ]
+    let oneDns = wrapRawTagAndLen 0x82 (asciiBytes "a.test")
+    let totalBody : int array = Array.zeroCreate (count * oneDns.Length)
+    let mutable c = 0
+    while c < count do
+        let mutable j = 0
+        while j < oneDns.Length do
+            totalBody.[c * oneDns.Length + j] <- oneDns.[j]
+            j <- j + 1
+        c <- c + 1
+    buildSingleExtSeqRaw sanOid false (wrapRawTagAndLen 0x30 totalBody)
+
+// 5g. Shared SAN parity (wildcard DNS + 17/65-entry cap) and PEM decode poisoned-buffer zeroization controls (Cycle 9).
+let runPkcs10SanParityAndPemZeroizeControls (counts: int array) : unit =
+    let cnDer : int array = Array.zeroCreate 128
+    let cnBytes = asciiBytes "san-parity-csr.safessl.test"
+    let cnLen = match Pkcs10.buildCommonNameDerInto (toRo cnBytes) (View.ofArray cnDer) with | Ok n -> n | Error _ -> 0
+    let subjV = slicePrefix cnDer cnLen
+    let seed87 = makeDetBytes 103 32
+    let rnd87 = makeDetBytes 104 32
+    let p87 = mlDsaParamsOf MlDsa87Param
+    let pk87 : int array = Array.zeroCreate p87.PublicKeyBytes
+    let sk87 : int array = Array.zeroCreate p87.SecretKeyBytes
+    let kgOk = match MlDsa.keygenInternal MlDsa87Param (toRo seed87) (View.ofArray pk87) (View.ofArray sk87) with | Ok () -> true | Error _ -> false
+    let csrBuf : int array = Array.zeroCreate 16384
+
+    // Wildcard DNS SAN (*.safessl.test) accepted via shared X509Parser.validateSanDer (Claude Code B2)
+    let sanOid : int array = [ 0x55; 0x1D; 0x11 ]
+    let wildSanExt = buildSingleExtSeqRaw sanOid false (wrapRawTagAndLen 0x30 (wrapRawTagAndLen 0x82 (asciiBytes "*.safessl.test")))
+    let wildOk =
+        kgOk && cnLen > 0 &&
+        (match Pkcs10.generateMlDsaCsrDerInto Policy.cnsa20Options MlDsa87Param subjV (toRo pk87) (toRo sk87) (toRo rnd87) (toRo wildSanExt) (View.ofArray csrBuf) with
+         | Ok n ->
+             match Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (slicePrefix csrBuf n) with
+             | Ok p -> Pkcs10.csrRequestedExtensionCount p = 1
+             | Error _ -> false
+         | Error _ -> false)
+    recordCheck counts "pkcs10_san_wildcard_dns_valid" wildOk
+
+    // 17-entry SAN CSR accepted (> 16 AKI cap, <= 64 SAN cap); 65-entry SAN CSR rejected with PkixCapacityExceeded
+    let san17Ext = buildMultiDnsSanExtRaw 17
+    let san17Ok =
+        kgOk && cnLen > 0 &&
+        (match Pkcs10.generateMlDsaCsrDerInto Policy.cnsa20Options MlDsa87Param subjV (toRo pk87) (toRo sk87) (toRo rnd87) (toRo san17Ext) (View.ofArray csrBuf) with
+         | Ok n ->
+             match Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (slicePrefix csrBuf n) with
+             | Ok p -> Pkcs10.csrRequestedExtensionCount p = 1
+             | Error _ -> false
+         | Error _ -> false)
+    recordCheck counts "pkcs10_san_17_entries_valid" san17Ok
+    let san65Ext = buildMultiDnsSanExtRaw 65
+    let san65Csr = buildSignedMlDsa87CsrWithRawAttr pk87 sk87 (wrapExtReqAttrRaw san65Ext)
+    recordCheck counts "pkcs10_san_65_entries_rejected" (kgOk && san65Csr.Length > 0 && isExactPkcsErr (PkcsPkixError PkixCapacityExceeded) (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (toRo san65Csr)))
+
+    // Direct poisoned-output-buffer zeroization controls on decodePkcs8PemToDerInto & decodeCsrPemToDerInto (Codex B4)
+    let outP8 : int array = Array.zeroCreate 64
+    fillPoison outP8
+    let badP8Pem = asciiBytes "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n"
+    let p8PemRes = Pkcs8.decodePkcs8PemToDerInto (toRo badP8Pem) (View.ofArray outP8)
+    recordCheck counts "pkcs8_pem_decode_err_zeroizes_out" (isExactPkcsErr (PkcsAsn1Error Asn1PemLabelMismatch) p8PemRes && isAllZero outP8)
+    let outCsr : int array = Array.zeroCreate 64
+    fillPoison outCsr
+    let badCsrPem = asciiBytes "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"
+    let csrPemRes = Pkcs10.decodeCsrPemToDerInto (toRo badCsrPem) (View.ofArray outCsr)
+    recordCheck counts "pkcs10_pem_decode_err_zeroizes_out" (isExactPkcsErr (PkcsAsn1Error Asn1PemLabelMismatch) csrPemRes && isAllZero outCsr)
+
+// 6. PKCS#10 crafted structural negatives (classical RSA, ML-KEM-768, ML-KEM-1024, bad version=1, outer/inner mismatch).
+let buildCraftedCsrDer (ver: int) (spkiOid: int array) (pkBytes: int array) (sigOid: int array) (sigBytes: int array) : int array =
+    let cnDer : int array = Array.zeroCreate 64
+    let cnBytes = asciiBytes "neg.test"
+    let cnLen = match Pkcs10.buildCommonNameDerInto (toRo cnBytes) (View.ofArray cnDer) with | Ok n -> n | Error _ -> 0
+    let subj : int array = Array.zeroCreate cnLen
+    let mutable i = 0
+    while i < cnLen do subj.[i] <- cnDer.[i]; i <- i + 1
+    let alg1 = wrapRawTagAndLen 0x30 (wrapRawTagAndLen 0x06 spkiOid)
+    let alg2 = wrapRawTagAndLen 0x30 (wrapRawTagAndLen 0x06 sigOid)
+    let bsPk : int array = Array.zeroCreate (1 + pkBytes.Length)
+    bsPk.[0] <- 0
+    i <- 0
+    while i < pkBytes.Length do bsPk.[1 + i] <- pkBytes.[i]; i <- i + 1
+    let spki = wrapRawTagAndLen 0x30 (concatTwo alg1 (wrapRawTagAndLen 0x03 bsPk))
+    let verTlv : int array = [ 0x02; 0x01; ver ]
+    let attrTlv : int array = [ 0xA0; 0x00 ]
+    let cri = wrapRawTagAndLen 0x30 (concatTwo (concatTwo verTlv subj) (concatTwo spki attrTlv))
+    let bsSig : int array = Array.zeroCreate (1 + sigBytes.Length)
+    bsSig.[0] <- 0
+    i <- 0
+    while i < sigBytes.Length do bsSig.[1 + i] <- sigBytes.[i]; i <- i + 1
+    wrapRawTagAndLen 0x30 (concatTwo cri (concatTwo alg2 (wrapRawTagAndLen 0x03 bsSig)))
+
+let runPkcs10CraftedNegatives (counts: int array) : unit =
+    let oidRsa : int array = [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x01; 0x01 ]
+    let oidKem768 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x04; 0x02 ]
+    let oidKem1024 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x04; 0x03 ]
+    let oidDsa44 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03; 0x11 ]
+    let oidDsa87 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03; 0x13 ]
+    let pk1312 = makeDetBytes 1 1312
+    let sig64 = makeDetBytes 2 64
+    recordCheck counts "pkcs10_neg_rsa_retired" (isExactPkcsErr (PkcsPolicyRejected ErrLegacyClassicalKeyRetired) (Pkcs10.parseAndVerifyCsrDer Policy.defaultOptions (toRo (buildCraftedCsrDer 0 oidRsa pk1312 oidRsa sig64))))
+    recordCheck counts "pkcs10_neg_mlkem768_prohibited_role" (isExactPkcsErr (PkcsPolicyRejected ErrProhibitedForUsageRole) (Pkcs10.parseAndVerifyCsrDer Policy.defaultOptions (toRo (buildCraftedCsrDer 0 oidKem768 pk1312 oidDsa44 sig64))))
+    recordCheck counts "pkcs10_neg_mlkem1024_prohibited_role" (isExactPkcsErr (PkcsPolicyRejected ErrProhibitedForUsageRole) (Pkcs10.parseAndVerifyCsrDer Policy.defaultOptions (toRo (buildCraftedCsrDer 0 oidKem1024 pk1312 oidDsa44 sig64))))
+    recordCheck counts "pkcs10_neg_outer_sigalg_mlkem768" (isExactPkcsErr (PkcsPolicyRejected ErrProhibitedForUsageRole) (Pkcs10.parseAndVerifyCsrDer Policy.defaultOptions (toRo (buildCraftedCsrDer 0 oidDsa44 pk1312 oidKem768 sig64))))
+    recordCheck counts "pkcs10_neg_version_1" (isExactPkcsErr PkcsUnsupportedVersion (Pkcs10.parseAndVerifyCsrDer Policy.defaultOptions (toRo (buildCraftedCsrDer 1 oidDsa44 pk1312 oidDsa44 sig64))))
+    recordCheck counts "pkcs10_neg_alg_mismatch" (isExactPkcsErr PkcsAlgorithmMismatch (Pkcs10.parseAndVerifyCsrDer Policy.defaultOptions (toRo (buildCraftedCsrDer 0 oidDsa44 pk1312 oidDsa87 sig64))))
+
+let runSelfContainedSuite () : int =
+    let counts : int array = Array.zeroCreate 2
+    runMlKemPkcs8Controls counts
+    runMlDsaPkcs8Controls counts
+    runSlhAndFnDsaPkcs8Controls counts
+    runFnDsaDecodeAndRangeControls counts
+    runPkcs8NegativeControls counts
+    runPkcs10Controls counts
+    runPkcs10CanonicalAndExtControls counts
+    runPkcs10Cycle4Controls counts
+    runPkcs10PositiveExtControls counts
+    runPkcs10AkiAndNcControls counts
+    runPkcs10SkiAndEkuControls counts
+    runPkcs10SanParityAndPemZeroizeControls counts
+    runPkcs10CraftedNegatives counts
+    let passed = counts.[0]
+    let failed = counts.[1]
+    let expectedPassed = 111
+    Console.writeln $"SafeSSL.PkcsTests: passed={passed} failed={failed} expected={expectedPassed}"
+    if failed = 0 && passed = expectedPassed then 0 else 1
+
+let profileOfArg (s: string) : Option<PolicyOptions> =
+    if s = "default" then Some Policy.defaultOptions
+    elif s = "cnsa20" then Some Policy.cnsa20Options
+    elif s = "purepq" then Some Policy.purePqOptions
+    elif s = "pqstrict" then Some Policy.pqStrictOptions
+    else None
+
+let parseSlhAlgArg (s: string) : Option<PqSignatureAlg * SlhDsaParameterSet> =
+    if s = "SLH-DSA-SHA2-128s" then Some (AlgSlhDsaSha2_128s, SlhDsaParameterSet.SlhDsaSha2_128s)
+    elif s = "SLH-DSA-SHA2-128f" then Some (AlgSlhDsaSha2_128f, SlhDsaParameterSet.SlhDsaSha2_128f)
+    elif s = "SLH-DSA-SHA2-192s" then Some (AlgSlhDsaSha2_192s, SlhDsaParameterSet.SlhDsaSha2_192s)
+    elif s = "SLH-DSA-SHA2-192f" then Some (AlgSlhDsaSha2_192f, SlhDsaParameterSet.SlhDsaSha2_192f)
+    elif s = "SLH-DSA-SHA2-256s" then Some (AlgSlhDsaSha2_256s, SlhDsaParameterSet.SlhDsaSha2_256s)
+    elif s = "SLH-DSA-SHA2-256f" then Some (AlgSlhDsaSha2_256f, SlhDsaParameterSet.SlhDsaSha2_256f)
+    elif s = "SLH-DSA-SHAKE-128s" then Some (AlgSlhDsaShake_128s, SlhDsaParameterSet.SlhDsaShake_128s)
+    elif s = "SLH-DSA-SHAKE-128f" then Some (AlgSlhDsaShake_128f, SlhDsaParameterSet.SlhDsaShake_128f)
+    elif s = "SLH-DSA-SHAKE-192s" then Some (AlgSlhDsaShake_192s, SlhDsaParameterSet.SlhDsaShake_192s)
+    elif s = "SLH-DSA-SHAKE-192f" then Some (AlgSlhDsaShake_192f, SlhDsaParameterSet.SlhDsaShake_192f)
+    elif s = "SLH-DSA-SHAKE-256s" then Some (AlgSlhDsaShake_256s, SlhDsaParameterSet.SlhDsaShake_256s)
+    elif s = "SLH-DSA-SHAKE-256f" then Some (AlgSlhDsaShake_256f, SlhDsaParameterSet.SlhDsaShake_256f)
+    else None
+
+let cliDecodePkcs8 (profStr: string) (hexStr: string) : int =
+    match profileOfArg profStr, hexDecode hexStr with
+    | Some opts, Some der ->
+        let r = Pkcs8.decodePkcs8Der opts (toRo der)
+        Octets.zeroize (View.ofArray der)
+        match r with
+        | Ok k ->
+            let aCode = Pkcs.pkcsAlgCode (Pkcs8.decodedAlgorithm k)
+            let fStr = fmtCode (Pkcs8.decodedFormat k)
+            let ver = Pkcs8.decodedVersion k
+            let hs = if Pkcs8.hasSeed k then "true" else "false"
+            let hp = if Pkcs8.hasPublicKey k then "true" else "false"
+            let pkLen = Pkcs8.publicKeyLength k
+            let expLen = Pkcs8.expandedKeyLength k
+            Pkcs8.zeroizePkcs8Key k
+            Console.writeln $"PKCS8_OK alg={aCode} fmt={fStr} ver={ver} hasSeed={hs} hasPk={hp} expLen={expLen} pkLen={pkLen}"
+            0
+        | Error e ->
+            let c = Pkcs.pkcsErrCode e
+            Console.writeln $"PKCS8_ERR code={c}"
+            1
+    | None, Some der ->
+        Octets.zeroize (View.ofArray der)
+        Console.writeln "PKCS8_ERR code=207"
+        1
+    | _ ->
+        Console.writeln "PKCS8_ERR code=207"
+        1
+
+let cliPkcs8PubHex (hexStr: string) : int =
+    match hexDecode hexStr with
+    | Some der ->
+        let decRes = Pkcs8.decodePkcs8Der Policy.defaultOptions (toRo der)
+        Octets.zeroize (View.ofArray der)
+        match decRes with
+        | Ok k ->
+            let pkLen = Pkcs8.publicKeyLength k
+            if not (Pkcs8.hasPublicKey k) || pkLen <= 0 then
+                Pkcs8.zeroizePkcs8Key k
+                Console.writeln "PKCS8_PUB_ERR code=207"
+                1
+            else
+                let pkBuf : int array = Array.zeroCreate pkLen
+                let r = Pkcs8.copyPublicKeyInto k (View.ofArray pkBuf)
+                Pkcs8.zeroizePkcs8Key k
+                match r with
+                | Ok n ->
+                    writeHexLine pkBuf n
+                    Octets.zeroize (View.ofArray pkBuf)
+                    0
+                | Error e ->
+                    Octets.zeroize (View.ofArray pkBuf)
+                    let c = Pkcs.pkcsErrCode e
+                    Console.writeln $"PKCS8_PUB_ERR code={c}"
+                    1
+        | Error e ->
+            let c = Pkcs.pkcsErrCode e
+            Console.writeln $"PKCS8_PUB_ERR code={c}"
+            1
+    | None ->
+        Console.writeln "PKCS8_PUB_ERR code=207"
+        1
+
+let cliPkcs8ExpHex (hexStr: string) : int =
+    match hexDecode hexStr with
+    | Some der ->
+        let decRes = Pkcs8.decodePkcs8Der Policy.defaultOptions (toRo der)
+        Octets.zeroize (View.ofArray der)
+        match decRes with
+        | Ok k ->
+            let expLen = Pkcs8.expandedKeyLength k
+            if expLen <= 0 then
+                Pkcs8.zeroizePkcs8Key k
+                Console.writeln "PKCS8_EXP_ERR code=207"
+                1
+            else
+                let expBuf : int array = Array.zeroCreate expLen
+                let r = Pkcs8.copyExpandedKeyInto k (View.ofArray expBuf)
+                Pkcs8.zeroizePkcs8Key k
+                match r with
+                | Ok n ->
+                    writeHexLine expBuf n
+                    Octets.zeroize (View.ofArray expBuf)
+                    0
+                | Error e ->
+                    Octets.zeroize (View.ofArray expBuf)
+                    let c = Pkcs.pkcsErrCode e
+                    Console.writeln $"PKCS8_EXP_ERR code={c}"
+                    1
+        | Error e ->
+            let c = Pkcs.pkcsErrCode e
+            Console.writeln $"PKCS8_EXP_ERR code={c}"
+            1
+    | None ->
+        Console.writeln "PKCS8_EXP_ERR code=207"
+        1
+
+let cliEncodePkcs8 (algStr: string) (fmtStr: string) (seedHex: string) : int =
+    let fmtOpt : Option<Pkcs8KeyFormat> =
+        if fmtStr = "seed" then Some Pkcs8FormatSeedOnly
+        elif fmtStr = "expanded" then Some Pkcs8FormatExpandedOnly
+        elif fmtStr = "both" then Some Pkcs8FormatSeedAndExpanded
+        elif fmtStr = "raw" then Some Pkcs8FormatRawSlhDsa
+        else None
+    match fmtOpt, hexDecode seedHex with
+    | Some fmt, Some seed ->
+        let derBuf : int array = Array.zeroCreate 16384
+        let res : Result<int, PkcsError> =
+            if algStr = "ML-KEM-768" || algStr = "ML-KEM-1024" then
+                if fmt = Pkcs8FormatRawSlhDsa then Error PkcsInvalidLength
+                else
+                    let is1024 = (algStr = "ML-KEM-1024")
+                    let param = if is1024 then MlKem1024Param else MlKem768Param
+                    let sz = mlKemSizes param
+                    if seed.Length <> 64 then Error PkcsInvalidLength
+                    else
+                        let ek : int array = Array.zeroCreate sz.EncapsulationKeyBytes
+                        let dk : int array = Array.zeroCreate sz.DecapsulationKeyBytes
+                        let r =
+                            match MlKem.keygenInternal param (View.slice 0 31 (toRo seed)) (View.slice 32 63 (toRo seed)) (View.ofArray ek) (View.ofArray dk) with
+                            | Error _ -> Error PkcsCryptoFailed
+                            | Ok () -> Pkcs8.encodeMlKemPkcs8DerInto Policy.defaultOptions is1024 fmt (toRo seed) (toRo dk) false (View.ofArray derBuf)
+                        Octets.zeroize (View.ofArray ek)
+                        Octets.zeroize (View.ofArray dk)
+                        r
+            elif algStr = "ML-DSA-44" || algStr = "ML-DSA-65" || algStr = "ML-DSA-87" then
+                if fmt = Pkcs8FormatRawSlhDsa then Error PkcsInvalidLength
+                else
+                    let param = if algStr = "ML-DSA-44" then MlDsa44Param elif algStr = "ML-DSA-65" then MlDsa65Param else MlDsa87Param
+                    let p = mlDsaParamsOf param
+                    if seed.Length <> 32 then Error PkcsInvalidLength
+                    else
+                        let pk : int array = Array.zeroCreate p.PublicKeyBytes
+                        let sk : int array = Array.zeroCreate p.SecretKeyBytes
+                        let r =
+                            match MlDsa.keygenInternal param (toRo seed) (View.ofArray pk) (View.ofArray sk) with
+                            | Error _ -> Error PkcsCryptoFailed
+                            | Ok () -> Pkcs8.encodeMlDsaPkcs8DerInto Policy.defaultOptions param fmt (toRo seed) (toRo sk) false (View.ofArray derBuf)
+                        Octets.zeroize (View.ofArray pk)
+                        Octets.zeroize (View.ofArray sk)
+                        r
+            else
+                match parseSlhAlgArg algStr with
+                | Some (pqAlg, param) ->
+                    if fmt <> Pkcs8FormatRawSlhDsa then Error PkcsInvalidLength
+                    else
+                        let p = slhDsaParamsOf param
+                        let n = p.N
+                        if seed.Length <> 3 * n then Error PkcsInvalidLength
+                        else
+                            let pk : int array = Array.zeroCreate p.PublicKeyBytes
+                            let sk : int array = Array.zeroCreate p.SecretKeyBytes
+                            let r =
+                                match SlhDsa.keygenInternal param (View.slice 0 (n - 1) (toRo seed)) (View.slice n (2 * n - 1) (toRo seed)) (View.slice (2 * n) (3 * n - 1) (toRo seed)) (View.ofArray pk) (View.ofArray sk) with
+                                | Error _ -> Error PkcsCryptoFailed
+                                | Ok () -> Pkcs8.encodeSlhDsaPkcs8DerInto Policy.defaultOptions pqAlg (toRo sk) false (View.ofArray derBuf)
+                            Octets.zeroize (View.ofArray pk)
+                            Octets.zeroize (View.ofArray sk)
+                            r
+                | None -> Error PkcsUnsupportedAlgorithm
+        Octets.zeroize (View.ofArray seed)
+        match res with
+        | Ok outLen ->
+            writeHexLine derBuf outLen
+            Octets.zeroize (View.ofArray derBuf)
+            0
+        | Error e ->
+            Octets.zeroize (View.ofArray derBuf)
+            let c = Pkcs.pkcsErrCode e
+            Console.writeln $"PKCS8_ENCODE_ERR code={c}"
+            1
+    | None, Some seed ->
+        Octets.zeroize (View.ofArray seed)
+        Console.writeln "PKCS8_ENCODE_ERR code=207"
+        1
+    | _ ->
+        Console.writeln "PKCS8_ENCODE_ERR code=207"
+        1
+
+let cliVerifyCsr (profStr: string) (hexStr: string) : int =
+    match profileOfArg profStr, hexDecode hexStr with
+    | Some opts, Some der ->
+        match Pkcs10.parseAndVerifyCsrDer opts (toRo der) with
+        | Ok p ->
+            let aCode = PkixOids.pqAlgCode (Pkcs10.csrAlgorithm p)
+            let attrs = Pkcs10.csrAttributeCount p
+            let exts = Pkcs10.csrRequestedExtensionCount p
+            let pkLen = Pkcs10.csrPublicKeyLength p
+            Console.writeln $"CSR_OK alg={aCode} attrs={attrs} exts={exts} pkLen={pkLen}"
+            0
+        | Error e ->
+            let c = Pkcs.pkcsErrCode e
+            Console.writeln $"CSR_ERR code={c}"
+            1
+    | _ ->
+        Console.writeln "CSR_ERR code=207"
+        1
+
+let cliGenCsr (algStr: string) (seedHex: string) (cnStr: string) : int =
+    match hexDecode seedHex with
+    | None ->
+        Console.writeln "CSR_GEN_ERR code=207"
+        1
+    | Some seed ->
+        let cnDer : int array = Array.zeroCreate 256
+        let cnBytes = asciiBytes cnStr
+        match Pkcs10.buildCommonNameDerInto (toRo cnBytes) (View.ofArray cnDer) with
+        | Error e ->
+            Octets.zeroize (View.ofArray seed)
+            let c = Pkcs.pkcsErrCode e
+            Console.writeln $"CSR_GEN_ERR code={c}"
+            1
+        | Ok cnLen ->
+            let subjV = View.slice 0 (cnLen - 1) (toRo cnDer)
+            let emptyExt : int array = Array.zeroCreate 0
+            let outBuf : int array = Array.zeroCreate 65536
+            let res : Result<int, PkcsError> =
+                if algStr = "ML-DSA-44" || algStr = "ML-DSA-65" || algStr = "ML-DSA-87" then
+                    let param = if algStr = "ML-DSA-44" then MlDsa44Param elif algStr = "ML-DSA-65" then MlDsa65Param else MlDsa87Param
+                    let p = mlDsaParamsOf param
+                    if seed.Length <> 32 then Error PkcsInvalidLength
+                    else
+                        let pk : int array = Array.zeroCreate p.PublicKeyBytes
+                        let sk : int array = Array.zeroCreate p.SecretKeyBytes
+                        let rnd32 = makeDetBytes 91 32
+                        let r =
+                            match MlDsa.keygenInternal param (toRo seed) (View.ofArray pk) (View.ofArray sk) with
+                            | Error _ -> Error PkcsCryptoFailed
+                            | Ok () -> Pkcs10.generateMlDsaCsrDerInto Policy.defaultOptions param subjV (toRo pk) (toRo sk) (toRo rnd32) (toRo emptyExt) (View.ofArray outBuf)
+                        Octets.zeroize (View.ofArray pk)
+                        Octets.zeroize (View.ofArray sk)
+                        Octets.zeroize (View.ofArray rnd32)
+                        r
+                else
+                    match parseSlhAlgArg algStr with
+                    | Some (pqAlg, param) ->
+                        let p = slhDsaParamsOf param
+                        let n = p.N
+                        if seed.Length <> 3 * n then Error PkcsInvalidLength
+                        else
+                            let pk : int array = Array.zeroCreate p.PublicKeyBytes
+                            let sk : int array = Array.zeroCreate p.SecretKeyBytes
+                            let emptyRand : int array = Array.zeroCreate 0
+                            let r =
+                                match SlhDsa.keygenInternal param (View.slice 0 (n - 1) (toRo seed)) (View.slice n (2 * n - 1) (toRo seed)) (View.slice (2 * n) (3 * n - 1) (toRo seed)) (View.ofArray pk) (View.ofArray sk) with
+                                | Error _ -> Error PkcsCryptoFailed
+                                | Ok () -> Pkcs10.generateSlhDsaCsrDerInto Policy.defaultOptions pqAlg subjV (toRo pk) (toRo sk) (toRo emptyRand) (toRo emptyExt) (View.ofArray outBuf)
+                            Octets.zeroize (View.ofArray pk)
+                            Octets.zeroize (View.ofArray sk)
+                            r
+                    | None -> Error PkcsUnsupportedAlgorithm
+            Octets.zeroize (View.ofArray seed)
+            match res with
+            | Ok outLen ->
+                writeHexLine outBuf outLen
+                Octets.zeroize (View.ofArray outBuf)
+                0
+            | Error e ->
+                Octets.zeroize (View.ofArray outBuf)
+                let c = Pkcs.pkcsErrCode e
+                Console.writeln $"CSR_GEN_ERR code={c}"
+                1
+
+let cliFnDsaCsrE2E (bitsStr: string) (modeStr: string) (fHex: string) (gHex: string) (bigFHex: string) (bigGHex: string) : int =
+    if (bitsStr <> "512" && bitsStr <> "1024") || (modeStr <> "admitted" && modeStr <> "reject") then
+        Console.writeln "FNDSA_CSR_ERR invalid_args"
+        1
+    else
+        let is1024 = (bitsStr = "1024")
+        let param = if is1024 then FnDsa1024Param else FnDsa512Param
+        let expCode = if is1024 then 1024 else 512
+        let expSkLen = if is1024 then 2305 else 1281
+        let expPkLen = if is1024 then 1793 else 897
+        let fOpt = hexToSigned8 fHex
+        let gOpt = hexToSigned8 gHex
+        let bigFOpt = hexToSigned8 bigFHex
+        let bigGOpt = hexToSigned8 bigGHex
+        match fOpt, gOpt, bigFOpt, bigGOpt with
+        | Some fP, Some gP, Some bigFP, Some bigGP ->
+            let pkcs8Buf : int array = Array.zeroCreate 6144
+            let exitCode =
+                if modeStr = "reject" then
+                    match Pkcs8.encodeFnDsaPkcs8DerInto Policy.defaultOptions param (toRo fP) (toRo gP) (toRo bigFP) false (View.ofArray pkcs8Buf) with
+                    | Error e ->
+                        let c = Pkcs.pkcsErrCode e
+                        Console.writeln $"FNDSA_REJECT_OK alg={expCode} code={c}"
+                        if c = 215 then 0 else 1
+                    | Ok _ ->
+                        Console.writeln "FNDSA_REJECT_ERR unexpectedly_admitted"
+                        1
+                else
+                    match FnDsaFixedPoint.expandAdmittedSecretKey param (toRo fP) (toRo gP) (toRo bigFP) (toRo bigGP) with
+                    | Error _ ->
+                        Console.writeln "FNDSA_CSR_ERR expand"
+                        1
+                    | Ok ek ->
+                        let ent48 = makeDetBytes 51 48
+                        let nonce16 = makeDetBytes 52 16
+                        let emptyPers : int array = Array.zeroCreate 0
+                        let cnDer : int array = Array.zeroCreate 128
+                        let cnBytes = asciiBytes "fndsa-csr.safessl.test"
+                        match Pkcs10.buildCommonNameDerInto (toRo cnBytes) (View.ofArray cnDer) with
+                        | Error cnErr ->
+                            FnDsaFixedPoint.zeroizeExpandedKey ek
+                            Octets.zeroize (View.ofArray ent48)
+                            Octets.zeroize (View.ofArray nonce16)
+                            let c = Pkcs.pkcsErrCode cnErr
+                            Console.writeln $"FNDSA_CSR_ERR cn={c}"
+                            1
+                        | Ok cnLen ->
+                            let subjV = View.slice 0 (cnLen - 1) (toRo cnDer)
+                            let emptyExt : int array = Array.zeroCreate 0
+                            let csrBuf : int array = Array.zeroCreate 6144
+                            let p8PkBuf : int array = Array.zeroCreate expPkLen
+                            let csrPkBuf : int array = Array.zeroCreate expPkLen
+                            let p8Ok =
+                                match Pkcs8.encodeFnDsaPkcs8DerInto Policy.defaultOptions param (toRo fP) (toRo gP) (toRo bigFP) true (View.ofArray pkcs8Buf) with
+                                | Ok p8Len ->
+                                    match Pkcs8.decodePkcs8Der Policy.defaultOptions (View.slice 0 (p8Len - 1) (toRo pkcs8Buf)) with
+                                    | Ok k ->
+                                        let pkCopyOk =
+                                            match Pkcs8.copyPublicKeyInto k (View.ofArray p8PkBuf) with
+                                            | Ok n -> n = expPkLen
+                                            | Error _ -> false
+                                        let ok = Pkcs.pkcsAlgCode (Pkcs8.decodedAlgorithm k) = expCode && Pkcs8.expandedKeyLength k = expSkLen && Pkcs8.hasEmbeddedPublicKey k && pkCopyOk
+                                        Pkcs8.zeroizePkcs8Key k
+                                        ok
+                                    | Error _ -> false
+                                | Error _ -> false
+                            let csrRes : Result<int, PkcsError> =
+                                match Drbg.ctrDrbgInstantiate true (toRo ent48) (toRo nonce16) (toRo emptyPers) 1024 4096 with
+                                | Error _ -> Error PkcsCryptoFailed
+                                | Ok drbg ->
+                                    let r = Pkcs10.generateFnDsaCsrDerInto Policy.defaultOptions ek drbg subjV (toRo emptyExt) (View.ofArray csrBuf)
+                                    Drbg.ctrDrbgZeroize drbg
+                                    r
+                            FnDsaFixedPoint.zeroizeExpandedKey ek
+                            Octets.zeroize (View.ofArray ent48)
+                            Octets.zeroize (View.ofArray nonce16)
+                            match csrRes with
+                            | Error e ->
+                                let c = Pkcs.pkcsErrCode e
+                                Console.writeln $"FNDSA_CSR_ERR code={c}"
+                                1
+                            | Ok csrLen ->
+                                let vOk =
+                                    match Pkcs10.parseAndVerifyCsrDer Policy.defaultOptions (View.slice 0 (csrLen - 1) (toRo csrBuf)) with
+                                    | Ok p ->
+                                        let csrPkOk =
+                                            match Pkcs10.copyCsrPublicKeyInto p (View.ofArray csrPkBuf) with
+                                            | Ok n -> n = expPkLen && Octets.constantTimeEqual (toRo p8PkBuf) (toRo csrPkBuf)
+                                            | Error _ -> false
+                                        PkixOids.pqAlgCode (Pkcs10.csrAlgorithm p) = expCode && Pkcs10.csrPublicKeyLength p = expPkLen && csrPkOk
+                                    | Error _ -> false
+                                let cnsaOk = isExactPkcsErr (PkcsPolicyRejected ErrBlockedByProfile) (Pkcs10.parseAndVerifyCsrDer Policy.cnsa20Options (View.slice 0 (csrLen - 1) (toRo csrBuf)))
+                                csrBuf.[csrLen - 1] <- csrBuf.[csrLen - 1] ^^^ 1
+                                let tamperOk = isExactPkcsErr PkcsSignatureInvalid (Pkcs10.parseAndVerifyCsrDer Policy.defaultOptions (View.slice 0 (csrLen - 1) (toRo csrBuf)))
+                                if p8Ok && vOk && cnsaOk && tamperOk then
+                                    Console.writeln $"FNDSA_PKCS8_AND_CSR_E2E_OK alg={expCode} pkLen={expPkLen} cnsa=101 tamper=213"
+                                    0
+                                else
+                                    Console.writeln "FNDSA_CSR_ERR verify"
+                                    1
+            Octets.zeroize (View.ofArray fP)
+            Octets.zeroize (View.ofArray gP)
+            Octets.zeroize (View.ofArray bigFP)
+            Octets.zeroize (View.ofArray bigGP)
+            Octets.zeroize (View.ofArray pkcs8Buf)
+            exitCode
+        | _ ->
+            zeroizeOpt fOpt
+            zeroizeOpt gOpt
+            zeroizeOpt bigFOpt
+            zeroizeOpt bigGOpt
+            Console.writeln "FNDSA_CSR_ERR hex"
+            1
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length = 0 then
+        runSelfContainedSuite ()
+    elif argv.Length = 3 && argv.[0] = "--decode-pkcs8-hex" then
+        cliDecodePkcs8 argv.[1] argv.[2]
+    elif argv.Length = 2 && argv.[0] = "--pkcs8-pub-hex" then
+        cliPkcs8PubHex argv.[1]
+    elif argv.Length = 2 && argv.[0] = "--pkcs8-exp-hex" then
+        cliPkcs8ExpHex argv.[1]
+    elif argv.Length = 4 && argv.[0] = "--encode-pkcs8-hex" then
+        cliEncodePkcs8 argv.[1] argv.[2] argv.[3]
+    elif argv.Length = 3 && argv.[0] = "--verify-csr-hex" then
+        cliVerifyCsr argv.[1] argv.[2]
+    elif argv.Length = 4 && argv.[0] = "--gen-csr-hex" then
+        cliGenCsr argv.[1] argv.[2] argv.[3]
+    elif argv.Length = 7 && argv.[0] = "--fndsa-csr-e2e" then
+        cliFnDsaCsrE2E argv.[1] argv.[2] argv.[3] argv.[4] argv.[5] argv.[6]
+    else
+        Console.writeln "CLI_USAGE_ERR"
+        1

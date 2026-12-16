@@ -1,0 +1,313 @@
+///{ SafeSSL.Pkcs.Pkcs: shared types, OID classification, size bounds, and policy admission
+     for post-quantum PKCS#8 (RFC 5958 / 9881 / 9909 / 9935) and PKCS#10 (RFC 2986).
+     Reuses SafeSSL.Pkix.PkixOids for all signature and retired classical OIDs; adds NIST
+     CSOR KEM OIDs (2.16.840.1.101.3.4.4.2 ML-KEM-768, .3 ML-KEM-1024; explicitly rejects
+     .1 ML-KEM-512 as Tier Red / unsupported by SafeSSL policy).
+     Signature-sealed, gradeZero.
+}///
+module SafeSSL.Pkcs.Pkcs
+
+open Fidelity.Cryptography.Kem.Contracts
+open Fidelity.Cryptography.Signature.VerifyContracts
+open SafeSSL.Policy.Policy
+open SafeSSL.Asn1.Asn1
+open SafeSSL.Asn1.DerCodec
+open SafeSSL.Pkix.Pkix
+open SafeSSL.Pkix.PkixOids
+
+type PkcsKeyAlg =
+    | KeyMlKem768
+    | KeyMlKem1024
+    | KeySignature of PqSignatureAlg
+
+type Pkcs8KeyFormat =
+    | Pkcs8FormatSeedOnly
+    | Pkcs8FormatExpandedOnly
+    | Pkcs8FormatSeedAndExpanded
+    | Pkcs8FormatRawSlhDsa
+    | Pkcs8FormatRawFnDsa
+
+type PkcsError =
+    | PkcsAsn1Error of Asn1Error
+    | PkcsPkixError of PkixError
+    | PkcsPolicyRejected of PolicyError
+    | PkcsUnsupportedVersion
+    | PkcsUnsupportedAlgorithm
+    | PkcsAlgorithmMismatch
+    | PkcsMalformedKey
+    | PkcsMalformedCsr
+    | PkcsKeyConsistencyMismatch
+    | PkcsInvalidLength
+    | PkcsInvalidOctet
+    | PkcsBufferTooSmall
+    | PkcsDuplicateAttribute
+    | PkcsDuplicateExtension
+    | PkcsMalformedExtension
+    | PkcsSignatureInvalid
+    | PkcsCryptoFailed
+    | PkcsFnDsaAdmissibilityRejected
+
+signature
+    val maxPkcs8DerBytes : int
+    val maxPkcs10DerBytes : int
+    val maxPkcsAttributes : int
+    val pkcsAlgCode (alg: PkcsKeyAlg) : int
+    val corePrimitiveOfKeyAlg (alg: PkcsKeyAlg) : CorePrimitive
+    val usageRoleOfKeyAlg (alg: PkcsKeyAlg) : UsageRole
+    val checkKeyAlgorithm (opts: PolicyOptions) (alg: PkcsKeyAlg) : Result<AdmissionOutcome, PkcsError>
+    val expectedSeedBytes (alg: PkcsKeyAlg) : int
+    val expectedExpandedKeyBytes (alg: PkcsKeyAlg) : int
+    val expectedPublicKeyBytesOf (alg: PkcsKeyAlg) : int
+    val writeAlgOidBytesInto (alg: PkcsKeyAlg) (dst: View<int>) : Result<int, PkcsError>
+    val classifyPkcsAlgorithmOid (dec: FlatDecoder) (tok: OidToken) : Result<PkcsKeyAlg, PkcsError>
+    val mapMlDsaParam (alg: PqSignatureAlg) : Option<MlDsaParameterSet>
+    val mapSlhDsaParam (alg: PqSignatureAlg) : Option<SlhDsaParameterSet>
+    val mapFnDsaParam (alg: PqSignatureAlg) : Option<FnDsaParameterSet>
+    val pkcsErrCode (e: PkcsError) : int
+end
+module Pkcs : gradeZero =
+    let maxPkcs8DerBytes : int = 65536
+    let maxPkcs10DerBytes : int = 131072
+    let maxPkcsAttributes : int = 16
+
+    // NIST CSOR KEM arc 2.16.840.1.101.3.4.4.{1,2,3}
+    let oidMlKem512 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x04; 0x01 ]
+    let oidMlKem768 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x04; 0x02 ]
+    let oidMlKem1024 : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x04; 0x03 ]
+
+    // NIST CSOR sigAlgs arc 2.16.840.1.101.3.4.3.*
+    let nistSigPrefix : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03 ]
+    // Interim OQS/IETF padded FN-DSA OIDs (matching PkixOids; final FIPS 206 CSOR OIDs tracked in SafeSSL#30)
+    let oidFnDsa512 : int array = [ 0x2B; 0xCE; 0x0F; 0x03; 0x10 ]
+    let oidFnDsa1024 : int array = [ 0x2B; 0xCE; 0x0F; 0x03; 0x13 ]
+
+    let pkcsAlgCode (alg: PkcsKeyAlg) : int =
+        match alg with
+        | KeyMlKem768 -> 768
+        | KeyMlKem1024 -> 1024
+        | KeySignature s -> PkixOids.pqAlgCode s
+
+    let corePrimitiveOfKeyAlg (alg: PkcsKeyAlg) : CorePrimitive =
+        match alg with
+        | KeyMlKem768 -> PrimMlKem768
+        | KeyMlKem1024 -> PrimMlKem1024
+        | KeySignature s -> PkixOids.corePrimitiveOf s
+
+    let usageRoleOfKeyAlg (alg: PkcsKeyAlg) : UsageRole =
+        match alg with
+        | KeyMlKem768 -> RoleTlsKeyExchange
+        | KeyMlKem1024 -> RoleTlsKeyExchange
+        | KeySignature _ -> RoleCertificateSignature
+
+    let checkKeyAlgorithm (opts: PolicyOptions) (alg: PkcsKeyAlg) : Result<AdmissionOutcome, PkcsError> =
+        match Policy.admit opts (corePrimitiveOfKeyAlg alg) (usageRoleOfKeyAlg alg) with
+        | Ok out -> Ok out
+        | Error pe -> Error (PkcsPolicyRejected pe)
+
+    let expectedSeedBytes (alg: PkcsKeyAlg) : int =
+        match alg with
+        | KeyMlKem768 -> (mlKemSizes MlKem768Param).KeyGenSeedBytes
+        | KeyMlKem1024 -> (mlKemSizes MlKem1024Param).KeyGenSeedBytes
+        | KeySignature s ->
+            match s with
+            | AlgMlDsa44 -> 32
+            | AlgMlDsa65 -> 32
+            | AlgMlDsa87 -> 32
+            | _ -> 0
+
+    let expectedExpandedKeyBytes (alg: PkcsKeyAlg) : int =
+        match alg with
+        | KeyMlKem768 -> (mlKemSizes MlKem768Param).DecapsulationKeyBytes
+        | KeyMlKem1024 -> (mlKemSizes MlKem1024Param).DecapsulationKeyBytes
+        | KeySignature s ->
+            match s with
+            | AlgMlDsa44 -> (mlDsaParamsOf MlDsa44Param).SecretKeyBytes
+            | AlgMlDsa65 -> (mlDsaParamsOf MlDsa65Param).SecretKeyBytes
+            | AlgMlDsa87 -> (mlDsaParamsOf MlDsa87Param).SecretKeyBytes
+            | AlgSlhDsaSha2_128s -> (slhDsaParamsOf SlhDsaSha2_128s).SecretKeyBytes
+            | AlgSlhDsaSha2_128f -> (slhDsaParamsOf SlhDsaSha2_128f).SecretKeyBytes
+            | AlgSlhDsaSha2_192s -> (slhDsaParamsOf SlhDsaSha2_192s).SecretKeyBytes
+            | AlgSlhDsaSha2_192f -> (slhDsaParamsOf SlhDsaSha2_192f).SecretKeyBytes
+            | AlgSlhDsaSha2_256s -> (slhDsaParamsOf SlhDsaSha2_256s).SecretKeyBytes
+            | AlgSlhDsaSha2_256f -> (slhDsaParamsOf SlhDsaSha2_256f).SecretKeyBytes
+            | AlgSlhDsaShake_128s -> (slhDsaParamsOf SlhDsaShake_128s).SecretKeyBytes
+            | AlgSlhDsaShake_128f -> (slhDsaParamsOf SlhDsaShake_128f).SecretKeyBytes
+            | AlgSlhDsaShake_192s -> (slhDsaParamsOf SlhDsaShake_192s).SecretKeyBytes
+            | AlgSlhDsaShake_192f -> (slhDsaParamsOf SlhDsaShake_192f).SecretKeyBytes
+            | AlgSlhDsaShake_256s -> (slhDsaParamsOf SlhDsaShake_256s).SecretKeyBytes
+            | AlgSlhDsaShake_256f -> (slhDsaParamsOf SlhDsaShake_256f).SecretKeyBytes
+            | AlgFnDsa512 -> 1281
+            | AlgFnDsa1024 -> 2305
+
+    let expectedPublicKeyBytesOf (alg: PkcsKeyAlg) : int =
+        match alg with
+        | KeyMlKem768 -> (mlKemSizes MlKem768Param).EncapsulationKeyBytes
+        | KeyMlKem1024 -> (mlKemSizes MlKem1024Param).EncapsulationKeyBytes
+        | KeySignature s -> PkixOids.expectedPublicKeyBytes s
+
+    let copyFixedArrInto (src: int array) (dst: View<int>) : Result<int, PkcsError> =
+        let n = src.Length
+        if View.length dst < n then
+            Octets.zeroize dst
+            Error PkcsBufferTooSmall
+        else
+            let mutable i = 0
+            while i < n do
+                dst.[i] <- src.[i]
+                i <- i + 1
+            Ok n
+
+    let writeAlgOidBytesInto (alg: PkcsKeyAlg) (dst: View<int>) : Result<int, PkcsError> =
+        match alg with
+        | KeyMlKem768 -> copyFixedArrInto oidMlKem768 dst
+        | KeyMlKem1024 -> copyFixedArrInto oidMlKem1024 dst
+        | KeySignature s ->
+            match s with
+            | AlgFnDsa512 -> copyFixedArrInto oidFnDsa512 dst
+            | AlgFnDsa1024 -> copyFixedArrInto oidFnDsa1024 dst
+            | _ ->
+                let leaf = PkixOids.pqAlgCode s
+                if View.length dst < 9 then
+                    Octets.zeroize dst
+                    Error PkcsBufferTooSmall
+                else
+                    let mutable i = 0
+                    while i < 8 do
+                        dst.[i] <- nistSigPrefix.[i]
+                        i <- i + 1
+                    dst.[8] <- leaf
+                    Ok 9
+
+    let classifyPkcsAlgorithmOid (dec: FlatDecoder) (tok: OidToken) : Result<PkcsKeyAlg, PkcsError> =
+        // Check NIST CSOR KEM OIDs first (ML-KEM-768, ML-KEM-1024 admitted; ML-KEM-512 explicitly Tier Red)
+        let v768 = View.asReadOnly (View.ofArray oidMlKem768)
+        let v1024 = View.asReadOnly (View.ofArray oidMlKem1024)
+        let v512 = View.asReadOnly (View.ofArray oidMlKem512)
+        match DerCodec.oidMatches dec tok v768 with
+        | Error ae -> Error (PkcsAsn1Error ae)
+        | Ok true -> Ok KeyMlKem768
+        | Ok false ->
+            match DerCodec.oidMatches dec tok v1024 with
+            | Error ae -> Error (PkcsAsn1Error ae)
+            | Ok true -> Ok KeyMlKem1024
+            | Ok false ->
+                match DerCodec.oidMatches dec tok v512 with
+                | Error ae -> Error (PkcsAsn1Error ae)
+                | Ok true -> Error (PkcsPolicyRejected ErrTierRedPermanentlyExcluded)
+                | Ok false ->
+                    match PkixOids.classifyAlgorithmOid dec tok with
+                    | Error ae -> Error (PkcsAsn1Error ae)
+                    | Ok (OidPqSignature s) -> Ok (KeySignature s)
+                    | Ok OidLegacyClassicalRetired -> Error (PkcsPolicyRejected ErrLegacyClassicalKeyRetired)
+                    | Ok OidUnknownAlgorithm -> Error PkcsUnsupportedAlgorithm
+
+    let mapMlDsaParam (alg: PqSignatureAlg) : Option<MlDsaParameterSet> =
+        match alg with
+        | AlgMlDsa44 -> Some MlDsa44Param
+        | AlgMlDsa65 -> Some MlDsa65Param
+        | AlgMlDsa87 -> Some MlDsa87Param
+        | _ -> None
+
+    let mapSlhDsaParam (alg: PqSignatureAlg) : Option<SlhDsaParameterSet> =
+        match alg with
+        | AlgSlhDsaSha2_128s -> Some SlhDsaSha2_128s
+        | AlgSlhDsaSha2_128f -> Some SlhDsaSha2_128f
+        | AlgSlhDsaSha2_192s -> Some SlhDsaSha2_192s
+        | AlgSlhDsaSha2_192f -> Some SlhDsaSha2_192f
+        | AlgSlhDsaSha2_256s -> Some SlhDsaSha2_256s
+        | AlgSlhDsaSha2_256f -> Some SlhDsaSha2_256f
+        | AlgSlhDsaShake_128s -> Some SlhDsaShake_128s
+        | AlgSlhDsaShake_128f -> Some SlhDsaShake_128f
+        | AlgSlhDsaShake_192s -> Some SlhDsaShake_192s
+        | AlgSlhDsaShake_192f -> Some SlhDsaShake_192f
+        | AlgSlhDsaShake_256s -> Some SlhDsaShake_256s
+        | AlgSlhDsaShake_256f -> Some SlhDsaShake_256f
+        | _ -> None
+
+    let mapFnDsaParam (alg: PqSignatureAlg) : Option<FnDsaParameterSet> =
+        match alg with
+        | AlgFnDsa512 -> Some FnDsa512Param
+        | AlgFnDsa1024 -> Some FnDsa1024Param
+        | _ -> None
+
+    let pkcsErrCode (e: PkcsError) : int =
+        match e with
+        | PkcsPolicyRejected pe ->
+            match pe with
+            | ErrBlockedByProfile -> 101
+            | ErrLegacyClassicalKeyRetired -> 102
+            | ErrTierRedPermanentlyExcluded -> 103
+            | ErrProhibitedForUsageRole -> 104
+            | ErrAmberOptInRequired -> 105
+            | ErrHybridDisabledInPurePq -> 106
+        | PkcsAsn1Error ae ->
+            match ae with
+            | Asn1TruncatedInput -> 150
+            | Asn1InvalidOctet -> 151
+            | Asn1MalformedTag -> 152
+            | Asn1MalformedPem -> 153
+            | Asn1PemLabelMismatch -> 154
+            | Asn1InvalidBase64 -> 155
+            | Asn1NonCanonicalSetOrder -> 156
+            | Asn1NonCanonicalBoolean -> 157
+            | Asn1NonCanonicalLength -> 158
+            | Asn1IndefiniteLengthRejected -> 159
+            | Asn1NonCanonicalInteger -> 161
+            | Asn1NonCanonicalBitString -> 162
+            | Asn1NonCanonicalOid -> 163
+            | Asn1UnexpectedTag -> 164
+            | Asn1TrailingGarbage -> 165
+            | Asn1NestingLimitExceeded -> 166
+            | Asn1NestingUnderflow -> 167
+            | Asn1CapacityExceeded -> 168
+            | Asn1InvalidString -> 169
+            | Asn1InvalidTime -> 170
+            | Asn1PemLineTooLong -> 171
+            | Asn1DecoderRetired -> 172
+        | PkcsPkixError pe ->
+            match pe with
+            | PkixPolicyRejected _ -> 180
+            | PkixLegacyClassicalKeyRetired -> 181
+            | PkixUnsupportedAlgorithm -> 182
+            | PkixMalformedCertificate -> 183
+            | PkixMalformedAlgorithmParameters -> 184
+            | PkixAlgorithmMismatch -> 185
+            | PkixMalformedPublicKey -> 186
+            | PkixMalformedValidity -> 187
+            | PkixMalformedExtension -> 188
+            | PkixDuplicateExtension -> 189
+            | PkixUnknownCriticalExtension -> 190
+            | PkixChainDepthExceeded -> 191
+            | PkixSignatureInvalid -> 192
+            | PkixCapacityExceeded -> 193
+            | PkixAsn1Error _ -> 194
+            | PkixCertificateExpired -> 195
+            | PkixCertificateNotYetValid -> 196
+            | PkixHostnameMismatch -> 197
+            | PkixNameConstraintViolation -> 198
+            | PkixPathLenExceeded -> 199
+            | PkixPurposeViolation -> 220
+            | PkixUntrustedRoot -> 221
+            | PkixCycleDetected -> 222
+            | PkixCertificateRevoked -> 223
+            | PkixMalformedCrl -> 224
+            | PkixCrlExpired -> 225
+            | PkixMalformedOcsp -> 226
+            | PkixOcspExpired -> 227
+            | PkixOcspStatusUnknown -> 228
+            | PkixMtcVerificationFailed -> 229
+        | PkcsUnsupportedVersion -> 201
+        | PkcsUnsupportedAlgorithm -> 202
+        | PkcsAlgorithmMismatch -> 203
+        | PkcsMalformedKey -> 204
+        | PkcsMalformedCsr -> 205
+        | PkcsKeyConsistencyMismatch -> 206
+        | PkcsInvalidLength -> 207
+        | PkcsInvalidOctet -> 208
+        | PkcsBufferTooSmall -> 209
+        | PkcsDuplicateAttribute -> 210
+        | PkcsDuplicateExtension -> 211
+        | PkcsMalformedExtension -> 212
+        | PkcsSignatureInvalid -> 213
+        | PkcsCryptoFailed -> 214
+        | PkcsFnDsaAdmissibilityRejected -> 215
