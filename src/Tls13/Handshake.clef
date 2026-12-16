@@ -1,0 +1,3118 @@
+///{ SafeSSL.Tls13.Handshake: RFC 8446 Appendix A TLS 1.3 Client & Server Handshake
+     Automaton and RFC 9001 QUIC Encryption-Level Integration Interface
+     (SafeSSL#10, SAFESSL-ADL-00, SAFESSL-ADL-04, SAFESSL-ADL-06, SAFESSL-ADL-07,
+      SAFESSL-ADL-08, SAFESSL-ADL-10).
+     - Pure-NTU Zone A core (0 cExtern, 0 jsExtern, gradeZero, signature-sealed).
+     - Zero duplicated cryptography (SAFESSL-ADL-06): delegates record protection to
+       SafeSSL.Tls13.RecordLayer, key schedule/transcript to SafeSSL.Tls13.KeySchedule,
+       wire codecs/KEM/CertificateVerify to SafeSSL.Tls13.HandshakeCodec, X.509 path
+       validation to SafeSSL.Pkix.{X509Parser,ChainValidator}, and Merkle Tree Certificate
+       verification to SafeSSL.Pkix.PlantsMtc.
+     - Full 1-RTT client & server state machines, HelloRetryRequest (with cookie echo),
+       KeyUpdate (including fragmented KeyUpdate across consecutive records), SNI, ALPN,
+       mTLS CertificateRequest, bounded single-use NewSessionTicket/PSK resumption
+       (psk_dhe_ke only, zero 0-RTT replay), PLANTS MTC authentication, and RFC 9001 QUIC
+       flight & traffic-secret export hooks (SSL_QUIC_METHOD equivalent).
+     - Enforces RFC 8446 §5.1 record-boundary rules (ServerHello, Finished, KeyUpdate end
+       on record boundary; zero application_data interleaved inside fragmented handshake
+       messages; middlebox-compatibility plaintext CCS during handshake only; post-HRR
+       0x0301 plaintext ServerHello accepted).
+     - Any protocol error, downgrade, policy rejection, bad MAC, or invalid signature emits
+       the exact RFC 8446 §6 fatal alert, permanently retires the handle (SAFESSL-ADL-07),
+       and immediately zeroizes all ephemeral, traffic, and ticket secrets (SAFESSL-ADL-08).
+}///
+module SafeSSL.Tls13.Handshake
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Random.Drbg
+open Fidelity.Cryptography.Signature.SignContracts
+open Fidelity.Cryptography.Signature.FnDsaFixedPoint
+open Fidelity.Cryptography.Merkle.MerkleTree
+open SafeSSL.Policy.Policy
+open SafeSSL.Symmetric.Symmetric
+open SafeSSL.Asn1.DerCodec
+open SafeSSL.Pkix.Pkix
+open SafeSSL.Pkix.PkixOids
+open SafeSSL.Pkix.X509Parser
+open SafeSSL.Pkix.ChainValidator
+open SafeSSL.Pkix.PlantsMtc
+open SafeSSL.Tls13.Tls13
+open SafeSSL.Tls13.RecordLayer
+open SafeSSL.Tls13.KeySchedule
+open SafeSSL.Tls13.HandshakeCodec
+
+type TlsRole =
+    | TlsClient
+    | TlsServer
+
+type HandshakePhase =
+    | PhaseStart
+    | PhaseWaitServerHello
+    | PhaseWaitServerHelloAfterHrr
+    | PhaseWaitClientHello2
+    | PhaseWaitEncryptedExtensions
+    | PhaseWaitCertOrCr
+    | PhaseWaitCertificate
+    | PhaseWaitCertVerify
+    | PhaseWaitFinished
+    | PhaseWaitClientCert
+    | PhaseWaitClientCertVerify
+    | PhaseWaitClientFinished
+    | PhaseConnected
+    | PhaseRetired
+
+type QuicEncryptionLevel =
+    | QuicInitial
+    | QuicHandshake
+    | QuicApplication
+
+type ClientAuthPolicy =
+    | ClientAuthNone
+    | ClientAuthOptional
+    | ClientAuthRequired
+
+type PeerAuthMode =
+    | AuthX509 of ParsedCertificate array * DerTime * ReadOnlyView<int>
+    | AuthPlantsStandalone of MerkleHashSuite * MerkleProofBudget * ReadOnlyView<int> * ReadOnlyView<int> * WalletAnchorAlgorithm * ReadOnlyView<int> * int * int * int * ReadOnlyView<int> * ReadOnlyView<int> * ReadOnlyView<int>
+    | AuthPlantsLandmark of SafeMtcTrustState * MerkleProofBudget * MerkleHashSuite * ReadOnlyView<int> * int * int * ReadOnlyView<int>
+
+type LocalIdentity =
+    | NoIdentity
+    | PqSigningIdentity of PqSignatureAlg * ReadOnlyView<int> array * ReadOnlyView<int> * ReadOnlyView<int>
+    | FnDsaSigningIdentity of PqSignatureAlg * ReadOnlyView<int> array * FnDsaExpandedKey * CtrDrbgState * FnDsaSignScratch
+    | PlantsMtcIdentity of PqSignatureAlg * ReadOnlyView<int> * ReadOnlyView<int> * ReadOnlyView<int>
+
+type HandshakeError =
+    | HsCodecErr of HandshakeCodecError
+    | HsRecordErr of RecordError
+    | HsKeyScheduleErr of KeyScheduleError
+    | HsPkixErr of PkixError
+    | HsUnexpectedMessage
+    | HsRecordBoundaryViolation
+    | HsInterleavedAppDataInHandshake
+    | HsDuplicateHrr
+    | HsSessionIdEchoMismatch
+    | HsHrrSuiteOrGroupMismatch
+    | HsCertVerifyAlgMismatch
+    | HsCertificateRequired
+    | HsTicketReplayRejected
+    | HsPskBinderMismatch
+    | HsPeerFatalAlert of int
+    | HsPeerCloseNotify
+    | HsQuicLevelMismatch
+    | HsQuicMissingTransportParams
+    | HsNoApplicationProtocol
+    | HsConnectionRetired
+    | HsOutputBufferTooSmall
+    | HsInvalidConfig
+
+type StepOutcome = {
+    OutFlightLength: int
+    OutAppDataLength: int
+    Phase: HandshakePhase
+    HandshakeJustCompleted: bool
+    KeyUpdateCompleted: bool
+    TicketReceived: bool
+}
+
+type QuicStepOutcome = {
+    OutFlightLength: int
+    OutFlightLevel: QuicEncryptionLevel
+    SecondFlightOffset: int
+    SecondFlightLength: int
+    SecondFlightLevel: QuicEncryptionLevel
+    Phase: HandshakePhase
+    HandshakeJustCompleted: bool
+    HandshakeKeysReady: bool
+    ApplicationKeysReady: bool
+}
+
+signature
+    type PskResumptionTicket
+    type ServerTicketStore
+    type TlsConnection
+
+    val hsAutomatonErrCode (err: HandshakeError) : int
+    val hsAutomatonErrTag (err: HandshakeError) : string
+    val hsAutomatonAlertCode (err: HandshakeError) : int
+
+    // Bounded single-use PSK ticket & server ticket store (zero 0-RTT)
+    val createServerTicketStore () : ServerTicketStore
+    val retireServerTicketStore (store: ServerTicketStore) : unit
+    val serverTicketStoreAllZeroed (store: ServerTicketStore) : bool
+    val serverTicketStoreCount (store: ServerTicketStore) : int
+    val ticketSuite (t: PskResumptionTicket) : TlsCipherSuite
+    val ticketLifetimeSeconds (t: PskResumptionTicket) : int
+    val ticketIsConsumed (t: PskResumptionTicket) : bool
+    val ticketSecretsZeroed (t: PskResumptionTicket) : bool
+    val retirePskTicket (t: PskResumptionTicket) : unit
+
+    // Connection constructors (TLS 1.3 record-framed & RFC 9001 QUIC)
+    val createClientConnection
+        (opts: PolicyOptions)
+        (isQuic: bool)
+        (cipherSuites: ReadOnlyView<int>)
+        (supportedGroups: ReadOnlyView<int>)
+        (signatureAlgorithms: ReadOnlyView<int>)
+        (initialKeyShareGroup: int)
+        (sniHost: ReadOnlyView<int>)
+        (alpnProtocol: ReadOnlyView<int>)
+        (peerAuth: PeerAuthMode)
+        (clientIdentity: LocalIdentity)
+        (resumptionTicketOpt: option<PskResumptionTicket>) : Result<TlsConnection, HandshakeError>
+
+    val createServerConnection
+        (opts: PolicyOptions)
+        (isQuic: bool)
+        (alpnProtocol: ReadOnlyView<int>)
+        (ackServerName: bool)
+        (serverIdentity: LocalIdentity)
+        (clientAuthPolicy: ClientAuthPolicy)
+        (clientCertRequestContext: ReadOnlyView<int>)
+        (clientSigAlgs: ReadOnlyView<int>)
+        (clientPeerAuthOpt: option<PeerAuthMode>)
+        (hrrCookie: ReadOnlyView<int>)
+        (ticketStoreOpt: option<ServerTicketStore>) : Result<TlsConnection, HandshakeError>
+
+    // TLS 1.3 handshake & record-layer progression
+    val clientStartHandshakeInto
+        (conn: TlsConnection)
+        (clientRand32: ReadOnlyView<int>)
+        (sessionId: ReadOnlyView<int>)
+        (kexEntropy: View<int>)
+        (outWire: View<int>) : Result<int, HandshakeError>
+
+    val processIncomingRecordInto
+        (conn: TlsConnection)
+        (wireRecord: ReadOnlyView<int>)
+        (serverRand32: ReadOnlyView<int>)
+        (kexEntropy: View<int>)
+        (outFlight: View<int>)
+        (outAppData: View<int>) : Result<StepOutcome, HandshakeError>
+
+    val sendApplicationDataInto
+        (conn: TlsConnection)
+        (plaintext: ReadOnlyView<int>)
+        (outRecord: View<int>) : Result<int, HandshakeError>
+
+    val sendKeyUpdateInto
+        (conn: TlsConnection)
+        (mode: KeyUpdateMode)
+        (outRecord: View<int>) : Result<int, HandshakeError>
+
+    val serverIssueNewSessionTicketInto
+        (conn: TlsConnection)
+        (lifetimeSeconds: int)
+        (ageAdd: int)
+        (nonce: ReadOnlyView<int>)
+        (ticketId: ReadOnlyView<int>)
+        (outRecord: View<int>) : Result<int, HandshakeError>
+
+    val sendCloseNotifyInto
+        (conn: TlsConnection)
+        (outRecord: View<int>) : Result<int, HandshakeError>
+
+    val popPendingAlertRecordInto
+        (conn: TlsConnection)
+        (outRecord: View<int>) : Result<int, HandshakeError>
+
+    // RFC 9001 QUIC encryption-level flight, §8 transport parameters & traffic-secret export interface (SSL_QUIC_METHOD equivalent)
+    val setQuicLocalTransportParams
+        (conn: TlsConnection)
+        (params: ReadOnlyView<int>) : Result<unit, HandshakeError>
+
+    val copyPeerQuicTransportParamsInto
+        (conn: TlsConnection)
+        (outBuf: View<int>) : Result<int, HandshakeError>
+
+    val provideQuicFlightInto
+        (conn: TlsConnection)
+        (level: QuicEncryptionLevel)
+        (flightBytes: ReadOnlyView<int>)
+        (serverRand32: ReadOnlyView<int>)
+        (kexEntropy: View<int>)
+        (outFlight: View<int>) : Result<QuicStepOutcome, HandshakeError>
+
+    val exportQuicTrafficSecretInto
+        (conn: TlsConnection)
+        (level: QuicEncryptionLevel)
+        (role: TrafficRole)
+        (outSecret: View<int>) : Result<int, HandshakeError>
+
+    // State inspection, ticket retrieval, and deterministic retirement / zeroization
+    val retireConnection (conn: TlsConnection) : unit
+    val connRole (conn: TlsConnection) : TlsRole
+    val connIsQuic (conn: TlsConnection) : bool
+    val connPhase (conn: TlsConnection) : HandshakePhase
+    val connIsRetired (conn: TlsConnection) : bool
+    val connSecretsZeroed (conn: TlsConnection) : bool
+    val connTerminalError (conn: TlsConnection) : option<HandshakeError>
+    val connTerminalAlertCode (conn: TlsConnection) : int
+    val connHasPendingAlert (conn: TlsConnection) : bool
+    val connSelectedSuite (conn: TlsConnection) : TlsCipherSuite
+    val connSelectedGroup (conn: TlsConnection) : int
+    val connWarningTag (conn: TlsConnection) : string
+    val connIsPskResumed (conn: TlsConnection) : bool
+    val connHrrCount (conn: TlsConnection) : int
+    val connPeerCertValidated (conn: TlsConnection) : bool
+    val connAlpnMatched (conn: TlsConnection) : bool
+    val connClientAppGeneration (conn: TlsConnection) : int
+    val connServerAppGeneration (conn: TlsConnection) : int
+    val connTakeReceivedTicket (conn: TlsConnection) : option<PskResumptionTicket>
+end
+
+module Handshake : gradeZero =
+    let literal MAX_REASM_BYTES = 65536
+    let literal MAX_WORK_BYTES = 32768
+    let literal MAX_TICKET_STORE = 8
+    let literal MAX_TICKET_ID_LEN = 128
+    let literal MAX_HASH_LEN = 48
+    let literal MAX_PK_LEN = 4096
+    let literal MAX_SIG_LEN = 50000
+    let literal MAX_COOKIE_LEN = 256
+    let literal MAX_SUITE_OFFER = 8
+    let literal MAX_GROUP_OFFER = 8
+    let literal MAX_SIG_OFFER = 16
+    let literal MAX_SNI_LEN = 255
+    let literal MAX_ALPN_LEN = 255
+    let literal MAX_QUIC_TP_LEN = 1024
+
+    let emptyOctetBuf : int array = Array.zeroCreate 0
+    let emptyOctets () : ReadOnlyView<int> = View.asReadOnly (View.ofArray emptyOctetBuf)
+    let emptyEntryViews : ReadOnlyView<int> array = Array.zeroCreate 0
+
+    // RFC 8446 §6 AlertDescription wire codes
+    let literal ALERT_CLOSE_NOTIFY = 0
+    let literal ALERT_UNEXPECTED_MESSAGE = 10
+    let literal ALERT_BAD_RECORD_MAC = 20
+    let literal ALERT_HANDSHAKE_FAILURE = 40
+    let literal ALERT_BAD_CERTIFICATE = 42
+    let literal ALERT_ILLEGAL_PARAMETER = 47
+    let literal ALERT_DECODE_ERROR = 50
+    let literal ALERT_DECRYPT_ERROR = 51
+    let literal ALERT_PROTOCOL_VERSION = 70
+    let literal ALERT_INSUFFICIENT_SECURITY = 71
+    let literal ALERT_INTERNAL_ERROR = 80
+    let literal ALERT_MISSING_EXTENSION = 109
+    let literal ALERT_UNSUPPORTED_EXTENSION = 110
+    let literal ALERT_CERTIFICATE_REQUIRED = 116
+    let literal ALERT_NO_APPLICATION_PROTOCOL = 120
+
+    type PskResumptionTicket = {
+        Suite: TlsCipherSuite
+        LifetimeSeconds: int
+        AgeAdd: int
+        TicketId: int array
+        TicketIdLen: int
+        ResumptionPsk: int array
+        PskLen: int
+        mutable Consumed: bool
+    }
+
+    type TicketStoreSlot = {
+        mutable Occupied: bool
+        mutable Consumed: bool
+        mutable Suite: TlsCipherSuite
+        mutable LifetimeSeconds: int
+        mutable AgeAdd: int
+        TicketId: int array
+        mutable TicketIdLen: int
+        Psk: int array
+        mutable PskLen: int
+    }
+
+    type ServerTicketStore = {
+        Slots: TicketStoreSlot array
+        mutable NextSlot: int
+        mutable ActiveCount: int
+    }
+
+    type TlsConnection = {
+        Role: TlsRole
+        IsQuic: bool
+        Opts: PolicyOptions
+        mutable Phase: HandshakePhase
+        mutable SelectedSuite: TlsCipherSuite
+        mutable SelectedGroup: int
+        mutable SuiteNegotiated: bool
+        mutable WarningTag: string
+        mutable HrrCount: int
+        mutable PskResumed: bool
+        mutable PeerCertValidated: bool
+        mutable AlpnMatched: bool
+        mutable ReadEncrypted: bool
+        mutable WriteEncrypted: bool
+        mutable KeyUpdateReplyPending: bool
+        // Client config snapshots
+        OfferSuites: int array
+        OfferSuitesLen: int
+        OfferGroups: int array
+        OfferGroupsLen: int
+        OfferSigs: int array
+        OfferSigsLen: int
+        mutable ActiveKsGroup: int
+        SniBuf: int array
+        SniLen: int
+        AlpnBuf: int array
+        AlpnLen: int
+        AckSni: bool
+        PeerAuthOpt: option<PeerAuthMode>
+        LocalId: LocalIdentity
+        ClientAuthPol: ClientAuthPolicy
+        CrCtxBuf: int array
+        CrCtxLen: int
+        CrSigs: int array
+        CrSigsLen: int
+        ServerHrrCookieBuf: int array
+        ServerHrrCookieLen: int
+        TicketStoreOpt: option<ServerTicketStore>
+        mutable OfferedTicketOpt: option<PskResumptionTicket>
+        mutable ReceivedTicketOpt: option<PskResumptionTicket>
+        // Session & HRR correlation buffers
+        ClientRandBuf: int array
+        SessionIdBuf: int array
+        mutable SessionIdLen: int
+        Ch1Buf: int array
+        mutable Ch1Len: int
+        HrrCookieEchoBuf: int array
+        mutable HrrCookieEchoLen: int
+        mutable ExpectedClientCertCtxBuf: int array
+        mutable ExpectedClientCertCtxLen: int
+        mutable ClientRequestedCert: bool
+        // Active cryptographic state
+        mutable KeyScheduleOpt: option<KeyScheduleState>
+        mutable OfferedPskKsOpt: option<KeyScheduleState>
+        mutable TranscriptOpt: option<TranscriptState>
+        mutable ReadRecOpt: option<RecordLayerState>
+        mutable WriteRecOpt: option<RecordLayerState>
+        mutable ActiveClientKsSecOpt: option<PqKeyShareSecret>
+        // Peer leaf public key extracted from validated X.509 or PLANTS MTC
+        mutable PeerLeafAlg: PqSignatureAlg
+        mutable HasPeerLeafKey: bool
+        PeerLeafPkBuf: int array
+        mutable PeerLeafPkLen: int
+        // Snapshotted transcript hash CH..ServerFinished (needed by server after verifying ClientFinished!)
+        SfHashBuf: int array
+        mutable SfHashLen: int
+        // RFC 9001 §8.2 QUIC transport parameters (0x0039)
+        LocalQuicTpBuf: int array
+        mutable LocalQuicTpLen: int
+        PeerQuicTpBuf: int array
+        mutable PeerQuicTpLen: int
+        mutable HasPeerQuicTp: bool
+        // Flat reusable workspaces (zero per-application-data-record heap allocation; bounded scratch arenas)
+        HsReasmBuf: int array
+        mutable HsReasmFilled: int
+        WorkBuf: int array
+        DecBuf: int array
+        SigBuf: int array
+        InputScratch146: int array
+        KeyScratch: int array
+        IvScratch: int array
+        SecScratch: int array
+        PendingAlertBuf: int array
+        mutable PendingAlertLen: int
+        mutable TerminalError: option<HandshakeError>
+        mutable TerminalAlertCode: int
+    }
+
+    let arrayAllZero (arr: int array) : bool =
+        let mutable acc = 0
+        let mutable i = 0
+        while i < arr.Length do
+            acc <- acc ||| arr.[i]
+            i <- i + 1
+        acc = 0
+
+    let copyRoToArr (src: ReadOnlyView<int>) (dst: int array) (len: int) : unit =
+        let mutable i = 0
+        while i < len do
+            dst.[i] <- src.[i] &&& 255
+            i <- i + 1
+
+    let copyArrRangeToView (src: int array) (srcOff: int) (dst: View<int>) (dstOff: int) (len: int) : unit =
+        let mutable i = 0
+        while i < len do
+            dst.[dstOff + i] <- src.[srcOff + i] &&& 255
+            i <- i + 1
+
+    let copyRoRangeToArr (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
+        let mutable i = 0
+        while i < len do
+            dst.[dstOff + i] <- src.[srcOff + i] &&& 255
+            i <- i + 1
+
+    let ctEqualArrAndRo (a: int array) (aLen: int) (b: ReadOnlyView<int>) (bOff: int) (bLen: int) : bool =
+        if aLen <> bLen then false
+        else
+            let mutable diff = 0
+            let mutable i = 0
+            while i < aLen do
+                diff <- diff ||| ((a.[i] &&& 255) ^^^ (b.[bOff + i] &&& 255))
+                i <- i + 1
+            diff = 0
+
+    let readU24Arr (arr: int array) (off: int) : int =
+        ((arr.[off] &&& 255) <<< 16) ||| ((arr.[off + 1] &&& 255) <<< 8) ||| (arr.[off + 2] &&& 255)
+
+    let pkixErrCode (pe: PkixError) : int =
+        match pe with
+        | PkixPolicyRejected ErrBlockedByProfile -> 101
+        | PkixPolicyRejected ErrLegacyClassicalKeyRetired -> 102
+        | PkixPolicyRejected ErrTierRedPermanentlyExcluded -> 103
+        | PkixPolicyRejected ErrAmberOptInRequired -> 104
+        | PkixPolicyRejected ErrProhibitedForUsageRole -> 105
+        | PkixPolicyRejected ErrHybridDisabledInPurePq -> 106
+        | PkixLegacyClassicalKeyRetired -> 102
+        | PkixSignatureInvalid -> 951
+        | PkixCertificateExpired -> 952
+        | PkixCertificateNotYetValid -> 953
+        | PkixHostnameMismatch -> 954
+        | PkixUntrustedRoot -> 955
+        | PkixCertificateRevoked -> 956
+        | PkixMtcVerificationFailed -> 957
+        | _ -> 950
+
+    let pkixAlertCode (pe: PkixError) : int =
+        match pe with
+        | PkixPolicyRejected _ -> ALERT_INSUFFICIENT_SECURITY
+        | PkixLegacyClassicalKeyRetired -> ALERT_INSUFFICIENT_SECURITY
+        | PkixCertificateRevoked -> 44
+        | PkixCertificateExpired -> 45
+        | PkixCertificateNotYetValid -> 45
+        | PkixUntrustedRoot -> 48
+        | PkixSignatureInvalid -> ALERT_DECRYPT_ERROR
+        | _ -> ALERT_BAD_CERTIFICATE
+
+    let hsAutomatonErrCode (err: HandshakeError) : int =
+        match err with
+        | HsCodecErr ce -> HandshakeCodec.hsErrCode ce
+        | HsRecordErr re -> RecordLayer.recordErrCode re
+        | HsKeyScheduleErr ke -> KeySchedule.ksErrCode ke
+        | HsPkixErr pe -> pkixErrCode pe
+        | HsUnexpectedMessage -> 901
+        | HsRecordBoundaryViolation -> 902
+        | HsInterleavedAppDataInHandshake -> 903
+        | HsDuplicateHrr -> 904
+        | HsSessionIdEchoMismatch -> 905
+        | HsHrrSuiteOrGroupMismatch -> 906
+        | HsCertVerifyAlgMismatch -> 907
+        | HsCertificateRequired -> 908
+        | HsTicketReplayRejected -> 909
+        | HsPskBinderMismatch -> 910
+        | HsPeerFatalAlert _ -> 911
+        | HsPeerCloseNotify -> 912
+        | HsQuicLevelMismatch -> 913
+        | HsQuicMissingTransportParams -> 917
+        | HsNoApplicationProtocol -> 918
+        | HsConnectionRetired -> 914
+        | HsOutputBufferTooSmall -> 915
+        | HsInvalidConfig -> 916
+
+    let hsAutomatonErrTag (err: HandshakeError) : string =
+        match err with
+        | HsCodecErr ce -> HandshakeCodec.hsErrTag ce
+        | HsRecordErr re -> RecordLayer.recordErrTag re
+        | HsKeyScheduleErr ke -> KeySchedule.ksErrTag ke
+        | HsPkixErr _ -> "HS_PKIX_ERROR"
+        | HsUnexpectedMessage -> "HS_UNEXPECTED_MESSAGE"
+        | HsRecordBoundaryViolation -> "HS_RECORD_BOUNDARY_VIOLATION"
+        | HsInterleavedAppDataInHandshake -> "HS_INTERLEAVED_APP_DATA"
+        | HsDuplicateHrr -> "HS_DUPLICATE_HRR"
+        | HsSessionIdEchoMismatch -> "HS_SESSION_ID_ECHO_MISMATCH"
+        | HsHrrSuiteOrGroupMismatch -> "HS_HRR_MISMATCH"
+        | HsCertVerifyAlgMismatch -> "HS_CERT_VERIFY_ALG_MISMATCH"
+        | HsCertificateRequired -> "HS_CERTIFICATE_REQUIRED"
+        | HsTicketReplayRejected -> "HS_TICKET_REPLAY_REJECTED"
+        | HsPskBinderMismatch -> "HS_PSK_BINDER_MISMATCH"
+        | HsPeerFatalAlert _ -> "HS_PEER_FATAL_ALERT"
+        | HsPeerCloseNotify -> "HS_PEER_CLOSE_NOTIFY"
+        | HsQuicLevelMismatch -> "HS_QUIC_LEVEL_MISMATCH"
+        | HsQuicMissingTransportParams -> "HS_QUIC_MISSING_TRANSPORT_PARAMS"
+        | HsNoApplicationProtocol -> "HS_NO_APPLICATION_PROTOCOL"
+        | HsConnectionRetired -> "HS_CONNECTION_RETIRED"
+        | HsOutputBufferTooSmall -> "HS_OUTPUT_BUFFER_TOO_SMALL"
+        | HsInvalidConfig -> "HS_INVALID_CONFIG"
+
+    let hsAutomatonAlertCode (err: HandshakeError) : int =
+        match err with
+        | HsCodecErr ce -> HandshakeCodec.hsAlertCode ce
+        | HsRecordErr re -> RecordLayer.recordAlertCode re
+        | HsKeyScheduleErr ke -> KeySchedule.ksAlertCode ke
+        | HsPkixErr pe -> pkixAlertCode pe
+        | HsUnexpectedMessage -> ALERT_UNEXPECTED_MESSAGE
+        | HsRecordBoundaryViolation -> ALERT_UNEXPECTED_MESSAGE
+        | HsInterleavedAppDataInHandshake -> ALERT_UNEXPECTED_MESSAGE
+        | HsDuplicateHrr -> ALERT_UNEXPECTED_MESSAGE
+        | HsSessionIdEchoMismatch -> ALERT_ILLEGAL_PARAMETER
+        | HsHrrSuiteOrGroupMismatch -> ALERT_ILLEGAL_PARAMETER
+        | HsCertVerifyAlgMismatch -> ALERT_ILLEGAL_PARAMETER
+        | HsCertificateRequired -> ALERT_CERTIFICATE_REQUIRED
+        | HsTicketReplayRejected -> ALERT_ILLEGAL_PARAMETER
+        | HsPskBinderMismatch -> ALERT_DECRYPT_ERROR
+        | HsPeerFatalAlert a -> a
+        | HsPeerCloseNotify -> ALERT_CLOSE_NOTIFY
+        | HsQuicLevelMismatch -> ALERT_UNEXPECTED_MESSAGE
+        | HsQuicMissingTransportParams -> ALERT_MISSING_EXTENSION
+        | HsNoApplicationProtocol -> ALERT_NO_APPLICATION_PROTOCOL
+        | HsConnectionRetired -> ALERT_INTERNAL_ERROR
+        | HsOutputBufferTooSmall -> ALERT_INTERNAL_ERROR
+        | HsInvalidConfig -> ALERT_ILLEGAL_PARAMETER
+
+    // =========================================================================
+    // Bounded Single-Use PSK Tickets & Server Ticket Store (SAFESSL-ADL-07/08)
+    // =========================================================================
+
+    let retirePskTicket (t: PskResumptionTicket) : unit =
+        t.Consumed <- true
+        Octets.zeroize (View.ofArray t.ResumptionPsk)
+        Octets.zeroize (View.ofArray t.TicketId)
+
+    let ticketSuite (t: PskResumptionTicket) : TlsCipherSuite = t.Suite
+    let ticketLifetimeSeconds (t: PskResumptionTicket) : int = t.LifetimeSeconds
+    let ticketIsConsumed (t: PskResumptionTicket) : bool = t.Consumed
+    let ticketSecretsZeroed (t: PskResumptionTicket) : bool = arrayAllZero t.ResumptionPsk
+
+    let makeEmptySlot () : TicketStoreSlot = {
+        Occupied = false
+        Consumed = false
+        Suite = SuiteAes256GcmSha384
+        LifetimeSeconds = 0
+        AgeAdd = 0
+        TicketId = Array.zeroCreate MAX_TICKET_ID_LEN
+        TicketIdLen = 0
+        Psk = Array.zeroCreate MAX_HASH_LEN
+        PskLen = 0
+    }
+
+    let createServerTicketStore () : ServerTicketStore =
+        let slots : TicketStoreSlot array = [
+            makeEmptySlot (); makeEmptySlot (); makeEmptySlot (); makeEmptySlot ()
+            makeEmptySlot (); makeEmptySlot (); makeEmptySlot (); makeEmptySlot ()
+        ]
+        { Slots = slots; NextSlot = 0; ActiveCount = 0 }
+
+    let retireServerTicketStore (store: ServerTicketStore) : unit =
+        let mutable i = 0
+        while i < MAX_TICKET_STORE do
+            let s = store.Slots.[i]
+            s.Occupied <- false
+            s.Consumed <- true
+            s.TicketIdLen <- 0
+            s.PskLen <- 0
+            Octets.zeroize (View.ofArray s.Psk)
+            Octets.zeroize (View.ofArray s.TicketId)
+            i <- i + 1
+        store.ActiveCount <- 0
+
+    let serverTicketStoreAllZeroed (store: ServerTicketStore) : bool =
+        let mutable ok = true
+        let mutable i = 0
+        while i < MAX_TICKET_STORE && ok do
+            if not (arrayAllZero store.Slots.[i].Psk) then ok <- false
+            i <- i + 1
+        ok
+
+    let serverTicketStoreCount (store: ServerTicketStore) : int = store.ActiveCount
+
+    let storeRegisterTicket
+        (store: ServerTicketStore)
+        (suite: TlsCipherSuite)
+        (lifetime: int)
+        (ageAdd: int)
+        (ticketId: ReadOnlyView<int>)
+        (psk: ReadOnlyView<int>) : Result<unit, HandshakeError> =
+        let tidLen = View.length ticketId
+        let pskLen = View.length psk
+        if tidLen <= 0 || tidLen > MAX_TICKET_ID_LEN || (pskLen <> 32 && pskLen <> 48) then
+            Error HsInvalidConfig
+        else
+            let idx = store.NextSlot % MAX_TICKET_STORE
+            let s = store.Slots.[idx]
+            // Erase any evicted slot before overwriting
+            Octets.zeroize (View.ofArray s.Psk)
+            Octets.zeroize (View.ofArray s.TicketId)
+            if not s.Occupied then store.ActiveCount <- store.ActiveCount + 1
+            s.Occupied <- true
+            s.Consumed <- false
+            s.Suite <- suite
+            s.LifetimeSeconds <- lifetime
+            s.AgeAdd <- ageAdd
+            s.TicketIdLen <- tidLen
+            copyRoToArr ticketId s.TicketId tidLen
+            s.PskLen <- pskLen
+            copyRoToArr psk s.Psk pskLen
+            store.NextSlot <- (idx + 1) % MAX_TICKET_STORE
+            Ok ()
+
+    // Lookup ticket: returns 0=NotFound, 1=FoundActive(slotIdx), 2=FoundConsumed(replay!)
+    let storeLookupTicket (store: ServerTicketStore) (ticketId: ReadOnlyView<int>) (tidOff: int) (tidLen: int) : int * int =
+        let mutable i = 0
+        let mutable foundStatus = 0
+        let mutable foundIdx = -1
+        while i < MAX_TICKET_STORE && foundStatus = 0 do
+            let s = store.Slots.[i]
+            if s.Occupied && ctEqualArrAndRo s.TicketId s.TicketIdLen ticketId tidOff tidLen then
+                foundIdx <- i
+                foundStatus <- if s.Consumed then 2 else 1
+            i <- i + 1
+        (foundStatus, foundIdx)
+
+    // =========================================================================
+    // Deterministic Connection Retirement & Fatal Alert Emission (SAFESSL-ADL-07/08)
+    // =========================================================================
+
+    let zeroizeTransientSecrets (conn: TlsConnection) : unit =
+        Octets.zeroize (View.ofArray conn.KeyScratch)
+        Octets.zeroize (View.ofArray conn.IvScratch)
+        Octets.zeroize (View.ofArray conn.SecScratch)
+        Octets.zeroize (View.ofArray conn.InputScratch146)
+
+    let retireConnection (conn: TlsConnection) : unit =
+        conn.Phase <- PhaseRetired
+        conn.ReadEncrypted <- false
+        conn.WriteEncrypted <- false
+        conn.KeyUpdateReplyPending <- false
+        conn.HsReasmFilled <- 0
+        conn.HasPeerLeafKey <- false
+        conn.PeerLeafPkLen <- 0
+        conn.SfHashLen <- 0
+        match conn.KeyScheduleOpt with
+        | Some ks -> KeySchedule.retireKeySchedule ks
+        | None -> ()
+        match conn.OfferedPskKsOpt with
+        | Some pks -> KeySchedule.retireKeySchedule pks
+        | None -> ()
+        match conn.TranscriptOpt with
+        | Some ts -> KeySchedule.retireTranscript ts
+        | None -> ()
+        match conn.ReadRecOpt with
+        | Some rr -> RecordLayer.retireRecordState rr
+        | None -> ()
+        match conn.WriteRecOpt with
+        | Some wr -> RecordLayer.retireRecordState wr
+        | None -> ()
+        match conn.ActiveClientKsSecOpt with
+        | Some ksSec -> HandshakeCodec.retireKeyShareSecret ksSec
+        | None -> ()
+        match conn.OfferedTicketOpt with
+        | Some t -> retirePskTicket t
+        | None -> ()
+        match conn.ReceivedTicketOpt with
+        | Some t -> retirePskTicket t
+        | None -> ()
+        Octets.zeroize (View.ofArray conn.HsReasmBuf)
+        Octets.zeroize (View.ofArray conn.WorkBuf)
+        Octets.zeroize (View.ofArray conn.DecBuf)
+        Octets.zeroize (View.ofArray conn.SigBuf)
+        Octets.zeroize (View.ofArray conn.SfHashBuf)
+        Octets.zeroize (View.ofArray conn.PeerLeafPkBuf)
+        Octets.zeroize (View.ofArray conn.Ch1Buf)
+        conn.Ch1Len <- 0
+        zeroizeTransientSecrets conn
+
+    let failWithAlert (conn: TlsConnection) (err: HandshakeError) : Result<'a, HandshakeError> =
+        let alertDesc = hsAutomatonAlertCode err
+        // Build fatal alert record BEFORE retiring write record state
+        let alertBytes : int array = [ 2; alertDesc &&& 255 ]
+        if conn.IsQuic then
+            conn.PendingAlertBuf.[0] <- 2
+            conn.PendingAlertBuf.[1] <- alertDesc &&& 255
+            conn.PendingAlertLen <- 2
+        elif conn.WriteEncrypted then
+            match conn.WriteRecOpt with
+            | Some wr when not (RecordLayer.recordStateIsRetired wr) ->
+                match RecordLayer.encryptRecordInto wr conn.Opts ContentAlert (View.asReadOnly (View.ofArray alertBytes)) 0 (View.ofArray conn.PendingAlertBuf) with
+                | Ok er -> conn.PendingAlertLen <- er.BytesWritten
+                | Error _ ->
+                    match RecordLayer.encodePlaintextRecordInto ContentAlert RecordLayer.legacyVersionTls12 (View.asReadOnly (View.ofArray alertBytes)) (View.ofArray conn.PendingAlertBuf) with
+                    | Ok n -> conn.PendingAlertLen <- n
+                    | Error _ -> conn.PendingAlertLen <- 0
+            | _ ->
+                match RecordLayer.encodePlaintextRecordInto ContentAlert RecordLayer.legacyVersionTls12 (View.asReadOnly (View.ofArray alertBytes)) (View.ofArray conn.PendingAlertBuf) with
+                | Ok n -> conn.PendingAlertLen <- n
+                | Error _ -> conn.PendingAlertLen <- 0
+        else
+            match RecordLayer.encodePlaintextRecordInto ContentAlert RecordLayer.legacyVersionTls12 (View.asReadOnly (View.ofArray alertBytes)) (View.ofArray conn.PendingAlertBuf) with
+            | Ok n -> conn.PendingAlertLen <- n
+            | Error _ -> conn.PendingAlertLen <- 0
+        conn.TerminalError <- Some err
+        conn.TerminalAlertCode <- alertDesc
+        retireConnection conn
+        Error err
+
+    // =========================================================================
+    // Connection Inspection
+    // =========================================================================
+
+    let connRole (conn: TlsConnection) : TlsRole = conn.Role
+    let connIsQuic (conn: TlsConnection) : bool = conn.IsQuic
+    let connPhase (conn: TlsConnection) : HandshakePhase = conn.Phase
+    let connIsRetired (conn: TlsConnection) : bool =
+        match conn.Phase with
+        | PhaseRetired -> true
+        | _ -> false
+    let connTerminalError (conn: TlsConnection) : option<HandshakeError> = conn.TerminalError
+    let connTerminalAlertCode (conn: TlsConnection) : int = conn.TerminalAlertCode
+    let connHasPendingAlert (conn: TlsConnection) : bool = conn.PendingAlertLen > 0
+    let connSelectedSuite (conn: TlsConnection) : TlsCipherSuite = conn.SelectedSuite
+    let connSelectedGroup (conn: TlsConnection) : int = conn.SelectedGroup
+    let connWarningTag (conn: TlsConnection) : string = conn.WarningTag
+    let connIsPskResumed (conn: TlsConnection) : bool = conn.PskResumed
+    let connHrrCount (conn: TlsConnection) : int = conn.HrrCount
+    let connPeerCertValidated (conn: TlsConnection) : bool = conn.PeerCertValidated
+    let connAlpnMatched (conn: TlsConnection) : bool = conn.AlpnMatched
+
+    let connClientAppGeneration (conn: TlsConnection) : int =
+        match conn.KeyScheduleOpt with
+        | Some ks -> KeySchedule.ksClientAppGeneration ks
+        | None -> 0
+
+    let connServerAppGeneration (conn: TlsConnection) : int =
+        match conn.KeyScheduleOpt with
+        | Some ks -> KeySchedule.ksServerAppGeneration ks
+        | None -> 0
+
+    let connTakeReceivedTicket (conn: TlsConnection) : option<PskResumptionTicket> =
+        let t = conn.ReceivedTicketOpt
+        conn.ReceivedTicketOpt <- None
+        t
+
+    let connSecretsZeroed (conn: TlsConnection) : bool =
+        let ksZero = match conn.KeyScheduleOpt with | Some ks -> KeySchedule.ksAllSecretsZeroed ks | None -> true
+        let pskKsZero = match conn.OfferedPskKsOpt with | Some ks -> KeySchedule.ksAllSecretsZeroed ks | None -> true
+        let tsZero = match conn.TranscriptOpt with | Some ts -> KeySchedule.transcriptStateZeroed ts | None -> true
+        let rrZero = match conn.ReadRecOpt with | Some r -> RecordLayer.recordStateSecretsZeroed r && RecordLayer.recordStateScratchZeroed r | None -> true
+        let wrZero = match conn.WriteRecOpt with | Some r -> RecordLayer.recordStateSecretsZeroed r && RecordLayer.recordStateScratchZeroed r | None -> true
+        let kexZero = match conn.ActiveClientKsSecOpt with | Some k -> HandshakeCodec.keyShareSecretZeroed k | None -> true
+        ksZero && pskKsZero && tsZero && rrZero && wrZero && kexZero
+        && arrayAllZero conn.KeyScratch
+        && arrayAllZero conn.IvScratch
+        && arrayAllZero conn.SecScratch
+        && arrayAllZero conn.InputScratch146
+        && arrayAllZero conn.HsReasmBuf
+        && arrayAllZero conn.WorkBuf
+        && arrayAllZero conn.DecBuf
+        && arrayAllZero conn.Ch1Buf
+
+    let popPendingAlertRecordInto (conn: TlsConnection) (outRecord: View<int>) : Result<int, HandshakeError> =
+        if conn.PendingAlertLen <= 0 then
+            Error HsUnexpectedMessage
+        elif View.length outRecord < conn.PendingAlertLen then
+            Error HsOutputBufferTooSmall
+        else
+            let n = conn.PendingAlertLen
+            copyArrRangeToView conn.PendingAlertBuf 0 outRecord 0 n
+            conn.PendingAlertLen <- 0
+            Octets.zeroize (View.ofArray conn.PendingAlertBuf)
+            Ok n
+
+    // =========================================================================
+    // Constructors (validate all local configuration upfront under PolicyOptions)
+    // =========================================================================
+
+    let allocateBlankConnection
+        (role: TlsRole)
+        (isQuic: bool)
+        (opts: PolicyOptions)
+        (peerAuthOpt: option<PeerAuthMode>)
+        (localId: LocalIdentity)
+        (clientAuthPol: ClientAuthPolicy)
+        (ackSni: bool)
+        (ticketStoreOpt: option<ServerTicketStore>) : TlsConnection =
+        {
+            Role = role
+            IsQuic = isQuic
+            Opts = opts
+            Phase = PhaseStart
+            SelectedSuite = SuiteAes256GcmSha384
+            SelectedGroup = Tls13.groupX25519MlKem768
+            SuiteNegotiated = false
+            WarningTag = ""
+            HrrCount = 0
+            PskResumed = false
+            PeerCertValidated = false
+            AlpnMatched = false
+            ReadEncrypted = false
+            WriteEncrypted = false
+            KeyUpdateReplyPending = false
+            OfferSuites = Array.zeroCreate MAX_SUITE_OFFER
+            OfferSuitesLen = 0
+            OfferGroups = Array.zeroCreate MAX_GROUP_OFFER
+            OfferGroupsLen = 0
+            OfferSigs = Array.zeroCreate MAX_SIG_OFFER
+            OfferSigsLen = 0
+            ActiveKsGroup = Tls13.groupX25519MlKem768
+            SniBuf = Array.zeroCreate MAX_SNI_LEN
+            SniLen = 0
+            AlpnBuf = Array.zeroCreate MAX_ALPN_LEN
+            AlpnLen = 0
+            AckSni = ackSni
+            PeerAuthOpt = peerAuthOpt
+            LocalId = localId
+            ClientAuthPol = clientAuthPol
+            CrCtxBuf = Array.zeroCreate 255
+            CrCtxLen = 0
+            CrSigs = Array.zeroCreate MAX_SIG_OFFER
+            CrSigsLen = 0
+            ServerHrrCookieBuf = Array.zeroCreate MAX_COOKIE_LEN
+            ServerHrrCookieLen = 0
+            TicketStoreOpt = ticketStoreOpt
+            OfferedTicketOpt = None
+            ReceivedTicketOpt = None
+            ClientRandBuf = Array.zeroCreate 32
+            SessionIdBuf = Array.zeroCreate 32
+            SessionIdLen = 0
+            Ch1Buf = Array.zeroCreate 4096
+            Ch1Len = 0
+            HrrCookieEchoBuf = Array.zeroCreate MAX_COOKIE_LEN
+            HrrCookieEchoLen = 0
+            ExpectedClientCertCtxBuf = Array.zeroCreate 255
+            ExpectedClientCertCtxLen = 0
+            ClientRequestedCert = false
+            KeyScheduleOpt = None
+            OfferedPskKsOpt = None
+            TranscriptOpt = None
+            ReadRecOpt = None
+            WriteRecOpt = None
+            ActiveClientKsSecOpt = None
+            PeerLeafAlg = AlgMlDsa65
+            HasPeerLeafKey = false
+            PeerLeafPkBuf = Array.zeroCreate MAX_PK_LEN
+            PeerLeafPkLen = 0
+            SfHashBuf = Array.zeroCreate MAX_HASH_LEN
+            SfHashLen = 0
+            LocalQuicTpBuf = Array.zeroCreate MAX_QUIC_TP_LEN
+            LocalQuicTpLen = 0
+            PeerQuicTpBuf = Array.zeroCreate MAX_QUIC_TP_LEN
+            PeerQuicTpLen = 0
+            HasPeerQuicTp = false
+            HsReasmBuf = Array.zeroCreate MAX_REASM_BYTES
+            HsReasmFilled = 0
+            WorkBuf = Array.zeroCreate MAX_WORK_BYTES
+            DecBuf = Array.zeroCreate MAX_WORK_BYTES
+            SigBuf = Array.zeroCreate MAX_SIG_LEN
+            InputScratch146 = Array.zeroCreate 146
+            KeyScratch = Array.zeroCreate 32
+            IvScratch = Array.zeroCreate 12
+            SecScratch = Array.zeroCreate 64
+            PendingAlertBuf = Array.zeroCreate 128
+            PendingAlertLen = 0
+            TerminalError = None
+            TerminalAlertCode = 0
+        }
+
+    let createClientConnection
+        (opts: PolicyOptions)
+        (isQuic: bool)
+        (cipherSuites: ReadOnlyView<int>)
+        (supportedGroups: ReadOnlyView<int>)
+        (signatureAlgorithms: ReadOnlyView<int>)
+        (initialKeyShareGroup: int)
+        (sniHost: ReadOnlyView<int>)
+        (alpnProtocol: ReadOnlyView<int>)
+        (peerAuth: PeerAuthMode)
+        (clientIdentity: LocalIdentity)
+        (resumptionTicketOpt: option<PskResumptionTicket>) : Result<TlsConnection, HandshakeError> =
+        let csLen = View.length cipherSuites
+        let grpLen = View.length supportedGroups
+        let sigLen = View.length signatureAlgorithms
+        let sniLen = View.length sniHost
+        let alpnLen = View.length alpnProtocol
+        if csLen <= 0 || csLen > MAX_SUITE_OFFER || grpLen <= 0 || grpLen > MAX_GROUP_OFFER
+           || sigLen <= 0 || sigLen > MAX_SIG_OFFER || sniLen > MAX_SNI_LEN || alpnLen > MAX_ALPN_LEN then
+            Error HsInvalidConfig
+        elif not (Octets.allOctetsValid sniHost) || not (Octets.allOctetsValid alpnProtocol) then
+            Error HsInvalidConfig
+        else
+            let ticketOk =
+                match resumptionTicketOpt with
+                | None -> true
+                | Some t -> not t.Consumed && not (ticketSecretsZeroed t)
+            if not ticketOk then
+                Error HsTicketReplayRejected
+            else
+                let suitesArr : int array = Array.zeroCreate MAX_SUITE_OFFER
+                let groupsArr : int array = Array.zeroCreate MAX_GROUP_OFFER
+                let sigsArr : int array = Array.zeroCreate MAX_SIG_OFFER
+                let sniArr : int array = Array.zeroCreate MAX_SNI_LEN
+                let alpnArr : int array = Array.zeroCreate MAX_ALPN_LEN
+                let mutable i = 0
+                while i < csLen do
+                    suitesArr.[i] <- cipherSuites.[i]
+                    i <- i + 1
+                i <- 0
+                let mutable ksInGroups = false
+                while i < grpLen do
+                    groupsArr.[i] <- supportedGroups.[i]
+                    if supportedGroups.[i] = initialKeyShareGroup then ksInGroups <- true
+                    i <- i + 1
+                i <- 0
+                while i < sigLen do
+                    sigsArr.[i] <- signatureAlgorithms.[i]
+                    i <- i + 1
+                copyRoToArr sniHost sniArr sniLen
+                copyRoToArr alpnProtocol alpnArr alpnLen
+                if not ksInGroups then
+                    Error HsInvalidConfig
+                else
+                    let baseConn = allocateBlankConnection TlsClient isQuic opts (Some peerAuth) clientIdentity ClientAuthNone false None
+                    Ok {
+                        baseConn with
+                            OfferSuites = suitesArr
+                            OfferSuitesLen = csLen
+                            OfferGroups = groupsArr
+                            OfferGroupsLen = grpLen
+                            OfferSigs = sigsArr
+                            OfferSigsLen = sigLen
+                            ActiveKsGroup = initialKeyShareGroup
+                            SniBuf = sniArr
+                            SniLen = sniLen
+                            AlpnBuf = alpnArr
+                            AlpnLen = alpnLen
+                            OfferedTicketOpt = resumptionTicketOpt
+                    }
+
+    let createServerConnection
+        (opts: PolicyOptions)
+        (isQuic: bool)
+        (alpnProtocol: ReadOnlyView<int>)
+        (ackServerName: bool)
+        (serverIdentity: LocalIdentity)
+        (clientAuthPolicy: ClientAuthPolicy)
+        (clientCertRequestContext: ReadOnlyView<int>)
+        (clientSigAlgs: ReadOnlyView<int>)
+        (clientPeerAuthOpt: option<PeerAuthMode>)
+        (hrrCookie: ReadOnlyView<int>)
+        (ticketStoreOpt: option<ServerTicketStore>) : Result<TlsConnection, HandshakeError> =
+        let alpnLen = View.length alpnProtocol
+        let crCtxLen = View.length clientCertRequestContext
+        let crSigsLen = View.length clientSigAlgs
+        let ckLen = View.length hrrCookie
+        let hasServerId = match serverIdentity with | NoIdentity -> false | _ -> true
+        let needClientAuth = match clientAuthPolicy with | ClientAuthNone -> false | _ -> true
+        if not hasServerId || alpnLen > MAX_ALPN_LEN || crCtxLen <> 0 || crSigsLen > MAX_SIG_OFFER || ckLen > MAX_COOKIE_LEN then
+            Error HsInvalidConfig
+        elif needClientAuth && (crSigsLen <= 0 || (match clientPeerAuthOpt with | None -> true | Some _ -> false)) then
+            Error HsInvalidConfig
+        elif not (Octets.allOctetsValid alpnProtocol) || not (Octets.allOctetsValid clientCertRequestContext) || not (Octets.allOctetsValid hrrCookie) then
+            Error HsInvalidConfig
+        else
+            let alpnArr : int array = Array.zeroCreate MAX_ALPN_LEN
+            let crCtxArr : int array = Array.zeroCreate 255
+            let crSigsArr : int array = Array.zeroCreate MAX_SIG_OFFER
+            let ckArr : int array = Array.zeroCreate MAX_COOKIE_LEN
+            copyRoToArr alpnProtocol alpnArr alpnLen
+            copyRoToArr clientCertRequestContext crCtxArr crCtxLen
+            copyRoToArr hrrCookie ckArr ckLen
+            let mutable i = 0
+            while i < crSigsLen do
+                crSigsArr.[i] <- clientSigAlgs.[i]
+                i <- i + 1
+            let baseConn = allocateBlankConnection TlsServer isQuic opts clientPeerAuthOpt serverIdentity clientAuthPolicy ackServerName ticketStoreOpt
+            Ok {
+                baseConn with
+                    AlpnBuf = alpnArr
+                    AlpnLen = alpnLen
+                    CrCtxBuf = crCtxArr
+                    CrCtxLen = crCtxLen
+                    CrSigs = crSigsArr
+                    CrSigsLen = crSigsLen
+                    ServerHrrCookieBuf = ckArr
+                    ServerHrrCookieLen = ckLen
+            }
+
+    // =========================================================================
+    // Internal Helpers: Traffic Key Installation, Framing, Signing, Peer Auth
+    // =========================================================================
+
+    let emitHandshakeMessageToOut
+        (conn: TlsConnection)
+        (encrypted: bool)
+        (msgRo: ReadOnlyView<int>)
+        (outBuf: View<int>)
+        (outOff: int) : Result<int, HandshakeError> =
+        let msgLen = View.length msgRo
+        if conn.IsQuic then
+            if outOff + msgLen > View.length outBuf then
+                Error HsOutputBufferTooSmall
+            else
+                let mutable i = 0
+                while i < msgLen do
+                    outBuf.[outOff + i] <- msgRo.[i] &&& 255
+                    i <- i + 1
+                Ok (outOff + msgLen)
+        elif not encrypted then
+            let dst = View.slice outOff (View.length outBuf - 1) outBuf
+            match RecordLayer.encodePlaintextRecordInto ContentHandshake RecordLayer.legacyVersionTls12 msgRo dst with
+            | Error re -> Error (HsRecordErr re)
+            | Ok n -> Ok (outOff + n)
+        else
+            match conn.WriteRecOpt with
+            | None -> Error HsUnexpectedMessage
+            | Some wr ->
+                // Fragment into <= maxPlaintextLength (16384B) encrypted records if message is large (e.g. SLH-DSA / PQ chain!)
+                let mutable pos = 0
+                let mutable curOut = outOff
+                let mutable err : option<HandshakeError> = None
+                while pos < msgLen && (match err with | None -> true | Some _ -> false) do
+                    let rem = msgLen - pos
+                    let chunkLen = if rem > RecordLayer.maxPlaintextLength then RecordLayer.maxPlaintextLength else rem
+                    let chunkRo = View.slice pos (pos + chunkLen - 1) msgRo
+                    if curOut >= View.length outBuf then
+                        err <- Some HsOutputBufferTooSmall
+                    else
+                        let dst = View.slice curOut (View.length outBuf - 1) outBuf
+                        match RecordLayer.encryptRecordInto wr conn.Opts ContentHandshake chunkRo 0 dst with
+                        | Error re -> err <- Some (HsRecordErr re)
+                        | Ok er ->
+                            curOut <- curOut + er.BytesWritten
+                            pos <- pos + chunkLen
+                match err with
+                | Some e -> Error e
+                | None -> Ok curOut
+
+    let installTrafficKeys
+        (conn: TlsConnection)
+        (ks: KeyScheduleState)
+        (isHandshakeEpoch: bool) : Result<unit, HandshakeError> =
+        let keyLen = KeySchedule.keyLengthForSuite conn.SelectedSuite
+        let keyView = View.slice 0 (keyLen - 1) (View.ofArray conn.KeyScratch)
+        let ivView = View.slice 0 11 (View.ofArray conn.IvScratch)
+        let keyRo = View.slice 0 (keyLen - 1) (View.asReadOnly (View.ofArray conn.KeyScratch))
+        let ivRo = View.slice 0 11 (View.asReadOnly (View.ofArray conn.IvScratch))
+        let readRole = match conn.Role with | TlsClient -> RoleServer | TlsServer -> RoleClient
+        let writeRole = match conn.Role with | TlsClient -> RoleClient | TlsServer -> RoleServer
+
+        // Derive & install read key/IV
+        let rDer =
+            if isHandshakeEpoch then KeySchedule.deriveHandshakeTrafficKeyIvInto ks readRole keyView ivView
+            else KeySchedule.deriveApplicationTrafficKeyIvInto ks readRole keyView ivView
+        let rInstall : Result<unit, HandshakeError> =
+            match rDer with
+            | Error ke -> Error (HsKeyScheduleErr ke)
+            | Ok () ->
+                match conn.ReadRecOpt with
+                | None ->
+                    match RecordLayer.createRecordState conn.Opts conn.SelectedSuite keyRo ivRo with
+                    | Error re -> Error (HsRecordErr re)
+                    | Ok rr ->
+                        conn.ReadRecOpt <- Some rr
+                        Ok ()
+                | Some rr ->
+                    match RecordLayer.rekeyRecordState rr conn.Opts keyRo ivRo with
+                    | Error re -> Error (HsRecordErr re)
+                    | Ok _ -> Ok ()
+        Octets.zeroize (View.ofArray conn.KeyScratch)
+        Octets.zeroize (View.ofArray conn.IvScratch)
+        match rInstall with
+        | Error e -> Error e
+        | Ok () ->
+            // Derive & install write key/IV
+            let wDer =
+                if isHandshakeEpoch then KeySchedule.deriveHandshakeTrafficKeyIvInto ks writeRole keyView ivView
+                else KeySchedule.deriveApplicationTrafficKeyIvInto ks writeRole keyView ivView
+            let wInstall : Result<unit, HandshakeError> =
+                match wDer with
+                | Error ke -> Error (HsKeyScheduleErr ke)
+                | Ok () ->
+                    match conn.WriteRecOpt with
+                    | None ->
+                        match RecordLayer.createRecordState conn.Opts conn.SelectedSuite keyRo ivRo with
+                        | Error re -> Error (HsRecordErr re)
+                        | Ok wr ->
+                            conn.WriteRecOpt <- Some wr
+                            Ok ()
+                    | Some wr ->
+                        match RecordLayer.rekeyRecordState wr conn.Opts keyRo ivRo with
+                        | Error re -> Error (HsRecordErr re)
+                        | Ok _ -> Ok ()
+            Octets.zeroize (View.ofArray conn.KeyScratch)
+            Octets.zeroize (View.ofArray conn.IvScratch)
+            wInstall
+
+    let ratchetOneDirectionRecordKey (conn: TlsConnection) (ks: KeyScheduleState) (isWrite: bool) : Result<unit, HandshakeError> =
+        let role =
+            match conn.Role, isWrite with
+            | TlsClient, true -> RoleClient
+            | TlsClient, false -> RoleServer
+            | TlsServer, true -> RoleServer
+            | TlsServer, false -> RoleClient
+        match KeySchedule.ratchetApplicationTrafficSecret ks role with
+        | Error ke -> Error (HsKeyScheduleErr ke)
+        | Ok _ ->
+            let keyLen = KeySchedule.keyLengthForSuite conn.SelectedSuite
+            let keyView = View.slice 0 (keyLen - 1) (View.ofArray conn.KeyScratch)
+            let ivView = View.slice 0 11 (View.ofArray conn.IvScratch)
+            let keyRo = View.slice 0 (keyLen - 1) (View.asReadOnly (View.ofArray conn.KeyScratch))
+            let ivRo = View.slice 0 11 (View.asReadOnly (View.ofArray conn.IvScratch))
+            let res : Result<unit, HandshakeError> =
+                match KeySchedule.deriveApplicationTrafficKeyIvInto ks role keyView ivView with
+                | Error ke -> Error (HsKeyScheduleErr ke)
+                | Ok () ->
+                    let targetRecOpt = if isWrite then conn.WriteRecOpt else conn.ReadRecOpt
+                    match targetRecOpt with
+                    | None -> Error HsUnexpectedMessage
+                    | Some r ->
+                        match RecordLayer.rekeyRecordState r conn.Opts keyRo ivRo with
+                        | Error re -> Error (HsRecordErr re)
+                        | Ok _ -> Ok ()
+            Octets.zeroize (View.ofArray conn.KeyScratch)
+            Octets.zeroize (View.ofArray conn.IvScratch)
+            res
+
+    let signLocalCertificateVerifyInto
+        (conn: TlsConnection)
+        (role: TrafficRole)
+        (thRo: ReadOnlyView<int>)
+        (outCvMsg: View<int>) : Result<int, HandshakeError> =
+        match conn.LocalId with
+        | NoIdentity -> Error HsInvalidConfig
+        | PqSigningIdentity (alg, _, sk, rnd) ->
+            match HandshakeCodec.signCertificateVerifyPqInto conn.Opts alg role sk thRo rnd (View.ofArray conn.InputScratch146) (View.ofArray conn.SigBuf) with
+            | Error ce -> Error (HsCodecErr ce)
+            | Ok sigLen ->
+                let sigRo = View.slice 0 (sigLen - 1) (View.asReadOnly (View.ofArray conn.SigBuf))
+                match HandshakeCodec.encodeCertificateVerifyInto conn.Opts alg sigRo outCvMsg with
+                | Error ce -> Error (HsCodecErr ce)
+                | Ok n -> Ok n
+        | FnDsaSigningIdentity (alg, _, ek, drbg, sc) ->
+            match HandshakeCodec.signCertificateVerifyFnDsaInto conn.Opts alg role ek drbg sc thRo (View.ofArray conn.InputScratch146) (View.ofArray conn.SigBuf) with
+            | Error ce -> Error (HsCodecErr ce)
+            | Ok sigLen ->
+                let sigRo = View.slice 0 (sigLen - 1) (View.asReadOnly (View.ofArray conn.SigBuf))
+                match HandshakeCodec.encodeCertificateVerifyInto conn.Opts alg sigRo outCvMsg with
+                | Error ce -> Error (HsCodecErr ce)
+                | Ok n -> Ok n
+        | PlantsMtcIdentity (alg, _, sk, rnd) ->
+            match HandshakeCodec.signCertificateVerifyPqInto conn.Opts alg role sk thRo rnd (View.ofArray conn.InputScratch146) (View.ofArray conn.SigBuf) with
+            | Error ce -> Error (HsCodecErr ce)
+            | Ok sigLen ->
+                let sigRo = View.slice 0 (sigLen - 1) (View.asReadOnly (View.ofArray conn.SigBuf))
+                match HandshakeCodec.encodeCertificateVerifyInto conn.Opts alg sigRo outCvMsg with
+                | Error ce -> Error (HsCodecErr ce)
+                | Ok n -> Ok n
+
+    let encodeLocalCertificateInto (conn: TlsConnection) (allowEmpty: bool) (ctxRo: ReadOnlyView<int>) (outMsg: View<int>) : Result<int, HandshakeError> =
+        match conn.LocalId with
+        | NoIdentity ->
+            match HandshakeCodec.encodeCertificateInto allowEmpty ctxRo emptyEntryViews outMsg with
+            | Error ce -> Error (HsCodecErr ce)
+            | Ok n -> Ok n
+        | PqSigningIdentity (_, chain, _, _) ->
+            match HandshakeCodec.encodeCertificateInto allowEmpty ctxRo chain outMsg with
+            | Error ce -> Error (HsCodecErr ce)
+            | Ok n -> Ok n
+        | FnDsaSigningIdentity (_, chain, _, _, _) ->
+            match HandshakeCodec.encodeCertificateInto allowEmpty ctxRo chain outMsg with
+            | Error ce -> Error (HsCodecErr ce)
+            | Ok n -> Ok n
+        | PlantsMtcIdentity (_, leafPayload, _, _) ->
+            let entries : ReadOnlyView<int> array = [ leafPayload ]
+            match HandshakeCodec.encodeCertificateInto allowEmpty ctxRo entries outMsg with
+            | Error ce -> Error (HsCodecErr ce)
+            | Ok n -> Ok n
+
+    // PLANTS MTC leaf payload binding format: [ wireSigSchemeHi; wireSigSchemeLo; pkLenHi; pkLenLo; rawPqPublicKey... ]
+    let extractPlantsLeafKey (opts: PolicyOptions) (leafPayload: ReadOnlyView<int>) (outPkBuf: int array) : Result<PqSignatureAlg * int, HandshakeError> =
+        let n = View.length leafPayload
+        if n < 4 then
+            Error HsUnexpectedMessage
+        else
+            let schemeCode = ((leafPayload.[0] &&& 255) <<< 8) ||| (leafPayload.[1] &&& 255)
+            let pkLen = ((leafPayload.[2] &&& 255) <<< 8) ||| (leafPayload.[3] &&& 255)
+            if pkLen <= 0 || pkLen > MAX_PK_LEN || 4 + pkLen > n then
+                Error HsUnexpectedMessage
+            else
+                match HandshakeCodec.signatureSchemeFromWireCode opts schemeCode with
+                | Error ce -> Error (HsCodecErr ce)
+                | Ok (alg, _) ->
+                    let expPkLen = PkixOids.expectedPublicKeyBytes alg
+                    if pkLen <> expPkLen then
+                        Error HsUnexpectedMessage
+                    else
+                        copyRoRangeToArr leafPayload 4 outPkBuf 0 pkLen
+                        Ok (alg, pkLen)
+
+    let validatePeerCertificateMessage
+        (conn: TlsConnection)
+        (purpose: ChainPurpose)
+        (msgRo: ReadOnlyView<int>)
+        (pcm: ParsedCertificateMessage) : Result<unit, HandshakeError> =
+        match conn.PeerAuthOpt with
+        | None -> Error HsInvalidConfig
+        | Some (AuthX509 (anchors, now, targetHost)) ->
+            let leafOff = pcm.EntryOffsets.[0]
+            let leafLen = pcm.EntryLengths.[0]
+            let leafDer = View.slice leafOff (leafOff + leafLen - 1) msgRo
+            match X509Parser.parseCertificate leafDer with
+            | Error pe -> Error (HsPkixErr pe)
+            | Ok leafCert ->
+                let interCount = pcm.EntryCount - 1
+                let mutable c0 = leafCert
+                let mutable c1 = leafCert
+                let mutable c2 = leafCert
+                let mutable c3 = leafCert
+                let mutable c4 = leafCert
+                let mutable c5 = leafCert
+                let mutable c6 = leafCert
+                let mutable parseErr : option<PkixError> = None
+                let mutable idx = 0
+                while idx < interCount && (match parseErr with | None -> true | Some _ -> false) do
+                    let ioff = pcm.EntryOffsets.[idx + 1]
+                    let ilen = pcm.EntryLengths.[idx + 1]
+                    let ider = View.slice ioff (ioff + ilen - 1) msgRo
+                    match X509Parser.parseCertificate ider with
+                    | Ok ic ->
+                        if idx = 0 then c0 <- ic
+                        elif idx = 1 then c1 <- ic
+                        elif idx = 2 then c2 <- ic
+                        elif idx = 3 then c3 <- ic
+                        elif idx = 4 then c4 <- ic
+                        elif idx = 5 then c5 <- ic
+                        elif idx = 6 then c6 <- ic
+                    | Error pe -> parseErr <- Some pe
+                    idx <- idx + 1
+                let inters : ParsedCertificate array =
+                    if interCount <= 0 then [ ]
+                    elif interCount = 1 then [ c0 ]
+                    elif interCount = 2 then [ c0; c1 ]
+                    elif interCount = 3 then [ c0; c1; c2 ]
+                    elif interCount = 4 then [ c0; c1; c2; c3 ]
+                    elif interCount = 5 then [ c0; c1; c2; c3; c4 ]
+                    elif interCount = 6 then [ c0; c1; c2; c3; c4; c5 ]
+                    else [ c0; c1; c2; c3; c4; c5; c6 ]
+                match parseErr with
+                | Some pe -> Error (HsPkixErr pe)
+                | None ->
+                    let target =
+                        if View.length targetHost > 0 then TargetDns targetHost
+                        else TargetNone
+                    match ChainValidator.verifyCertificateChain conn.Opts leafCert inters anchors now purpose target with
+                    | Error pe -> Error (HsPkixErr pe)
+                    | Ok _ ->
+                        let leafAlg = X509Parser.publicKeyAlgorithm leafCert
+                        match X509Parser.copyPublicKeyInto leafCert (View.ofArray conn.PeerLeafPkBuf) with
+                        | Error pe -> Error (HsPkixErr pe)
+                        | Ok pkLen ->
+                            conn.PeerLeafAlg <- leafAlg
+                            conn.PeerLeafPkLen <- pkLen
+                            conn.HasPeerLeafKey <- true
+                            Ok ()
+        | Some (AuthPlantsStandalone (suite, budget, expName, expOrigin, cosignerAlg, cosignerPk, startIdx, endIdx, entryIdx, inclProof, cosignedMsg, cosignerSig)) ->
+            let leafOff = pcm.EntryOffsets.[0]
+            let leafLen = pcm.EntryLengths.[0]
+            let leafPayload = View.slice leafOff (leafOff + leafLen - 1) msgRo
+            match PlantsMtc.verifyStandaloneMtc conn.Opts suite budget expName expOrigin cosignerAlg cosignerPk startIdx endIdx entryIdx leafPayload inclProof cosignedMsg cosignerSig with
+            | Error pe -> Error (HsPkixErr pe)
+            | Ok () ->
+                match extractPlantsLeafKey conn.Opts leafPayload conn.PeerLeafPkBuf with
+                | Error e -> Error e
+                | Ok (alg, pkLen) ->
+                    conn.PeerLeafAlg <- alg
+                    conn.PeerLeafPkLen <- pkLen
+                    conn.HasPeerLeafKey <- true
+                    Ok ()
+        | Some (AuthPlantsLandmark (trustSt, budget, suite, logId32, landmarkId, entryIdx, inclProof)) ->
+            let leafOff = pcm.EntryOffsets.[0]
+            let leafLen = pcm.EntryLengths.[0]
+            let leafPayload = View.slice leafOff (leafOff + leafLen - 1) msgRo
+            match PlantsMtc.verifyLandmarkMtc conn.Opts trustSt budget suite logId32 landmarkId entryIdx leafPayload inclProof with
+            | Error pe -> Error (HsPkixErr pe)
+            | Ok () ->
+                match extractPlantsLeafKey conn.Opts leafPayload conn.PeerLeafPkBuf with
+                | Error e -> Error e
+                | Ok (alg, pkLen) ->
+                    conn.PeerLeafAlg <- alg
+                    conn.PeerLeafPkLen <- pkLen
+                    conn.HasPeerLeafKey <- true
+                    Ok ()
+
+    // =========================================================================
+    // ClientHello Builder (used for both CH1 and post-HRR CH2, with optional PSK binder!)
+    // =========================================================================
+
+    let buildAndEmitClientHelloCore
+        (conn: TlsConnection)
+        (kexEntropy: View<int>)
+        (isCh2: bool)
+        (outWire: View<int>) : Result<int, HandshakeError> =
+        // Retire any previous unconsumed client key-share secret before generating a new one
+        match conn.ActiveClientKsSecOpt with
+        | Some oldSec -> HandshakeCodec.retireKeyShareSecret oldSec
+        | None -> ()
+        conn.ActiveClientKsSecOpt <- None
+
+        match HandshakeCodec.keyShareClientLength conn.ActiveKsGroup with
+        | Error ce -> Error (HsCodecErr ce)
+        | Ok ksShareLen ->
+            let ksShareBuf : int array = Array.zeroCreate ksShareLen
+            match HandshakeCodec.generateClientKeyShare conn.Opts conn.ActiveKsGroup kexEntropy (View.ofArray ksShareBuf) with
+            | Error ce ->
+                Octets.zeroize (View.ofArray ksShareBuf)
+                Error (HsCodecErr ce)
+            | Ok ksSec ->
+                conn.ActiveClientKsSecOpt <- Some ksSec
+                let suitesRo = View.slice 0 (conn.OfferSuitesLen - 1) (View.asReadOnly (View.ofArray conn.OfferSuites))
+                let groupsRo = View.slice 0 (conn.OfferGroupsLen - 1) (View.asReadOnly (View.ofArray conn.OfferGroups))
+                let sigsRo = View.slice 0 (conn.OfferSigsLen - 1) (View.asReadOnly (View.ofArray conn.OfferSigs))
+                let randRo = View.slice 0 31 (View.asReadOnly (View.ofArray conn.ClientRandBuf))
+                let sidRo = if conn.SessionIdLen > 0 then View.slice 0 (conn.SessionIdLen - 1) (View.asReadOnly (View.ofArray conn.SessionIdBuf)) else emptyOctets ()
+                let sniRo = if conn.SniLen > 0 then View.slice 0 (conn.SniLen - 1) (View.asReadOnly (View.ofArray conn.SniBuf)) else emptyOctets ()
+                let alpnRo = if conn.AlpnLen > 0 then View.slice 0 (conn.AlpnLen - 1) (View.asReadOnly (View.ofArray conn.AlpnBuf)) else emptyOctets ()
+                let cookieRo = if isCh2 && conn.HrrCookieEchoLen > 0 then View.slice 0 (conn.HrrCookieEchoLen - 1) (View.asReadOnly (View.ofArray conn.HrrCookieEchoBuf)) else emptyOctets ()
+
+                let pskInfo : Result<bool * ReadOnlyView<int> * int * int, HandshakeError> =
+                    match conn.OfferedTicketOpt with
+                    | None -> Ok (false, emptyOctets (), 0, 0)
+                    | Some t ->
+                        if not isCh2 && t.Consumed then
+                            Error HsTicketReplayRejected
+                        elif not isCh2 then
+                            // Prepare early-secret KeySchedule for PSK binder computation
+                            match KeySchedule.createKeySchedule conn.Opts t.Suite with
+                            | Error ke -> Error (HsKeyScheduleErr ke)
+                            | Ok pks ->
+                                let pskRo = View.slice 0 (t.PskLen - 1) (View.asReadOnly (View.ofArray t.ResumptionPsk))
+                                match KeySchedule.advanceToEarlySecret pks pskRo with
+                                | Error ke ->
+                                    KeySchedule.retireKeySchedule pks
+                                    Error (HsKeyScheduleErr ke)
+                                | Ok () ->
+                                    conn.OfferedPskKsOpt <- Some pks
+                                    // Mark ticket consumed & zeroize raw PSK immediately after absorbing into EarlySecret!
+                                    t.Consumed <- true
+                                    Octets.zeroize (View.ofArray t.ResumptionPsk)
+                                    let obfAge = (100 + t.AgeAdd) &&& 0x7FFFFFFF
+                                    Ok (true, View.slice 0 (t.TicketIdLen - 1) (View.asReadOnly (View.ofArray t.TicketId)), obfAge, t.PskLen)
+                        else
+                            // CH2 after HRR with already-loaded OfferedPskKsOpt
+                            match conn.OfferedPskKsOpt with
+                            | Some _ ->
+                                let obfAge = (100 + t.AgeAdd) &&& 0x7FFFFFFF
+                                Ok (true, View.slice 0 (t.TicketIdLen - 1) (View.asReadOnly (View.ofArray t.TicketId)), obfAge, t.PskLen)
+                            | None -> Ok (false, emptyOctets (), 0, 0)
+
+                match pskInfo with
+                | Error e -> Error e
+                | Ok (hasPsk, pskIdRo, pskAge, pskBindLen) ->
+                    let quicTpRo =
+                        if conn.IsQuic && conn.LocalQuicTpLen > 0 then
+                            View.slice 0 (conn.LocalQuicTpLen - 1) (View.asReadOnly (View.ofArray conn.LocalQuicTpBuf))
+                        else emptyOctets ()
+                    let placeholderBinder : int array = Array.zeroCreate pskBindLen
+                    let chParams : ClientHelloBuildParams = {
+                        Random32 = randRo
+                        SessionId = sidRo
+                        CipherSuites = suitesRo
+                        SupportedGroups = groupsRo
+                        SignatureAlgorithms = sigsRo
+                        KeyShareGroup = conn.ActiveKsGroup
+                        KeySharePayload = View.asReadOnly (View.ofArray ksShareBuf)
+                        SniHost = sniRo
+                        AlpnProtocol = alpnRo
+                        IncludePskDheKe = true
+                        Cookie = cookieRo
+                        QuicTransportParams = quicTpRo
+                        PskIdentity = pskIdRo
+                        PskObfuscatedAge = pskAge
+                        PskBinder = if hasPsk then View.asReadOnly (View.ofArray placeholderBinder) else emptyOctets ()
+                    }
+                    match HandshakeCodec.encodeClientHelloInto conn.Opts chParams (View.ofArray conn.WorkBuf) with
+                    | Error ce -> Error (HsCodecErr ce)
+                    | Ok chEnc ->
+                        let chLen = chEnc.BytesWritten
+                        if chEnc.WarningTag <> "" then conn.WarningTag <- chEnc.WarningTag
+                        // If offering a PSK, compute exact RFC 8446 §4.2.11.2 binder over truncated ClientHello!
+                        let binderStep : Result<unit, HandshakeError> =
+                            if not hasPsk then Ok ()
+                            else
+                                match conn.OfferedPskKsOpt with
+                                | None -> Error HsUnexpectedMessage
+                                | Some pks ->
+                                    let pskSuite = KeySchedule.ksSuite pks
+                                    let truncLen = chLen - (2 + 1 + pskBindLen)
+                                    let truncChRo = View.slice 0 (truncLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                                    let partialHashBuf : int array = Array.zeroCreate pskBindLen
+                                    let binderOutBuf : int array = Array.zeroCreate pskBindLen
+                                    let hashRes : Result<int, HandshakeError> =
+                                        if not isCh2 then
+                                            match KeySchedule.createTranscript conn.Opts pskSuite with
+                                            | Error ke -> Error (HsKeyScheduleErr ke)
+                                            | Ok pts ->
+                                                let r =
+                                                    match KeySchedule.transcriptUpdate pts truncChRo with
+                                                    | Error ke -> Error (HsKeyScheduleErr ke)
+                                                    | Ok () ->
+                                                        match KeySchedule.transcriptSnapshotInto pts (View.ofArray partialHashBuf) with
+                                                        | Error ke -> Error (HsKeyScheduleErr ke)
+                                                        | Ok hl -> Ok hl
+                                                KeySchedule.retireTranscript pts
+                                                r
+                                        else
+                                            // After HRR, transcript already contains message_hash || HRR; snapshot with truncCh2
+                                            match conn.TranscriptOpt with
+                                            | None -> Error HsUnexpectedMessage
+                                            | Some ts ->
+                                                match KeySchedule.transcriptUpdate ts truncChRo with
+                                                | Error ke -> Error (HsKeyScheduleErr ke)
+                                                | Ok () ->
+                                                    match KeySchedule.transcriptSnapshotInto ts (View.ofArray partialHashBuf) with
+                                                    | Error ke -> Error (HsKeyScheduleErr ke)
+                                                    | Ok hl -> Ok hl
+                                    let compRes : Result<unit, HandshakeError> =
+                                        match hashRes with
+                                        | Error e -> Error e
+                                        | Ok _ ->
+                                            match KeySchedule.computePskBinderInto pks (View.asReadOnly (View.ofArray partialHashBuf)) (View.ofArray binderOutBuf) with
+                                            | Error ke -> Error (HsKeyScheduleErr ke)
+                                            | Ok _ ->
+                                                let mutable bi = 0
+                                                while bi < pskBindLen do
+                                                    conn.WorkBuf.[chLen - pskBindLen + bi] <- binderOutBuf.[bi]
+                                                    bi <- bi + 1
+                                                // If CH2, absorb the remaining (2+1+pskBindLen) bytes into transcript so transcript == H(message_hash || HRR || CH2)
+                                                if isCh2 then
+                                                    match conn.TranscriptOpt with
+                                                    | Some ts ->
+                                                        let tailRo = View.slice truncLen (chLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                                                        match KeySchedule.transcriptUpdate ts tailRo with
+                                                        | Error ke -> Error (HsKeyScheduleErr ke)
+                                                        | Ok () -> Ok ()
+                                                    | None -> Error HsUnexpectedMessage
+                                                else Ok ()
+                                    Octets.zeroize (View.ofArray partialHashBuf)
+                                    Octets.zeroize (View.ofArray binderOutBuf)
+                                    compRes
+                        match binderStep with
+                        | Error e -> Error e
+                        | Ok () ->
+                            let chRo = View.slice 0 (chLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                            // Store CH1 bytes in dedicated Ch1Buf until ServerHello tells us the negotiated hash (SHA-384 vs SHA-256)!
+                            if not isCh2 then
+                                if chLen > 4096 then
+                                    Error HsOutputBufferTooSmall
+                                else
+                                    copyRoRangeToArr chRo 0 conn.Ch1Buf 0 chLen
+                                    conn.Ch1Len <- chLen
+                                    match emitHandshakeMessageToOut conn false chRo outWire 0 with
+                                    | Error e -> Error e
+                                    | Ok written ->
+                                        conn.Phase <- PhaseWaitServerHello
+                                        Ok written
+                            else
+                                let ch2TsRes : Result<unit, HandshakeError> =
+                                    if hasPsk then Ok ()
+                                    else
+                                        match conn.TranscriptOpt with
+                                        | Some ts ->
+                                            match KeySchedule.transcriptUpdate ts chRo with
+                                            | Error ke -> Error (HsKeyScheduleErr ke)
+                                            | Ok () -> Ok ()
+                                        | None -> Error HsUnexpectedMessage
+                                match ch2TsRes with
+                                | Error e -> Error e
+                                | Ok () ->
+                                    match emitHandshakeMessageToOut conn false chRo outWire 0 with
+                                    | Error e -> Error e
+                                    | Ok written ->
+                                        conn.Phase <- PhaseWaitServerHelloAfterHrr
+                                        Ok written
+
+    let clientStartHandshakeInto
+        (conn: TlsConnection)
+        (clientRand32: ReadOnlyView<int>)
+        (sessionId: ReadOnlyView<int>)
+        (kexEntropy: View<int>)
+        (outWire: View<int>) : Result<int, HandshakeError> =
+        let res : Result<int, HandshakeError> =
+            if connIsRetired conn then
+                Error HsConnectionRetired
+            elif (match conn.Role, conn.Phase with | TlsClient, PhaseStart -> false | _ -> true) then
+                failWithAlert conn HsUnexpectedMessage
+            elif View.length clientRand32 <> 32 || View.length sessionId > 32
+                 || not (Octets.allOctetsValid clientRand32) || not (Octets.allOctetsValid sessionId) then
+                failWithAlert conn HsInvalidConfig
+            elif conn.IsQuic && View.length sessionId <> 0 then
+                // RFC 9001 §8.4: QUIC endpoints MUST NOT use non-empty legacy_session_id
+                failWithAlert conn (HsCodecErr HsIllegalParameter)
+            elif conn.IsQuic && conn.AlpnLen = 0 then
+                // RFC 9001 §8.1: QUIC requires ALPN negotiation
+                failWithAlert conn HsNoApplicationProtocol
+            elif conn.IsQuic && conn.LocalQuicTpLen = 0 then
+                // RFC 9001 §8.2: QUIC requires quic_transport_parameters (0x0039)
+                failWithAlert conn HsQuicMissingTransportParams
+            else
+                copyRoToArr clientRand32 conn.ClientRandBuf 32
+                let sidLen = View.length sessionId
+                conn.SessionIdLen <- sidLen
+                copyRoToArr sessionId conn.SessionIdBuf sidLen
+                match buildAndEmitClientHelloCore conn kexEntropy false outWire with
+                | Ok n -> Ok n
+                | Error e -> failWithAlert conn e
+        Octets.zeroize kexEntropy
+        res
+
+    // =========================================================================
+    // Client-Side Handshake Message Progression
+    // =========================================================================
+
+    let clientHandleServerHello
+        (conn: TlsConnection)
+        (msgRo: ReadOnlyView<int>)
+        (kexEntropy: View<int>)
+        (outFlight: View<int>)
+        (outOff: int) : Result<int, HandshakeError> =
+        match HandshakeCodec.parseServerHello conn.Opts msgRo with
+        | Error HsClassicalGroupRejected ->
+            // RFC 8446 §4.2.8: SafeSSL never offers classical groups, so a classical group in ServerHello/HRR is an unoffered group -> illegal_parameter (alert 47)
+            Error HsHrrSuiteOrGroupMismatch
+        | Error ce -> Error (HsCodecErr ce)
+        | Ok psh ->
+            // Verify exact legacy_session_id_echo match (RFC 8446 §4.1.3)
+            if not (ctEqualArrAndRo conn.SessionIdBuf conn.SessionIdLen msgRo psh.SessionIdOffset psh.SessionIdLength) then
+                Error HsSessionIdEchoMismatch
+            else
+                // Verify ServerHello suite was actually offered in ClientHello
+                let shSuiteCode = RecordLayer.cipherSuiteWireCode psh.SelectedSuite
+                let mutable suiteOffered = false
+                let mutable si = 0
+                while si < conn.OfferSuitesLen do
+                    if conn.OfferSuites.[si] = shSuiteCode then suiteOffered <- true
+                    si <- si + 1
+                // Verify ServerHello group was actually offered in ClientHello
+                let mutable groupOffered = false
+                let mutable gi = 0
+                while gi < conn.OfferGroupsLen do
+                    if conn.OfferGroups.[gi] = psh.SelectedGroup then groupOffered <- true
+                    gi <- gi + 1
+                if not suiteOffered || not groupOffered then
+                    Error HsHrrSuiteOrGroupMismatch
+                elif psh.IsHelloRetryRequest then
+                    // RFC 8446 §4.1.4: at most ONE HelloRetryRequest per handshake!
+                    if conn.HrrCount > 0 || (match conn.Phase with | PhaseWaitServerHelloAfterHrr -> true | _ -> false) then
+                        Error HsDuplicateHrr
+                    elif psh.SelectedGroup = conn.ActiveKsGroup then
+                        // RFC 8446 §4.2.8: HRR selecting an already-offered key_share group MUST abort with illegal_parameter (47)
+                        Error HsHrrSuiteOrGroupMismatch
+                    else
+                        conn.HrrCount <- 1
+                        conn.SelectedSuite <- psh.SelectedSuite
+                        conn.SelectedGroup <- psh.SelectedGroup
+                        conn.SuiteNegotiated <- true
+                        if psh.SuiteWarningTag <> "" then conn.WarningTag <- psh.SuiteWarningTag
+                        if psh.HasCookie then
+                            if psh.CookieLength > MAX_COOKIE_LEN then Error HsInvalidConfig
+                            else
+                                copyRoRangeToArr msgRo psh.CookieOffset conn.HrrCookieEchoBuf 0 psh.CookieLength
+                                conn.HrrCookieEchoLen <- psh.CookieLength
+                                // Create transcript for negotiated suite, absorb buffered CH1 from Ch1Buf, replace with message_hash, absorb HRR!
+                                match KeySchedule.createTranscript conn.Opts psh.SelectedSuite with
+                                | Error ke -> Error (HsKeyScheduleErr ke)
+                                | Ok ts ->
+                                    let ch1Ro = View.slice 0 (conn.Ch1Len - 1) (View.asReadOnly (View.ofArray conn.Ch1Buf))
+                                    let tsRes : Result<unit, HandshakeError> =
+                                        match KeySchedule.transcriptUpdate ts ch1Ro with
+                                        | Error ke -> Error (HsKeyScheduleErr ke)
+                                        | Ok () ->
+                                            match KeySchedule.transcriptReplaceWithMessageHash ts with
+                                            | Error ke -> Error (HsKeyScheduleErr ke)
+                                            | Ok () ->
+                                                match KeySchedule.transcriptUpdate ts msgRo with
+                                                | Error ke -> Error (HsKeyScheduleErr ke)
+                                                | Ok () -> Ok ()
+                                    conn.Ch1Len <- 0
+                                    Octets.zeroize (View.ofArray conn.Ch1Buf)
+                                    match tsRes with
+                                    | Error e ->
+                                        KeySchedule.retireTranscript ts
+                                        Error e
+                                    | Ok () ->
+                                        conn.TranscriptOpt <- Some ts
+                                        conn.ActiveKsGroup <- psh.SelectedGroup
+                                        let ch2Dst = View.slice outOff (View.length outFlight - 1) outFlight
+                                        match buildAndEmitClientHelloCore conn kexEntropy true ch2Dst with
+                                        | Error e -> Error e
+                                        | Ok ch2Written -> Ok (outOff + ch2Written)
+                        else
+                            conn.HrrCookieEchoLen <- 0
+                            match KeySchedule.createTranscript conn.Opts psh.SelectedSuite with
+                            | Error ke -> Error (HsKeyScheduleErr ke)
+                            | Ok ts ->
+                                let ch1Ro = View.slice 0 (conn.Ch1Len - 1) (View.asReadOnly (View.ofArray conn.Ch1Buf))
+                                let tsRes : Result<unit, HandshakeError> =
+                                    match KeySchedule.transcriptUpdate ts ch1Ro with
+                                    | Error ke -> Error (HsKeyScheduleErr ke)
+                                    | Ok () ->
+                                        match KeySchedule.transcriptReplaceWithMessageHash ts with
+                                        | Error ke -> Error (HsKeyScheduleErr ke)
+                                        | Ok () ->
+                                            match KeySchedule.transcriptUpdate ts msgRo with
+                                            | Error ke -> Error (HsKeyScheduleErr ke)
+                                            | Ok () -> Ok ()
+                                conn.Ch1Len <- 0
+                                Octets.zeroize (View.ofArray conn.Ch1Buf)
+                                match tsRes with
+                                | Error e ->
+                                    KeySchedule.retireTranscript ts
+                                    Error e
+                                | Ok () ->
+                                    conn.TranscriptOpt <- Some ts
+                                    conn.ActiveKsGroup <- psh.SelectedGroup
+                                    let ch2Dst = View.slice outOff (View.length outFlight - 1) outFlight
+                                    match buildAndEmitClientHelloCore conn kexEntropy true ch2Dst with
+                                    | Error e -> Error e
+                                    | Ok ch2Written -> Ok (outOff + ch2Written)
+                else
+                    // Real ServerHello!
+                    let hrrConsistent =
+                        if conn.HrrCount = 0 then true
+                        else psh.SelectedSuite = conn.SelectedSuite && psh.SelectedGroup = conn.SelectedGroup
+                    if not hrrConsistent || psh.SelectedGroup <> conn.ActiveKsGroup then
+                        Error HsHrrSuiteOrGroupMismatch
+                    elif psh.HasPreSharedKey && (match conn.OfferedPskKsOpt with | None -> true | Some _ -> false) then
+                        // RFC 8446 §4.2: unsolicited pre_shared_key extension -> unsupported_extension (alert 110)
+                        Error (HsCodecErr HsUnsupportedExtension)
+                    elif psh.HasPreSharedKey && psh.SelectedPskIdentity <> 0 then
+                        // RFC 8446 §4.2.11: selected_identity out of bounds -> illegal_parameter (alert 47)
+                        Error (HsCodecErr HsIllegalParameter)
+                    else
+                        conn.SelectedSuite <- psh.SelectedSuite
+                        conn.SelectedGroup <- psh.SelectedGroup
+                        conn.SuiteNegotiated <- true
+                        if psh.SuiteWarningTag <> "" then conn.WarningTag <- psh.SuiteWarningTag
+                        // Finalize CH1..SH transcript
+                        let tsSetup : Result<TranscriptState, HandshakeError> =
+                            match conn.TranscriptOpt with
+                            | Some ts ->
+                                // Post-HRR: transcript already has message_hash || HRR || CH2
+                                match KeySchedule.transcriptUpdate ts msgRo with
+                                | Error ke -> Error (HsKeyScheduleErr ke)
+                                | Ok () -> Ok ts
+                            | None ->
+                                // Direct 1-RTT: create transcript for negotiated suite and absorb Ch1Buf + ServerHello
+                                if conn.Ch1Len <= 0 then Error HsUnexpectedMessage
+                                else
+                                    match KeySchedule.createTranscript conn.Opts psh.SelectedSuite with
+                                    | Error ke -> Error (HsKeyScheduleErr ke)
+                                    | Ok ts ->
+                                        let ch1Ro = View.slice 0 (conn.Ch1Len - 1) (View.asReadOnly (View.ofArray conn.Ch1Buf))
+                                        let r : Result<TranscriptState, HandshakeError> =
+                                            match KeySchedule.transcriptUpdate ts ch1Ro with
+                                            | Error ke -> Error (HsKeyScheduleErr ke)
+                                            | Ok () ->
+                                                match KeySchedule.transcriptUpdate ts msgRo with
+                                                | Error ke -> Error (HsKeyScheduleErr ke)
+                                                | Ok () ->
+                                                    conn.TranscriptOpt <- Some ts
+                                                    Ok ts
+                                        conn.Ch1Len <- 0
+                                        Octets.zeroize (View.ofArray conn.Ch1Buf)
+                                        match r with
+                                        | Ok t -> Ok t
+                                        | Error e ->
+                                            KeySchedule.retireTranscript ts
+                                            Error e
+                        match tsSetup with
+                        | Error e -> Error e
+                        | Ok ts ->
+                            // Select KeySchedule: reuse OfferedPskKsOpt if server accepted PSK, else create fresh no-PSK schedule
+                            let ksSetup : Result<KeyScheduleState, HandshakeError> =
+                                if psh.HasPreSharedKey then
+                                    match conn.OfferedPskKsOpt with
+                                    | None -> Error HsUnexpectedMessage
+                                    | Some pks ->
+                                        if KeySchedule.ksSuite pks <> psh.SelectedSuite then
+                                            Error HsHrrSuiteOrGroupMismatch
+                                        else
+                                            conn.OfferedPskKsOpt <- None
+                                            conn.PskResumed <- true
+                                            Ok pks
+                                else
+                                    match conn.OfferedPskKsOpt with
+                                    | Some pks ->
+                                        KeySchedule.retireKeySchedule pks
+                                        conn.OfferedPskKsOpt <- None
+                                    | None -> ()
+                                    match KeySchedule.createKeySchedule conn.Opts psh.SelectedSuite with
+                                    | Error ke -> Error (HsKeyScheduleErr ke)
+                                    | Ok ks ->
+                                        match KeySchedule.advanceToEarlySecret ks (emptyOctets ()) with
+                                        | Error ke ->
+                                            KeySchedule.retireKeySchedule ks
+                                            Error (HsKeyScheduleErr ke)
+                                        | Ok () -> Ok ks
+                            match ksSetup with
+                            | Error e -> Error e
+                            | Ok ks ->
+                                conn.KeyScheduleOpt <- Some ks
+                                match conn.ActiveClientKsSecOpt with
+                                | None -> Error HsUnexpectedMessage
+                                | Some ksSec ->
+                                    let srvShareRo = View.slice psh.KeyShareOffset (psh.KeyShareOffset + psh.KeyShareLength - 1) msgRo
+                                    let decRes = HandshakeCodec.decapsulateClientKeyShare ksSec srvShareRo (View.ofArray conn.SecScratch)
+                                    match decRes with
+                                    | Error ce ->
+                                        Octets.zeroize (View.ofArray conn.SecScratch)
+                                        Error (HsCodecErr ce)
+                                    | Ok ssLen ->
+                                        let ssRo = View.slice 0 (ssLen - 1) (View.asReadOnly (View.ofArray conn.SecScratch))
+                                        let advRes = KeySchedule.advanceToHandshakeSecret ks ssRo
+                                        Octets.zeroize (View.ofArray conn.SecScratch)
+                                        match advRes with
+                                        | Error ke -> Error (HsKeyScheduleErr ke)
+                                        | Ok () ->
+                                            let hlen = KeySchedule.hashLengthForSuite conn.SelectedSuite
+                                            let chToShBuf : int array = Array.zeroCreate hlen
+                                            let hsDerRes : Result<unit, HandshakeError> =
+                                                match KeySchedule.transcriptSnapshotInto ts (View.ofArray chToShBuf) with
+                                                | Error ke -> Error (HsKeyScheduleErr ke)
+                                                | Ok _ ->
+                                                    match KeySchedule.deriveHandshakeTrafficSecrets ks (View.asReadOnly (View.ofArray chToShBuf)) with
+                                                    | Error ke -> Error (HsKeyScheduleErr ke)
+                                                    | Ok () -> installTrafficKeys conn ks true
+                                            Octets.zeroize (View.ofArray chToShBuf)
+                                            match hsDerRes with
+                                            | Error e -> Error e
+                                            | Ok () ->
+                                                conn.ReadEncrypted <- true
+                                                conn.WriteEncrypted <- true
+                                                conn.Phase <- PhaseWaitEncryptedExtensions
+                                                Ok outOff
+
+    let clientHandleEncryptedExtensions (conn: TlsConnection) (msgRo: ReadOnlyView<int>) : Result<unit, HandshakeError> =
+        match HandshakeCodec.parseEncryptedExtensions msgRo, conn.TranscriptOpt with
+        | Error ce, _ -> Error (HsCodecErr ce)
+        | _, None -> Error HsUnexpectedMessage
+        | Ok pee, Some ts ->
+            if pee.HasAlpn && conn.AlpnLen = 0 then
+                Error (HsCodecErr HsUnsupportedExtension)
+            elif pee.HasServerNameAck && conn.SniLen = 0 then
+                Error (HsCodecErr HsUnsupportedExtension)
+            elif pee.HasAlpn && not (ctEqualArrAndRo conn.AlpnBuf conn.AlpnLen msgRo pee.AlpnProtocolOffset pee.AlpnProtocolLength) then
+                Error HsUnexpectedMessage
+            elif not conn.IsQuic && pee.HasQuicTransportParams then
+                Error (HsCodecErr HsUnsupportedExtension)
+            elif conn.IsQuic && not pee.HasAlpn then
+                // RFC 9001 §8.1: QUIC server MUST negotiate ALPN
+                Error HsNoApplicationProtocol
+            elif conn.IsQuic && (not pee.HasQuicTransportParams || pee.QuicTransportParamsLength <= 0 || pee.QuicTransportParamsLength > MAX_QUIC_TP_LEN) then
+                // RFC 9001 §8.2: QUIC server MUST send quic_transport_parameters (0x0039) -> missing_extension (alert 109)
+                Error HsQuicMissingTransportParams
+            else
+                if pee.HasAlpn then conn.AlpnMatched <- true
+                if conn.IsQuic && pee.HasQuicTransportParams then
+                    copyRoRangeToArr msgRo pee.QuicTransportParamsOffset conn.PeerQuicTpBuf 0 pee.QuicTransportParamsLength
+                    conn.PeerQuicTpLen <- pee.QuicTransportParamsLength
+                    conn.HasPeerQuicTp <- true
+                match KeySchedule.transcriptUpdate ts msgRo with
+                | Error ke -> Error (HsKeyScheduleErr ke)
+                | Ok () ->
+                    conn.Phase <- if conn.PskResumed then PhaseWaitFinished else PhaseWaitCertOrCr
+                    Ok ()
+
+    let clientHandleCertificateRequest (conn: TlsConnection) (msgRo: ReadOnlyView<int>) : Result<unit, HandshakeError> =
+        match HandshakeCodec.parseCertificateRequest conn.Opts msgRo, conn.TranscriptOpt with
+        | Error ce, _ -> Error (HsCodecErr ce)
+        | _, None -> Error HsUnexpectedMessage
+        | Ok pcr, Some ts ->
+            if pcr.ContextLength <> 0 then
+                // RFC 8446 §4.3.2: initial-handshake CertificateRequest context SHALL be zero length
+                Error (HsCodecErr HsIllegalParameter)
+            else
+                conn.ExpectedClientCertCtxLen <- 0
+                conn.ClientRequestedCert <- true
+                match KeySchedule.transcriptUpdate ts msgRo with
+                | Error ke -> Error (HsKeyScheduleErr ke)
+                | Ok () ->
+                    conn.Phase <- PhaseWaitCertificate
+                    Ok ()
+
+    let clientHandleCertificate (conn: TlsConnection) (msgRo: ReadOnlyView<int>) : Result<unit, HandshakeError> =
+        // Server Certificate MUST be non-empty (allowEmptyList = false, RFC 8446 §4.4.2)
+        match HandshakeCodec.parseCertificate false msgRo, conn.TranscriptOpt with
+        | Error ce, _ -> Error (HsCodecErr ce)
+        | _, None -> Error HsUnexpectedMessage
+        | Ok pcm, Some ts ->
+            if pcm.ContextLength <> 0 then
+                Error HsUnexpectedMessage
+            else
+                match validatePeerCertificateMessage conn PurposeServerAuth msgRo pcm with
+                | Error e -> Error e
+                | Ok () ->
+                    match KeySchedule.transcriptUpdate ts msgRo with
+                    | Error ke -> Error (HsKeyScheduleErr ke)
+                    | Ok () ->
+                        conn.Phase <- PhaseWaitCertVerify
+                        Ok ()
+
+    let clientHandleCertVerify (conn: TlsConnection) (msgRo: ReadOnlyView<int>) : Result<unit, HandshakeError> =
+        match HandshakeCodec.parseCertificateVerify conn.Opts msgRo, conn.TranscriptOpt with
+        | Error ce, _ -> Error (HsCodecErr ce)
+        | _, None -> Error HsUnexpectedMessage
+        | Ok pcv, Some ts ->
+            let mutable sigOffered = false
+            let mutable si = 0
+            while si < conn.OfferSigsLen do
+                if conn.OfferSigs.[si] = pcv.WireSchemeCode then sigOffered <- true
+                si <- si + 1
+            if not conn.HasPeerLeafKey || pcv.Algorithm <> conn.PeerLeafAlg || not sigOffered then
+                Error HsCertVerifyAlgMismatch
+            else
+                let hlen = KeySchedule.hashLengthForSuite conn.SelectedSuite
+                let thBuf : int array = Array.zeroCreate hlen
+                let verRes : Result<unit, HandshakeError> =
+                    match KeySchedule.transcriptSnapshotInto ts (View.ofArray thBuf) with
+                    | Error ke -> Error (HsKeyScheduleErr ke)
+                    | Ok _ ->
+                        let pkRo = View.slice 0 (conn.PeerLeafPkLen - 1) (View.asReadOnly (View.ofArray conn.PeerLeafPkBuf))
+                        let sigRo = View.slice pcv.SigOffset (pcv.SigOffset + pcv.SigLength - 1) msgRo
+                        match HandshakeCodec.verifyCertificateVerifyPq conn.Opts pcv.Algorithm RoleServer pkRo (View.asReadOnly (View.ofArray thBuf)) sigRo (View.ofArray conn.InputScratch146) with
+                        | Error ce -> Error (HsCodecErr ce)
+                        | Ok () ->
+                            match KeySchedule.transcriptUpdate ts msgRo with
+                            | Error ke -> Error (HsKeyScheduleErr ke)
+                            | Ok () -> Ok ()
+                Octets.zeroize (View.ofArray thBuf)
+                match verRes with
+                | Error e -> Error e
+                | Ok () ->
+                    conn.PeerCertValidated <- true
+                    conn.Phase <- PhaseWaitFinished
+                    Ok ()
+
+    let clientHandleFinished
+        (conn: TlsConnection)
+        (msgRo: ReadOnlyView<int>)
+        (outFlight: View<int>)
+        (outOff: int) : Result<int, HandshakeError> =
+        let hlen = KeySchedule.hashLengthForSuite conn.SelectedSuite
+        match HandshakeCodec.parseFinished hlen msgRo, conn.KeyScheduleOpt, conn.TranscriptOpt with
+        | Error ce, _, _ -> Error (HsCodecErr ce)
+        | _, None, _ | _, _, None -> Error HsUnexpectedMessage
+        | Ok (vdOff, vdLen), Some ks, Some ts ->
+            let thBuf : int array = Array.zeroCreate hlen
+            let sfHashBuf : int array = Array.zeroCreate hlen
+            let cfHashBuf : int array = Array.zeroCreate hlen
+            let vdOutBuf : int array = Array.zeroCreate hlen
+            let res : Result<int, HandshakeError> =
+                match KeySchedule.transcriptSnapshotInto ts (View.ofArray thBuf) with
+                | Error ke -> Error (HsKeyScheduleErr ke)
+                | Ok _ ->
+                    let peerVd = View.slice vdOff (vdOff + vdLen - 1) msgRo
+                    match KeySchedule.verifyHandshakeFinished ks RoleServer (View.asReadOnly (View.ofArray thBuf)) peerVd with
+                    | Error ke -> Error (HsKeyScheduleErr ke)
+                    | Ok () ->
+                        match KeySchedule.transcriptUpdate ts msgRo with
+                        | Error ke -> Error (HsKeyScheduleErr ke)
+                        | Ok () ->
+                            match KeySchedule.transcriptSnapshotInto ts (View.ofArray sfHashBuf) with
+                            | Error ke -> Error (HsKeyScheduleErr ke)
+                            | Ok _ ->
+                                let mutable curOut = outOff
+                                let mutable mTlsErr : option<HandshakeError> = None
+                                if conn.ClientRequestedCert then
+                                    let ctxRo =
+                                        if conn.ExpectedClientCertCtxLen > 0 then
+                                            View.slice 0 (conn.ExpectedClientCertCtxLen - 1) (View.asReadOnly (View.ofArray conn.ExpectedClientCertCtxBuf))
+                                        else emptyOctets ()
+                                    match encodeLocalCertificateInto conn true ctxRo (View.ofArray conn.WorkBuf) with
+                                    | Error e -> mTlsErr <- Some e
+                                    | Ok certMsgLen ->
+                                        let certMsgRo = View.slice 0 (certMsgLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                                        match KeySchedule.transcriptUpdate ts certMsgRo, emitHandshakeMessageToOut conn true certMsgRo outFlight curOut with
+                                        | Error ke, _ -> mTlsErr <- Some (HsKeyScheduleErr ke)
+                                        | _, Error e -> mTlsErr <- Some e
+                                        | Ok (), Ok nextOut ->
+                                            curOut <- nextOut
+                                            let hasClientCert = match conn.LocalId with | NoIdentity -> false | _ -> true
+                                            if hasClientCert then
+                                                match KeySchedule.transcriptSnapshotInto ts (View.ofArray thBuf) with
+                                                | Error ke -> mTlsErr <- Some (HsKeyScheduleErr ke)
+                                                | Ok _ ->
+                                                    match signLocalCertificateVerifyInto conn RoleClient (View.asReadOnly (View.ofArray thBuf)) (View.ofArray conn.WorkBuf) with
+                                                    | Error e -> mTlsErr <- Some e
+                                                    | Ok cvLen ->
+                                                        let cvRo = View.slice 0 (cvLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                                                        match KeySchedule.transcriptUpdate ts cvRo, emitHandshakeMessageToOut conn true cvRo outFlight curOut with
+                                                        | Error ke, _ -> mTlsErr <- Some (HsKeyScheduleErr ke)
+                                                        | _, Error e -> mTlsErr <- Some e
+                                                        | Ok (), Ok nextOut2 -> curOut <- nextOut2
+                                match mTlsErr with
+                                | Some e -> Error e
+                                | None ->
+                                    match KeySchedule.transcriptSnapshotInto ts (View.ofArray thBuf) with
+                                    | Error ke -> Error (HsKeyScheduleErr ke)
+                                    | Ok _ ->
+                                        match KeySchedule.computeHandshakeFinishedInto ks RoleClient (View.asReadOnly (View.ofArray thBuf)) (View.ofArray vdOutBuf) with
+                                        | Error ke -> Error (HsKeyScheduleErr ke)
+                                        | Ok _ ->
+                                            match HandshakeCodec.encodeFinishedInto (View.asReadOnly (View.ofArray vdOutBuf)) (View.ofArray conn.WorkBuf) with
+                                            | Error ce -> Error (HsCodecErr ce)
+                                            | Ok finLen ->
+                                                let finRo = View.slice 0 (finLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                                                match KeySchedule.transcriptUpdate ts finRo, emitHandshakeMessageToOut conn true finRo outFlight curOut with
+                                                | Error ke, _ -> Error (HsKeyScheduleErr ke)
+                                                | _, Error e -> Error e
+                                                | Ok (), Ok nextOut ->
+                                                    curOut <- nextOut
+                                                    match KeySchedule.transcriptSnapshotInto ts (View.ofArray cfHashBuf) with
+                                                    | Error ke -> Error (HsKeyScheduleErr ke)
+                                                    | Ok _ ->
+                                                        match KeySchedule.advanceToMasterSecret ks with
+                                                        | Error ke -> Error (HsKeyScheduleErr ke)
+                                                        | Ok () ->
+                                                            match KeySchedule.deriveApplicationTrafficSecrets ks (View.asReadOnly (View.ofArray sfHashBuf)) with
+                                                            | Error ke -> Error (HsKeyScheduleErr ke)
+                                                            | Ok () ->
+                                                                match KeySchedule.deriveResumptionMasterSecret ks (View.asReadOnly (View.ofArray cfHashBuf)) with
+                                                                | Error ke -> Error (HsKeyScheduleErr ke)
+                                                                | Ok () ->
+                                                                    match installTrafficKeys conn ks false with
+                                                                    | Error e -> Error e
+                                                                    | Ok () ->
+                                                                        conn.Phase <- PhaseConnected
+                                                                        Ok curOut
+            Octets.zeroize (View.ofArray thBuf)
+            Octets.zeroize (View.ofArray sfHashBuf)
+            Octets.zeroize (View.ofArray cfHashBuf)
+            Octets.zeroize (View.ofArray vdOutBuf)
+            res
+
+    let clientHandleNewSessionTicket (conn: TlsConnection) (msgRo: ReadOnlyView<int>) : Result<bool, HandshakeError> =
+        match HandshakeCodec.parseNewSessionTicket msgRo, conn.KeyScheduleOpt with
+        | Error ce, _ -> Error (HsCodecErr ce)
+        | _, None -> Error HsUnexpectedMessage
+        | Ok pnst, Some ks ->
+            if pnst.LifetimeSeconds = 0 || pnst.TicketLength > MAX_TICKET_ID_LEN then
+                Ok false
+            else
+                let pskBuf : int array = Array.zeroCreate MAX_HASH_LEN
+                let nonceRo =
+                    if pnst.NonceLength > 0 then View.slice pnst.NonceOffset (pnst.NonceOffset + pnst.NonceLength - 1) msgRo
+                    else emptyOctets ()
+                match KeySchedule.deriveResumptionPskInto ks nonceRo (View.ofArray pskBuf) with
+                | Error ke ->
+                    Octets.zeroize (View.ofArray pskBuf)
+                    Error (HsKeyScheduleErr ke)
+                | Ok pskLen ->
+                    match conn.ReceivedTicketOpt with
+                    | Some oldT -> retirePskTicket oldT
+                    | None -> ()
+                    let tidBuf : int array = Array.zeroCreate MAX_TICKET_ID_LEN
+                    copyRoRangeToArr msgRo pnst.TicketOffset tidBuf 0 pnst.TicketLength
+                    conn.ReceivedTicketOpt <- Some {
+                        Suite = conn.SelectedSuite
+                        LifetimeSeconds = pnst.LifetimeSeconds
+                        AgeAdd = pnst.AgeAdd
+                        TicketId = tidBuf
+                        TicketIdLen = pnst.TicketLength
+                        ResumptionPsk = pskBuf
+                        PskLen = pskLen
+                        Consumed = false
+                    }
+                    Ok true
+
+    // =========================================================================
+    // Server-Side Handshake Message Progression
+    // =========================================================================
+
+    let serverMatchAlpn (conn: TlsConnection) (msgRo: ReadOnlyView<int>) (alpnListOff: int) (alpnListLen: int) : bool =
+        if conn.AlpnLen <= 0 || alpnListLen <= 0 then false
+        else
+            let mutable p = alpnListOff
+            let endPos = alpnListOff + alpnListLen
+            let mutable found = false
+            while p < endPos && not found do
+                let plen = msgRo.[p] &&& 255
+                if p + 1 + plen <= endPos then
+                    if ctEqualArrAndRo conn.AlpnBuf conn.AlpnLen msgRo (p + 1) plen then
+                        found <- true
+                    p <- p + 1 + plen
+                else
+                    p <- endPos
+            found
+
+    let serverHandleClientHello
+        (conn: TlsConnection)
+        (msgRo: ReadOnlyView<int>)
+        (serverRand32: ReadOnlyView<int>)
+        (kexEntropy: View<int>)
+        (outFlight: View<int>)
+        (outOff: int) : Result<int * int * int, HandshakeError> =
+        let isCh2 = match conn.Phase with | PhaseWaitClientHello2 -> true | _ -> false
+        match HandshakeCodec.parseClientHello conn.Opts msgRo with
+        | Error ce -> Error (HsCodecErr ce)
+        | Ok pch ->
+            let ch2Check : Result<unit, HandshakeError> =
+                if isCh2 then
+                    let sidOk = ctEqualArrAndRo conn.SessionIdBuf conn.SessionIdLen msgRo pch.SessionIdOffset pch.SessionIdLength
+                    let ckOk =
+                        if conn.ServerHrrCookieLen = 0 then true
+                        else pch.HasCookie && ctEqualArrAndRo conn.ServerHrrCookieBuf conn.ServerHrrCookieLen msgRo pch.CookieOffset pch.CookieLength
+                    if not sidOk then Error HsSessionIdEchoMismatch
+                    elif pch.SelectedSuite <> conn.SelectedSuite || pch.SelectedGroup <> conn.SelectedGroup || not pch.HasMatchingKeyShare || not ckOk then
+                        Error HsHrrSuiteOrGroupMismatch
+                    else Ok ()
+                else Ok ()
+            match ch2Check with
+            | Error e -> Error e
+            | Ok () ->
+                let sidRo =
+                    if pch.SessionIdLength > 0 then View.slice pch.SessionIdOffset (pch.SessionIdOffset + pch.SessionIdLength - 1) msgRo
+                    else emptyOctets ()
+                if not isCh2 then
+                    conn.SessionIdLen <- pch.SessionIdLength
+                    copyRoRangeToArr msgRo pch.SessionIdOffset conn.SessionIdBuf 0 pch.SessionIdLength
+                    conn.SelectedSuite <- pch.SelectedSuite
+                    conn.SelectedGroup <- pch.SelectedGroup
+                    conn.SuiteNegotiated <- true
+                    if pch.SuiteWarningTag <> "" then conn.WarningTag <- pch.SuiteWarningTag
+
+                let alpnSelected = pch.HasAlpn && serverMatchAlpn conn msgRo pch.AlpnListOffset pch.AlpnListLength
+                if conn.IsQuic && pch.SessionIdLength <> 0 then
+                    // RFC 9001 §8.4: QUIC client MUST send empty legacy_session_id -> illegal_parameter (alert 47)
+                    Error (HsCodecErr HsIllegalParameter)
+                elif conn.IsQuic && (not pch.HasQuicTransportParams || pch.QuicTransportParamsLength <= 0 || pch.QuicTransportParamsLength > MAX_QUIC_TP_LEN) then
+                    // RFC 9001 §8.2: QUIC client MUST send quic_transport_parameters (0x0039) -> missing_extension (alert 109)
+                    Error HsQuicMissingTransportParams
+                elif conn.IsQuic && conn.LocalQuicTpLen <= 0 then
+                    Error HsInvalidConfig
+                elif conn.IsQuic && not alpnSelected then
+                    // RFC 9001 §8.1: QUIC requires ALPN match -> no_application_protocol (alert 120)
+                    Error HsNoApplicationProtocol
+                elif not pch.HasMatchingKeyShare then
+                    if conn.HrrCount > 0 then Error HsDuplicateHrr
+                    else
+                        let ckRo =
+                            if conn.ServerHrrCookieLen > 0 then View.slice 0 (conn.ServerHrrCookieLen - 1) (View.asReadOnly (View.ofArray conn.ServerHrrCookieBuf))
+                            else emptyOctets ()
+                        match HandshakeCodec.encodeHelloRetryRequestInto conn.Opts sidRo pch.SelectedSuite pch.SelectedGroup ckRo (View.ofArray conn.WorkBuf) with
+                        | Error ce -> Error (HsCodecErr ce)
+                        | Ok hrrEnc ->
+                            if hrrEnc.WarningTag <> "" then conn.WarningTag <- hrrEnc.WarningTag
+                            let hrrRo = View.slice 0 (hrrEnc.BytesWritten - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                            match KeySchedule.createTranscript conn.Opts pch.SelectedSuite with
+                            | Error ke -> Error (HsKeyScheduleErr ke)
+                            | Ok ts ->
+                                let tsRes : Result<unit, HandshakeError> =
+                                    match KeySchedule.transcriptUpdate ts msgRo with
+                                    | Error ke -> Error (HsKeyScheduleErr ke)
+                                    | Ok () ->
+                                        match KeySchedule.transcriptReplaceWithMessageHash ts with
+                                        | Error ke -> Error (HsKeyScheduleErr ke)
+                                        | Ok () ->
+                                            match KeySchedule.transcriptUpdate ts hrrRo with
+                                            | Error ke -> Error (HsKeyScheduleErr ke)
+                                            | Ok () -> Ok ()
+                                match tsRes with
+                                | Error e ->
+                                    KeySchedule.retireTranscript ts
+                                    Error e
+                                | Ok () ->
+                                    conn.TranscriptOpt <- Some ts
+                                    conn.HrrCount <- 1
+                                    match emitHandshakeMessageToOut conn false hrrRo outFlight outOff with
+                                    | Error e -> Error e
+                                    | Ok nextOut ->
+                                        conn.Phase <- PhaseWaitClientHello2
+                                        Ok (nextOut, nextOut, nextOut)
+                else
+                    let hlen = KeySchedule.hashLengthForSuite pch.SelectedSuite
+                    let ksInitRes : Result<KeyScheduleState, HandshakeError> =
+                        if pch.HasPreSharedKey then
+                            match conn.TicketStoreOpt with
+                            | None ->
+                                match KeySchedule.createKeySchedule conn.Opts pch.SelectedSuite with
+                                | Error ke -> Error (HsKeyScheduleErr ke)
+                                | Ok ks ->
+                                    match KeySchedule.advanceToEarlySecret ks (emptyOctets ()) with
+                                    | Error ke -> KeySchedule.retireKeySchedule ks; Error (HsKeyScheduleErr ke)
+                                    | Ok () -> Ok ks
+                            | Some store ->
+                                let (st, slotIdx) = storeLookupTicket store msgRo pch.PskIdentityOffset pch.PskIdentityLength
+                                if st = 2 then
+                                    Error HsTicketReplayRejected
+                                elif st = 1 then
+                                    let slot = store.Slots.[slotIdx]
+                                    if slot.Suite <> pch.SelectedSuite || pch.PskBinderLength <> hlen then
+                                        match KeySchedule.createKeySchedule conn.Opts pch.SelectedSuite with
+                                        | Error ke -> Error (HsKeyScheduleErr ke)
+                                        | Ok ks ->
+                                            match KeySchedule.advanceToEarlySecret ks (emptyOctets ()) with
+                                            | Error ke -> KeySchedule.retireKeySchedule ks; Error (HsKeyScheduleErr ke)
+                                            | Ok () -> Ok ks
+                                    else
+                                        match KeySchedule.createKeySchedule conn.Opts pch.SelectedSuite with
+                                        | Error ke -> Error (HsKeyScheduleErr ke)
+                                        | Ok ks ->
+                                            let slotPskRo = View.slice 0 (slot.PskLen - 1) (View.asReadOnly (View.ofArray slot.Psk))
+                                            match KeySchedule.advanceToEarlySecret ks slotPskRo with
+                                            | Error ke ->
+                                                KeySchedule.retireKeySchedule ks
+                                                Error (HsKeyScheduleErr ke)
+                                            | Ok () ->
+                                                let truncChRo = View.slice 0 (pch.PskTruncatedChLength - 1) msgRo
+                                                let partialHashBuf : int array = Array.zeroCreate hlen
+                                                let pHashRes : Result<unit, HandshakeError> =
+                                                    if isCh2 then
+                                                        match conn.TranscriptOpt with
+                                                        | None -> Error HsUnexpectedMessage
+                                                        | Some ts ->
+                                                            match KeySchedule.transcriptUpdate ts truncChRo with
+                                                            | Error ke -> Error (HsKeyScheduleErr ke)
+                                                            | Ok () ->
+                                                                match KeySchedule.transcriptSnapshotInto ts (View.ofArray partialHashBuf) with
+                                                                | Error ke -> Error (HsKeyScheduleErr ke)
+                                                                | Ok _ ->
+                                                                    let tailRo = View.slice pch.PskTruncatedChLength (View.length msgRo - 1) msgRo
+                                                                    match KeySchedule.transcriptUpdate ts tailRo with
+                                                                    | Error ke -> Error (HsKeyScheduleErr ke)
+                                                                    | Ok () -> Ok ()
+                                                    else
+                                                        match KeySchedule.createTranscript conn.Opts pch.SelectedSuite with
+                                                        | Error ke -> Error (HsKeyScheduleErr ke)
+                                                        | Ok pts ->
+                                                            let r : Result<unit, HandshakeError> =
+                                                                match KeySchedule.transcriptUpdate pts truncChRo with
+                                                                | Error ke -> Error (HsKeyScheduleErr ke)
+                                                                | Ok () ->
+                                                                    match KeySchedule.transcriptSnapshotInto pts (View.ofArray partialHashBuf) with
+                                                                    | Error ke -> Error (HsKeyScheduleErr ke)
+                                                                    | Ok _ -> Ok ()
+                                                            KeySchedule.retireTranscript pts
+                                                            r
+                                                let verBindRes : Result<KeyScheduleState, HandshakeError> =
+                                                    match pHashRes with
+                                                    | Error e -> Error e
+                                                    | Ok () ->
+                                                        let peerBindRo = View.slice pch.PskBinderOffset (pch.PskBinderOffset + pch.PskBinderLength - 1) msgRo
+                                                        match KeySchedule.verifyPskBinder ks (View.asReadOnly (View.ofArray partialHashBuf)) peerBindRo with
+                                                        | Error _ ->
+                                                            KeySchedule.retireKeySchedule ks
+                                                            Error HsPskBinderMismatch
+                                                        | Ok () ->
+                                                            slot.Consumed <- true
+                                                            Octets.zeroize (View.ofArray slot.Psk)
+                                                            conn.PskResumed <- true
+                                                            Ok ks
+                                                Octets.zeroize (View.ofArray partialHashBuf)
+                                                verBindRes
+                                else
+                                    match KeySchedule.createKeySchedule conn.Opts pch.SelectedSuite with
+                                    | Error ke -> Error (HsKeyScheduleErr ke)
+                                    | Ok ks ->
+                                        match KeySchedule.advanceToEarlySecret ks (emptyOctets ()) with
+                                        | Error ke -> KeySchedule.retireKeySchedule ks; Error (HsKeyScheduleErr ke)
+                                        | Ok () -> Ok ks
+                        else
+                            match KeySchedule.createKeySchedule conn.Opts pch.SelectedSuite with
+                            | Error ke -> Error (HsKeyScheduleErr ke)
+                            | Ok ks ->
+                                match KeySchedule.advanceToEarlySecret ks (emptyOctets ()) with
+                                | Error ke -> KeySchedule.retireKeySchedule ks; Error (HsKeyScheduleErr ke)
+                                | Ok () -> Ok ks
+
+                    match ksInitRes with
+                    | Error e -> Error e
+                    | Ok ks ->
+                        conn.KeyScheduleOpt <- Some ks
+                        let tsSetup : Result<TranscriptState, HandshakeError> =
+                            match conn.TranscriptOpt with
+                            | Some ts ->
+                                if isCh2 && conn.PskResumed then Ok ts
+                                else
+                                    match KeySchedule.transcriptUpdate ts msgRo with
+                                    | Error ke -> Error (HsKeyScheduleErr ke)
+                                    | Ok () -> Ok ts
+                            | None ->
+                                match KeySchedule.createTranscript conn.Opts pch.SelectedSuite with
+                                | Error ke -> Error (HsKeyScheduleErr ke)
+                                | Ok ts ->
+                                    match KeySchedule.transcriptUpdate ts msgRo with
+                                    | Error ke -> KeySchedule.retireTranscript ts; Error (HsKeyScheduleErr ke)
+                                    | Ok () ->
+                                        conn.TranscriptOpt <- Some ts
+                                        Ok ts
+                        match tsSetup with
+                        | Error e -> Error e
+                        | Ok ts ->
+                            match HandshakeCodec.keyShareServerLength pch.SelectedGroup, HandshakeCodec.keyShareSecretLength pch.SelectedGroup with
+                            | Error ce, _ | _, Error ce -> Error (HsCodecErr ce)
+                            | Ok srvShareLen, Ok ssLen ->
+                                let srvShareBuf : int array = Array.zeroCreate srvShareLen
+                                let cliShareRo = View.slice pch.KeyShareOffset (pch.KeyShareOffset + pch.KeyShareLength - 1) msgRo
+                                let ssView = View.slice 0 (ssLen - 1) (View.ofArray conn.SecScratch)
+                                let needEnt = if pch.SelectedGroup = Tls13.groupX25519MlKem768 then 64 else 32
+                                let encRes : Result<AdmissionOutcome, HandshakeCodecError> =
+                                    if View.length kexEntropy < needEnt then Error HsBufferTooSmall
+                                    else HandshakeCodec.encapsulateServerKeyShare conn.Opts pch.SelectedGroup cliShareRo (View.slice 0 (needEnt - 1) kexEntropy) (View.ofArray srvShareBuf) ssView
+                                match encRes with
+                                | Error ce ->
+                                    Octets.zeroize (View.ofArray conn.SecScratch)
+                                    Error (HsCodecErr ce)
+                                | Ok _ ->
+                                    let pskSelOpt = if conn.PskResumed then Some 0 else None
+                                    match HandshakeCodec.encodeServerHelloInto conn.Opts serverRand32 sidRo pch.SelectedSuite pch.SelectedGroup (View.asReadOnly (View.ofArray srvShareBuf)) pskSelOpt (View.ofArray conn.WorkBuf) with
+                                    | Error ce ->
+                                        Octets.zeroize (View.ofArray conn.SecScratch)
+                                        Error (HsCodecErr ce)
+                                    | Ok shEnc ->
+                                        if shEnc.WarningTag <> "" then conn.WarningTag <- shEnc.WarningTag
+                                        let shRo = View.slice 0 (shEnc.BytesWritten - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                                        let ssRo = View.slice 0 (ssLen - 1) (View.asReadOnly (View.ofArray conn.SecScratch))
+                                        let advRes = KeySchedule.advanceToHandshakeSecret ks ssRo
+                                        Octets.zeroize (View.ofArray conn.SecScratch)
+                                        match advRes, KeySchedule.transcriptUpdate ts shRo, emitHandshakeMessageToOut conn false shRo outFlight outOff with
+                                        | Error ke, _, _ | _, Error ke, _ -> Error (HsKeyScheduleErr ke)
+                                        | _, _, Error e -> Error e
+                                        | Ok (), Ok (), Ok shEndOut ->
+                                            let chToShBuf : int array = Array.zeroCreate hlen
+                                            let hsKeysRes : Result<unit, HandshakeError> =
+                                                match KeySchedule.transcriptSnapshotInto ts (View.ofArray chToShBuf) with
+                                                | Error ke -> Error (HsKeyScheduleErr ke)
+                                                | Ok _ ->
+                                                    match KeySchedule.deriveHandshakeTrafficSecrets ks (View.asReadOnly (View.ofArray chToShBuf)) with
+                                                    | Error ke -> Error (HsKeyScheduleErr ke)
+                                                    | Ok () -> installTrafficKeys conn ks true
+                                            Octets.zeroize (View.ofArray chToShBuf)
+                                            match hsKeysRes with
+                                            | Error e -> Error e
+                                            | Ok () ->
+                                                conn.ReadEncrypted <- true
+                                                conn.WriteEncrypted <- true
+                                                let mutable curOut = shEndOut
+                                                if alpnSelected then conn.AlpnMatched <- true
+                                                if conn.IsQuic && pch.HasQuicTransportParams then
+                                                    copyRoRangeToArr msgRo pch.QuicTransportParamsOffset conn.PeerQuicTpBuf 0 pch.QuicTransportParamsLength
+                                                    conn.PeerQuicTpLen <- pch.QuicTransportParamsLength
+                                                    conn.HasPeerQuicTp <- true
+                                                let alpnOutRo =
+                                                    if alpnSelected then View.slice 0 (conn.AlpnLen - 1) (View.asReadOnly (View.ofArray conn.AlpnBuf))
+                                                    else emptyOctets ()
+                                                let quicTpOutRo =
+                                                    if conn.IsQuic && conn.LocalQuicTpLen > 0 then
+                                                        View.slice 0 (conn.LocalQuicTpLen - 1) (View.asReadOnly (View.ofArray conn.LocalQuicTpBuf))
+                                                    else emptyOctets ()
+                                                let ackSniNow = conn.AckSni && pch.HasSni
+                                                match HandshakeCodec.encodeEncryptedExtensionsWithQuicInto alpnOutRo ackSniNow quicTpOutRo (View.ofArray conn.WorkBuf) with
+                                                | Error ce -> Error (HsCodecErr ce)
+                                                | Ok eeLen ->
+                                                    let eeRo = View.slice 0 (eeLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                                                    match KeySchedule.transcriptUpdate ts eeRo, emitHandshakeMessageToOut conn true eeRo outFlight curOut with
+                                                    | Error ke, _ -> Error (HsKeyScheduleErr ke)
+                                                    | _, Error e -> Error e
+                                                    | Ok (), Ok nextOut ->
+                                                        curOut <- nextOut
+                                                        let mutable authErr : option<HandshakeError> = None
+                                                        if not conn.PskResumed then
+                                                            let wantClientAuth = match conn.ClientAuthPol with | ClientAuthNone -> false | _ -> true
+                                                            if wantClientAuth then
+                                                                let crCtxRo = if conn.CrCtxLen > 0 then View.slice 0 (conn.CrCtxLen - 1) (View.asReadOnly (View.ofArray conn.CrCtxBuf)) else emptyOctets ()
+                                                                let crSigsRo = View.slice 0 (conn.CrSigsLen - 1) (View.asReadOnly (View.ofArray conn.CrSigs))
+                                                                match HandshakeCodec.encodeCertificateRequestInto conn.Opts crCtxRo crSigsRo (View.ofArray conn.WorkBuf) with
+                                                                | Error ce -> authErr <- Some (HsCodecErr ce)
+                                                                | Ok crLen ->
+                                                                    let crRo = View.slice 0 (crLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                                                                    match KeySchedule.transcriptUpdate ts crRo, emitHandshakeMessageToOut conn true crRo outFlight curOut with
+                                                                    | Error ke, _ -> authErr <- Some (HsKeyScheduleErr ke)
+                                                                    | _, Error e -> authErr <- Some e
+                                                                    | Ok (), Ok nextO -> curOut <- nextO
+                                                            match authErr with
+                                                            | Some _ -> ()
+                                                            | None ->
+                                                                match encodeLocalCertificateInto conn false (emptyOctets ()) (View.ofArray conn.WorkBuf) with
+                                                                | Error e -> authErr <- Some e
+                                                                | Ok certLen ->
+                                                                    let certRo = View.slice 0 (certLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                                                                    match KeySchedule.transcriptUpdate ts certRo, emitHandshakeMessageToOut conn true certRo outFlight curOut with
+                                                                    | Error ke, _ -> authErr <- Some (HsKeyScheduleErr ke)
+                                                                    | _, Error e -> authErr <- Some e
+                                                                    | Ok (), Ok nextO ->
+                                                                        curOut <- nextO
+                                                                        let certTh : int array = Array.zeroCreate hlen
+                                                                        let cvStep : Result<int, HandshakeError> =
+                                                                            match KeySchedule.transcriptSnapshotInto ts (View.ofArray certTh) with
+                                                                            | Error ke -> Error (HsKeyScheduleErr ke)
+                                                                            | Ok _ ->
+                                                                                match signLocalCertificateVerifyInto conn RoleServer (View.asReadOnly (View.ofArray certTh)) (View.ofArray conn.WorkBuf) with
+                                                                                | Error e -> Error e
+                                                                                | Ok cvLen ->
+                                                                                    let cvRo = View.slice 0 (cvLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                                                                                    match KeySchedule.transcriptUpdate ts cvRo, emitHandshakeMessageToOut conn true cvRo outFlight curOut with
+                                                                                    | Error ke, _ -> Error (HsKeyScheduleErr ke)
+                                                                                    | _, Error e -> Error e
+                                                                                    | Ok (), Ok nextO2 -> Ok nextO2
+                                                                        Octets.zeroize (View.ofArray certTh)
+                                                                        match cvStep with
+                                                                        | Ok nextO2 -> curOut <- nextO2
+                                                                        | Error e -> authErr <- Some e
+                                                        match authErr with
+                                                        | Some e -> Error e
+                                                        | None ->
+                                                            let preSfTh : int array = Array.zeroCreate hlen
+                                                            let sfVd : int array = Array.zeroCreate hlen
+                                                            let finRes : Result<int, HandshakeError> =
+                                                                match KeySchedule.transcriptSnapshotInto ts (View.ofArray preSfTh) with
+                                                                | Error ke -> Error (HsKeyScheduleErr ke)
+                                                                | Ok _ ->
+                                                                    match KeySchedule.computeHandshakeFinishedInto ks RoleServer (View.asReadOnly (View.ofArray preSfTh)) (View.ofArray sfVd) with
+                                                                    | Error ke -> Error (HsKeyScheduleErr ke)
+                                                                    | Ok _ ->
+                                                                        match HandshakeCodec.encodeFinishedInto (View.asReadOnly (View.ofArray sfVd)) (View.ofArray conn.WorkBuf) with
+                                                                        | Error ce -> Error (HsCodecErr ce)
+                                                                        | Ok finLen ->
+                                                                            let finRo = View.slice 0 (finLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                                                                            match KeySchedule.transcriptUpdate ts finRo, emitHandshakeMessageToOut conn true finRo outFlight curOut with
+                                                                            | Error ke, _ -> Error (HsKeyScheduleErr ke)
+                                                                            | _, Error e -> Error e
+                                                                            | Ok (), Ok finOutEnd ->
+                                                                                match KeySchedule.transcriptSnapshotInto ts (View.slice 0 (hlen - 1) (View.ofArray conn.SfHashBuf)) with
+                                                                                | Error ke -> Error (HsKeyScheduleErr ke)
+                                                                                | Ok _ ->
+                                                                                    conn.SfHashLen <- hlen
+                                                                                    Ok finOutEnd
+                                                            Octets.zeroize (View.ofArray preSfTh)
+                                                            Octets.zeroize (View.ofArray sfVd)
+                                                            match finRes with
+                                                            | Error e -> Error e
+                                                            | Ok finOutEnd ->
+                                                                let waitClientCert = not conn.PskResumed && (match conn.ClientAuthPol with | ClientAuthNone -> false | _ -> true)
+                                                                conn.Phase <- if waitClientCert then PhaseWaitClientCert else PhaseWaitClientFinished
+                                                                Ok (shEndOut, shEndOut, finOutEnd)
+
+    let serverHandleClientCertificate (conn: TlsConnection) (msgRo: ReadOnlyView<int>) : Result<unit, HandshakeError> =
+        match HandshakeCodec.parseCertificate true msgRo, conn.TranscriptOpt with
+        | Error ce, _ -> Error (HsCodecErr ce)
+        | _, None -> Error HsUnexpectedMessage
+        | Ok pcm, Some ts ->
+            if not (ctEqualArrAndRo conn.CrCtxBuf conn.CrCtxLen msgRo pcm.ContextOffset pcm.ContextLength) then
+                Error HsUnexpectedMessage
+            elif pcm.EntryCount = 0 then
+                match conn.ClientAuthPol with
+                | ClientAuthRequired -> Error HsCertificateRequired
+                | _ ->
+                    match KeySchedule.transcriptUpdate ts msgRo with
+                    | Error ke -> Error (HsKeyScheduleErr ke)
+                    | Ok () ->
+                        conn.Phase <- PhaseWaitClientFinished
+                        Ok ()
+            else
+                match validatePeerCertificateMessage conn PurposeClientAuth msgRo pcm with
+                | Error e -> Error e
+                | Ok () ->
+                    match KeySchedule.transcriptUpdate ts msgRo with
+                    | Error ke -> Error (HsKeyScheduleErr ke)
+                    | Ok () ->
+                        conn.Phase <- PhaseWaitClientCertVerify
+                        Ok ()
+
+    let serverHandleClientCertVerify (conn: TlsConnection) (msgRo: ReadOnlyView<int>) : Result<unit, HandshakeError> =
+        match HandshakeCodec.parseCertificateVerify conn.Opts msgRo, conn.TranscriptOpt with
+        | Error ce, _ -> Error (HsCodecErr ce)
+        | _, None -> Error HsUnexpectedMessage
+        | Ok pcv, Some ts ->
+            let mutable sigAllowed = false
+            let mutable si = 0
+            while si < conn.CrSigsLen do
+                if conn.CrSigs.[si] = pcv.WireSchemeCode then sigAllowed <- true
+                si <- si + 1
+            if not conn.HasPeerLeafKey || pcv.Algorithm <> conn.PeerLeafAlg || not sigAllowed then
+                Error HsCertVerifyAlgMismatch
+            else
+                let hlen = KeySchedule.hashLengthForSuite conn.SelectedSuite
+                let thBuf : int array = Array.zeroCreate hlen
+                let verRes : Result<unit, HandshakeError> =
+                    match KeySchedule.transcriptSnapshotInto ts (View.ofArray thBuf) with
+                    | Error ke -> Error (HsKeyScheduleErr ke)
+                    | Ok _ ->
+                        let pkRo = View.slice 0 (conn.PeerLeafPkLen - 1) (View.asReadOnly (View.ofArray conn.PeerLeafPkBuf))
+                        let sigRo = View.slice pcv.SigOffset (pcv.SigOffset + pcv.SigLength - 1) msgRo
+                        match HandshakeCodec.verifyCertificateVerifyPq conn.Opts pcv.Algorithm RoleClient pkRo (View.asReadOnly (View.ofArray thBuf)) sigRo (View.ofArray conn.InputScratch146) with
+                        | Error ce -> Error (HsCodecErr ce)
+                        | Ok () ->
+                            match KeySchedule.transcriptUpdate ts msgRo with
+                            | Error ke -> Error (HsKeyScheduleErr ke)
+                            | Ok () -> Ok ()
+                Octets.zeroize (View.ofArray thBuf)
+                match verRes with
+                | Error e -> Error e
+                | Ok () ->
+                    conn.PeerCertValidated <- true
+                    conn.Phase <- PhaseWaitClientFinished
+                    Ok ()
+
+    let serverHandleClientFinished (conn: TlsConnection) (msgRo: ReadOnlyView<int>) : Result<unit, HandshakeError> =
+        let hlen = KeySchedule.hashLengthForSuite conn.SelectedSuite
+        match HandshakeCodec.parseFinished hlen msgRo, conn.KeyScheduleOpt, conn.TranscriptOpt with
+        | Error ce, _, _ -> Error (HsCodecErr ce)
+        | _, None, _ | _, _, None -> Error HsUnexpectedMessage
+        | Ok (vdOff, vdLen), Some ks, Some ts ->
+            let preCfTh : int array = Array.zeroCreate hlen
+            let cfTh : int array = Array.zeroCreate hlen
+            let res : Result<unit, HandshakeError> =
+                match KeySchedule.transcriptSnapshotInto ts (View.ofArray preCfTh) with
+                | Error ke -> Error (HsKeyScheduleErr ke)
+                | Ok _ ->
+                    let peerVd = View.slice vdOff (vdOff + vdLen - 1) msgRo
+                    match KeySchedule.verifyHandshakeFinished ks RoleClient (View.asReadOnly (View.ofArray preCfTh)) peerVd with
+                    | Error ke -> Error (HsKeyScheduleErr ke)
+                    | Ok () ->
+                        match KeySchedule.transcriptUpdate ts msgRo with
+                        | Error ke -> Error (HsKeyScheduleErr ke)
+                        | Ok () ->
+                            match KeySchedule.transcriptSnapshotInto ts (View.ofArray cfTh) with
+                            | Error ke -> Error (HsKeyScheduleErr ke)
+                            | Ok _ ->
+                                let sfRo = View.slice 0 (conn.SfHashLen - 1) (View.asReadOnly (View.ofArray conn.SfHashBuf))
+                                match KeySchedule.advanceToMasterSecret ks with
+                                | Error ke -> Error (HsKeyScheduleErr ke)
+                                | Ok () ->
+                                    match KeySchedule.deriveApplicationTrafficSecrets ks sfRo with
+                                    | Error ke -> Error (HsKeyScheduleErr ke)
+                                    | Ok () ->
+                                        match KeySchedule.deriveResumptionMasterSecret ks (View.asReadOnly (View.ofArray cfTh)) with
+                                        | Error ke -> Error (HsKeyScheduleErr ke)
+                                        | Ok () ->
+                                            match installTrafficKeys conn ks false with
+                                            | Error e -> Error e
+                                            | Ok () ->
+                                                Octets.zeroize (View.ofArray conn.SfHashBuf)
+                                                conn.SfHashLen <- 0
+                                                conn.Phase <- PhaseConnected
+                                                Ok ()
+            Octets.zeroize (View.ofArray preCfTh)
+            Octets.zeroize (View.ofArray cfTh)
+            res
+
+    // =========================================================================
+    // Post-Handshake KeyUpdate (RFC 8446 §4.6.3; Forbidden in QUIC RFC 9001 §6)
+    // =========================================================================
+
+    let handleIncomingKeyUpdate
+        (conn: TlsConnection)
+        (msgRo: ReadOnlyView<int>)
+        (outFlight: View<int>)
+        (outOff: int) : Result<int, HandshakeError> =
+        if conn.IsQuic then
+            Error HsUnexpectedMessage
+        else
+            match HandshakeCodec.parseKeyUpdate msgRo, conn.KeyScheduleOpt with
+            | Error ce, _ -> Error (HsCodecErr ce)
+            | _, None -> Error HsUnexpectedMessage
+            | Ok kuMode, Some ks ->
+                match ratchetOneDirectionRecordKey conn ks false with
+                | Error e -> Error e
+                | Ok () ->
+                    match kuMode with
+                    | KeyUpdateNotRequested -> Ok outOff
+                    | KeyUpdateRequested ->
+                        match HandshakeCodec.encodeKeyUpdateInto KeyUpdateNotRequested (View.ofArray conn.WorkBuf) with
+                        | Error ce -> Error (HsCodecErr ce)
+                        | Ok kuLen ->
+                            let kuRo = View.slice 0 (kuLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                            match emitHandshakeMessageToOut conn true kuRo outFlight outOff with
+                            | Error e -> Error e
+                            | Ok nextOut ->
+                                match ratchetOneDirectionRecordKey conn ks true with
+                                | Error e -> Error e
+                                | Ok () -> Ok nextOut
+
+    // =========================================================================
+    // Unified Handshake Message State-Machine Dispatcher
+    // =========================================================================
+
+    let dispatchSingleHandshakeMessage
+        (conn: TlsConnection)
+        (msgRo: ReadOnlyView<int>)
+        (serverRand32: ReadOnlyView<int>)
+        (kexEntropy: View<int>)
+        (outFlight: View<int>)
+        (outOff: int) : Result<int * int * int * bool * bool, HandshakeError> =
+        match HandshakeCodec.parseHandshakeHeader msgRo with
+        | Error ce -> Error (HsCodecErr ce)
+        | Ok hdr ->
+            match conn.Role, conn.Phase, hdr.MsgType with
+            | TlsClient, PhaseWaitServerHello, HsMsgServerHello ->
+                match clientHandleServerHello conn msgRo kexEntropy outFlight outOff with
+                | Error e -> Error e
+                | Ok nextOut -> Ok (nextOut, nextOut, nextOut, false, false)
+            | TlsClient, PhaseWaitServerHelloAfterHrr, HsMsgServerHello ->
+                match clientHandleServerHello conn msgRo kexEntropy outFlight outOff with
+                | Error e -> Error e
+                | Ok nextOut -> Ok (nextOut, nextOut, nextOut, false, false)
+            | TlsClient, PhaseWaitEncryptedExtensions, HsMsgEncryptedExtensions ->
+                match clientHandleEncryptedExtensions conn msgRo with
+                | Error e -> Error e
+                | Ok () -> Ok (outOff, outOff, outOff, false, false)
+            | TlsClient, PhaseWaitCertOrCr, HsMsgCertificateRequest ->
+                match clientHandleCertificateRequest conn msgRo with
+                | Error e -> Error e
+                | Ok () -> Ok (outOff, outOff, outOff, false, false)
+            | TlsClient, PhaseWaitCertOrCr, HsMsgCertificate ->
+                match clientHandleCertificate conn msgRo with
+                | Error e -> Error e
+                | Ok () -> Ok (outOff, outOff, outOff, false, false)
+            | TlsClient, PhaseWaitCertificate, HsMsgCertificate ->
+                match clientHandleCertificate conn msgRo with
+                | Error e -> Error e
+                | Ok () -> Ok (outOff, outOff, outOff, false, false)
+            | TlsClient, PhaseWaitCertVerify, HsMsgCertificateVerify ->
+                match clientHandleCertVerify conn msgRo with
+                | Error e -> Error e
+                | Ok () -> Ok (outOff, outOff, outOff, false, false)
+            | TlsClient, PhaseWaitFinished, HsMsgFinished ->
+                match clientHandleFinished conn msgRo outFlight outOff with
+                | Error e -> Error e
+                | Ok nextOut -> Ok (nextOut, nextOut, nextOut, false, false)
+            | TlsClient, PhaseConnected, HsMsgNewSessionTicket ->
+                match clientHandleNewSessionTicket conn msgRo with
+                | Error e -> Error e
+                | Ok stored -> Ok (outOff, outOff, outOff, false, stored)
+            | TlsClient, PhaseConnected, HsMsgKeyUpdate ->
+                match handleIncomingKeyUpdate conn msgRo outFlight outOff with
+                | Error e -> Error e
+                | Ok nextOut -> Ok (nextOut, nextOut, nextOut, true, false)
+            | TlsServer, PhaseStart, HsMsgClientHello ->
+                match serverHandleClientHello conn msgRo serverRand32 kexEntropy outFlight outOff with
+                | Error e -> Error e
+                | Ok (firstEnd, secStart, secEnd) -> Ok (firstEnd, secStart, secEnd, false, false)
+            | TlsServer, PhaseWaitClientHello2, HsMsgClientHello ->
+                match serverHandleClientHello conn msgRo serverRand32 kexEntropy outFlight outOff with
+                | Error e -> Error e
+                | Ok (firstEnd, secStart, secEnd) -> Ok (firstEnd, secStart, secEnd, false, false)
+            | TlsServer, PhaseWaitClientCert, HsMsgCertificate ->
+                match serverHandleClientCertificate conn msgRo with
+                | Error e -> Error e
+                | Ok () -> Ok (outOff, outOff, outOff, false, false)
+            | TlsServer, PhaseWaitClientCertVerify, HsMsgCertificateVerify ->
+                match serverHandleClientCertVerify conn msgRo with
+                | Error e -> Error e
+                | Ok () -> Ok (outOff, outOff, outOff, false, false)
+            | TlsServer, PhaseWaitClientFinished, HsMsgFinished ->
+                match serverHandleClientFinished conn msgRo with
+                | Error e -> Error e
+                | Ok () -> Ok (outOff, outOff, outOff, false, false)
+            | TlsServer, PhaseConnected, HsMsgKeyUpdate ->
+                match handleIncomingKeyUpdate conn msgRo outFlight outOff with
+                | Error e -> Error e
+                | Ok nextOut -> Ok (nextOut, nextOut, nextOut, true, false)
+            | _ -> Error HsUnexpectedMessage
+
+    let mustEndOnRecordBoundary (mt: HandshakeMsgType) : bool =
+        match mt with
+        | HsMsgClientHello -> true
+        | HsMsgServerHello -> true
+        | HsMsgFinished -> true
+        | HsMsgKeyUpdate -> true
+        | _ -> false
+
+    let expectedQuicLevelForPhase (phase: HandshakePhase) : QuicEncryptionLevel =
+        match phase with
+        | PhaseStart -> QuicInitial
+        | PhaseWaitServerHello -> QuicInitial
+        | PhaseWaitServerHelloAfterHrr -> QuicInitial
+        | PhaseWaitClientHello2 -> QuicInitial
+        | PhaseConnected -> QuicApplication
+        | _ -> QuicHandshake
+
+    let isQuicLevelMismatch (conn: TlsConnection) (quicLevelOpt: option<QuicEncryptionLevel>) : bool =
+        match quicLevelOpt with
+        | None -> false
+        | Some ql -> ql <> expectedQuicLevelForPhase conn.Phase
+
+    let shiftReasmDown (conn: TlsConnection) (consumed: int) : unit =
+        let rem = conn.HsReasmFilled - consumed
+        let mutable i = 0
+        while i < rem do
+            conn.HsReasmBuf.[i] <- conn.HsReasmBuf.[consumed + i]
+            i <- i + 1
+        let mutable z = rem
+        while z < conn.HsReasmFilled do
+            conn.HsReasmBuf.[z] <- 0
+            z <- z + 1
+        conn.HsReasmFilled <- rem
+
+    let drainHandshakeReasm
+        (conn: TlsConnection)
+        (enforceRecordBoundary: bool)
+        (quicLevelOpt: option<QuicEncryptionLevel>)
+        (serverRand32: ReadOnlyView<int>)
+        (kexEntropy: View<int>)
+        (outFlight: View<int>) : Result<int * int * int * bool * bool, HandshakeError> =
+        let mutable curOut = 0
+        let mutable secStart = 0
+        let mutable secEnd = 0
+        let mutable anyKu = false
+        let mutable anyTicket = false
+        let mutable err : option<HandshakeError> = None
+        let mutable progress = true
+        while progress && conn.HsReasmFilled >= 4 && (match err with | None -> true | Some _ -> false) do
+            if isQuicLevelMismatch conn quicLevelOpt then
+                err <- Some HsQuicLevelMismatch
+            else
+                let bodyLen = readU24Arr conn.HsReasmBuf 1
+                let msgLen = 4 + bodyLen
+                if msgLen > MAX_REASM_BYTES then
+                    err <- Some (HsCodecErr HsDecodeError)
+                elif msgLen > conn.HsReasmFilled then
+                    progress <- false
+                else
+                    let msgRo = View.slice 0 (msgLen - 1) (View.asReadOnly (View.ofArray conn.HsReasmBuf))
+                    let hdrRes = HandshakeCodec.parseHandshakeHeader msgRo
+                    let trailingInRecord = conn.HsReasmFilled - msgLen
+                    match hdrRes with
+                    | Error ce ->
+                        shiftReasmDown conn msgLen
+                        err <- Some (HsCodecErr ce)
+                    | Ok hdr ->
+                        if enforceRecordBoundary && mustEndOnRecordBoundary hdr.MsgType && trailingInRecord > 0 then
+                            shiftReasmDown conn msgLen
+                            err <- Some HsRecordBoundaryViolation
+                        else
+                            let dispRes = dispatchSingleHandshakeMessage conn msgRo serverRand32 kexEntropy outFlight curOut
+                            shiftReasmDown conn msgLen
+                            match dispRes with
+                            | Error e -> err <- Some e
+                            | Ok (nOut, sSt, sEn, ku, tk) ->
+                                curOut <- nOut
+                                if sEn > sSt then
+                                    secStart <- sSt
+                                    secEnd <- sEn
+                                else
+                                    secStart <- nOut
+                                    secEnd <- nOut
+                                if ku then anyKu <- true
+                                if tk then anyTicket <- true
+        match err with
+        | Some e -> Error e
+        | None -> Ok (curOut, secStart, secEnd, anyKu, anyTicket)
+
+    let isMiddleboxPlaintextCcs (wireRecord: ReadOnlyView<int>) : bool =
+        View.length wireRecord = 6
+        && (wireRecord.[0] &&& 255) = 20
+        && (wireRecord.[1] &&& 255) = 3
+        && (wireRecord.[2] &&& 255) = 3
+        && (wireRecord.[3] &&& 255) = 0
+        && (wireRecord.[4] &&& 255) = 1
+        && (wireRecord.[5] &&& 255) = 1
+
+    // =========================================================================
+    // Public TLS 1.3 Record-Framed Progression API
+    // =========================================================================
+
+    let processIncomingRecordCore
+        (conn: TlsConnection)
+        (wireRecord: ReadOnlyView<int>)
+        (serverRand32: ReadOnlyView<int>)
+        (kexEntropy: View<int>)
+        (outFlight: View<int>)
+        (outAppData: View<int>) : Result<StepOutcome, HandshakeError> =
+        if connIsRetired conn then
+            Error HsConnectionRetired
+        elif conn.IsQuic then
+            Error HsInvalidConfig
+        else
+            let wasConnected = match conn.Phase with | PhaseConnected -> true | _ -> false
+            if not conn.ReadEncrypted then
+                if isMiddleboxPlaintextCcs wireRecord then
+                    if conn.Phase = PhaseStart || wasConnected || conn.HsReasmFilled > 0 then
+                        Error HsUnexpectedMessage
+                    else
+                        Ok {
+                            OutFlightLength = 0
+                            OutAppDataLength = 0
+                            Phase = conn.Phase
+                            HandshakeJustCompleted = false
+                            KeyUpdateCompleted = false
+                            TicketReceived = false
+                        }
+                else
+                    match RecordLayer.decodePlaintextRecordInto wireRecord (View.ofArray conn.DecBuf) with
+                    | Error re -> Error (HsRecordErr re)
+                    | Ok pr ->
+                        match pr.ContentType with
+                        | ContentAlert ->
+                            if pr.BytesWritten <> 2 || conn.HsReasmFilled > 0 then Error HsUnexpectedMessage
+                            else
+                                let level = conn.DecBuf.[0] &&& 255
+                                let desc = conn.DecBuf.[1] &&& 255
+                                if level = 1 && desc = 0 then Error HsPeerCloseNotify
+                                else Error (HsPeerFatalAlert desc)
+                        | ContentHandshake ->
+                            if pr.BytesWritten = 0 then
+                                Octets.zeroize (View.ofArray conn.DecBuf)
+                                Error HsUnexpectedMessage
+                            elif conn.HsReasmFilled + pr.BytesWritten > MAX_REASM_BYTES then
+                                Octets.zeroize (View.ofArray conn.DecBuf)
+                                Error (HsRecordErr RecRecordOverflow)
+                            else
+                                let mutable i = 0
+                                while i < pr.BytesWritten do
+                                    conn.HsReasmBuf.[conn.HsReasmFilled + i] <- conn.DecBuf.[i]
+                                    i <- i + 1
+                                conn.HsReasmFilled <- conn.HsReasmFilled + pr.BytesWritten
+                                Octets.zeroize (View.ofArray conn.DecBuf)
+                                match drainHandshakeReasm conn true None serverRand32 kexEntropy outFlight with
+                                | Error e -> Error e
+                                | Ok (outLen, _, secEnd, ku, tk) ->
+                                    let finalOut = if secEnd > outLen then secEnd else outLen
+                                    let nowConn = match conn.Phase with | PhaseConnected -> true | _ -> false
+                                    Ok {
+                                        OutFlightLength = finalOut
+                                        OutAppDataLength = 0
+                                        Phase = conn.Phase
+                                        HandshakeJustCompleted = (not wasConnected && nowConn)
+                                        KeyUpdateCompleted = ku
+                                        TicketReceived = tk
+                                    }
+                        | _ -> Error HsUnexpectedMessage
+            else
+                if isMiddleboxPlaintextCcs wireRecord then
+                    if wasConnected || conn.HsReasmFilled > 0 then
+                        Error HsUnexpectedMessage
+                    else
+                        Ok {
+                            OutFlightLength = 0
+                            OutAppDataLength = 0
+                            Phase = conn.Phase
+                            HandshakeJustCompleted = false
+                            KeyUpdateCompleted = false
+                            TicketReceived = false
+                        }
+                else
+                    match conn.ReadRecOpt with
+                    | None -> Error HsUnexpectedMessage
+                    | Some rr ->
+                        match RecordLayer.decryptRecordInto rr conn.Opts wireRecord (View.ofArray conn.DecBuf) with
+                        | Error re -> Error (HsRecordErr re)
+                        | Ok dr ->
+                            match dr.ContentType with
+                            | ContentApplicationData ->
+                                if not wasConnected then
+                                    Octets.zeroize (View.ofArray conn.DecBuf)
+                                    Error HsUnexpectedMessage
+                                elif conn.HsReasmFilled > 0 then
+                                    Octets.zeroize (View.ofArray conn.DecBuf)
+                                    Error HsInterleavedAppDataInHandshake
+                                elif View.length outAppData < dr.BytesWritten then
+                                    Octets.zeroize (View.ofArray conn.DecBuf)
+                                    Error HsOutputBufferTooSmall
+                                else
+                                    copyArrRangeToView conn.DecBuf 0 outAppData 0 dr.BytesWritten
+                                    Octets.zeroize (View.ofArray conn.DecBuf)
+                                    Ok {
+                                        OutFlightLength = 0
+                                        OutAppDataLength = dr.BytesWritten
+                                        Phase = conn.Phase
+                                        HandshakeJustCompleted = false
+                                        KeyUpdateCompleted = false
+                                        TicketReceived = false
+                                    }
+                            | ContentAlert ->
+                                let level = if dr.BytesWritten >= 1 then conn.DecBuf.[0] &&& 255 else 0
+                                let desc = if dr.BytesWritten >= 2 then conn.DecBuf.[1] &&& 255 else 0
+                                Octets.zeroize (View.ofArray conn.DecBuf)
+                                if dr.BytesWritten <> 2 || conn.HsReasmFilled > 0 then Error HsUnexpectedMessage
+                                elif level = 1 && desc = 0 then Error HsPeerCloseNotify
+                                else Error (HsPeerFatalAlert desc)
+                            | ContentHandshake ->
+                                if dr.BytesWritten = 0 then
+                                    Octets.zeroize (View.ofArray conn.DecBuf)
+                                    Error HsUnexpectedMessage
+                                elif conn.HsReasmFilled + dr.BytesWritten > MAX_REASM_BYTES then
+                                    Octets.zeroize (View.ofArray conn.DecBuf)
+                                    Error (HsRecordErr RecRecordOverflow)
+                                else
+                                    let mutable i = 0
+                                    while i < dr.BytesWritten do
+                                        conn.HsReasmBuf.[conn.HsReasmFilled + i] <- conn.DecBuf.[i]
+                                        i <- i + 1
+                                    conn.HsReasmFilled <- conn.HsReasmFilled + dr.BytesWritten
+                                    Octets.zeroize (View.ofArray conn.DecBuf)
+                                    match drainHandshakeReasm conn true None serverRand32 kexEntropy outFlight with
+                                    | Error e -> Error e
+                                    | Ok (outLen, _, secEnd, ku, tk) ->
+                                        let finalOut = if secEnd > outLen then secEnd else outLen
+                                        let nowConn = match conn.Phase with | PhaseConnected -> true | _ -> false
+                                        Ok {
+                                            OutFlightLength = finalOut
+                                            OutAppDataLength = 0
+                                            Phase = conn.Phase
+                                            HandshakeJustCompleted = (not wasConnected && nowConn)
+                                            KeyUpdateCompleted = ku
+                                            TicketReceived = tk
+                                        }
+                            | ContentChangeCipherSpec ->
+                                Octets.zeroize (View.ofArray conn.DecBuf)
+                                Error HsUnexpectedMessage
+
+    let processIncomingRecordInto
+        (conn: TlsConnection)
+        (wireRecord: ReadOnlyView<int>)
+        (serverRand32: ReadOnlyView<int>)
+        (kexEntropy: View<int>)
+        (outFlight: View<int>)
+        (outAppData: View<int>) : Result<StepOutcome, HandshakeError> =
+        let res = processIncomingRecordCore conn wireRecord serverRand32 kexEntropy outFlight outAppData
+        Octets.zeroize kexEntropy
+        match res with
+        | Ok outcome -> Ok outcome
+        | Error HsConnectionRetired -> Error HsConnectionRetired
+        | Error HsPeerCloseNotify ->
+            conn.TerminalError <- Some HsPeerCloseNotify
+            conn.TerminalAlertCode <- ALERT_CLOSE_NOTIFY
+            retireConnection conn
+            Error HsPeerCloseNotify
+        | Error (HsPeerFatalAlert a) ->
+            conn.TerminalError <- Some (HsPeerFatalAlert a)
+            conn.TerminalAlertCode <- a
+            retireConnection conn
+            Error (HsPeerFatalAlert a)
+        | Error e -> failWithAlert conn e
+
+    let sendApplicationDataInto
+        (conn: TlsConnection)
+        (plaintext: ReadOnlyView<int>)
+        (outRecord: View<int>) : Result<int, HandshakeError> =
+        if connIsRetired conn then
+            Octets.zeroize outRecord
+            Error HsConnectionRetired
+        elif conn.IsQuic || (match conn.Phase with | PhaseConnected -> false | _ -> true) then
+            Octets.zeroize outRecord
+            Error HsUnexpectedMessage
+        else
+            match conn.WriteRecOpt with
+            | None ->
+                Octets.zeroize outRecord
+                failWithAlert conn HsUnexpectedMessage
+            | Some wr ->
+                match RecordLayer.encryptRecordInto wr conn.Opts ContentApplicationData plaintext 0 outRecord with
+                | Ok er -> Ok er.BytesWritten
+                | Error re ->
+                    Octets.zeroize outRecord
+                    failWithAlert conn (HsRecordErr re)
+
+    let sendKeyUpdateInto
+        (conn: TlsConnection)
+        (mode: KeyUpdateMode)
+        (outRecord: View<int>) : Result<int, HandshakeError> =
+        if connIsRetired conn then
+            Octets.zeroize outRecord
+            Error HsConnectionRetired
+        elif conn.IsQuic || (match conn.Phase with | PhaseConnected -> false | _ -> true) then
+            Octets.zeroize outRecord
+            Error HsUnexpectedMessage
+        else
+            match conn.KeyScheduleOpt with
+            | None -> failWithAlert conn HsUnexpectedMessage
+            | Some ks ->
+                match HandshakeCodec.encodeKeyUpdateInto mode (View.ofArray conn.WorkBuf) with
+                | Error ce -> failWithAlert conn (HsCodecErr ce)
+                | Ok kuLen ->
+                    let kuRo = View.slice 0 (kuLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                    match emitHandshakeMessageToOut conn true kuRo outRecord 0 with
+                    | Error e -> failWithAlert conn e
+                    | Ok written ->
+                        match ratchetOneDirectionRecordKey conn ks true with
+                        | Error e -> failWithAlert conn e
+                        | Ok () -> Ok written
+
+    let serverIssueNewSessionTicketInto
+        (conn: TlsConnection)
+        (lifetimeSeconds: int)
+        (ageAdd: int)
+        (nonce: ReadOnlyView<int>)
+        (ticketId: ReadOnlyView<int>)
+        (outRecord: View<int>) : Result<int, HandshakeError> =
+        if connIsRetired conn then
+            Octets.zeroize outRecord
+            Error HsConnectionRetired
+        elif (match conn.Role, conn.Phase with | TlsServer, PhaseConnected -> false | _ -> true) then
+            Octets.zeroize outRecord
+            Error HsUnexpectedMessage
+        else
+            match conn.KeyScheduleOpt, conn.TicketStoreOpt with
+            | None, _ | _, None ->
+                Octets.zeroize outRecord
+                Error HsInvalidConfig
+            | Some ks, Some store ->
+                let hlen = KeySchedule.hashLengthForSuite conn.SelectedSuite
+                let pskBuf : int array = Array.zeroCreate hlen
+                let res : Result<int, HandshakeError> =
+                    match KeySchedule.deriveResumptionPskInto ks nonce (View.ofArray pskBuf) with
+                    | Error ke -> Error (HsKeyScheduleErr ke)
+                    | Ok _ ->
+                        match storeRegisterTicket store conn.SelectedSuite lifetimeSeconds ageAdd ticketId (View.asReadOnly (View.ofArray pskBuf)) with
+                        | Error e -> Error e
+                        | Ok () ->
+                            match HandshakeCodec.encodeNewSessionTicketInto lifetimeSeconds ageAdd nonce ticketId (View.ofArray conn.WorkBuf) with
+                            | Error ce -> Error (HsCodecErr ce)
+                            | Ok nstLen ->
+                                let nstRo = View.slice 0 (nstLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                                emitHandshakeMessageToOut conn true nstRo outRecord 0
+                Octets.zeroize (View.ofArray pskBuf)
+                match res with
+                | Ok n -> Ok n
+                | Error e ->
+                    Octets.zeroize outRecord
+                    failWithAlert conn e
+
+    let sendCloseNotifyInto (conn: TlsConnection) (outRecord: View<int>) : Result<int, HandshakeError> =
+        if connIsRetired conn then
+            Octets.zeroize outRecord
+            Error HsConnectionRetired
+        else
+            let closeBytes : int array = [ 1; ALERT_CLOSE_NOTIFY ]
+            let res : Result<int, HandshakeError> =
+                if conn.IsQuic then
+                    if View.length outRecord < 2 then Error HsOutputBufferTooSmall
+                    else
+                        outRecord.[0] <- 1
+                        outRecord.[1] <- ALERT_CLOSE_NOTIFY
+                        Ok 2
+                elif conn.WriteEncrypted then
+                    match conn.WriteRecOpt with
+                    | Some wr ->
+                        match RecordLayer.encryptRecordInto wr conn.Opts ContentAlert (View.asReadOnly (View.ofArray closeBytes)) 0 outRecord with
+                        | Ok er -> Ok er.BytesWritten
+                        | Error re -> Error (HsRecordErr re)
+                    | None -> Error HsUnexpectedMessage
+                else
+                    match RecordLayer.encodePlaintextRecordInto ContentAlert RecordLayer.legacyVersionTls12 (View.asReadOnly (View.ofArray closeBytes)) outRecord with
+                    | Ok n -> Ok n
+                    | Error re -> Error (HsRecordErr re)
+            retireConnection conn
+            res
+
+    // =========================================================================
+    // RFC 9001 QUIC Encryption-Level Flight, §8 Transport Parameters & Secret Export Hooks
+    // =========================================================================
+
+    let setQuicLocalTransportParams (conn: TlsConnection) (params: ReadOnlyView<int>) : Result<unit, HandshakeError> =
+        let n = View.length params
+        if connIsRetired conn then Error HsConnectionRetired
+        elif not conn.IsQuic || n <= 0 || n > MAX_QUIC_TP_LEN || not (Octets.allOctetsValid params) then
+            Error HsInvalidConfig
+        else
+            copyRoToArr params conn.LocalQuicTpBuf n
+            conn.LocalQuicTpLen <- n
+            Ok ()
+
+    let copyPeerQuicTransportParamsInto (conn: TlsConnection) (outBuf: View<int>) : Result<int, HandshakeError> =
+        if connIsRetired conn then Error HsConnectionRetired
+        elif not conn.IsQuic || not conn.HasPeerQuicTp then Error HsQuicMissingTransportParams
+        elif View.length outBuf < conn.PeerQuicTpLen then Error HsOutputBufferTooSmall
+        else
+            copyArrRangeToView conn.PeerQuicTpBuf 0 outBuf 0 conn.PeerQuicTpLen
+            Ok conn.PeerQuicTpLen
+
+    let provideQuicFlightCore
+        (conn: TlsConnection)
+        (level: QuicEncryptionLevel)
+        (flightBytes: ReadOnlyView<int>)
+        (serverRand32: ReadOnlyView<int>)
+        (kexEntropy: View<int>)
+        (outFlight: View<int>) : Result<QuicStepOutcome, HandshakeError> =
+        if connIsRetired conn then
+            Error HsConnectionRetired
+        elif not conn.IsQuic then
+            Error HsInvalidConfig
+        elif isQuicLevelMismatch conn (Some level) then
+            Error HsQuicLevelMismatch
+        elif not (Octets.allOctetsValid flightBytes) then
+            Error (HsCodecErr HsInvalidOctet)
+        else
+            let flen = View.length flightBytes
+            if flen <= 0 || conn.HsReasmFilled + flen > MAX_REASM_BYTES then
+                Error (HsRecordErr RecRecordOverflow)
+            else
+                let wasConnected = match conn.Phase with | PhaseConnected -> true | _ -> false
+                let startPhase = conn.Phase
+                copyRoRangeToArr flightBytes 0 conn.HsReasmBuf conn.HsReasmFilled flen
+                conn.HsReasmFilled <- conn.HsReasmFilled + flen
+                match drainHandshakeReasm conn false (Some level) serverRand32 kexEntropy outFlight with
+                | Error e -> Error e
+                | Ok (firstEnd, secStart, secEnd, _, _) ->
+                    if conn.HsReasmFilled > 0 && expectedQuicLevelForPhase conn.Phase <> level then
+                        // RFC 9001 §4.1.3: partial handshake bytes MUST NOT cross encryption-level boundaries
+                        Error HsQuicLevelMismatch
+                    else
+                        let nowConn = match conn.Phase with | PhaseConnected -> true | _ -> false
+                        let outLvl =
+                            match conn.Role, startPhase with
+                            | TlsServer, PhaseStart -> QuicInitial
+                            | TlsServer, PhaseWaitClientHello2 -> QuicInitial
+                            | TlsClient, PhaseWaitServerHello -> QuicInitial
+                            | TlsClient, PhaseWaitServerHelloAfterHrr -> QuicInitial
+                            | _ -> QuicHandshake
+                        let secLen = if secEnd > secStart then secEnd - secStart else 0
+                        let hsKeysReady =
+                            match conn.KeyScheduleOpt with
+                            | Some ks ->
+                                match KeySchedule.ksEpoch ks with
+                                | EpochHandshake -> true
+                                | _ -> false
+                            | None -> false
+                        let appKeysReady =
+                            match conn.KeyScheduleOpt with
+                            | Some ks ->
+                                match KeySchedule.ksEpoch ks with
+                                | EpochMaster -> true
+                                | _ -> false
+                            | None -> false
+                        Ok {
+                            OutFlightLength = firstEnd
+                            OutFlightLevel = outLvl
+                            SecondFlightOffset = secStart
+                            SecondFlightLength = secLen
+                            SecondFlightLevel = QuicHandshake
+                            Phase = conn.Phase
+                            HandshakeJustCompleted = (not wasConnected && nowConn)
+                            HandshakeKeysReady = hsKeysReady
+                            ApplicationKeysReady = appKeysReady
+                        }
+
+    let provideQuicFlightInto
+        (conn: TlsConnection)
+        (level: QuicEncryptionLevel)
+        (flightBytes: ReadOnlyView<int>)
+        (serverRand32: ReadOnlyView<int>)
+        (kexEntropy: View<int>)
+        (outFlight: View<int>) : Result<QuicStepOutcome, HandshakeError> =
+        let res = provideQuicFlightCore conn level flightBytes serverRand32 kexEntropy outFlight
+        Octets.zeroize kexEntropy
+        match res with
+        | Ok outcome -> Ok outcome
+        | Error HsConnectionRetired -> Error HsConnectionRetired
+        | Error e -> failWithAlert conn e
+
+    let exportQuicTrafficSecretInto
+        (conn: TlsConnection)
+        (level: QuicEncryptionLevel)
+        (role: TrafficRole)
+        (outSecret: View<int>) : Result<int, HandshakeError> =
+        if connIsRetired conn then
+            Octets.zeroize outSecret
+            Error HsConnectionRetired
+        elif not conn.IsQuic then
+            Octets.zeroize outSecret
+            Error HsInvalidConfig
+        else
+            match conn.KeyScheduleOpt, level with
+            | Some ks, QuicHandshake ->
+                match KeySchedule.copyHandshakeTrafficSecretInto ks role outSecret with
+                | Ok n -> Ok n
+                | Error ke ->
+                    Octets.zeroize outSecret
+                    Error (HsKeyScheduleErr ke)
+            | Some ks, QuicApplication ->
+                match KeySchedule.copyApplicationTrafficSecretInto ks role outSecret with
+                | Ok n -> Ok n
+                | Error ke ->
+                    Octets.zeroize outSecret
+                    Error (HsKeyScheduleErr ke)
+            | _ ->
+                Octets.zeroize outSecret
+                Error HsQuicLevelMismatch

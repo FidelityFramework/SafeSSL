@@ -104,6 +104,12 @@ type ParsedClientHello = {
     PskBinderOffset: int
     PskBinderLength: int
     PskTruncatedChLength: int
+    HasCookie: bool
+    CookieOffset: int
+    CookieLength: int
+    HasQuicTransportParams: bool
+    QuicTransportParamsOffset: int
+    QuicTransportParamsLength: int
 }
 
 type ParsedServerHello = {
@@ -130,6 +136,9 @@ type ParsedEncryptedExtensions = {
     AlpnProtocolOffset: int
     AlpnProtocolLength: int
     HasServerNameAck: bool
+    HasQuicTransportParams: bool
+    QuicTransportParamsOffset: int
+    QuicTransportParamsLength: int
 }
 
 type ParsedCertificateRequest = {
@@ -184,6 +193,8 @@ type ClientHelloBuildParams = {
     SniHost: ReadOnlyView<int>
     AlpnProtocol: ReadOnlyView<int>
     IncludePskDheKe: bool
+    Cookie: ReadOnlyView<int>
+    QuicTransportParams: ReadOnlyView<int>
     PskIdentity: ReadOnlyView<int>
     PskObfuscatedAge: int
     PskBinder: ReadOnlyView<int>
@@ -307,6 +318,11 @@ signature
         (alpnProtocol: ReadOnlyView<int>)
         (ackServerName: bool)
         (outMsg: View<int>) : Result<int, HandshakeCodecError>
+    val encodeEncryptedExtensionsWithQuicInto
+        (alpnProtocol: ReadOnlyView<int>)
+        (ackServerName: bool)
+        (quicTransportParams: ReadOnlyView<int>)
+        (outMsg: View<int>) : Result<int, HandshakeCodecError>
     val parseEncryptedExtensions (msg: ReadOnlyView<int>) : Result<ParsedEncryptedExtensions, HandshakeCodecError>
 
     val encodeCertificateRequestInto
@@ -381,6 +397,7 @@ module HandshakeCodec : gradeZero =
     let literal EXT_COOKIE = 0x002C
     let literal EXT_PSK_KEY_EXCHANGE_MODES = 0x002D
     let literal EXT_KEY_SHARE = 0x0033
+    let literal EXT_QUIC_TRANSPORT_PARAMETERS = 0x0039
 
     let literal TLS_LEGACY_VERSION = 0x0303
     let literal TLS_VERSION_13 = 0x0304
@@ -1399,16 +1416,19 @@ module HandshakeCodec : gradeZero =
         let alpnLen = View.length p.AlpnProtocol
         let pskIdLen = View.length p.PskIdentity
         let pskBindLen = View.length p.PskBinder
+        let cookieLen = View.length p.Cookie
+        let quicTpLen = View.length p.QuicTransportParams
         if View.length p.Random32 <> 32 || sidLen > 32 || csCount <= 0 || grpCount <= 0 || sigCount <= 0 then
             Octets.zeroize outMsg
             Error HsIllegalParameter
         elif not (Octets.allOctetsValid p.Random32) || not (Octets.allOctetsValid p.SessionId)
              || not (Octets.allOctetsValid p.KeySharePayload) || not (Octets.allOctetsValid p.SniHost)
-             || not (Octets.allOctetsValid p.AlpnProtocol) || not (Octets.allOctetsValid p.PskIdentity)
-             || not (Octets.allOctetsValid p.PskBinder) then
+             || not (Octets.allOctetsValid p.AlpnProtocol) || not (Octets.allOctetsValid p.Cookie)
+             || not (Octets.allOctetsValid p.QuicTransportParams)
+             || not (Octets.allOctetsValid p.PskIdentity) || not (Octets.allOctetsValid p.PskBinder) then
             Octets.zeroize outMsg
             Error HsInvalidOctet
-        elif sniLen > 255 || alpnLen > 255 || (pskIdLen > 0 && (pskBindLen <> 32 && pskBindLen <> 48))
+        elif sniLen > 255 || alpnLen > 255 || cookieLen > 65500 || quicTpLen > 4096 || (pskIdLen > 0 && (pskBindLen <> 32 && pskBindLen <> 48))
              || csCount > 32767 || grpCount > 32766 || sigCount > 32766 || pskIdLen > 65500 then
             Octets.zeroize outMsg
             Error HsIllegalParameter
@@ -1466,10 +1486,12 @@ module HandshakeCodec : gradeZero =
                         let extKsSize = 4 + 2 + 4 + ksLen
                         let extSniSize = if sniLen > 0 then 4 + 2 + 3 + sniLen else 0
                         let extAlpnSize = if alpnLen > 0 then 4 + 2 + 1 + alpnLen else 0
+                        let extCookieSize = if cookieLen > 0 then 4 + 2 + cookieLen else 0
+                        let extQuicTpSize = if quicTpLen > 0 then 4 + quicTpLen else 0
                         let extPskModeSize = if p.IncludePskDheKe || pskIdLen > 0 then 4 + 2 else 0
                         let extPskPayload = if pskIdLen > 0 then 2 + (2 + pskIdLen + 4) + 2 + (1 + pskBindLen) else 0
                         let extPskSize = if pskIdLen > 0 then 4 + extPskPayload else 0
-                        let extTotalLen = extSvSize + extGrpSize + extSigSize + extKsSize + extSniSize + extAlpnSize + extPskModeSize + extPskSize
+                        let extTotalLen = extSvSize + extGrpSize + extSigSize + extKsSize + extSniSize + extAlpnSize + extCookieSize + extQuicTpSize + extPskModeSize + extPskSize
                         let bodyLen = 2 + 32 + 1 + sidLen + 2 + (csCount * 2) + 2 + 2 + extTotalLen
                         let totalLen = 4 + bodyLen
                         if extPskPayload > 65535 || extTotalLen > 65535 || bodyLen > 16777215 then
@@ -1558,6 +1580,21 @@ module HandshakeCodec : gradeZero =
                                 pos <- pos + 7
                                 copyViewInto p.AlpnProtocol outMsg pos
                                 pos <- pos + alpnLen
+                            // 6b. optional HRR cookie echo (RFC 8446 §4.2.2)
+                            if cookieLen > 0 then
+                                writeU16BE outMsg pos EXT_COOKIE
+                                writeU16BE outMsg (pos + 2) (2 + cookieLen)
+                                writeU16BE outMsg (pos + 4) cookieLen
+                                pos <- pos + 6
+                                copyViewInto p.Cookie outMsg pos
+                                pos <- pos + cookieLen
+                            // 6c. optional RFC 9001 §8.2 quic_transport_parameters (0x0039)
+                            if quicTpLen > 0 then
+                                writeU16BE outMsg pos EXT_QUIC_TRANSPORT_PARAMETERS
+                                writeU16BE outMsg (pos + 2) quicTpLen
+                                pos <- pos + 4
+                                copyViewInto p.QuicTransportParams outMsg pos
+                                pos <- pos + quicTpLen
                             // 7. optional psk_key_exchange_modes = [psk_dhe_ke (1)]
                             if p.IncludePskDheKe || pskIdLen > 0 then
                                 writeU16BE outMsg pos EXT_PSK_KEY_EXCHANGE_MODES
@@ -1905,6 +1942,12 @@ module HandshakeCodec : gradeZero =
                                     let mutable sniLen = 0
                                     let mutable alpnOff = -1
                                     let mutable alpnLen = 0
+                                    let mutable hasCookie = false
+                                    let mutable ckOff = 0
+                                    let mutable ckLen = 0
+                                    let mutable hasQuicTp = false
+                                    let mutable quicTpOff = 0
+                                    let mutable quicTpLen = 0
                                     let mutable hasPskDheKe = false
                                     let mutable pskOff = -1
                                     let mutable pskLen = 0
@@ -1955,6 +1998,19 @@ module HandshakeCodec : gradeZero =
                                                 elif et = EXT_ALPN then
                                                     alpnOff <- dataOff
                                                     alpnLen <- el
+                                                elif et = EXT_COOKIE then
+                                                    if el < 3 then err <- Some HsDecodeError
+                                                    else
+                                                        let cl = readU16BE msg dataOff
+                                                        if cl <= 0 || 2 + cl <> el then err <- Some HsDecodeError
+                                                        else
+                                                            hasCookie <- true
+                                                            ckOff <- dataOff + 2
+                                                            ckLen <- cl
+                                                elif et = EXT_QUIC_TRANSPORT_PARAMETERS then
+                                                    hasQuicTp <- true
+                                                    quicTpOff <- dataOff
+                                                    quicTpLen <- el
                                                 elif et = EXT_PSK_KEY_EXCHANGE_MODES then
                                                     if el < 2 then err <- Some HsDecodeError
                                                     else
@@ -2040,6 +2096,12 @@ module HandshakeCodec : gradeZero =
                                                             PskBinderOffset = pbo
                                                             PskBinderLength = pbl
                                                             PskTruncatedChLength = ptrunc
+                                                            HasCookie = hasCookie
+                                                            CookieOffset = ckOff
+                                                            CookieLength = ckLen
+                                                            HasQuicTransportParams = hasQuicTp
+                                                            QuicTransportParamsOffset = quicTpOff
+                                                            QuicTransportParamsLength = quicTpLen
                                                         }
 
     // =========================================================================
@@ -2361,21 +2423,24 @@ module HandshakeCodec : gradeZero =
     // RFC 8446 §4.3.1 EncryptedExtensions & §4.3.2 CertificateRequest
     // =========================================================================
 
-    let encodeEncryptedExtensionsInto
+    let encodeEncryptedExtensionsWithQuicInto
         (alpnProtocol: ReadOnlyView<int>)
         (ackServerName: bool)
+        (quicTransportParams: ReadOnlyView<int>)
         (outMsg: View<int>) : Result<int, HandshakeCodecError> =
         let alpnLen = View.length alpnProtocol
-        if alpnLen > 255 then
+        let quicTpLen = View.length quicTransportParams
+        if alpnLen > 255 || quicTpLen > 4096 then
             Octets.zeroize outMsg
             Error HsIllegalParameter
-        elif not (Octets.allOctetsValid alpnProtocol) then
+        elif not (Octets.allOctetsValid alpnProtocol) || not (Octets.allOctetsValid quicTransportParams) then
             Octets.zeroize outMsg
             Error HsInvalidOctet
         else
             let sniSize = if ackServerName then 4 else 0
             let alpnSize = if alpnLen > 0 then 4 + 2 + 1 + alpnLen else 0
-            let extTotal = sniSize + alpnSize
+            let quicTpSize = if quicTpLen > 0 then 4 + quicTpLen else 0
+            let extTotal = sniSize + alpnSize + quicTpSize
             let totalLen = 4 + 2 + extTotal
             if View.length outMsg < totalLen then
                 Octets.zeroize outMsg
@@ -2396,7 +2461,18 @@ module HandshakeCodec : gradeZero =
                     outMsg.[pos + 6] <- alpnLen
                     copyViewInto alpnProtocol outMsg (pos + 7)
                     pos <- pos + 7 + alpnLen
+                if quicTpLen > 0 then
+                    writeU16BE outMsg pos EXT_QUIC_TRANSPORT_PARAMETERS
+                    writeU16BE outMsg (pos + 2) quicTpLen
+                    copyViewInto quicTransportParams outMsg (pos + 4)
+                    pos <- pos + 4 + quicTpLen
                 Ok pos
+
+    let encodeEncryptedExtensionsInto
+        (alpnProtocol: ReadOnlyView<int>)
+        (ackServerName: bool)
+        (outMsg: View<int>) : Result<int, HandshakeCodecError> =
+        encodeEncryptedExtensionsWithQuicInto alpnProtocol ackServerName (emptyOctets ()) outMsg
 
     let parseEncryptedExtensions (msg: ReadOnlyView<int>) : Result<ParsedEncryptedExtensions, HandshakeCodecError> =
         match parseHandshakeHeader msg with
@@ -2420,6 +2496,9 @@ module HandshakeCodec : gradeZero =
                     let mutable alpnOff = 0
                     let mutable alpnLen = 0
                     let mutable hasSniAck = false
+                    let mutable hasQuicTp = false
+                    let mutable quicTpOff = 0
+                    let mutable quicTpLen = 0
                     while p < endMsg && (match err with | None -> true | Some _ -> false) do
                         if p + 4 > endMsg then err <- Some HsDecodeError
                         else
@@ -2453,6 +2532,11 @@ module HandshakeCodec : gradeZero =
                                         let gl = readU16BE msg dataOff
                                         if gl < 2 || (gl &&& 1) <> 0 || 2 + gl <> el then
                                             err <- Some HsDecodeError
+                                elif et = EXT_QUIC_TRANSPORT_PARAMETERS then
+                                    // RFC 9001 §8.2: quic_transport_parameters in EncryptedExtensions
+                                    hasQuicTp <- true
+                                    quicTpOff <- dataOff
+                                    quicTpLen <- el
                                 elif et = EXT_SUPPORTED_VERSIONS || et = EXT_KEY_SHARE || et = EXT_PRE_SHARED_KEY
                                      || et = EXT_COOKIE || et = EXT_SIGNATURE_ALGORITHMS || et = EXT_PSK_KEY_EXCHANGE_MODES
                                      || et = 0x0005 || et = 0x002F || et = 0x0032 then
@@ -2470,6 +2554,9 @@ module HandshakeCodec : gradeZero =
                             AlpnProtocolOffset = alpnOff
                             AlpnProtocolLength = alpnLen
                             HasServerNameAck = hasSniAck
+                            HasQuicTransportParams = hasQuicTp
+                            QuicTransportParamsOffset = quicTpOff
+                            QuicTransportParamsLength = quicTpLen
                         }
 
     let encodeCertificateRequestInto
