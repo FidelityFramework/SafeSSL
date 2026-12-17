@@ -15,23 +15,38 @@ open SafeSSL.CAbi.BoundaryMem
 
 let literal BIO_METHOD_MEM    = 0x42494F01
 let literal BIO_METHOD_BASE64 = 0x42494F02
+let literal BIO_METHOD_SOCKET = 0x42494F03
+
+let literal BIO_NOCLOSE = 0
+let literal BIO_CLOSE   = 1
 
 let literal BIO_CTRL_RESET               = 1
 let literal BIO_CTRL_EOF                 = 2
 let literal BIO_CTRL_PENDING             = 10
 let literal BIO_CTRL_FLUSH               = 11
 let literal BIO_CTRL_WPENDING            = 13
+let literal BIO_C_SET_FD                 = 104
+let literal BIO_C_GET_FD                 = 105
 let literal BIO_C_SET_BUF_MEM_EOF_RETURN = 130
 
+let literal BIO_FLAGS_READ         = 0x01
+let literal BIO_FLAGS_WRITE        = 0x02
+let literal BIO_FLAGS_IO_SPECIAL   = 0x04
+let literal BIO_FLAGS_RWS          = 0x07
+let literal BIO_FLAGS_SHOULD_RETRY = 0x08
+let literal BIO_FLAGS_RETRY_MASK   = 0x0F
 let literal BIO_FLAGS_BASE64_NO_NL = 0x100
 let literal BIO_CAP = 256
 let literal MAX_BIO_BYTES = 4194304
 
 type BioSlotState = {
-    mutable Kind: int          // 1 = mem, 2 = base64 filter
+    mutable Kind: int          // 1 = mem, 2 = base64 filter, 3 = socket descriptor holder
     mutable Flags: int
     mutable ReadOnly: bool
     mutable EofReturn: int
+    mutable SocketFd: int
+    mutable CloseFlag: int
+    mutable SocketEof: bool
     mutable NextHandle: int    // chained BIO handle (0 = none)
     mutable Buf: int array
     mutable Len: int
@@ -46,6 +61,9 @@ let mkEmptyBio () : BioSlotState =
         Flags = 0
         ReadOnly = false
         EofReturn = 0
+        SocketFd = -1
+        CloseFlag = 0
+        SocketEof = false
         NextHandle = 0
         Buf = Array.zeroCreate 0
         Len = 0
@@ -260,9 +278,10 @@ let bioWriteInternalBytes (bioHandle: int) (bytes: int array) : Result<int, int>
 
 let bioSMem () : int = BIO_METHOD_MEM
 let bioFBase64 () : int = BIO_METHOD_BASE64
+let bioSSocket () : int = BIO_METHOD_SOCKET
 
 let bioNew (methodH: int) : int =
-    if methodH <> BIO_METHOD_MEM && methodH <> BIO_METHOD_BASE64 then
+    if methodH <> BIO_METHOD_MEM && methodH <> BIO_METHOD_BASE64 && methodH <> BIO_METHOD_SOCKET then
         pushError ERR_LIB_BIO ERR_R_PASSED_INVALID_ARGUMENT
         0
     else
@@ -275,11 +294,32 @@ let bioNew (methodH: int) : int =
                 match cabiValidateHandle tbl h TAG_BIO with
                 | Ok sIdx ->
                     let s = mkEmptyBio ()
-                    s.Kind <- if methodH = BIO_METHOD_MEM then 1 else 2
+                    s.Kind <- if methodH = BIO_METHOD_MEM then 1 elif methodH = BIO_METHOD_BASE64 then 2 else 3
                     s.EofReturn <- -1
                     bioSlots.[sIdx] <- s
                     h
                 | Error he -> pushError ERR_LIB_BIO (mapHandleErrToReason he); 0
+
+let bioNewSocket (sock: int) (closeFlag: int) : int =
+    if sock < 0 then
+        pushError ERR_LIB_BIO ERR_R_PASSED_INVALID_ARGUMENT
+        0
+    else
+        let h = bioNew BIO_METHOD_SOCKET
+        if h = 0 then 0
+        else
+            match ensureBioTable () with
+            | None -> 0
+            | Some tbl ->
+                match cabiValidateHandle tbl h TAG_BIO with
+                | Ok sIdx ->
+                    let st = bioSlots.[sIdx]
+                    st.SocketFd <- sock
+                    st.CloseFlag <- if closeFlag <> 0 then BIO_CLOSE else BIO_NOCLOSE
+                    h
+                | Error he ->
+                    pushError ERR_LIB_BIO (mapHandleErrToReason he)
+                    0
 
 let bioNewMemBuf (buf: int array) (_len: int) : int =
     let effLen = buf.Length
@@ -322,6 +362,8 @@ let bioFreeOne (bioHandle: int) : int =
                 0
             | Ok sIdx ->
                 let st = bioSlots.[sIdx]
+                if st.Kind = 3 && st.CloseFlag = BIO_CLOSE && st.SocketFd >= 0 then
+                    bioFdClose st.SocketFd
                 zeroizeIntBuf st.Buf
                 zeroizeIntBuf st.B64Pending
                 bioSlots.[sIdx] <- mkEmptyBio ()
@@ -468,6 +510,17 @@ let rec bioWriteDepth (bHandle: int) (data: int array) (dlen: int) (depth: int) 
                         st.B64Pending <- nb
                         st.B64PendingLen <- newLen
                         dlen
+                elif st.Kind = 3 then
+                    st.Flags <- st.Flags &&& (~~~BIO_FLAGS_RETRY_MASK)
+                    if st.SocketFd < 0 then
+                        pushError ERR_LIB_BIO ERR_R_OPERATION_FAIL
+                        -1
+                    else
+                        let w = bioFdWrite st.SocketFd data dlen
+                        if w = -2 then
+                            st.Flags <- st.Flags ||| BIO_FLAGS_WRITE ||| BIO_FLAGS_SHOULD_RETRY
+                            -1
+                        else w
                 else
                     pushError ERR_LIB_BIO ERR_R_INTERNAL_ERROR
                     -1
@@ -543,11 +596,28 @@ let bioRead (bHandle: int) (outBuf: int array) (outPresent: bool) (dlen: int) : 
                             while i < take do outBuf.[i] <- st.Buf.[st.ReadPos + i] &&& 255; i <- i + 1
                             st.ReadPos <- st.ReadPos + take
                             take
+                elif st.Kind = 3 then
+                    st.Flags <- st.Flags &&& (~~~BIO_FLAGS_RETRY_MASK)
+                    if st.SocketFd < 0 then
+                        pushError ERR_LIB_BIO ERR_R_OPERATION_FAIL
+                        -1
+                    else
+                        let r = bioFdRead st.SocketFd outBuf cap
+                        if r = 0 then
+                            st.SocketEof <- true
+                            0
+                        elif r = -2 then
+                            st.Flags <- st.Flags ||| BIO_FLAGS_READ ||| BIO_FLAGS_SHOULD_RETRY
+                            -1
+                        elif r > 0 then
+                            st.SocketEof <- false
+                            r
+                        else -1
                 else
                     pushError ERR_LIB_BIO ERR_R_INTERNAL_ERROR
                     -1
 
-let bioCtrl (bHandle: int) (cmd: int) (larg: int) : int =
+let bioCtrl (bHandle: int) (cmd: int) (larg: int) (pargCell: int array) (pargPresent: bool) : int =
     match ensureBioTable () with
     | None -> pushError ERR_LIB_BIO ERR_R_INIT_FAIL; 0
     | Some tbl ->
@@ -566,10 +636,32 @@ let bioCtrl (bHandle: int) (cmd: int) (larg: int) : int =
                 st.B64PendingLen <- 0
                 1
             elif cmd = BIO_CTRL_EOF then
-                if st.ReadPos >= st.Len then 1 else 0
+                if st.Kind = 3 then
+                    if st.SocketEof then 1 else 0
+                else
+                    if st.ReadPos >= st.Len then 1 else 0
             elif cmd = BIO_CTRL_PENDING || cmd = BIO_CTRL_WPENDING then
                 let avail = st.Len - st.ReadPos
                 if avail > 0 then avail else 0
+            elif cmd = BIO_C_GET_FD then
+                if st.Kind = 3 then
+                    if pargPresent && pargCell.Length > 0 then
+                        pargCell.[0] <- st.SocketFd
+                    st.SocketFd
+                else -1
+            elif cmd = BIO_C_SET_FD then
+                if st.Kind = 3 then
+                    let newFd = if pargPresent && pargCell.Length > 0 then pargCell.[0] else larg
+                    if newFd >= 0 then
+                        if st.CloseFlag = BIO_CLOSE && st.SocketFd >= 0 && st.SocketFd <> newFd then
+                            bioFdClose st.SocketFd
+                        st.SocketFd <- newFd
+                        st.SocketEof <- false
+                        if pargPresent then
+                            st.CloseFlag <- if larg <> 0 then BIO_CLOSE else BIO_NOCLOSE
+                        1
+                    else 0
+                else 0
             elif cmd = BIO_C_SET_BUF_MEM_EOF_RETURN then
                 st.EofReturn <- larg
                 1
@@ -594,4 +686,5 @@ let bioCtrl (bHandle: int) (cmd: int) (larg: int) : int =
                 0
 
 let bioCtrlPending (bHandle: int) : int =
-    bioCtrl bHandle BIO_CTRL_PENDING 0
+    let emptyCell : int array = Array.zeroCreate 0
+    bioCtrl bHandle BIO_CTRL_PENDING 0 emptyCell false

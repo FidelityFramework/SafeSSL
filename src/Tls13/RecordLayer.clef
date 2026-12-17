@@ -145,6 +145,8 @@ signature
         (wireRecord: ReadOnlyView<int>)
         (outPlaintext: View<int>) : Result<RecordDecryptResult, RecordError>
     val retireRecordState (st: RecordLayerState) : unit
+    val retireRecordStateWith (wipe: int array -> unit) (st: RecordLayerState) : unit
+    val setRecordVolatileWipe (st: RecordLayerState) (wipe: int array -> unit) : unit
     val recordStateSuite (st: RecordLayerState) : TlsCipherSuite
     val recordStateEpoch (st: RecordLayerState) : int
     val recordStateSeqHi (st: RecordLayerState) : int
@@ -203,7 +205,11 @@ module RecordLayer : gradeZero =
         mutable WarningTag: string
         mutable Retired: bool
         mutable TerminalError: option<RecordError>
+        mutable WipeBuf: int array -> unit
     }
+
+    let defaultRecordWipe (buf: int array) : unit =
+        Octets.zeroize (View.ofArray buf)
 
     type RecordDeframer = {
         ExpectEncrypted: bool
@@ -462,20 +468,33 @@ module RecordLayer : gradeZero =
     // =========================================================================
 
     let zeroizeScratch (st: RecordLayerState) : unit =
-        Octets.zeroize (View.ofArray st.NonceBuf)
-        Octets.zeroize (View.ofArray st.AadBuf)
-        Octets.zeroize (View.ofArray st.InnerBuf)
-        Octets.zeroize (View.ofArray st.CipherScratch)
-        Octets.zeroize (View.ofArray st.TagBuf)
+        st.WipeBuf st.NonceBuf
+        st.WipeBuf st.AadBuf
+        st.WipeBuf st.InnerBuf
+        st.WipeBuf st.CipherScratch
+        st.WipeBuf st.TagBuf
 
     let zeroizeAllState (st: RecordLayerState) : unit =
-        Octets.zeroize (View.ofArray st.KeyBuf)
-        Octets.zeroize (View.ofArray st.IvBuf)
+        st.WipeBuf st.KeyBuf
+        st.WipeBuf st.IvBuf
         zeroizeScratch st
+
+    let setRecordVolatileWipe (st: RecordLayerState) (wipe: int array -> unit) : unit =
+        st.WipeBuf <- wipe
 
     let retireRecordState (st: RecordLayerState) : unit =
         st.Retired <- true
         zeroizeAllState st
+
+    let retireRecordStateWith (wipe: int array -> unit) (st: RecordLayerState) : unit =
+        st.Retired <- true
+        wipe st.KeyBuf
+        wipe st.IvBuf
+        wipe st.NonceBuf
+        wipe st.AadBuf
+        wipe st.InnerBuf
+        wipe st.CipherScratch
+        wipe st.TagBuf
 
     let retireWithTerminalError (st: RecordLayerState) (err: RecordError) : unit =
         st.Retired <- true
@@ -554,6 +573,7 @@ module RecordLayer : gradeZero =
                     WarningTag = Symmetric.warningCodeString adm.Warning
                     Retired = false
                     TerminalError = None
+                    WipeBuf = defaultRecordWipe
                 }
 
     let createRecordState
@@ -587,9 +607,9 @@ module RecordLayer : gradeZero =
                     retireWithTerminalError st RecInvalidKeyOrIvLength
                     Error RecInvalidKeyOrIvLength
                 else
-                    // Zeroize superseded traffic keys & IV before writing new generation (SAFESSL-ADL-08).
-                    Octets.zeroize (View.ofArray st.KeyBuf)
-                    Octets.zeroize (View.ofArray st.IvBuf)
+                    // Zeroize superseded traffic keys & IV via registered volatile wipe before writing new generation (SAFESSL-ADL-08).
+                    st.WipeBuf st.KeyBuf
+                    st.WipeBuf st.IvBuf
                     zeroizeScratch st
                     let mutable i = 0
                     while i < st.KeyLen do

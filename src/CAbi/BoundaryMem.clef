@@ -55,6 +55,69 @@ val c_calloc_for_c ([<Abi(Uint64)>] nmemb: int) ([<Abi(Uint64)>] size: int) : in
 [<FidelityExtern("c", "realloc", Ret = Uint64)>]
 val c_realloc_for_c ([<Abi(Uint64)>] ptr: int) ([<Abi(Uint64)>] size: int) : int
 
+[<FidelityExtern("c", "read", Ret = Sint64)>]
+val c_bio_posix_read ([<Abi(Sint32)>] fd: int) ([<Abi(Uint8)>] dst: outref<int array>) ([<Abi(Uint64)>] n: int) : int
+
+[<FidelityExtern("c", "write", Ret = Sint64)>]
+val c_bio_posix_write ([<Abi(Sint32)>] fd: int) ([<Abi(Uint8)>] src: inref<int array>) ([<Abi(Uint64)>] n: int) : int
+
+[<FidelityExtern("c", "close", Ret = Sint32)>]
+val c_bio_posix_close ([<Abi(Sint32)>] fd: int) : int
+
+[<FidelityExtern("c", "__errno_location", Ret = Uint64)>]
+val c_bio_errno_location () : int
+
+let readBioErrno () : int =
+    let p = c_bio_errno_location ()
+    if p = 0 then 0
+    else
+        let b : int array = Array.zeroCreate 4
+        let _ = c_memcpy_from_c b p 4
+        (b.[0] &&& 255) ||| ((b.[1] &&& 255) <<< 8) ||| ((b.[2] &&& 255) <<< 16) ||| ((b.[3] &&& 255) <<< 24)
+
+let bioFdRead (fd: int) (dst: int array) (maxLen: int) : int =
+    if fd < 0 || maxLen <= 0 || maxLen > dst.Length then -1
+    else
+        let mutable retries = 0
+        let mutable res = -1
+        let mutable doneR = false
+        while not doneR && retries < 8 do
+            retries <- retries + 1
+            let n = c_bio_posix_read fd dst maxLen
+            if n >= 0 then
+                res <- n
+                doneR <- true
+            else
+                let e = readBioErrno ()
+                if e = 4 then () // EINTR
+                elif e = 11 then res <- -2; doneR <- true // EAGAIN/EWOULDBLOCK
+                else res <- -1; doneR <- true
+        res
+
+let bioFdWrite (fd: int) (src: int array) (len: int) : int =
+    if fd < 0 || len <= 0 || len > src.Length then -1
+    else
+        let mutable retries = 0
+        let mutable res = -1
+        let mutable doneW = false
+        while not doneW && retries < 8 do
+            retries <- retries + 1
+            let n = c_bio_posix_write fd src len
+            if n >= 0 then
+                res <- n
+                doneW <- true
+            else
+                let e = readBioErrno ()
+                if e = 4 then () // EINTR
+                elif e = 11 then res <- -2; doneW <- true // EAGAIN/EWOULDBLOCK
+                else res <- -1; doneW <- true
+        res
+
+let bioFdClose (fd: int) : unit =
+    if fd >= 0 then
+        let _ = c_bio_posix_close fd
+        ()
+
 // Note: Alex's runtime already declares `@free`, so `[<FidelityExtern("c", "free")>]` triggers MLIR
 // symbol collision renaming (`free_0..`). On Linux/glibc (current M4 target), `realloc(ptr, 0)` frees cleanly;
 // direct `free` extern deduplication in Alex is tracked in Alex#80 (and portable C23 allocator cleanup in SafeSSL#42).
@@ -72,6 +135,7 @@ let literal ERR_LIB_SYS    = 2
 let literal ERR_LIB_EVP    = 6
 let literal ERR_LIB_X509   = 11
 let literal ERR_LIB_CRYPTO = 15
+let literal ERR_LIB_SSL    = 20
 let literal ERR_LIB_BIO    = 32
 let literal ERR_LIB_RAND   = 36
 let literal ERR_LIB_CMS    = 46
@@ -826,7 +890,7 @@ let registerHandleTable (tag: int) (tbl: HandleTable) : unit =
 let fsMarshalCheckHandle (tok: int) (handleType: string) : int =
     if tok = 0 then 0
     elif handleType = "BioMethod" then
-        if tok = 0x42494F01 || tok = 0x42494F02 then 0
+        if tok = 0x42494F01 || tok = 0x42494F02 || tok = 0x42494F03 then 0
         elif (tok &&& CABI_DOMAIN_MASK) = CABI_DOMAIN_SENTINEL || (tok &&& (~~~255)) = 0x4D440000 || (tok &&& (~~~255)) = 0x43490000 then SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH
         else ERR_R_PASSED_INVALID_ARGUMENT
     elif handleType = "EvpMd" && (tok &&& (~~~255)) = 0x4D440000 then
@@ -855,7 +919,7 @@ let fsMarshalCheckHandle (tok: int) (handleType: string) : int =
             elif handleType = "OsslStackHandle" || handleType = "X509StackHandle" then TAG_OSSL_STACK
             else 0
         if expectedTag <= 0 || expectedTag >= 20 then SAFESSL_ERR_R_HANDLE_INVALID
-        elif tok = 0x42494F01 || tok = 0x42494F02 || (tok &&& (~~~255)) = 0x4D440000 || (tok &&& (~~~255)) = 0x43490000 then
+        elif tok = 0x42494F01 || tok = 0x42494F02 || tok = 0x42494F03 || (tok &&& (~~~255)) = 0x4D440000 || (tok &&& (~~~255)) = 0x43490000 then
             SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH
         elif (tok &&& CABI_DOMAIN_MASK) <> CABI_DOMAIN_SENTINEL then
             SAFESSL_ERR_R_HANDLE_INVALID
@@ -911,6 +975,7 @@ let errLibStr (lib: int) : string =
     elif lib = ERR_LIB_EVP then "digital envelope routines"
     elif lib = ERR_LIB_X509 then "x509 certificate routines"
     elif lib = ERR_LIB_CRYPTO then "common libcrypto routines"
+    elif lib = ERR_LIB_SSL then "SSL routines"
     elif lib = ERR_LIB_BIO then "BIO routines"
     elif lib = ERR_LIB_RAND then "random number generator"
     elif lib = ERR_LIB_CMS then "CMS routines"
@@ -922,6 +987,7 @@ let errLibOptStr (lib: int) : string =
     elif lib = ERR_LIB_EVP then "digital envelope routines"
     elif lib = ERR_LIB_X509 then "x509 certificate routines"
     elif lib = ERR_LIB_CRYPTO then "common libcrypto routines"
+    elif lib = ERR_LIB_SSL then "SSL routines"
     elif lib = ERR_LIB_BIO then "BIO routines"
     elif lib = ERR_LIB_RAND then "random number generator"
     elif lib = ERR_LIB_CMS then "CMS routines"
@@ -1131,6 +1197,65 @@ let libCtxNew () : int =
                 Atomic.Release.storeAt libCtxLastWarn slot 0
                 h
             | Error he -> pushError ERR_LIB_CRYPTO (mapHandleErrToReason he); 0
+
+let libCtxCheck (ctxHandle: int) : int =
+    if ctxHandle = 0 then 1
+    else
+        match ensureLibCtxTable () with
+        | None ->
+            pushError ERR_LIB_CRYPTO SAFESSL_ERR_R_HANDLE_INVALID
+            0
+        | Some tbl ->
+            match cabiValidateHandle tbl ctxHandle TAG_LIB_CTX with
+            | Ok _ -> 1
+            | Error he ->
+                pushError ERR_LIB_CRYPTO (mapHandleErrToReason he)
+                0
+
+let bioCheck (bioHandle: int) : int =
+    if bioHandle = 0 then 1
+    else
+        Atomic.fenceAcquire ()
+        match handleTablesByTag.[TAG_BIO] with
+        | None ->
+            pushError ERR_LIB_CRYPTO SAFESSL_ERR_R_HANDLE_INVALID
+            0
+        | Some tbl ->
+            match cabiValidateHandle tbl bioHandle TAG_BIO with
+            | Ok _ -> 1
+            | Error he ->
+                pushError ERR_LIB_CRYPTO (mapHandleErrToReason he)
+                0
+
+let x509Check (x509Handle: int) : int =
+    if x509Handle = 0 then 1
+    else
+        Atomic.fenceAcquire ()
+        match handleTablesByTag.[TAG_X509] with
+        | None ->
+            pushError ERR_LIB_CRYPTO SAFESSL_ERR_R_HANDLE_INVALID
+            0
+        | Some tbl ->
+            match cabiValidateHandle tbl x509Handle TAG_X509 with
+            | Ok _ -> 1
+            | Error he ->
+                pushError ERR_LIB_CRYPTO (mapHandleErrToReason he)
+                0
+
+let evpPkeyCheck (pkeyHandle: int) : int =
+    if pkeyHandle = 0 then 1
+    else
+        Atomic.fenceAcquire ()
+        match handleTablesByTag.[TAG_EVP_PKEY] with
+        | None ->
+            pushError ERR_LIB_CRYPTO SAFESSL_ERR_R_HANDLE_INVALID
+            0
+        | Some tbl ->
+            match cabiValidateHandle tbl pkeyHandle TAG_EVP_PKEY with
+            | Ok _ -> 1
+            | Error he ->
+                pushError ERR_LIB_CRYPTO (mapHandleErrToReason he)
+                0
 
 let libCtxFree (ctxHandle: int) : unit =
     if ctxHandle <> 0 then

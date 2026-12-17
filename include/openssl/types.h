@@ -58,6 +58,11 @@ typedef struct x509_st X509;
 typedef struct x509_store_st X509_STORE;
 typedef struct x509_store_ctx_st X509_STORE_CTX;
 typedef struct stack_st OPENSSL_STACK;
+typedef struct ssl_method_st SSL_METHOD;
+typedef struct ssl_ctx_st SSL_CTX;
+typedef struct ssl_st SSL;
+typedef struct ssl_cipher_st SSL_CIPHER;
+typedef struct ssl_session_st SSL_SESSION;
 typedef int pem_password_cb(char *buf, int size, int rwflag, void *userdata);
 
 #define STACK_OF(type) struct stack_st_##type

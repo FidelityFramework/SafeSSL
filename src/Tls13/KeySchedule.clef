@@ -152,8 +152,9 @@ signature
     val deriveApplicationTrafficSecrets (ks: KeyScheduleState) (chToSfHash: ReadOnlyView<int>) : Result<unit, KeyScheduleError>
     val deriveResumptionMasterSecret (ks: KeyScheduleState) (chToCfHash: ReadOnlyView<int>) : Result<unit, KeyScheduleError>
 
-    // KeyUpdate next-generation ratcheting (RFC 8446 §7.2)
+    // KeyUpdate next-generation ratcheting (RFC 8446 §7.2 "traffic upd" and RFC 9001 §6.1 "quic ku")
     val ratchetApplicationTrafficSecret (ks: KeyScheduleState) (role: TrafficRole) : Result<int, KeyScheduleError>
+    val ratchetQuicApplicationTrafficSecret (ks: KeyScheduleState) (role: TrafficRole) : Result<int, KeyScheduleError>
 
     // Read-out of active epoch secrets, traffic keys/IVs, Finished, Exporter, Resumption PSK
     val copyEarlySecretInto (ks: KeyScheduleState) (outSecret: View<int>) : Result<int, KeyScheduleError>
@@ -177,6 +178,8 @@ signature
 
     // Retirement & read-only zeroization checks (without leaking secret values)
     val retireKeySchedule (ks: KeyScheduleState) : unit
+    val retireKeyScheduleWith (wipe: int array -> unit) (ks: KeyScheduleState) : unit
+    val setKeyScheduleVolatileWipe (ks: KeyScheduleState) (wipe: int array -> unit) : unit
     val ksEarlySecretZeroed (ks: KeyScheduleState) : bool
     val ksHandshakeSecretsZeroed (ks: KeyScheduleState) : bool
     val ksMasterSecretZeroed (ks: KeyScheduleState) : bool
@@ -210,6 +213,7 @@ module KeySchedule : gradeZero =
     let lblExpMaster : int array = [ 101; 120; 112; 32; 109; 97; 115; 116; 101; 114 ]
     let lblResMaster : int array = [ 114; 101; 115; 32; 109; 97; 115; 116; 101; 114 ]
     let lblTrafficUpd : int array = [ 116; 114; 97; 102; 102; 105; 99; 32; 117; 112; 100 ]
+    let lblQuicKu : int array = [ 113; 117; 105; 99; 32; 107; 117 ]
     let lblFinished : int array = [ 102; 105; 110; 105; 115; 104; 101; 100 ]
     let lblKey : int array = [ 107; 101; 121 ]
     let lblIv : int array = [ 105; 118 ]
@@ -261,7 +265,11 @@ module KeySchedule : gradeZero =
         mutable ClientAppActiveSlot: int
         mutable ServerAppActiveSlot: int
         mutable TerminalError: option<KeyScheduleError>
+        mutable WipeBuf: int array -> unit
     }
+
+    let defaultKsWipe (buf: int array) : unit =
+        Octets.zeroize (View.ofArray buf)
 
     let isSha384Suite (suite: TlsCipherSuite) : bool =
         match suite with
@@ -517,7 +525,8 @@ module KeySchedule : gradeZero =
         else
             HmacSha256.computeInto key msg outMac
 
-    let computeFinishedVerifyDataInternal
+    let computeFinishedVerifyDataWithWipe
+        (wipeBuf: int array -> unit)
         (suite: TlsCipherSuite)
         (baseSecret: ReadOnlyView<int>)
         (transcriptHash: ReadOnlyView<int>)
@@ -539,21 +548,22 @@ module KeySchedule : gradeZero =
             let finKey : int array = Array.zeroCreate hlen
             match deriveFinishedKeyInternal suite baseSecret (View.ofArray finKey) with
             | Error e ->
-                Octets.zeroize (View.ofArray finKey)
+                wipeBuf finKey
                 Octets.zeroize outVerifyData
                 Error e
             | Ok _ ->
                 let finKeyRo = View.asReadOnly (View.ofArray finKey)
                 let macOut = View.slice 0 (hlen - 1) outVerifyData
                 let res = hmacForSuiteInto suite finKeyRo transcriptHash macOut
-                Octets.zeroize (View.ofArray finKey)
+                wipeBuf finKey
                 match res with
                 | Ok () -> Ok hlen
                 | Error ce ->
                     Octets.zeroize outVerifyData
                     Error (mapCryptoErr ce)
 
-    let verifyFinishedVerifyDataInternal
+    let verifyFinishedVerifyDataWithWipe
+        (wipeBuf: int array -> unit)
         (suite: TlsCipherSuite)
         (baseSecret: ReadOnlyView<int>)
         (transcriptHash: ReadOnlyView<int>)
@@ -565,14 +575,28 @@ module KeySchedule : gradeZero =
             Error KsInvalidOctet
         else
             let expected : int array = Array.zeroCreate hlen
-            match computeFinishedVerifyDataInternal suite baseSecret transcriptHash (View.ofArray expected) with
+            match computeFinishedVerifyDataWithWipe wipeBuf suite baseSecret transcriptHash (View.ofArray expected) with
             | Error e ->
-                Octets.zeroize (View.ofArray expected)
+                wipeBuf expected
                 Error e
             | Ok _ ->
                 let eq = Octets.constantTimeEqual (View.asReadOnly (View.ofArray expected)) peerVerifyData
-                Octets.zeroize (View.ofArray expected)
+                wipeBuf expected
                 if eq then Ok () else Error KsFinishedVerifyFailed
+
+    let computeFinishedVerifyDataInternal
+        (suite: TlsCipherSuite)
+        (baseSecret: ReadOnlyView<int>)
+        (transcriptHash: ReadOnlyView<int>)
+        (outVerifyData: View<int>) : Result<int, KeyScheduleError> =
+        computeFinishedVerifyDataWithWipe defaultKsWipe suite baseSecret transcriptHash outVerifyData
+
+    let verifyFinishedVerifyDataInternal
+        (suite: TlsCipherSuite)
+        (baseSecret: ReadOnlyView<int>)
+        (transcriptHash: ReadOnlyView<int>)
+        (peerVerifyData: ReadOnlyView<int>) : Result<unit, KeyScheduleError> =
+        verifyFinishedVerifyDataWithWipe defaultKsWipe suite baseSecret transcriptHash peerVerifyData
 
     // =========================================================================
     // Public Policy-Gated Stateless RFC 8446 §7.1 Primitives (SAFESSL-ADL-10)
@@ -817,16 +841,16 @@ module KeySchedule : gradeZero =
     // =========================================================================
 
     let zeroizeScratch (ks: KeyScheduleState) : unit =
-        Octets.zeroize (View.ofArray ks.ScratchA)
-        Octets.zeroize (View.ofArray ks.ScratchB)
+        ks.WipeBuf ks.ScratchA
+        ks.WipeBuf ks.ScratchB
 
     let zeroizeEarlySecrets (ks: KeyScheduleState) : unit =
-        Octets.zeroize (View.ofArray ks.EarlySecret)
+        ks.WipeBuf ks.EarlySecret
 
     let zeroizeHandshakeSecrets (ks: KeyScheduleState) : unit =
-        Octets.zeroize (View.ofArray ks.HandshakeSecret)
-        Octets.zeroize (View.ofArray ks.ClientHsTrafficSecret)
-        Octets.zeroize (View.ofArray ks.ServerHsTrafficSecret)
+        ks.WipeBuf ks.HandshakeSecret
+        ks.WipeBuf ks.ClientHsTrafficSecret
+        ks.WipeBuf ks.ServerHsTrafficSecret
 
     let activeAppSecretArr (ks: KeyScheduleState) (role: TrafficRole) : int array =
         match role with
@@ -839,19 +863,22 @@ module KeySchedule : gradeZero =
         | RoleServer -> if ks.ServerAppActiveSlot = 0 then ks.ServerAppTrafficSecretB else ks.ServerAppTrafficSecretA
 
     let zeroizeMasterAndAppSecrets (ks: KeyScheduleState) : unit =
-        Octets.zeroize (View.ofArray ks.MasterSecret)
-        Octets.zeroize (View.ofArray ks.ClientAppTrafficSecretA)
-        Octets.zeroize (View.ofArray ks.ClientAppTrafficSecretB)
-        Octets.zeroize (View.ofArray ks.ServerAppTrafficSecretA)
-        Octets.zeroize (View.ofArray ks.ServerAppTrafficSecretB)
-        Octets.zeroize (View.ofArray ks.ExporterMasterSecret)
-        Octets.zeroize (View.ofArray ks.ResumptionMasterSecret)
+        ks.WipeBuf ks.MasterSecret
+        ks.WipeBuf ks.ClientAppTrafficSecretA
+        ks.WipeBuf ks.ClientAppTrafficSecretB
+        ks.WipeBuf ks.ServerAppTrafficSecretA
+        ks.WipeBuf ks.ServerAppTrafficSecretB
+        ks.WipeBuf ks.ExporterMasterSecret
+        ks.WipeBuf ks.ResumptionMasterSecret
 
     let zeroizeAllSecrets (ks: KeyScheduleState) : unit =
         zeroizeEarlySecrets ks
         zeroizeHandshakeSecrets ks
         zeroizeMasterAndAppSecrets ks
         zeroizeScratch ks
+
+    let setKeyScheduleVolatileWipe (ks: KeyScheduleState) (wipe: int array -> unit) : unit =
+        ks.WipeBuf <- wipe
 
     let retireKeySchedule (ks: KeyScheduleState) : unit =
         ks.Epoch <- EpochRetired
@@ -860,6 +887,26 @@ module KeySchedule : gradeZero =
         ks.AppTrafficDerived <- false
         ks.ResMasterDerived <- false
         zeroizeAllSecrets ks
+
+    let retireKeyScheduleWith (wipe: int array -> unit) (ks: KeyScheduleState) : unit =
+        ks.Epoch <- EpochRetired
+        ks.HasPsk <- false
+        ks.HsTrafficDerived <- false
+        ks.AppTrafficDerived <- false
+        ks.ResMasterDerived <- false
+        wipe ks.EarlySecret
+        wipe ks.HandshakeSecret
+        wipe ks.ClientHsTrafficSecret
+        wipe ks.ServerHsTrafficSecret
+        wipe ks.MasterSecret
+        wipe ks.ClientAppTrafficSecretA
+        wipe ks.ClientAppTrafficSecretB
+        wipe ks.ServerAppTrafficSecretA
+        wipe ks.ServerAppTrafficSecretB
+        wipe ks.ExporterMasterSecret
+        wipe ks.ResumptionMasterSecret
+        wipe ks.ScratchA
+        wipe ks.ScratchB
 
     let retireWithError (ks: KeyScheduleState) (err: KeyScheduleError) : unit =
         ks.Epoch <- EpochRetired
@@ -908,6 +955,7 @@ module KeySchedule : gradeZero =
                 ClientAppActiveSlot = 0
                 ServerAppActiveSlot = 0
                 TerminalError = None
+                WipeBuf = defaultKsWipe
             }
 
     let ksSuite (ks: KeyScheduleState) : TlsCipherSuite = ks.Suite
@@ -1025,8 +1073,8 @@ module KeySchedule : gradeZero =
                     let derivedRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchA))
                     let outHs = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.HandshakeSecret)
                     let res = hkdfExtractInternal ks.Suite derivedRo sharedSecret outHs
-                    // Immediately erase EarlySecret and intermediate Derived secret (SAFESSL-ADL-08).
-                    Octets.zeroize (View.ofArray ks.EarlySecret)
+                    // Immediately erase EarlySecret and intermediate Derived secret via registered volatile wipe (SAFESSL-ADL-08).
+                    ks.WipeBuf ks.EarlySecret
                     zeroizeScratch ks
                     match res with
                     | Error e ->
@@ -1091,10 +1139,10 @@ module KeySchedule : gradeZero =
                 let zeroIkm = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ZeroHashBuf))
                 let outMaster = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.MasterSecret)
                 let res = hkdfExtractInternal ks.Suite derivedRo zeroIkm outMaster
-                // Immediately erase HandshakeSecret and handshake traffic secrets (SAFESSL-ADL-08).
-                Octets.zeroize (View.ofArray ks.HandshakeSecret)
-                Octets.zeroize (View.ofArray ks.ClientHsTrafficSecret)
-                Octets.zeroize (View.ofArray ks.ServerHsTrafficSecret)
+                // Immediately erase HandshakeSecret and handshake traffic secrets via registered volatile wipe (SAFESSL-ADL-08).
+                ks.WipeBuf ks.HandshakeSecret
+                ks.WipeBuf ks.ClientHsTrafficSecret
+                ks.WipeBuf ks.ServerHsTrafficSecret
                 zeroizeScratch ks
                 ks.HsTrafficDerived <- false
                 match res with
@@ -1172,8 +1220,8 @@ module KeySchedule : gradeZero =
                 let msRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.MasterSecret))
                 let outR = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ResumptionMasterSecret)
                 let res = deriveSecretWithHashInternal ks.Suite msRo (View.asReadOnly (View.ofArray lblResMaster)) chToCfHash outR
-                // MasterSecret has no further RFC 8446 §7.1 consumer after resumption_master_secret -> erase immediately!
-                Octets.zeroize (View.ofArray ks.MasterSecret)
+                // MasterSecret has no further RFC 8446 §7.1 consumer after resumption_master_secret -> erase immediately via registered volatile wipe!
+                ks.WipeBuf ks.MasterSecret
                 zeroizeScratch ks
                 match res with
                 | Error e ->
@@ -1190,7 +1238,7 @@ module KeySchedule : gradeZero =
     // application_traffic_secret_{N+1} = HKDF-Expand-Label(application_traffic_secret_N, "traffic upd", "", Hash.length)
     // Writes generation N+1 into the alternate slot and immediately erases the superseded slot (SAFESSL-ADL-08)
     // so both runtime (`ksSupersededAppTrafficZeroed`) and ELF controls verify explicit erasure without overwrite masking.
-    let ratchetApplicationTrafficSecret (ks: KeyScheduleState) (role: TrafficRole) : Result<int, KeyScheduleError> =
+    let ratchetAppSecretWithLabel (ks: KeyScheduleState) (role: TrafficRole) (lbl: int array) : Result<int, KeyScheduleError> =
         match ks.Epoch with
         | EpochRetired -> Error KsScheduleRetired
         | EpochMaster ->
@@ -1203,13 +1251,13 @@ module KeySchedule : gradeZero =
                 let curRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray prevArr))
                 let emptyCtx = emptyOctets ()
                 let nextView = View.slice 0 (ks.HashLen - 1) (View.ofArray nextArr)
-                match hkdfExpandLabelInternal ks.Suite curRo (View.asReadOnly (View.ofArray lblTrafficUpd)) emptyCtx nextView with
+                match hkdfExpandLabelInternal ks.Suite curRo (View.asReadOnly (View.ofArray lbl)) emptyCtx nextView with
                 | Error e ->
                     retireWithError ks e
                     Error e
                 | Ok _ ->
                     // Immediately erase superseded generation secret slot before activating generation N+1.
-                    Octets.zeroize (View.ofArray prevArr)
+                    ks.WipeBuf prevArr
                     zeroizeScratch ks
                     match role with
                     | RoleClient ->
@@ -1223,6 +1271,14 @@ module KeySchedule : gradeZero =
         | _ ->
             retireWithError ks KsInvalidStateTransition
             Error KsInvalidStateTransition
+
+    // RFC 8446 §7.2 KeyUpdate ("traffic upd")
+    let ratchetApplicationTrafficSecret (ks: KeyScheduleState) (role: TrafficRole) : Result<int, KeyScheduleError> =
+        ratchetAppSecretWithLabel ks role lblTrafficUpd
+
+    // RFC 9001 §6.1 QUIC Key Update ("quic ku")
+    let ratchetQuicApplicationTrafficSecret (ks: KeyScheduleState) (role: TrafficRole) : Result<int, KeyScheduleError> =
+        ratchetAppSecretWithLabel ks role lblQuicKu
 
     // =========================================================================
     // Active Epoch Read-Outs, Key/IV Derivation, Finished, Exporter, Resumption
@@ -1345,7 +1401,7 @@ module KeySchedule : gradeZero =
         else
             let src = match role with | RoleClient -> ks.ClientHsTrafficSecret | RoleServer -> ks.ServerHsTrafficSecret
             let secRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray src))
-            match computeFinishedVerifyDataInternal ks.Suite secRo transcriptHash outVerifyData with
+            match computeFinishedVerifyDataWithWipe ks.WipeBuf ks.Suite secRo transcriptHash outVerifyData with
             | Ok n -> Ok n
             | Error e ->
                 retireWithError ks e
@@ -1365,7 +1421,7 @@ module KeySchedule : gradeZero =
         else
             let src = match role with | RoleClient -> ks.ClientHsTrafficSecret | RoleServer -> ks.ServerHsTrafficSecret
             let secRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray src))
-            match verifyFinishedVerifyDataInternal ks.Suite secRo transcriptHash peerVerifyData with
+            match verifyFinishedVerifyDataWithWipe ks.WipeBuf ks.Suite secRo transcriptHash peerVerifyData with
             | Ok () -> Ok ()
             | Error e ->
                 retireWithError ks e
@@ -1533,7 +1589,7 @@ module KeySchedule : gradeZero =
                 Error e
             | Ok _ ->
                 let bkRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchA))
-                let res = computeFinishedVerifyDataInternal ks.Suite bkRo partialChHash outBinder
+                let res = computeFinishedVerifyDataWithWipe ks.WipeBuf ks.Suite bkRo partialChHash outBinder
                 zeroizeScratch ks
                 match res with
                 | Ok n -> Ok n
@@ -1565,7 +1621,7 @@ module KeySchedule : gradeZero =
                 Error e
             | Ok _ ->
                 let bkRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchA))
-                let res = verifyFinishedVerifyDataInternal ks.Suite bkRo partialChHash peerBinder
+                let res = verifyFinishedVerifyDataWithWipe ks.WipeBuf ks.Suite bkRo partialChHash peerBinder
                 zeroizeScratch ks
                 match res with
                 | Ok () -> Ok ()

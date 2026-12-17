@@ -230,6 +230,13 @@ signature
         (entropy: View<int>)
         (outClientShare: View<int>) : Result<PqKeyShareSecret, HandshakeCodecError>
 
+    val generateClientKeyShareWithWipe
+        (wipe: int array -> unit)
+        (opts: PolicyOptions)
+        (groupCode: int)
+        (entropy: View<int>)
+        (outClientShare: View<int>) : Result<PqKeyShareSecret, HandshakeCodecError>
+
     val encapsulateServerKeyShare
         (opts: PolicyOptions)
         (groupCode: int)
@@ -248,6 +255,8 @@ signature
     val keyShareSecretIsRetired (ksSec: PqKeyShareSecret) : bool
     val keyShareSecretZeroed (ksSec: PqKeyShareSecret) : bool
     val retireKeyShareSecret (ksSec: PqKeyShareSecret) : unit
+    val retireKeyShareSecretWith (wipe: int array -> unit) (ksSec: PqKeyShareSecret) : unit
+    val setKeyShareVolatileWipe (ksSec: PqKeyShareSecret) (wipe: int array -> unit) : unit
 
     // RFC 8446 §4.4.3 PQ CertificateVerify signing & verification (over Fidelity.Cryptography.Signature & SafeSSL.Pkix)
     val buildCertVerifySigningInputInto
@@ -292,7 +301,17 @@ signature
         (opts: PolicyOptions)
         (p: ClientHelloBuildParams)
         (outMsg: View<int>) : Result<EncodedHelloResult, HandshakeCodecError>
+    val encodeClientHelloWithAlpnWireInto
+        (opts: PolicyOptions)
+        (p: ClientHelloBuildParams)
+        (alpnWireList: ReadOnlyView<int>)
+        (outMsg: View<int>) : Result<EncodedHelloResult, HandshakeCodecError>
     val parseClientHello (opts: PolicyOptions) (msg: ReadOnlyView<int>) : Result<ParsedClientHello, HandshakeCodecError>
+    val parseClientHelloWithFilter
+        (opts: PolicyOptions)
+        (allowedSuites: ReadOnlyView<int>)
+        (allowedGroups: ReadOnlyView<int>)
+        (msg: ReadOnlyView<int>) : Result<ParsedClientHello, HandshakeCodecError>
 
     val encodeServerHelloInto
         (opts: PolicyOptions)
@@ -459,7 +478,11 @@ module HandshakeCodec : gradeZero =
         MlKemDk: int array
         X25519Sk: int array
         mutable Retired: bool
+        mutable WipeBuf: int array -> unit
     }
+
+    let defaultKsSecWipe (buf: int array) : unit =
+        Octets.zeroize (View.ofArray buf)
 
     let policyErrCode (pe: PolicyError) : int =
         match pe with
@@ -772,10 +795,18 @@ module HandshakeCodec : gradeZero =
         elif isRetiredNonPqGroup groupCode then Error HsClassicalGroupRejected
         else Error HsNoMutualGroup
 
+    let setKeyShareVolatileWipe (ksSec: PqKeyShareSecret) (wipe: int array -> unit) : unit =
+        ksSec.WipeBuf <- wipe
+
     let retireKeyShareSecret (ksSec: PqKeyShareSecret) : unit =
         ksSec.Retired <- true
-        Octets.zeroize (View.ofArray ksSec.MlKemDk)
-        Octets.zeroize (View.ofArray ksSec.X25519Sk)
+        ksSec.WipeBuf ksSec.MlKemDk
+        ksSec.WipeBuf ksSec.X25519Sk
+
+    let retireKeyShareSecretWith (wipe: int array -> unit) (ksSec: PqKeyShareSecret) : unit =
+        ksSec.Retired <- true
+        wipe ksSec.MlKemDk
+        wipe ksSec.X25519Sk
 
     let keyShareSecretGroup (ksSec: PqKeyShareSecret) : int = ksSec.GroupCode
     let keyShareSecretAdmission (ksSec: PqKeyShareSecret) : AdmissionOutcome = ksSec.Admission
@@ -784,6 +815,7 @@ module HandshakeCodec : gradeZero =
         arrayAllZero ksSec.MlKemDk && arrayAllZero ksSec.X25519Sk
 
     let generateClientKeyShareCore
+        (wipe: int array -> unit)
         (opts: PolicyOptions)
         (groupCode: int)
         (entropy: ReadOnlyView<int>)
@@ -813,15 +845,15 @@ module HandshakeCodec : gradeZero =
                     let xPkView = View.slice 1184 1215 outClientShare
                     match MlKem.keygenInternal MlKem768Param d32 z32 ekView dkView with
                     | Error _ ->
-                        Octets.zeroize (View.ofArray dkArr)
-                        Octets.zeroize (View.ofArray xSkArr)
+                        wipe dkArr
+                        wipe xSkArr
                         Octets.zeroize outClientShare
                         Error (HsCryptoError DeviceFault)
                     | Ok () ->
                         match X25519.publicKeyInto (View.asReadOnly (View.ofArray xSkArr)) xPkView with
                         | Error ce ->
-                            Octets.zeroize (View.ofArray dkArr)
-                            Octets.zeroize (View.ofArray xSkArr)
+                            wipe dkArr
+                            wipe xSkArr
                             Octets.zeroize outClientShare
                             Error (HsCryptoError ce)
                         | Ok () ->
@@ -831,6 +863,7 @@ module HandshakeCodec : gradeZero =
                                 MlKemDk = dkArr
                                 X25519Sk = xSkArr
                                 Retired = false
+                                WipeBuf = wipe
                             }
             elif groupCode = Tls13.groupMlKem1024 then
                 if View.length entropy <> 64 || View.length outClientShare < 1568 then
@@ -844,7 +877,8 @@ module HandshakeCodec : gradeZero =
                     let ekView = View.slice 0 1567 outClientShare
                     match MlKem.keygenInternal MlKem1024Param d32 z32 ekView (View.ofArray dkArr) with
                     | Error _ ->
-                        Octets.zeroize (View.ofArray dkArr)
+                        wipe dkArr
+                        wipe xSkArr
                         Octets.zeroize outClientShare
                         Error (HsCryptoError DeviceFault)
                     | Ok () ->
@@ -854,6 +888,7 @@ module HandshakeCodec : gradeZero =
                             MlKemDk = dkArr
                             X25519Sk = xSkArr
                             Retired = false
+                            WipeBuf = wipe
                         }
             elif groupCode = Tls13.groupMlKem768 then
                 if View.length entropy <> 64 || View.length outClientShare < 1184 then
@@ -868,7 +903,8 @@ module HandshakeCodec : gradeZero =
                     let dkView = View.slice 0 2399 (View.ofArray dkArr)
                     match MlKem.keygenInternal MlKem768Param d32 z32 ekView dkView with
                     | Error _ ->
-                        Octets.zeroize (View.ofArray dkArr)
+                        wipe dkArr
+                        wipe xSkArr
                         Octets.zeroize outClientShare
                         Error (HsCryptoError DeviceFault)
                     | Ok () ->
@@ -878,20 +914,29 @@ module HandshakeCodec : gradeZero =
                             MlKemDk = dkArr
                             X25519Sk = xSkArr
                             Retired = false
+                            WipeBuf = wipe
                         }
             else
                 Octets.zeroize outClientShare
                 Error HsNoMutualGroup
 
     // Immediately erases caller ephemeral entropy (d || z || xSk) on EVERY exit path (SAFESSL-ADL-07/08).
+    let generateClientKeyShareWithWipe
+        (wipe: int array -> unit)
+        (opts: PolicyOptions)
+        (groupCode: int)
+        (entropy: View<int>)
+        (outClientShare: View<int>) : Result<PqKeyShareSecret, HandshakeCodecError> =
+        let res = generateClientKeyShareCore wipe opts groupCode (View.asReadOnly entropy) outClientShare
+        Octets.zeroize entropy
+        res
+
     let generateClientKeyShare
         (opts: PolicyOptions)
         (groupCode: int)
         (entropy: View<int>)
         (outClientShare: View<int>) : Result<PqKeyShareSecret, HandshakeCodecError> =
-        let res = generateClientKeyShareCore opts groupCode (View.asReadOnly entropy) outClientShare
-        Octets.zeroize entropy
-        res
+        generateClientKeyShareWithWipe defaultKsSecWipe opts groupCode entropy outClientShare
 
     let encapsulateServerKeyShareCore
         (opts: PolicyOptions)
@@ -1403,9 +1448,27 @@ module HandshakeCodec : gradeZero =
     // RFC 8446 §4.1.2 ClientHello Encoder & Strict Parser
     // =========================================================================
 
-    let encodeClientHelloInto
+    let emptyCodecArr : int array = Array.zeroCreate 0
+
+    let isValidAlpnWireList (w: ReadOnlyView<int>) : bool =
+        let n = View.length w
+        if n <= 0 || n > 1024 then false
+        else
+            let mutable pos = 0
+            let mutable entries = 0
+            let mutable ok = true
+            while pos < n && ok do
+                let elen = w.[pos] &&& 255
+                if elen <= 0 || pos + 1 + elen > n || entries >= 8 then ok <- false
+                else
+                    entries <- entries + 1
+                    pos <- pos + 1 + elen
+            ok && entries > 0 && pos = n
+
+    let encodeClientHelloWithAlpnWireInto
         (opts: PolicyOptions)
         (p: ClientHelloBuildParams)
+        (alpnWireList: ReadOnlyView<int>)
         (outMsg: View<int>) : Result<EncodedHelloResult, HandshakeCodecError> =
         let sidLen = View.length p.SessionId
         let csCount = View.length p.CipherSuites
@@ -1414,6 +1477,7 @@ module HandshakeCodec : gradeZero =
         let ksLen = View.length p.KeySharePayload
         let sniLen = View.length p.SniHost
         let alpnLen = View.length p.AlpnProtocol
+        let alpnWireLen = View.length alpnWireList
         let pskIdLen = View.length p.PskIdentity
         let pskBindLen = View.length p.PskBinder
         let cookieLen = View.length p.Cookie
@@ -1423,12 +1487,13 @@ module HandshakeCodec : gradeZero =
             Error HsIllegalParameter
         elif not (Octets.allOctetsValid p.Random32) || not (Octets.allOctetsValid p.SessionId)
              || not (Octets.allOctetsValid p.KeySharePayload) || not (Octets.allOctetsValid p.SniHost)
-             || not (Octets.allOctetsValid p.AlpnProtocol) || not (Octets.allOctetsValid p.Cookie)
+             || not (Octets.allOctetsValid p.AlpnProtocol) || not (Octets.allOctetsValid alpnWireList) || not (Octets.allOctetsValid p.Cookie)
              || not (Octets.allOctetsValid p.QuicTransportParams)
              || not (Octets.allOctetsValid p.PskIdentity) || not (Octets.allOctetsValid p.PskBinder) then
             Octets.zeroize outMsg
             Error HsInvalidOctet
-        elif sniLen > 255 || alpnLen > 255 || cookieLen > 65500 || quicTpLen > 4096 || (pskIdLen > 0 && (pskBindLen <> 32 && pskBindLen <> 48))
+        elif sniLen > 255 || alpnLen > 255 || (alpnWireLen > 0 && not (isValidAlpnWireList alpnWireList))
+             || cookieLen > 65500 || quicTpLen > 4096 || (pskIdLen > 0 && (pskBindLen <> 32 && pskBindLen <> 48))
              || csCount > 32767 || grpCount > 32766 || sigCount > 32766 || pskIdLen > 65500 then
             Octets.zeroize outMsg
             Error HsIllegalParameter
@@ -1485,7 +1550,10 @@ module HandshakeCodec : gradeZero =
                         let extSigSize = 4 + 2 + (sigCount * 2)
                         let extKsSize = 4 + 2 + 4 + ksLen
                         let extSniSize = if sniLen > 0 then 4 + 2 + 3 + sniLen else 0
-                        let extAlpnSize = if alpnLen > 0 then 4 + 2 + 1 + alpnLen else 0
+                        let extAlpnSize =
+                            if alpnWireLen > 0 then 4 + 2 + alpnWireLen
+                            elif alpnLen > 0 then 4 + 2 + 1 + alpnLen
+                            else 0
                         let extCookieSize = if cookieLen > 0 then 4 + 2 + cookieLen else 0
                         let extQuicTpSize = if quicTpLen > 0 then 4 + quicTpLen else 0
                         let extPskModeSize = if p.IncludePskDheKe || pskIdLen > 0 then 4 + 2 else 0
@@ -1571,8 +1639,15 @@ module HandshakeCodec : gradeZero =
                                 pos <- pos + 9
                                 copyViewInto p.SniHost outMsg pos
                                 pos <- pos + sniLen
-                            // 6. optional ALPN
-                            if alpnLen > 0 then
+                            // 6. optional ALPN (multi-entry wire list if supplied, else single AlpnProtocol)
+                            if alpnWireLen > 0 then
+                                writeU16BE outMsg pos EXT_ALPN
+                                writeU16BE outMsg (pos + 2) (2 + alpnWireLen)
+                                writeU16BE outMsg (pos + 4) alpnWireLen
+                                pos <- pos + 6
+                                copyViewInto alpnWireList outMsg pos
+                                pos <- pos + alpnWireLen
+                            elif alpnLen > 0 then
                                 writeU16BE outMsg pos EXT_ALPN
                                 writeU16BE outMsg (pos + 2) (2 + 1 + alpnLen)
                                 writeU16BE outMsg (pos + 4) (1 + alpnLen)
@@ -1626,18 +1701,35 @@ module HandshakeCodec : gradeZero =
                                 WarningTag = Symmetric.warningCodeString aggAdm.Warning
                             }
 
-    // Helper: parse ClientHello cipher_suites list skipping unrecognized / SCSV 0x00FF codes
-    // while preferring highest-tier admitted TLS 1.3 suite (SafeSSL#10 note 14870).
-    let negotiateClientHelloSuite
+    let encodeClientHelloInto
         (opts: PolicyOptions)
+        (p: ClientHelloBuildParams)
+        (outMsg: View<int>) : Result<EncodedHelloResult, HandshakeCodecError> =
+        encodeClientHelloWithAlpnWireInto opts p (View.asReadOnly (View.ofArray emptyCodecArr)) outMsg
+
+    let viewIndexOfCode (v: ReadOnlyView<int>) (target: int) : int =
+        let n = View.length v
+        let mutable i = 0
+        let mutable found = -1
+        while i < n && found < 0 do
+            if v.[i] = target then found <- i
+            i <- i + 1
+        found
+
+    // Helper: parse ClientHello cipher_suites list skipping unrecognized / SCSV 0x00FF codes
+    // while preferring highest-tier admitted TLS 1.3 suite (or server-configured order when allowedSuites is non-empty).
+    let negotiateClientHelloSuiteFiltered
+        (opts: PolicyOptions)
+        (allowedSuites: ReadOnlyView<int>)
         (msg: ReadOnlyView<int>)
         (off: int)
         (lenBytes: int) : Result<TlsCipherSuite * AdmissionOutcome, HandshakeCodecError> =
         if lenBytes < 2 || (lenBytes &&& 1) <> 0 then
             Error HsDecodeError
         else
+            let hasFilter = View.length allowedSuites > 0
             let mutable bestFound = false
-            let mutable bestRank = 0
+            let mutable bestRank = -1
             let mutable bestSuite = SuiteAes256GcmSha384
             let mutable bestAdm : AdmissionOutcome = { Tier = TierGreen; Warning = WarnNone }
             let mutable policyErrOpt : option<PolicyError> = None
@@ -1647,19 +1739,21 @@ module HandshakeCodec : gradeZero =
                 let code = readU16BE msg p
                 // Skip TLS_EMPTY_RENEGOTIATION_INFO_SCSV (0x00FF) and non-0x13xx suites during negotiation
                 if code = 0x1301 || code = 0x1302 || code = 0x1303 then
-                    match admitSuiteCode opts code with
-                    | Ok (s, adm) ->
-                        let r = suitePreferenceRank s
-                        if not bestFound || r > bestRank then
-                            bestFound <- true
-                            bestRank <- r
-                            bestSuite <- s
-                            bestAdm <- adm
-                    | Error (HsPolicyRejected pe) ->
-                        match policyErrOpt with
-                        | None -> policyErrOpt <- Some pe
-                        | Some _ -> ()
-                    | Error _ -> ()
+                    let allowIdx = if hasFilter then viewIndexOfCode allowedSuites code else 0
+                    if (not hasFilter) || allowIdx >= 0 then
+                        match admitSuiteCode opts code with
+                        | Ok (s, adm) ->
+                            let r = if hasFilter then (1000 - allowIdx) else suitePreferenceRank s
+                            if not bestFound || r > bestRank then
+                                bestFound <- true
+                                bestRank <- r
+                                bestSuite <- s
+                                bestAdm <- adm
+                        | Error (HsPolicyRejected pe) ->
+                            match policyErrOpt with
+                            | None -> policyErrOpt <- Some pe
+                            | Some _ -> ()
+                        | Error _ -> ()
                 p <- p + 2
             if bestFound then
                 Ok (bestSuite, bestAdm)
@@ -1669,8 +1763,10 @@ module HandshakeCodec : gradeZero =
                 | None -> Error HsNoMutualCipherSuite
 
     // Helper: parse ClientHello supported_groups extension & select preferred PQ group
-    let parseSupportedGroupsExt
+    // (respecting server-configured allowedGroups preference order when non-empty).
+    let parseSupportedGroupsExtFiltered
         (opts: PolicyOptions)
+        (allowedGroups: ReadOnlyView<int>)
         (msg: ReadOnlyView<int>)
         (extOff: int)
         (extLen: int) : Result<int * AdmissionOutcome, HandshakeCodecError> =
@@ -1690,13 +1786,41 @@ module HandshakeCodec : gradeZero =
                     arr.[i] <- g
                     if isRetiredNonPqGroup g then anyRetired <- true
                     i <- i + 1
-                match Tls13.selectPreferredGroup opts (View.asReadOnly (View.ofArray arr)) with
-                | Ok sel -> Ok (sel.GroupCode, sel.Outcome)
-                | Error (TlsPolicyRejected ErrLegacyClassicalKeyRetired) -> Error HsClassicalGroupRejected
-                | Error (TlsPolicyRejected pe) -> Error (HsPolicyRejected pe)
-                | Error _ ->
-                    if anyRetired then Error HsClassicalGroupRejected
-                    else Error HsNoMutualGroup
+                if View.length allowedGroups > 0 then
+                    let cliRo = View.asReadOnly (View.ofArray arr)
+                    let aLen = View.length allowedGroups
+                    let mutable ai = 0
+                    let mutable found = false
+                    let mutable chosenG = 0
+                    let mutable chosenAdm : AdmissionOutcome = { Tier = TierGreen; Warning = WarnNone }
+                    let mutable polErr : option<PolicyError> = None
+                    while ai < aLen && not found do
+                        let g = allowedGroups.[ai]
+                        if viewIndexOfCode cliRo g >= 0 then
+                            match Tls13.checkNamedGroup opts g with
+                            | Ok adm ->
+                                found <- true
+                                chosenG <- g
+                                chosenAdm <- adm
+                            | Error (TlsPolicyRejected pe) ->
+                                match polErr with | None -> polErr <- Some pe | Some _ -> ()
+                            | Error _ -> ()
+                        ai <- ai + 1
+                    if found then Ok (chosenG, chosenAdm)
+                    else
+                        match polErr with
+                        | Some pe -> Error (HsPolicyRejected pe)
+                        | None ->
+                            if anyRetired then Error HsClassicalGroupRejected
+                            else Error HsNoMutualGroup
+                else
+                    match Tls13.selectPreferredGroup opts (View.asReadOnly (View.ofArray arr)) with
+                    | Ok sel -> Ok (sel.GroupCode, sel.Outcome)
+                    | Error (TlsPolicyRejected ErrLegacyClassicalKeyRetired) -> Error HsClassicalGroupRejected
+                    | Error (TlsPolicyRejected pe) -> Error (HsPolicyRejected pe)
+                    | Error _ ->
+                        if anyRetired then Error HsClassicalGroupRejected
+                        else Error HsNoMutualGroup
 
     // Helper: parse signature_algorithms extension (RFC 8446 §4.2.3) & pick first admitted PQ scheme
     let parseSigAlgsExt
@@ -1791,7 +1915,7 @@ module HandshakeCodec : gradeZero =
                 | Some e -> Error e
                 | None -> Ok (found, matchOff, matchLen)
 
-    // Helper: parse ClientHello server_name extension (RFC 6066 §3)
+    // Helper: parse ClientHello server_name extension (RFC 6066 §3 + OpenSSL ASCII/no-NUL host_name hygiene)
     let parseSniExt (msg: ReadOnlyView<int>) (extOff: int) (extLen: int) : Result<int * int, HandshakeCodecError> =
         if extLen < 6 then
             Error HsDecodeError
@@ -1802,10 +1926,18 @@ module HandshakeCodec : gradeZero =
             else
                 let nameType = msg.[extOff + 2] &&& 255
                 let nameLen = readU16BE msg (extOff + 3)
-                if nameType <> 0 || nameLen <= 0 || 5 + nameLen <> extLen then
+                if nameType <> 0 || nameLen <= 0 || nameLen > 255 || 5 + nameLen <> extLen then
                     Error HsDecodeError
                 else
-                    Ok (extOff + 5, nameLen)
+                    // RFC 6066 §3: host_name MUST be a non-empty ASCII DNS hostname without embedded NUL/control/non-ASCII bytes
+                    let mutable valid = true
+                    let mutable i = 0
+                    while i < nameLen do
+                        let b = msg.[extOff + 5 + i] &&& 255
+                        if b < 0x21 || b > 0x7E then valid <- false
+                        i <- i + 1
+                    if not valid then Error HsDecodeError
+                    else Ok (extOff + 5, nameLen)
 
     // Helper: validate ClientHello ALPN protocol_name_list (RFC 7301 §3.1)
     let parseAlpnListExt (msg: ReadOnlyView<int>) (extOff: int) (extLen: int) : Result<int * int, HandshakeCodecError> =
@@ -1886,7 +2018,11 @@ module HandshakeCodec : gradeZero =
                         else
                             Ok (firstIdOff, firstIdLen, firstAge, firstBOff, firstBLen, bindersLenOff)
 
-    let parseClientHello (opts: PolicyOptions) (msg: ReadOnlyView<int>) : Result<ParsedClientHello, HandshakeCodecError> =
+    let parseClientHelloWithFilter
+        (opts: PolicyOptions)
+        (allowedSuites: ReadOnlyView<int>)
+        (allowedGroups: ReadOnlyView<int>)
+        (msg: ReadOnlyView<int>) : Result<ParsedClientHello, HandshakeCodecError> =
         match parseHandshakeHeader msg with
         | Error e -> Error e
         | Ok hdr ->
@@ -2035,8 +2171,8 @@ module HandshakeCodec : gradeZero =
                                         elif pskOff >= 0 && not hasPskDheKe then
                                             Error HsIllegalParameter
                                         else
-                                            match negotiateClientHelloSuite opts msg (csLenOff + 2) csLen,
-                                                  parseSupportedGroupsExt opts msg grpOff grpLen,
+                                            match negotiateClientHelloSuiteFiltered opts allowedSuites msg (csLenOff + 2) csLen,
+                                                  parseSupportedGroupsExtFiltered opts allowedGroups msg grpOff grpLen,
                                                   parseSigAlgsExt opts msg sigOff sigLen with
                                             | Error e, _, _ -> Error e
                                             | _, Error e, _ -> Error e
@@ -2103,6 +2239,10 @@ module HandshakeCodec : gradeZero =
                                                             QuicTransportParamsOffset = quicTpOff
                                                             QuicTransportParamsLength = quicTpLen
                                                         }
+
+    let parseClientHello (opts: PolicyOptions) (msg: ReadOnlyView<int>) : Result<ParsedClientHello, HandshakeCodecError> =
+        let emptyV = View.asReadOnly (View.ofArray emptyCodecArr)
+        parseClientHelloWithFilter opts emptyV emptyV msg
 
     // =========================================================================
     // RFC 8446 §4.1.3 ServerHello & HelloRetryRequest Codecs

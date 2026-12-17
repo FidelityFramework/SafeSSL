@@ -49,6 +49,11 @@ int SAFESSL_KDF_blake3(const char *context, size_t contextlen, const unsigned ch
 int SAFESSL_KDF_argon2id(const unsigned char *pass, size_t passlen, const unsigned char *salt, size_t saltlen, uint32_t t_cost, uint32_t m_cost_kib, uint32_t lanes, unsigned char *out, size_t outlen);
 int SAFESSL_X509_STORE_CTX_add_untrusted(X509_STORE_CTX *ctx, X509 *cert);
 int SAFESSL_X509_STORE_CTX_set_time(X509_STORE_CTX *ctx, int64_t epoch_sec);
+int SAFESSL_ERR_push(int lib, int reason);
+int SAFESSL_LIB_CTX_check(const OSSL_LIB_CTX *ctx);
+int SAFESSL_BIO_check(const BIO *bio);
+int SAFESSL_X509_check(const X509 *x);
+int SAFESSL_EVP_PKEY_check(const EVP_PKEY *pkey);
 
 #ifdef __cplusplus
 }

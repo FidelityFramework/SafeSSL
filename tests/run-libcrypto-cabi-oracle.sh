@@ -2,7 +2,7 @@
 # SafeSSL#11 end-to-end verification gate:
 #   1. Regenerates Farscape export thin-shim from curated OpenSSL 3.5+ headers and checks zero drift
 #   2. Builds libcrypto.so.3 (PIC ELF + OPENSSL_3.0.0 version script) & libcrypto.a (deterministic archive)
-#   3. 01-test_symbol_presence: exact 184 versioned exports, 0 leaks, SONAME, NEEDED=libc.so.6, BIND_NOW, 0 TCP imports, .ver/.def/.exports parity
+#   3. 01-test_symbol_presence: exact 191 versioned exports, 0 leaks, SONAME, NEEDED=libc.so.6, BIND_NOW, 0 TCP imports, .ver/.def/.exports parity
 #   4. Compiles real ISO C11 consumer (-Wall -Wextra -Werror) dynamically (-lcrypto) AND statically (libcrypto.a)
 #   5. Runs live OpenSSL 4.1.1 oracle fixtures (ML-DSA-65 cert chain, P-256 cert refusal, CBC migration, HMAC, ML-DSA-65 cross-verify)
 #   6. Executes both dynamic and static C consumers covering 02-test_errstr, 30-test_evp*, 90-test_bio_*, 90-test_secmem, 90-test_threads, active snapshotting, opaque-handle safety
@@ -79,7 +79,7 @@ BZERO_CALLS="$(objdump -d build/libcrypto.so.3 | grep -c 'explicit_bzero' || tru
 BIND_NOW_OK="$(readelf -d build/libcrypto.so.3 | grep -c 'BIND_NOW' || true)"
 TCP_LEAK="$(nm -D build/libcrypto.so.3 | grep -cE ' (socket|connect|listen|bind|accept4|poll)@' || true)"
 
-check "$([[ "$EXP_CNT" -eq 184 ]] && echo 1 || echo 0)" "01-test_symbol_presence: exact 184 exported T symbols ($EXP_CNT)"
+check "$([[ "$EXP_CNT" -eq 191 ]] && echo 1 || echo 0)" "01-test_symbol_presence: exact 191 exported T symbols ($EXP_CNT)"
 check "$([[ "$NON_VER" -eq 0 ]] && echo 1 || echo 0)" "01-test_symbol_presence: zero unversioned exported symbols ($NON_VER)"
 check "$([[ "$INTERNAL_LEAK" -eq 0 ]] && echo 1 || echo 0)" "01-test_symbol_presence: zero leaked clef_/__phg_ symbols ($INTERNAL_LEAK)"
 check "$([[ "$RED_LEAK" -eq 0 ]] && echo 1 || echo 0)" "01-test_symbol_presence: Tier Red RSA/EC_KEY/DSA/ENGINE omitted ($RED_LEAK)"
@@ -87,13 +87,13 @@ check "$([[ "$SONAME_OK" -eq 1 ]] && echo 1 || echo 0)" "01-test_symbol_presence
 check "$([[ "$NEEDED_CNT" -eq 1 && "$NEEDED_LIBC" -eq 1 ]] && echo 1 || echo 0)" "01-test_symbol_presence: single NEEDED=[libc.so.6] (zero .NET/OpenSSL)"
 check "$([[ "$BIND_NOW_OK" -ge 1 ]] && echo 1 || echo 0)" "01-test_symbol_presence: ELF hardened with BIND_NOW ($BIND_NOW_OK)"
 check "$([[ "$TCP_LEAK" -eq 0 ]] && echo 1 || echo 0)" "01-test_symbol_presence: CExport library reachability pruned all TCP imports ($TCP_LEAK)"
-check "$([[ "$VER_CNT" -eq 184 && "$DEF_CNT" -eq 184 && "$MACHO_CNT" -eq 184 ]] && echo 1 || echo 0)" "01-test_symbol_presence: .ver/.def/.exports parity == 184"
+check "$([[ "$VER_CNT" -eq 191 && "$DEF_CNT" -eq 191 && "$MACHO_CNT" -eq 191 ]] && echo 1 || echo 0)" "01-test_symbol_presence: .ver/.def/.exports parity == 191"
 nm -D --defined-only build/libcrypto.so.3 | awk '$2 == "T" { sub(/@@.*/, "", $3); print $3 }' | sort > "$WORK/syms_so.txt"
 grep -E '^        [A-Za-z0-9_]+;$' exports/libcrypto.ver | sed 's/^        //; s/;$//' | sort > "$WORK/syms_ver.txt"
 grep -E '^    [A-Za-z0-9_]+$' exports/libcrypto.def | sed 's/^    //' | sort > "$WORK/syms_def.txt"
 sed 's/^_//' exports/libcrypto.exports | sort > "$WORK/syms_macho.txt"
 check "$(cmp -s "$WORK/syms_so.txt" "$WORK/syms_ver.txt" && cmp -s "$WORK/syms_so.txt" "$WORK/syms_def.txt" && cmp -s "$WORK/syms_so.txt" "$WORK/syms_macho.txt" && echo 1 || echo 0)" \
-    "01-test_symbol_presence: exact 184-symbol set equality across ELF/.ver/.def/.exports"
+    "01-test_symbol_presence: exact 191-symbol set equality across ELF/.ver/.def/.exports"
 check "$([[ "$BZERO_CALLS" -ge 1 ]] && echo 1 || echo 0)" "01-test_symbol_presence: explicit_bzero volatile erasure present in ELF ($BZERO_CALLS)"
 
 # Full-scope Zone-A CAbi hygiene gate (Codex B1 + Claude B1):

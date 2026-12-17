@@ -21,6 +21,8 @@ extern "C" {
 #define X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN   19
 #define X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY 20
 #define X509_V_ERR_CERT_CHAIN_TOO_LONG         22
+#define X509_V_ERR_CERT_REVOKED                23
+#define X509_V_ERR_HOSTNAME_MISMATCH           62
 #define X509_V_ERR_INVALID_CA                  79
 #define X509_V_ERR_PATH_LENGTH_EXCEEDED        25
 #define X509_V_ERR_INVALID_PURPOSE             26

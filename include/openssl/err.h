@@ -16,6 +16,7 @@ extern "C" {
 #define ERR_LIB_EVP    6
 #define ERR_LIB_X509   11
 #define ERR_LIB_CRYPTO 15
+#define ERR_LIB_SSL    20
 #define ERR_LIB_BIO    32
 #define ERR_LIB_RAND   36
 #define ERR_LIB_CMS    46
