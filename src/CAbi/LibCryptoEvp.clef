@@ -1,0 +1,2217 @@
+///{ SafeSSL.CAbi.LibCryptoEvp: Generation-tagged opaque EVP_MD, EVP_CIPHER,
+     EVP_MAC, EVP_KDF, and RAND C-ABI facade (SafeSSL#11, SAFESSL-ADL-00,
+     SAFESSL-ADL-02, SAFESSL-ADL-06, SAFESSL-ADL-07, SAFESSL-ADL-08, SAFESSL-ADL-10).
+     - Single source of truth: delegates 100% of hash, symmetric, MAC, KDF, and DRBG
+       cryptography to Fidelity.Cryptography, SafeSSL.Policy, SafeSSL.Symmetric,
+       SafeSSL.Kdf, and SafeSSL.Platform.Linux.
+     - Active marshaling: snapshots every inbound C buffer before invoking core crypto,
+       checks negative/overflow lengths, rejects non-NULL ENGINE* parameters with
+       ERR_R_UNSUPPORTED, enforces Tier Green/Amber/Red policy rubrics, and zeroizes
+       every key/IV/staging buffer on reset, error, or free.
+     - Thread-safe across 8+ concurrent C pthreads via SafeSSL.CAbi atomic handle tables.
+     Zero cExtern.
+}///
+module SafeSSL.CAbi.LibCryptoEvp
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Blake3
+open Fidelity.Cryptography.Hash.Blake2b
+open Fidelity.Cryptography.Hash.Blake2s
+open Fidelity.Cryptography.Hash.Sha256
+open Fidelity.Cryptography.Hash.Sha384
+open Fidelity.Cryptography.Hash.Sha512
+open Fidelity.Cryptography.Hash.Shake
+open Fidelity.Cryptography.Hash.Md5
+open Fidelity.Cryptography.Mac.HmacSha256
+open Fidelity.Cryptography.Mac.HmacSha384
+open Fidelity.Cryptography.Mac.HmacSha512
+open Fidelity.Cryptography.Mac.Kmac
+open Fidelity.Cryptography.Kdf.HkdfSha256
+open Fidelity.Cryptography.Kdf.HkdfSha384
+open Fidelity.Cryptography.Kdf.HkdfSha512
+open Fidelity.Cryptography.Random.Drbg
+open SafeSSL.Policy.Policy
+open SafeSSL.Symmetric.Symmetric
+open SafeSSL.Kdf.Kdf
+open SafeSSL.Platform.DrbgAdapter
+open SafeSSL.Platform.Linux.LinuxAdapter
+open SafeSSL.CAbi.CAbi
+open SafeSSL.CAbi.BoundaryMem
+
+// =========================================================================
+// 1. OS CSPRNG / SP 800-90A (RAND_*)
+// =========================================================================
+
+let literal MAX_RAND_REQ = 65536
+
+let randBytesCore (ctxHandle: int) (outBuf: int array) (outPresent: bool) (num: int) : int =
+    if num < 0 || num > MAX_RAND_REQ then
+        pushError ERR_LIB_RAND ERR_R_PASSED_INVALID_ARGUMENT
+        0
+    elif num = 0 then 1
+    elif not outPresent || outBuf.Length < num then
+        pushError ERR_LIB_RAND ERR_R_PASSED_NULL_PARAMETER
+        0
+    else
+        match libCtxPolicyOptions ctxHandle with
+        | Error r -> pushError ERR_LIB_RAND r; 0
+        | Ok opts ->
+            let pers = String.toBytes "SafeSSL.CAbi.RAND"
+            let emptyAdd : int array = Array.zeroCreate 0
+            match LinuxAdapter.instantiateLinuxDrbg opts DrbgCtrAes256Df (View.asReadOnly (View.ofArray pers)) 16 MAX_RAND_REQ with
+            | Error _ ->
+                pushError ERR_LIB_RAND ERR_R_OPERATION_FAIL
+                0
+            | Ok drbg ->
+                let tmp : int array = Array.zeroCreate num
+                let gr = LinuxAdapter.generateLinuxDrbgInto drbg (View.asReadOnly (View.ofArray emptyAdd)) (View.ofArray tmp)
+                DrbgAdapter.zeroizeDrbg drbg
+                match gr with
+                | Error _ ->
+                    zeroizeIntBuf tmp
+                    pushError ERR_LIB_RAND ERR_R_OPERATION_FAIL
+                    0
+                | Ok () ->
+                    let mutable i = 0
+                    while i < num do outBuf.[i] <- tmp.[i] &&& 255; i <- i + 1
+                    zeroizeIntBuf tmp
+                    1
+
+let randBytesExCore (ctxHandle: int) (outBuf: int array) (outPresent: bool) (num: int) (strength: int) : int =
+    // OS CSPRNG + CTR-DRBG-AES-256-DF supplies up to 256-bit security strength; refuse invalid or >256 strength.
+    if strength < 0 || strength > 256 then
+        pushError ERR_LIB_RAND ERR_R_UNSUPPORTED
+        0
+    else
+        randBytesCore ctxHandle outBuf outPresent num
+
+let randStatus () : int =
+    match LinuxAdapter.probeLinuxKernelCrngHealth () with
+    | Ok _ -> 1
+    | Error _ -> 0
+
+// =========================================================================
+// 2. EVP_MD & EVP_MD_CTX (Digests & XOFs)
+// =========================================================================
+
+// Static opaque MD handles (full 64-bit canonical mask so high-bit forged tokens can never collide)
+let literal MD_MAGIC_VAL = 0x4D440000
+
+let isStaticMdHandle (h: int) : bool = (h &&& (~~~255)) = MD_MAGIC_VAL
+
+let literal MD_SHA256    = 1
+let literal MD_SHA384    = 2
+let literal MD_SHA512    = 3
+let literal MD_SHA3_256  = 4
+let literal MD_SHA3_512  = 5
+let literal MD_SHAKE128  = 6
+let literal MD_SHAKE256  = 7
+let literal MD_BLAKE2B   = 8
+let literal MD_BLAKE2S   = 9
+let literal MD_BLAKE3    = 10
+let literal MD_MD5_AMBER = 11
+
+let staticMdHandle (algId: int) : int = MD_MAGIC_VAL ||| algId
+
+let literal EVP_MD_FETCH_CAP = 128
+let mdFetchInit : int array = Array.zeroCreate 1
+let mdFetchTbl : option<HandleTable> array = Array.create 1 None
+let mdFetchAlg : int array = Array.zeroCreate EVP_MD_FETCH_CAP
+let mdFetchCtx : int array = Array.zeroCreate EVP_MD_FETCH_CAP
+
+let ensureMdFetchTable () : option<HandleTable> =
+    if Atomic.Acquire.loadAt mdFetchInit 0 = 2 then mdFetchTbl.[0]
+    else
+        if Atomic.SeqCst.compareExchangeAt mdFetchInit 0 0 1 = 0 then
+            match CAbi.createTable EVP_MD_FETCH_CAP with
+            | Ok t -> mdFetchTbl.[0] <- Some t; registerHandleTable TAG_EVP_MD_FETCHED t
+            | Error _ -> ()
+            Atomic.Release.storeAt mdFetchInit 0 2
+        else
+            while Atomic.Acquire.loadAt mdFetchInit 0 <> 2 do ()
+        mdFetchTbl.[0]
+
+let parseMdAlgName (raw: string) : int =
+    let u = toUpperAscii raw
+    if u = "SHA256" || u = "SHA2-256" || u = "SHA-256" then MD_SHA256
+    elif u = "SHA384" || u = "SHA2-384" || u = "SHA-384" then MD_SHA384
+    elif u = "SHA512" || u = "SHA2-512" || u = "SHA-512" then MD_SHA512
+    elif u = "SHA3-256" || u = "SHA3_256" then MD_SHA3_256
+    elif u = "SHA3-512" || u = "SHA3_512" then MD_SHA3_512
+    elif u = "SHAKE128" || u = "SHAKE-128" then MD_SHAKE128
+    elif u = "SHAKE256" || u = "SHAKE-256" then MD_SHAKE256
+    elif u = "BLAKE2B512" || u = "BLAKE2B-512" || u = "BLAKE2B" then MD_BLAKE2B
+    elif u = "BLAKE2S256" || u = "BLAKE2S-256" || u = "BLAKE2S" then MD_BLAKE2S
+    elif u = "BLAKE3" then MD_BLAKE3
+    elif u = "MD5" then MD_MD5_AMBER
+    elif u = "SHA1" || u = "SHA-1" then 12
+    else 0
+
+let mdPrimOf (algId: int) : CorePrimitive =
+    if algId = MD_SHA256 then PrimSha256
+    elif algId = MD_SHA384 then PrimSha384
+    elif algId = MD_SHA512 then PrimSha512
+    elif algId = MD_SHA3_256 || algId = MD_SHA3_512 then PrimSha3
+    elif algId = MD_SHAKE128 || algId = MD_SHAKE256 then PrimShake
+    elif algId = MD_BLAKE2B then PrimBlake2b
+    elif algId = MD_BLAKE2S then PrimBlake2s
+    elif algId = MD_BLAKE3 then PrimBlake3
+    elif algId = 12 then PrimSha1
+    else PrimMd5
+
+let mdSizeOf (algId: int) : int =
+    if algId = MD_SHA256 || algId = MD_SHA3_256 || algId = MD_SHAKE256 || algId = MD_BLAKE2S || algId = MD_BLAKE3 then 32
+    elif algId = MD_SHA384 then 48
+    elif algId = MD_SHA512 || algId = MD_SHA3_512 || algId = MD_BLAKE2B then 64
+    elif algId = MD_SHAKE128 || algId = MD_MD5_AMBER then 16
+    else 0
+
+let mdBlockSizeOf (algId: int) : int =
+    if algId = MD_SHA256 || algId = MD_BLAKE2S || algId = MD_BLAKE3 || algId = MD_MD5_AMBER then 64
+    elif algId = MD_SHA384 || algId = MD_SHA512 || algId = MD_BLAKE2B then 128
+    elif algId = MD_SHA3_256 || algId = MD_SHAKE256 then 136
+    elif algId = MD_SHA3_512 then 72
+    elif algId = MD_SHAKE128 then 168
+    else 0
+
+let mdIsXof (algId: int) : bool =
+    algId = MD_SHAKE128 || algId = MD_SHAKE256 || algId = MD_BLAKE3
+
+let mdNameStr (algId: int) : string =
+    if algId = MD_SHA256 then "SHA2-256"
+    elif algId = MD_SHA384 then "SHA2-384"
+    elif algId = MD_SHA512 then "SHA2-512"
+    elif algId = MD_SHA3_256 then "SHA3-256"
+    elif algId = MD_SHA3_512 then "SHA3-512"
+    elif algId = MD_SHAKE128 then "SHAKE-128"
+    elif algId = MD_SHAKE256 then "SHAKE-256"
+    elif algId = MD_BLAKE2B then "BLAKE2B-512"
+    elif algId = MD_BLAKE2S then "BLAKE2S-256"
+    elif algId = MD_BLAKE3 then "BLAKE3"
+    elif algId = MD_MD5_AMBER then "MD5"
+    else ""
+
+let resolveMdHandle (mdHandle: int) : Result<int * int, int> =
+    if mdHandle = 0 then Error ERR_R_PASSED_NULL_PARAMETER
+    elif isStaticMdHandle mdHandle then
+        let alg = mdHandle &&& 255
+        if alg >= MD_SHA256 && alg <= MD_MD5_AMBER then Ok (alg, 0)
+        else Error SAFESSL_ERR_R_HANDLE_INVALID
+    else
+        match ensureMdFetchTable () with
+        | None -> Error ERR_R_INIT_FAIL
+        | Some tbl ->
+            match cabiValidateHandle tbl mdHandle TAG_EVP_MD_FETCHED with
+            | Ok slot -> Ok (mdFetchAlg.[slot], mdFetchCtx.[slot])
+            | Error he -> Error (mapHandleErrToReason he)
+
+let evpMdFetch (ctxHandle: int) (algName: string) (propStr: string) : int =
+    let algId = parseMdAlgName algName
+    if algId = 0 then
+        pushError ERR_LIB_EVP ERR_R_UNSUPPORTED
+        0
+    else
+        match libCtxPolicyOptions ctxHandle with
+        | Error r -> pushError ERR_LIB_EVP r; 0
+        | Ok opts ->
+            let propUpper = toUpperAscii propStr
+            let role =
+                if algId = MD_MD5_AMBER || algId = 12 then
+                    if strContainsAscii propUpper "SIGN" || strContainsAscii propUpper "PKIX" || strContainsAscii propUpper "TLS" || strContainsAscii propUpper "FIPS" then
+                        RoleCertificateSignature
+                    else
+                        RoleNonCryptoChecksum
+                else
+                    RoleGeneralDigest
+            match Policy.admit opts (mdPrimOf algId) role with
+            | Error pe ->
+                pushError ERR_LIB_EVP (mapPolicyErrToReason pe)
+                0
+            | Ok adm ->
+                if algId = 12 then
+                    // SHA-1 is not implemented in Fidelity.Cryptography (SAFESSL-ADL-06: zero duplicated crypto)
+                    pushError ERR_LIB_EVP ERR_R_UNSUPPORTED
+                    0
+                else
+                recordLibCtxWarning ctxHandle adm.Warning
+                match ensureMdFetchTable () with
+                | None -> pushError ERR_LIB_EVP ERR_R_INIT_FAIL; 0
+                | Some tbl ->
+                    match cabiAllocHandle tbl TAG_EVP_MD_FETCHED with
+                    | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+                    | Ok h ->
+                        match cabiValidateHandle tbl h TAG_EVP_MD_FETCHED with
+                        | Ok slot ->
+                            mdFetchAlg.[slot] <- algId
+                            mdFetchCtx.[slot] <- ctxHandle
+                            h
+                        | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+
+let evpMdFree (mdHandle: int) : unit =
+    if mdHandle <> 0 && not (isStaticMdHandle mdHandle) then
+        match ensureMdFetchTable () with
+        | None -> ()
+        | Some tbl ->
+            match cabiValidateHandle tbl mdHandle TAG_EVP_MD_FETCHED with
+            | Ok slot ->
+                mdFetchAlg.[slot] <- 0
+                mdFetchCtx.[slot] <- 0
+                let _ = cabiFreeHandle tbl mdHandle TAG_EVP_MD_FETCHED
+                ()
+            | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he)
+
+let evpGetDigestByName (name: string) : int =
+    let alg = parseMdAlgName name
+    if alg >= MD_SHA256 && alg <= MD_BLAKE3 then staticMdHandle alg
+    else
+        pushError ERR_LIB_EVP ERR_R_UNSUPPORTED
+        0
+
+let evpMdGetSize (mdHandle: int) : int =
+    match resolveMdHandle mdHandle with
+    | Ok (alg, _) -> mdSizeOf alg
+    | Error r -> pushError ERR_LIB_EVP r; 0
+
+let evpMdGetBlockSize (mdHandle: int) : int =
+    match resolveMdHandle mdHandle with
+    | Ok (alg, _) -> mdBlockSizeOf alg
+    | Error r -> pushError ERR_LIB_EVP r; 0
+
+let evpMdGet0Name (mdHandle: int) : string =
+    match resolveMdHandle mdHandle with
+    | Ok (alg, _) -> mdNameStr alg
+    | Error r -> pushError ERR_LIB_EVP r; ""
+
+let computeDigestDirect (algId: int) (msg: int array) (msgLen: int) (outLen: int) : Result<int array, int> =
+    let dv =
+        if msgLen = msg.Length then View.asReadOnly (View.ofArray msg)
+        else
+            let exact : int array = Array.zeroCreate msgLen
+            let mutable i = 0
+            while i < msgLen do exact.[i] <- msg.[i] &&& 255; i <- i + 1
+            View.asReadOnly (View.ofArray exact)
+    if outLen <= 0 || outLen > 65536 then Error ERR_R_PASSED_INVALID_ARGUMENT
+    else
+        let outBuf : int array = Array.zeroCreate outLen
+        let ov = View.ofArray outBuf
+        if algId = MD_SHA256 then
+            match Sha256.hashViewInto dv ov with
+            | Ok () -> Ok outBuf
+            | Error _ -> zeroizeIntBuf outBuf; Error ERR_R_OPERATION_FAIL
+        elif algId = MD_SHA384 then
+            match Sha384.sha384Into dv ov with
+            | Ok () -> Ok outBuf
+            | Error _ -> zeroizeIntBuf outBuf; Error ERR_R_OPERATION_FAIL
+        elif algId = MD_SHA512 then
+            match Sha512.sha512Into dv ov with
+            | Ok () -> Ok outBuf
+            | Error _ -> zeroizeIntBuf outBuf; Error ERR_R_OPERATION_FAIL
+        elif algId = MD_SHA3_256 then
+            match Shake.sha3_256Into dv ov with
+            | Ok () -> Ok outBuf
+            | Error _ -> zeroizeIntBuf outBuf; Error ERR_R_OPERATION_FAIL
+        elif algId = MD_SHA3_512 then
+            match Shake.sha3_512Into dv ov with
+            | Ok () -> Ok outBuf
+            | Error _ -> zeroizeIntBuf outBuf; Error ERR_R_OPERATION_FAIL
+        elif algId = MD_SHAKE128 then
+            match Shake.shake128Into dv ov with
+            | Ok () -> Ok outBuf
+            | Error _ -> zeroizeIntBuf outBuf; Error ERR_R_OPERATION_FAIL
+        elif algId = MD_SHAKE256 then
+            match Shake.shake256Into dv ov with
+            | Ok () -> Ok outBuf
+            | Error _ -> zeroizeIntBuf outBuf; Error ERR_R_OPERATION_FAIL
+        elif algId = MD_BLAKE2B then
+            match Blake2b.hash512Into dv ov with
+            | Ok () -> Ok outBuf
+            | Error _ -> zeroizeIntBuf outBuf; Error ERR_R_OPERATION_FAIL
+        elif algId = MD_BLAKE2S then
+            match Blake2s.hashInto dv ov with
+            | Ok () -> Ok outBuf
+            | Error _ -> zeroizeIntBuf outBuf; Error ERR_R_OPERATION_FAIL
+        elif algId = MD_BLAKE3 then
+            match Blake3.hashXofInto dv ov with
+            | Ok () -> Ok outBuf
+            | Error _ -> zeroizeIntBuf outBuf; Error ERR_R_OPERATION_FAIL
+        elif algId = MD_MD5_AMBER then
+            let exact : int array = Array.zeroCreate msgLen
+            let mutable i = 0
+            while i < msgLen do exact.[i] <- msg.[i] &&& 255; i <- i + 1
+            let md5St = Md5.create ()
+            let st = Md5.hashInto md5St exact outBuf
+            zeroizeIntBuf exact
+            if st = Md5Status.Ok then Ok outBuf
+            else zeroizeIntBuf outBuf; Error ERR_R_OPERATION_FAIL
+        else
+            zeroizeIntBuf outBuf
+            Error ERR_R_UNSUPPORTED
+
+// EVP_MD_CTX table (shared with LibCryptoPkeyX509 for DigestSign/DigestVerify)
+let literal MD_CTX_CAP = 256
+let literal MAX_MD_ACCUM = 4194304
+
+type MdCtxSlot = {
+    mutable AlgId: int
+    mutable LibCtxHandle: int
+    mutable Finalized: bool
+    mutable Buf: int array
+    mutable Len: int
+    mutable SignMode: int      // 0 = digest, 1 = sign, 2 = verify
+    mutable SignPkeyHandle: int
+}
+
+let mkEmptyMdCtx () : MdCtxSlot =
+    { AlgId = 0; LibCtxHandle = 0; Finalized = false; Buf = Array.zeroCreate 0; Len = 0; SignMode = 0; SignPkeyHandle = 0 }
+
+let mdCtxInit : int array = Array.zeroCreate 1
+let mdCtxTbl : option<HandleTable> array = Array.create 1 None
+let mdCtxSlots : MdCtxSlot array = Array.create MD_CTX_CAP (mkEmptyMdCtx ())
+
+let ensureMdCtxTable () : option<HandleTable> =
+    if Atomic.Acquire.loadAt mdCtxInit 0 = 2 then mdCtxTbl.[0]
+    else
+        if Atomic.SeqCst.compareExchangeAt mdCtxInit 0 0 1 = 0 then
+            match CAbi.createTable MD_CTX_CAP with
+            | Ok t -> mdCtxTbl.[0] <- Some t; registerHandleTable TAG_EVP_MD_CTX t
+            | Error _ -> ()
+            let mutable i = 0
+            while i < MD_CTX_CAP do
+                mdCtxSlots.[i] <- mkEmptyMdCtx ()
+                i <- i + 1
+            Atomic.Release.storeAt mdCtxInit 0 2
+        else
+            while Atomic.Acquire.loadAt mdCtxInit 0 <> 2 do ()
+        mdCtxTbl.[0]
+
+let validateMdCtxSlot (ctxHandle: int) : Result<int, int> =
+    match ensureMdCtxTable () with
+    | None -> Error ERR_R_INIT_FAIL
+    | Some tbl ->
+        match cabiValidateHandle tbl ctxHandle TAG_EVP_MD_CTX with
+        | Ok slot -> Ok slot
+        | Error he -> Error (mapHandleErrToReason he)
+
+let mdCtxSlotAt (slot: int) : MdCtxSlot = mdCtxSlots.[slot]
+
+let resetMdCtxSlot (s: MdCtxSlot) : unit =
+    zeroizeIntBuf s.Buf
+    s.AlgId <- 0
+    s.LibCtxHandle <- 0
+    s.Finalized <- false
+    s.Buf <- Array.zeroCreate 0
+    s.Len <- 0
+    s.SignMode <- 0
+    s.SignPkeyHandle <- 0
+
+let evpMdCtxNew () : int =
+    match ensureMdCtxTable () with
+    | None -> pushError ERR_LIB_EVP ERR_R_INIT_FAIL; 0
+    | Some tbl ->
+        match cabiAllocHandle tbl TAG_EVP_MD_CTX with
+        | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+        | Ok h ->
+            match cabiValidateHandle tbl h TAG_EVP_MD_CTX with
+            | Ok slot ->
+                mdCtxSlots.[slot] <- mkEmptyMdCtx ()
+                h
+            | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+
+let evpMdCtxFree (ctxHandle: int) : unit =
+    if ctxHandle <> 0 then
+        match ensureMdCtxTable () with
+        | None -> ()
+        | Some tbl ->
+            match cabiValidateHandle tbl ctxHandle TAG_EVP_MD_CTX with
+            | Ok slot ->
+                resetMdCtxSlot mdCtxSlots.[slot]
+                let _ = cabiFreeHandle tbl ctxHandle TAG_EVP_MD_CTX
+                ()
+            | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he)
+
+let evpMdCtxReset (ctxHandle: int) : int =
+    match validateMdCtxSlot ctxHandle with
+    | Error r -> pushError ERR_LIB_EVP r; 0
+    | Ok slot ->
+        resetMdCtxSlot mdCtxSlots.[slot]
+        1
+
+let evpMdCtxCopyEx (outH: int) (inH: int) : int =
+    match validateMdCtxSlot outH with
+    | Error r -> pushError ERR_LIB_EVP r; 0
+    | Ok oSlot ->
+        match validateMdCtxSlot inH with
+        | Error r -> pushError ERR_LIB_EVP r; 0
+        | Ok iSlot ->
+            if oSlot = iSlot then 1
+            else
+                let src = mdCtxSlots.[iSlot]
+                let dst = mdCtxSlots.[oSlot]
+                resetMdCtxSlot dst
+                dst.AlgId <- src.AlgId
+                dst.LibCtxHandle <- src.LibCtxHandle
+                dst.Finalized <- src.Finalized
+                dst.SignMode <- src.SignMode
+                dst.SignPkeyHandle <- src.SignPkeyHandle
+                if src.Len > 0 then
+                    let cp : int array = Array.zeroCreate src.Len
+                    let mutable i = 0
+                    while i < src.Len do cp.[i] <- src.Buf.[i]; i <- i + 1
+                    dst.Buf <- cp
+                    dst.Len <- src.Len
+                1
+
+let evpDigestInitEx (ctxHandle: int) (mdHandle: int) : int =
+    match validateMdCtxSlot ctxHandle with
+    | Error r -> pushError ERR_LIB_EVP r; 0
+    | Ok slot ->
+        let s = mdCtxSlots.[slot]
+        let mdRes =
+            if mdHandle <> 0 then
+                resolveMdHandle mdHandle
+            elif s.AlgId <> 0 then
+                // OpenSSL 3.5 EVP_DigestInit_ex/ex2 contract: NULL md reuses existing algorithm on an unreset context
+                Ok (s.AlgId, s.LibCtxHandle)
+            else
+                Error ERR_R_PASSED_NULL_PARAMETER
+        match mdRes with
+        | Error r -> pushError ERR_LIB_EVP r; 0
+        | Ok (algId, libCtxH) ->
+            match libCtxPolicyOptions libCtxH with
+            | Error r -> pushError ERR_LIB_EVP r; 0
+            | Ok opts ->
+                let role = if algId = MD_MD5_AMBER then RoleNonCryptoChecksum else RoleGeneralDigest
+                match Policy.admit opts (mdPrimOf algId) role with
+                | Error pe -> pushError ERR_LIB_EVP (mapPolicyErrToReason pe); 0
+                | Ok adm ->
+                    recordLibCtxWarning libCtxH adm.Warning
+                    resetMdCtxSlot s
+                    s.AlgId <- algId
+                    s.LibCtxHandle <- libCtxH
+                    1
+
+let evpDigestUpdate (ctxHandle: int) (snap: int array) (cnt: int) : int =
+    if cnt < 0 || cnt > snap.Length || cnt > MAX_MD_ACCUM then
+        pushError ERR_LIB_EVP ERR_R_PASSED_INVALID_ARGUMENT
+        0
+    else
+        match validateMdCtxSlot ctxHandle with
+        | Error r -> pushError ERR_LIB_EVP r; 0
+        | Ok slot ->
+            let s = mdCtxSlots.[slot]
+            if s.AlgId = 0 || s.Finalized then
+                pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL
+                0
+            elif cnt = 0 then 1
+            elif s.Len + cnt > MAX_MD_ACCUM then
+                pushError ERR_LIB_EVP ERR_R_PASSED_INVALID_ARGUMENT
+                0
+            else
+                let newLen = s.Len + cnt
+                if newLen > s.Buf.Length then
+                    let mutable cap = if s.Buf.Length > 0 then s.Buf.Length * 2 else 256
+                    while cap < newLen && cap < MAX_MD_ACCUM do cap <- cap * 2
+                    if cap < newLen then cap <- newLen
+                    let nb : int array = Array.zeroCreate cap
+                    let mutable i = 0
+                    while i < s.Len do nb.[i] <- s.Buf.[i]; i <- i + 1
+                    zeroizeIntBuf s.Buf
+                    s.Buf <- nb
+                let mutable k = 0
+                while k < cnt do
+                    s.Buf.[s.Len + k] <- snap.[k] &&& 255
+                    k <- k + 1
+                s.Len <- newLen
+                1
+
+let evpDigestFinalEx (ctxHandle: int) (mdOut: int array) (sizeOutCell: int array) : int =
+    require (sizeOutCell.Length >= 1)
+    sizeOutCell.[0] <- 0
+    match validateMdCtxSlot ctxHandle with
+    | Error r -> pushError ERR_LIB_EVP r; 0
+    | Ok slot ->
+        let s = mdCtxSlots.[slot]
+        if s.AlgId = 0 || s.Finalized then
+            pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL
+            0
+        else
+            let dlen = mdSizeOf s.AlgId
+            if dlen <= 0 || dlen > mdOut.Length then
+                pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR
+                0
+            else
+                match computeDigestDirect s.AlgId s.Buf s.Len dlen with
+                | Error r -> pushError ERR_LIB_EVP r; 0
+                | Ok dig ->
+                    s.Finalized <- true
+                    zeroizeIntBuf s.Buf
+                    s.Len <- 0
+                    let mutable i = 0
+                    while i < dlen do mdOut.[i] <- dig.[i] &&& 255; i <- i + 1
+                    zeroizeIntBuf dig
+                    sizeOutCell.[0] <- dlen
+                    1
+
+let evpDigestFinalXof (ctxHandle: int) (mdOut: int array) (reqLen: int) : int =
+    if reqLen <= 0 || reqLen > 65536 || reqLen > mdOut.Length then
+        pushError ERR_LIB_EVP ERR_R_PASSED_INVALID_ARGUMENT
+        0
+    else
+        match validateMdCtxSlot ctxHandle with
+        | Error r -> pushError ERR_LIB_EVP r; 0
+        | Ok slot ->
+            let s = mdCtxSlots.[slot]
+            if s.AlgId = 0 || s.Finalized || not (mdIsXof s.AlgId) then
+                pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL
+                0
+            else
+                match computeDigestDirect s.AlgId s.Buf s.Len reqLen with
+                | Error r -> pushError ERR_LIB_EVP r; 0
+                | Ok dig ->
+                    s.Finalized <- true
+                    zeroizeIntBuf s.Buf
+                    s.Len <- 0
+                    let mutable i = 0
+                    while i < reqLen do mdOut.[i] <- dig.[i] &&& 255; i <- i + 1
+                    zeroizeIntBuf dig
+                    1
+
+let evpDigestOneShot (data: int array) (cnt: int) (mdOut: int array) (sizeOutCell: int array) (mdHandle: int) : int =
+    require (sizeOutCell.Length >= 1)
+    let ctx = evpMdCtxNew ()
+    if ctx = 0 then 0
+    else
+        let ok1 = evpDigestInitEx ctx mdHandle
+        let ok2 = if ok1 = 1 then evpDigestUpdate ctx data cnt else 0
+        let ok3 = if ok2 = 1 then evpDigestFinalEx ctx mdOut sizeOutCell else 0
+        evpMdCtxFree ctx
+        ok3
+
+let evpQDigest (libCtxH: int) (name: string) (prop: string) (data: int array) (dataLen: int) (mdOut: int array) (mdLenCell: int array) : int =
+    require (mdLenCell.Length >= 1)
+    let mdH = evpMdFetch libCtxH name prop
+    if mdH = 0 then 0
+    else
+        let ctx = evpMdCtxNew ()
+        if ctx = 0 then evpMdFree mdH; 0
+        else
+            let ok1 = evpDigestInitEx ctx mdH
+            let ok2 = if ok1 = 1 then evpDigestUpdate ctx data dataLen else 0
+            let res = if ok2 = 1 then evpDigestFinalEx ctx mdOut mdLenCell else 0
+            evpMdCtxFree ctx
+            evpMdFree mdH
+            res
+
+// =========================================================================
+// 3. EVP_CIPHER & EVP_CIPHER_CTX (Tier Green AEAD/KW + Tier Amber Opt-In)
+// =========================================================================
+
+// Static opaque CIPHER handles (full 64-bit canonical mask)
+let literal CIPH_MAGIC_VAL = 0x43490000
+
+let isStaticCiphHandle (h: int) : bool = (h &&& (~~~255)) = CIPH_MAGIC_VAL
+
+let literal CIPH_AES_256_GCM       = 1
+let literal CIPH_AES_192_GCM       = 2
+let literal CIPH_AES_256_GCM_SIV   = 3
+let literal CIPH_AES_256_CCM       = 4
+let literal CIPH_AES_256_KW        = 5
+let literal CIPH_AES_256_KWP       = 6
+let literal CIPH_CHACHA20_POLY1305 = 7
+let literal CIPH_XCHACHA20_POLY    = 8
+// Tier Amber opt-in modes
+let literal CIPH_AES_128_GCM       = 9
+let literal CIPH_AES_256_CTR       = 10
+let literal CIPH_AES_256_XTS       = 11
+let literal CIPH_AES_256_CBC_DEC   = 12
+
+let staticCiphHandle (id: int) : int = CIPH_MAGIC_VAL ||| id
+
+let literal EVP_CTRL_AEAD_SET_IVLEN = 0x9
+let literal EVP_CTRL_AEAD_GET_TAG   = 0x10
+let literal EVP_CTRL_AEAD_SET_TAG   = 0x11
+
+let literal CIPH_FETCH_CAP = 128
+let ciphFetchInit : int array = Array.zeroCreate 1
+let ciphFetchTbl : option<HandleTable> array = Array.create 1 None
+let ciphFetchAlg : int array = Array.zeroCreate CIPH_FETCH_CAP
+let ciphFetchCtx : int array = Array.zeroCreate CIPH_FETCH_CAP
+
+let ensureCiphFetchTable () : option<HandleTable> =
+    if Atomic.Acquire.loadAt ciphFetchInit 0 = 2 then ciphFetchTbl.[0]
+    else
+        if Atomic.SeqCst.compareExchangeAt ciphFetchInit 0 0 1 = 0 then
+            match CAbi.createTable CIPH_FETCH_CAP with
+            | Ok t -> ciphFetchTbl.[0] <- Some t; registerHandleTable TAG_EVP_CIPH_FETCH t
+            | Error _ -> ()
+            Atomic.Release.storeAt ciphFetchInit 0 2
+        else
+            while Atomic.Acquire.loadAt ciphFetchInit 0 <> 2 do ()
+        ciphFetchTbl.[0]
+
+let parseCipherName (raw: string) : int =
+    let u = toUpperAscii raw
+    if u = "AES-256-GCM" || u = "ID-AES256-GCM" then CIPH_AES_256_GCM
+    elif u = "AES-192-GCM" || u = "ID-AES192-GCM" then CIPH_AES_192_GCM
+    elif u = "AES-256-GCM-SIV" then CIPH_AES_256_GCM_SIV
+    elif u = "AES-256-CCM" || u = "ID-AES256-CCM" then CIPH_AES_256_CCM
+    elif u = "AES-256-WRAP" || u = "AES256-WRAP" || u = "ID-AES256-WRAP" || u = "AES-256-KW" then CIPH_AES_256_KW
+    elif u = "AES-256-WRAP-PAD" || u = "AES256-WRAP-PAD" || u = "ID-AES256-WRAP-PAD" || u = "AES-256-KWP" then CIPH_AES_256_KWP
+    elif u = "CHACHA20-POLY1305" then CIPH_CHACHA20_POLY1305
+    elif u = "XCHACHA20-POLY1305" then CIPH_XCHACHA20_POLY
+    elif u = "AES-128-GCM" || u = "ID-AES128-GCM" then CIPH_AES_128_GCM
+    elif u = "AES-256-CTR" then CIPH_AES_256_CTR
+    elif u = "AES-256-XTS" then CIPH_AES_256_XTS
+    elif u = "AES-256-CBC" then CIPH_AES_256_CBC_DEC
+    else 0
+
+let ciphKeyLenOf (id: int) : int =
+    if id = CIPH_AES_128_GCM then 16
+    elif id = CIPH_AES_192_GCM then 24
+    elif id = CIPH_AES_256_XTS then 64
+    elif id >= CIPH_AES_256_GCM && id <= CIPH_AES_256_CBC_DEC then 32
+    else 0
+
+let ciphIvLenOf (id: int) : int =
+    if id = CIPH_AES_256_GCM || id = CIPH_AES_192_GCM || id = CIPH_AES_256_GCM_SIV || id = CIPH_CHACHA20_POLY1305 || id = CIPH_AES_128_GCM then 12
+    elif id = CIPH_AES_256_CCM then 7
+    elif id = CIPH_XCHACHA20_POLY then 24
+    elif id = CIPH_AES_256_CTR || id = CIPH_AES_256_XTS || id = CIPH_AES_256_CBC_DEC then 16
+    else 0
+
+let ciphBlockSizeOf (id: int) : int =
+    if id = CIPH_AES_256_CBC_DEC then 16
+    elif id = CIPH_AES_256_KW || id = CIPH_AES_256_KWP then 8
+    elif id >= CIPH_AES_256_GCM && id <= CIPH_AES_256_XTS then 1
+    else 0
+
+let ciphPrimAndRoleOf (id: int) : CorePrimitive * UsageRole =
+    if id = CIPH_AES_256_GCM then (PrimAes256Gcm, RoleGeneralAead)
+    elif id = CIPH_AES_192_GCM then (PrimAes192Gcm, RoleGeneralAead)
+    elif id = CIPH_AES_256_GCM_SIV then (PrimAes256GcmSiv, RoleGeneralAead)
+    elif id = CIPH_AES_256_CCM then (PrimAes256Ccm, RoleGeneralAead)
+    elif id = CIPH_AES_256_KW || id = CIPH_AES_256_KWP then (PrimAes256Kw, RoleKeyWrap)
+    elif id = CIPH_CHACHA20_POLY1305 then (PrimChaCha20Poly1305, RoleGeneralAead)
+    elif id = CIPH_XCHACHA20_POLY then (PrimXChaCha20Poly1305, RoleGeneralAead)
+    elif id = CIPH_AES_128_GCM then (PrimAes128Gcm, RoleGeneralAead)
+    elif id = CIPH_AES_256_CTR then (PrimAes256Ctr, RoleUnauthenticatedStream)
+    elif id = CIPH_AES_256_XTS then (PrimAes256Xts, RoleStorageEncryption)
+    else (PrimAes256Cbc, RoleLegacyDecryptMigration)
+
+let ciphNameStr (id: int) : string =
+    if id = CIPH_AES_256_GCM then "AES-256-GCM"
+    elif id = CIPH_AES_192_GCM then "AES-192-GCM"
+    elif id = CIPH_AES_256_GCM_SIV then "AES-256-GCM-SIV"
+    elif id = CIPH_AES_256_CCM then "AES-256-CCM"
+    elif id = CIPH_AES_256_KW then "AES-256-WRAP"
+    elif id = CIPH_AES_256_KWP then "AES-256-WRAP-PAD"
+    elif id = CIPH_CHACHA20_POLY1305 then "ChaCha20-Poly1305"
+    elif id = CIPH_XCHACHA20_POLY then "XChaCha20-Poly1305"
+    elif id = CIPH_AES_128_GCM then "AES-128-GCM"
+    elif id = CIPH_AES_256_CTR then "AES-256-CTR"
+    elif id = CIPH_AES_256_XTS then "AES-256-XTS"
+    elif id = CIPH_AES_256_CBC_DEC then "AES-256-CBC"
+    else ""
+
+let resolveCipherHandle (h: int) : Result<int * int, int> =
+    if h = 0 then Error ERR_R_PASSED_NULL_PARAMETER
+    elif isStaticCiphHandle h then
+        let id = h &&& 255
+        if id >= CIPH_AES_256_GCM && id <= CIPH_AES_256_CBC_DEC then Ok (id, 0)
+        else Error SAFESSL_ERR_R_HANDLE_INVALID
+    else
+        match ensureCiphFetchTable () with
+        | None -> Error ERR_R_INIT_FAIL
+        | Some tbl ->
+            match cabiValidateHandle tbl h TAG_EVP_CIPH_FETCH with
+            | Ok slot -> Ok (ciphFetchAlg.[slot], ciphFetchCtx.[slot])
+            | Error he -> Error (mapHandleErrToReason he)
+
+let evpCipherFetch (ctxHandle: int) (algName: string) (_prop: string) : int =
+    let id = parseCipherName algName
+    if id = 0 then
+        pushError ERR_LIB_EVP ERR_R_UNSUPPORTED
+        0
+    else
+        match libCtxPolicyOptions ctxHandle with
+        | Error r -> pushError ERR_LIB_EVP r; 0
+        | Ok opts ->
+            let (prim, role) = ciphPrimAndRoleOf id
+            match Policy.admit opts prim role with
+            | Error pe -> pushError ERR_LIB_EVP (mapPolicyErrToReason pe); 0
+            | Ok adm ->
+                recordLibCtxWarning ctxHandle adm.Warning
+                match ensureCiphFetchTable () with
+                | None -> pushError ERR_LIB_EVP ERR_R_INIT_FAIL; 0
+                | Some tbl ->
+                    match cabiAllocHandle tbl TAG_EVP_CIPH_FETCH with
+                    | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+                    | Ok h ->
+                        match cabiValidateHandle tbl h TAG_EVP_CIPH_FETCH with
+                        | Ok slot ->
+                            ciphFetchAlg.[slot] <- id
+                            ciphFetchCtx.[slot] <- ctxHandle
+                            h
+                        | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+
+let evpCipherFree (h: int) : unit =
+    if h <> 0 && not (isStaticCiphHandle h) then
+        match ensureCiphFetchTable () with
+        | None -> ()
+        | Some tbl ->
+            match cabiValidateHandle tbl h TAG_EVP_CIPH_FETCH with
+            | Ok slot ->
+                ciphFetchAlg.[slot] <- 0
+                ciphFetchCtx.[slot] <- 0
+                let _ = cabiFreeHandle tbl h TAG_EVP_CIPH_FETCH
+                ()
+            | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he)
+
+let evpGetCipherByName (name: string) : int =
+    let id = parseCipherName name
+    if id <> 0 then staticCiphHandle id
+    else pushError ERR_LIB_EVP ERR_R_UNSUPPORTED; 0
+
+let evpRejectTierRedCipher () : int =
+    pushError ERR_LIB_EVP ERR_R_UNSUPPORTED
+    0
+
+// EVP_CIPHER_CTX table
+let literal CIPH_CTX_CAP = 256
+let literal MAX_CIPH_DATA = 4194304
+
+type CipherCtxSlot = {
+    mutable AlgId: int
+    mutable LibCtxHandle: int
+    mutable Encrypting: bool
+    mutable Padding: bool
+    mutable Retired: bool
+    mutable IvLenOverride: int
+    mutable Key: int array
+    mutable Iv: int array
+    mutable Aad: int array
+    mutable AadLen: int
+    mutable InputBuf: int array
+    mutable InputLen: int
+    mutable EmittedLen: int
+    mutable DoneInUpdate: bool
+    mutable ExpectedCcmLen: int
+    mutable AuthVerified: int
+    mutable AuthErrReason: int
+    mutable TagBuf: int array
+    mutable TagLen: int
+    mutable HasTag: bool
+}
+
+let mkEmptyCipherCtx () : CipherCtxSlot =
+    {
+        AlgId = 0; LibCtxHandle = 0; Encrypting = true; Padding = true; Retired = false; IvLenOverride = 0
+        Key = Array.zeroCreate 0; Iv = Array.zeroCreate 0
+        Aad = Array.zeroCreate 0; AadLen = 0
+        InputBuf = Array.zeroCreate 0; InputLen = 0
+        EmittedLen = 0; DoneInUpdate = false; ExpectedCcmLen = -1; AuthVerified = 0; AuthErrReason = 0
+        TagBuf = Array.zeroCreate 16; TagLen = 16; HasTag = false
+    }
+
+let ciphCtxInit : int array = Array.zeroCreate 1
+let ciphCtxTbl : option<HandleTable> array = Array.create 1 None
+let ciphCtxSlots : CipherCtxSlot array = Array.create CIPH_CTX_CAP (mkEmptyCipherCtx ())
+
+let ensureCiphCtxTable () : option<HandleTable> =
+    if Atomic.Acquire.loadAt ciphCtxInit 0 = 2 then ciphCtxTbl.[0]
+    else
+        if Atomic.SeqCst.compareExchangeAt ciphCtxInit 0 0 1 = 0 then
+            match CAbi.createTable CIPH_CTX_CAP with
+            | Ok t -> ciphCtxTbl.[0] <- Some t; registerHandleTable TAG_EVP_CIPH_CTX t
+            | Error _ -> ()
+            let mutable i = 0
+            while i < CIPH_CTX_CAP do
+                ciphCtxSlots.[i] <- mkEmptyCipherCtx ()
+                i <- i + 1
+            Atomic.Release.storeAt ciphCtxInit 0 2
+        else
+            while Atomic.Acquire.loadAt ciphCtxInit 0 <> 2 do ()
+        ciphCtxTbl.[0]
+
+let resetCipherCtxSlot (s: CipherCtxSlot) : unit =
+    zeroizeIntBuf s.Key
+    zeroizeIntBuf s.Iv
+    zeroizeIntBuf s.Aad
+    zeroizeIntBuf s.InputBuf
+    zeroizeIntBuf s.TagBuf
+    s.AlgId <- 0
+    s.LibCtxHandle <- 0
+    s.Encrypting <- true
+    s.Padding <- true
+    s.Retired <- false
+    s.IvLenOverride <- 0
+    s.Key <- Array.zeroCreate 0
+    s.Iv <- Array.zeroCreate 0
+    s.Aad <- Array.zeroCreate 0
+    s.AadLen <- 0
+    s.InputBuf <- Array.zeroCreate 0
+    s.InputLen <- 0
+    s.EmittedLen <- 0
+    s.DoneInUpdate <- false
+    s.ExpectedCcmLen <- -1
+    s.AuthVerified <- 0
+    s.AuthErrReason <- 0
+    s.TagBuf <- Array.zeroCreate 16
+    s.TagLen <- 16
+    s.HasTag <- false
+
+let evpCipherCtxNew () : int =
+    match ensureCiphCtxTable () with
+    | None -> pushError ERR_LIB_EVP ERR_R_INIT_FAIL; 0
+    | Some tbl ->
+        match cabiAllocHandle tbl TAG_EVP_CIPH_CTX with
+        | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+        | Ok h ->
+            match cabiValidateHandle tbl h TAG_EVP_CIPH_CTX with
+            | Ok slot ->
+                ciphCtxSlots.[slot] <- mkEmptyCipherCtx ()
+                h
+            | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+
+let evpCipherCtxFree (h: int) : unit =
+    if h <> 0 then
+        match ensureCiphCtxTable () with
+        | None -> ()
+        | Some tbl ->
+            match cabiValidateHandle tbl h TAG_EVP_CIPH_CTX with
+            | Ok slot ->
+                resetCipherCtxSlot ciphCtxSlots.[slot]
+                let _ = cabiFreeHandle tbl h TAG_EVP_CIPH_CTX
+                ()
+            | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he)
+
+let evpCipherCtxReset (h: int) : int =
+    match ensureCiphCtxTable () with
+    | None -> pushError ERR_LIB_EVP ERR_R_INIT_FAIL; 0
+    | Some tbl ->
+        match cabiValidateHandle tbl h TAG_EVP_CIPH_CTX with
+        | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+        | Ok slot ->
+            resetCipherCtxSlot ciphCtxSlots.[slot]
+            1
+
+// Pure handle-length queries invoked by Farscape-generated `length_fn` active-marshaling shims.
+let evpCipherExpectedKeyLen (ctxH: int) (ciphH: int) : int =
+    if ciphH <> 0 then
+        match resolveCipherHandle ciphH with
+        | Ok (alg, _) -> ciphKeyLenOf alg
+        | Error _ -> 0
+    else
+        match ensureCiphCtxTable () with
+        | None -> 0
+        | Some tbl ->
+            match cabiValidateHandle tbl ctxH TAG_EVP_CIPH_CTX with
+            | Ok slot -> ciphKeyLenOf ciphCtxSlots.[slot].AlgId
+            | Error _ -> 0
+
+let evpCipherExpectedIvLen (ctxH: int) (ciphH: int) : int =
+    let mutable ivOv = 0
+    let mutable ctxAlg = 0
+    match ensureCiphCtxTable () with
+    | None -> ()
+    | Some tbl ->
+        match cabiValidateHandle tbl ctxH TAG_EVP_CIPH_CTX with
+        | Ok slot ->
+            ivOv <- ciphCtxSlots.[slot].IvLenOverride
+            ctxAlg <- ciphCtxSlots.[slot].AlgId
+        | Error _ -> ()
+    if ciphH <> 0 then
+        match resolveCipherHandle ciphH with
+        | Ok (alg, _) -> ciphIvLenOf alg
+        | Error _ -> 0
+    elif ctxAlg <> 0 then
+        if ivOv > 0 then ivOv else ciphIvLenOf ctxAlg
+    else 0
+
+let evpCipherInitEx (ctxH: int) (ciphH: int) (keyArr: int array) (keyPresent: bool) (ivArr: int array) (ivPresent: bool) (enc: int) : int =
+    match ensureCiphCtxTable () with
+    | None -> pushError ERR_LIB_EVP ERR_R_INIT_FAIL; 0
+    | Some tbl ->
+        match cabiValidateHandle tbl ctxH TAG_EVP_CIPH_CTX with
+        | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+        | Ok slot ->
+            let s = ciphCtxSlots.[slot]
+            let effAlgRes : Result<int * int, int> =
+                if ciphH <> 0 then
+                    match resolveCipherHandle ciphH with
+                    | Error r -> Error r
+                    | Ok (alg, libCtxH) ->
+                        // Full re-init with new cipher
+                        resetCipherCtxSlot s
+                        s.AlgId <- alg
+                        s.LibCtxHandle <- libCtxH
+                        if alg = CIPH_AES_256_CCM then s.TagLen <- 12
+                        Ok (alg, libCtxH)
+                elif s.AlgId <> 0 then
+                    // Re-init on existing cipher resets streaming accumulation state for clean context reuse
+                    zeroizeIntBuf s.Aad
+                    zeroizeIntBuf s.InputBuf
+                    s.Aad <- Array.zeroCreate 0
+                    s.AadLen <- 0
+                    s.InputBuf <- Array.zeroCreate 0
+                    s.InputLen <- 0
+                    s.EmittedLen <- 0
+                    s.DoneInUpdate <- false
+                    s.ExpectedCcmLen <- -1
+                    s.AuthVerified <- 0
+                    s.AuthErrReason <- 0
+                    s.Retired <- false
+                    Ok (s.AlgId, s.LibCtxHandle)
+                else
+                    Error ERR_R_PASSED_NULL_PARAMETER
+            match effAlgRes with
+            | Error r -> pushError ERR_LIB_EVP r; 0
+            | Ok (alg, libCtxH) ->
+                if enc = 1 then s.Encrypting <- true
+                elif enc = 0 then s.Encrypting <- false
+                // SafeSSL has ZERO CBC encryption API (SAFESSL-ADL-12)
+                if alg = CIPH_AES_256_CBC_DEC && s.Encrypting then
+                    pushError ERR_LIB_EVP ERR_R_UNSUPPORTED
+                    0
+                else
+                    match libCtxPolicyOptions libCtxH with
+                    | Error r -> pushError ERR_LIB_EVP r; 0
+                    | Ok opts ->
+                        let (prim, role) = ciphPrimAndRoleOf alg
+                        match Policy.admit opts prim role with
+                        | Error pe -> pushError ERR_LIB_EVP (mapPolicyErrToReason pe); 0
+                        | Ok adm ->
+                            recordLibCtxWarning libCtxH adm.Warning
+                            let kLen = ciphKeyLenOf alg
+                            let defIvLen = ciphIvLenOf alg
+                            let ivLen = if s.IvLenOverride > 0 then s.IvLenOverride else defIvLen
+                            if keyPresent then
+                                if keyArr.Length <> kLen then
+                                    pushError ERR_LIB_EVP ERR_R_PASSED_INVALID_ARGUMENT
+                                    0
+                                else
+                                    let kb : int array = Array.zeroCreate kLen
+                                    let mutable ki = 0
+                                    while ki < kLen do kb.[ki] <- keyArr.[ki] &&& 255; ki <- ki + 1
+                                    zeroizeIntBuf s.Key
+                                    s.Key <- kb
+                                    if not ivPresent || ivLen = 0 then 1
+                                    elif ivArr.Length <> ivLen then
+                                        pushError ERR_LIB_EVP ERR_R_PASSED_INVALID_ARGUMENT
+                                        0
+                                    else
+                                        let ivb : int array = Array.zeroCreate ivLen
+                                        let mutable ii = 0
+                                        while ii < ivLen do ivb.[ii] <- ivArr.[ii] &&& 255; ii <- ii + 1
+                                        zeroizeIntBuf s.Iv
+                                        s.Iv <- ivb
+                                        1
+                            elif not ivPresent || ivLen = 0 then 1
+                            elif ivArr.Length <> ivLen then
+                                pushError ERR_LIB_EVP ERR_R_PASSED_INVALID_ARGUMENT
+                                0
+                            else
+                                let ivb : int array = Array.zeroCreate ivLen
+                                let mutable ii = 0
+                                while ii < ivLen do ivb.[ii] <- ivArr.[ii] &&& 255; ii <- ii + 1
+                                zeroizeIntBuf s.Iv
+                                s.Iv <- ivb
+                                1
+
+let evpCipherCtxCtrl (ctxH: int) (ctrlType: int) (arg: int) (tagBuf: int array) (tagPresent: bool) : int =
+    match ensureCiphCtxTable () with
+    | None -> pushError ERR_LIB_EVP ERR_R_INIT_FAIL; 0
+    | Some tbl ->
+        match cabiValidateHandle tbl ctxH TAG_EVP_CIPH_CTX with
+        | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+        | Ok slot ->
+            let s = ciphCtxSlots.[slot]
+            if ctrlType = EVP_CTRL_AEAD_SET_IVLEN then
+                if arg <= 0 || arg > 64 then pushError ERR_LIB_EVP ERR_R_PASSED_INVALID_ARGUMENT; 0
+                else s.IvLenOverride <- arg; 1
+            elif ctrlType = EVP_CTRL_AEAD_SET_TAG then
+                if arg <= 0 || arg > 16 then pushError ERR_LIB_EVP ERR_R_PASSED_INVALID_ARGUMENT; 0
+                elif not tagPresent then
+                    // CCM tag length setting prior to encryption
+                    s.TagLen <- arg
+                    1
+                elif tagBuf.Length < arg then
+                    pushError ERR_LIB_EVP ERR_R_PASSED_INVALID_ARGUMENT
+                    0
+                else
+                    let tb : int array = Array.zeroCreate arg
+                    let mutable i = 0
+                    while i < arg do tb.[i] <- tagBuf.[i] &&& 255; i <- i + 1
+                    zeroizeIntBuf s.TagBuf
+                    s.TagBuf <- tb
+                    s.TagLen <- arg
+                    s.HasTag <- true
+                    1
+            elif ctrlType = EVP_CTRL_AEAD_GET_TAG then
+                if not s.Encrypting || not s.HasTag || arg <= 0 || arg > s.TagLen || not tagPresent || tagBuf.Length < arg then
+                    pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL
+                    0
+                else
+                    let mutable i = 0
+                    while i < arg do tagBuf.[i] <- s.TagBuf.[i] &&& 255; i <- i + 1
+                    1
+            else
+                pushError ERR_LIB_EVP ERR_R_UNSUPPORTED
+                0
+
+let evpCipherCtxSetPadding (ctxH: int) (pad: int) : int =
+    match ensureCiphCtxTable () with
+    | None -> pushError ERR_LIB_EVP ERR_R_INIT_FAIL; 0
+    | Some tbl ->
+        match cabiValidateHandle tbl ctxH TAG_EVP_CIPH_CTX with
+        | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+        | Ok slot ->
+            ciphCtxSlots.[slot].Padding <- pad <> 0
+            1
+
+let appendBuf (cur: int array) (curLen: int) (extra: int array) (extLen: int) (maxCap: int) : Result<int array * int, int> =
+    if extLen < 0 || curLen + extLen > maxCap then Error ERR_R_PASSED_INVALID_ARGUMENT
+    elif extLen = 0 then Ok (cur, curLen)
+    else
+        let newLen = curLen + extLen
+        let nb : int array = Array.zeroCreate newLen
+        let mutable i = 0
+        while i < curLen do nb.[i] <- cur.[i]; i <- i + 1
+        let mutable k = 0
+        while k < extLen do nb.[curLen + k] <- extra.[k] &&& 255; k <- k + 1
+        Ok (nb, newLen)
+
+let mapSymErrToReason (e: SymmetricError) : int =
+    match e with
+    | PolicyRejected pe -> mapPolicyErrToReason pe
+    | CryptoFailed ce ->
+        match ce with
+        | AuthenticationFailed -> SAFESSL_ERR_R_AUTH_TAG_FAILED
+        | InvalidLength -> ERR_R_PASSED_INVALID_ARGUMENT
+        | _ -> ERR_R_OPERATION_FAIL
+
+let isStreamAeadAlg (alg: int) : bool =
+    alg = CIPH_AES_256_GCM || alg = CIPH_AES_192_GCM || alg = CIPH_AES_128_GCM
+    || alg = CIPH_CHACHA20_POLY1305 || alg = CIPH_XCHACHA20_POLY
+
+let isOneShotAeadAlg (alg: int) : bool =
+    alg = CIPH_AES_256_GCM_SIV || alg = CIPH_AES_256_CCM
+
+let isAnyAeadAlg (alg: int) : bool =
+    isStreamAeadAlg alg || isOneShotAeadAlg alg
+
+let runSymSealOrStream (opts: PolicyOptions) (alg: int) (keyV: ReadOnlyView<int>) (ivV: ReadOnlyView<int>) (aadV: ReadOnlyView<int>) (inV: ReadOnlyView<int>) (outV: View<int>) (tagOutV: View<int>) : Result<SymmetricResult, SymmetricError> =
+    if alg = CIPH_AES_256_GCM then Symmetric.sealAes256GcmInto opts RoleGeneralAead keyV ivV aadV inV outV tagOutV
+    elif alg = CIPH_AES_192_GCM then Symmetric.sealAes192GcmInto opts keyV ivV aadV inV outV tagOutV
+    elif alg = CIPH_AES_256_GCM_SIV then Symmetric.sealAes256GcmSivInto opts keyV ivV aadV inV outV tagOutV
+    elif alg = CIPH_AES_256_CCM then Symmetric.sealAes256CcmInto opts keyV ivV aadV inV outV tagOutV
+    elif alg = CIPH_CHACHA20_POLY1305 then Symmetric.sealChaCha20Poly1305Into opts RoleGeneralAead keyV ivV aadV inV outV tagOutV
+    elif alg = CIPH_XCHACHA20_POLY then Symmetric.sealXChaCha20Poly1305Into opts keyV ivV aadV inV outV tagOutV
+    elif alg = CIPH_AES_256_KW then Symmetric.wrapAes256KwInto opts keyV inV outV
+    elif alg = CIPH_AES_256_KWP then Symmetric.wrapAes256KwpInto opts keyV inV outV
+    elif alg = CIPH_AES_128_GCM then Symmetric.sealAes128GcmInto opts RoleGeneralAead keyV ivV aadV inV outV tagOutV
+    elif alg = CIPH_AES_256_CTR then Symmetric.xorAes256CtrInto opts RoleUnauthenticatedStream keyV ivV inV outV
+    elif alg = CIPH_AES_256_XTS then Symmetric.encryptAes256XtsInto opts keyV ivV inV outV
+    else Error (PolicyRejected ErrTierRedPermanentlyExcluded)
+
+let runSymOpen (opts: PolicyOptions) (alg: int) (pad: bool) (keyV: ReadOnlyView<int>) (ivV: ReadOnlyView<int>) (aadV: ReadOnlyView<int>) (inV: ReadOnlyView<int>) (tagInV: ReadOnlyView<int>) (outV: View<int>) : Result<SymmetricResult, SymmetricError> =
+    if alg = CIPH_AES_256_GCM then Symmetric.openAes256GcmInto opts RoleGeneralAead keyV ivV aadV inV tagInV outV
+    elif alg = CIPH_AES_192_GCM then Symmetric.openAes192GcmInto opts keyV ivV aadV inV tagInV outV
+    elif alg = CIPH_AES_256_GCM_SIV then Symmetric.openAes256GcmSivInto opts keyV ivV aadV inV tagInV outV
+    elif alg = CIPH_AES_256_CCM then Symmetric.openAes256CcmInto opts keyV ivV aadV inV tagInV outV
+    elif alg = CIPH_CHACHA20_POLY1305 then Symmetric.openChaCha20Poly1305Into opts RoleGeneralAead keyV ivV aadV inV tagInV outV
+    elif alg = CIPH_XCHACHA20_POLY then Symmetric.openXChaCha20Poly1305Into opts keyV ivV aadV inV tagInV outV
+    elif alg = CIPH_AES_256_KW then Symmetric.unwrapAes256KwInto opts keyV inV outV
+    elif alg = CIPH_AES_256_KWP then Symmetric.unwrapAes256KwpInto opts keyV inV outV
+    elif alg = CIPH_AES_128_GCM then Symmetric.openAes128GcmInto opts RoleGeneralAead keyV ivV aadV inV tagInV outV
+    elif alg = CIPH_AES_256_CTR then Symmetric.xorAes256CtrInto opts RoleUnauthenticatedStream keyV ivV inV outV
+    elif alg = CIPH_AES_256_XTS then Symmetric.decryptAes256XtsInto opts keyV ivV inV outV
+    elif alg = CIPH_AES_256_CBC_DEC then
+        if pad then Symmetric.decryptAes256CbcPkcs7Into opts keyV ivV inV outV
+        else Symmetric.decryptAes256CbcNoPadInto opts keyV ivV inV outV
+    else Error (PolicyRejected ErrTierRedPermanentlyExcluded)
+
+let copySliceIntoBuf (src: int array) (startIdx: int) (count: int) (dst: int array) : Result<unit, int> =
+    if count <= 0 then Ok ()
+    elif count > dst.Length || startIdx < 0 || startIdx + count > src.Length then Error ERR_R_INTERNAL_ERROR
+    else
+        let mutable i = 0
+        while i < count do
+            dst.[i] <- src.[startIdx + i] &&& 255
+            i <- i + 1
+        Ok ()
+
+let evpCipherUpdate (ctxH: int) (outBuf: int array) (outPresent: bool) (outlCell: int array) (inSnap: int array) (inPresent: bool) (inl: int) : int =
+    require (outlCell.Length >= 1)
+    outlCell.[0] <- 0
+    if inl < 0 || inl > MAX_CIPH_DATA then pushError ERR_LIB_EVP ERR_R_PASSED_INVALID_ARGUMENT; 0
+    else
+        match ensureCiphCtxTable () with
+        | None -> pushError ERR_LIB_EVP ERR_R_INIT_FAIL; 0
+        | Some tbl ->
+            match cabiValidateHandle tbl ctxH TAG_EVP_CIPH_CTX with
+            | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+            | Ok slot ->
+                let s = ciphCtxSlots.[slot]
+                if s.AlgId = 0 || s.Retired || s.Key.Length = 0 then
+                    pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL
+                    0
+                elif not outPresent && not inPresent then
+                    // CCM total plaintext length declaration (`EVP_EncryptUpdate(ctx, NULL, &outl, NULL, totalLen)`)
+                    // Strictly restricted to AES-256-CCM prior to any plaintext/ciphertext processing.
+                    if s.AlgId <> CIPH_AES_256_CCM || s.DoneInUpdate || s.InputLen > 0 then
+                        pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL
+                        0
+                    else
+                        s.ExpectedCcmLen <- inl
+                        outlCell.[0] <- inl
+                        1
+                elif not outPresent then
+                    // AAD update (`out == NULL`): MUST precede plaintext/ciphertext data (OpenSSL AEAD contract)
+                    if s.DoneInUpdate || s.InputLen > 0 then
+                        pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL
+                        0
+                    elif inl = 0 then
+                        outlCell.[0] <- 0
+                        1
+                    elif inSnap.Length < inl then
+                        pushError ERR_LIB_EVP ERR_R_PASSED_NULL_PARAMETER
+                        0
+                    else
+                        match appendBuf s.Aad s.AadLen inSnap inl MAX_CIPH_DATA with
+                        | Error r -> pushError ERR_LIB_EVP r; 0
+                        | Ok (nb, nl) ->
+                            zeroizeIntBuf s.Aad
+                            s.Aad <- nb
+                            s.AadLen <- nl
+                            outlCell.[0] <- inl
+                            1
+                elif inl > 0 && (not inPresent || inSnap.Length < inl) then
+                    pushError ERR_LIB_EVP ERR_R_PASSED_NULL_PARAMETER
+                    0
+                else
+                    let alg = s.AlgId
+                    let isSingleShotMode =
+                        alg = CIPH_AES_256_GCM_SIV || alg = CIPH_AES_256_CCM
+                        || alg = CIPH_AES_256_KW || alg = CIPH_AES_256_KWP || alg = CIPH_AES_256_XTS
+                    if isSingleShotMode && s.DoneInUpdate then
+                        // Single-shot modes MUST NOT accept a second data Update (prevents caller buffer overflow)
+                        s.Retired <- true
+                        pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL
+                        0
+                    elif alg = CIPH_AES_256_CCM && s.ExpectedCcmLen >= 0 && inl <> s.ExpectedCcmLen then
+                        s.Retired <- true
+                        pushError ERR_LIB_EVP ERR_R_PASSED_INVALID_ARGUMENT
+                        0
+                    elif inl = 0 && not isSingleShotMode then
+                        // Zero-length streaming data update preserves accumulated state intact
+                        outlCell.[0] <- 0
+                        1
+                    else
+                    // Input was already snapshotted by Farscape before any writeback (in-place `out == in` safe).
+                    let prevLen = s.InputLen
+                    match appendBuf s.InputBuf prevLen inSnap inl MAX_CIPH_DATA with
+                    | Error r -> pushError ERR_LIB_EVP r; 0
+                    | Ok (nb, newLen) ->
+                        if inl > 0 then
+                            zeroizeIntBuf s.InputBuf
+                            s.InputBuf <- nb
+                            s.InputLen <- newLen
+                        match libCtxPolicyOptions s.LibCtxHandle with
+                        | Error r -> pushError ERR_LIB_EVP r; 0
+                        | Ok opts ->
+                            let keyV = View.asReadOnly (View.ofArray s.Key)
+                            let ivV = View.asReadOnly (View.ofArray s.Iv)
+                            let aadV = View.asReadOnly (View.ofArray s.Aad)
+                            let inV = View.asReadOnly (View.ofArray s.InputBuf)
+                            if s.Encrypting then
+                                let outCap =
+                                    if alg = CIPH_AES_256_KW then newLen + 8
+                                    elif alg = CIPH_AES_256_KWP then ((newLen + 7) / 8) * 8 + 8
+                                    else newLen
+                                let fullOut : int array = Array.zeroCreate outCap
+                                let tagOut : int array = Array.zeroCreate (if s.TagLen > 0 then s.TagLen else 16)
+                                let symRes = runSymSealOrStream opts alg keyV ivV aadV inV (View.ofArray fullOut) (View.ofArray tagOut)
+                                match symRes with
+                                | Error se ->
+                                    zeroizeIntBuf fullOut
+                                    zeroizeIntBuf tagOut
+                                    s.Retired <- true
+                                    pushError ERR_LIB_EVP (mapSymErrToReason se)
+                                    0
+                                | Ok sr ->
+                                    recordLibCtxWarning s.LibCtxHandle sr.Admission.Warning
+                                    if isAnyAeadAlg alg then
+                                        zeroizeIntBuf s.TagBuf
+                                        s.TagBuf <- tagOut
+                                        s.HasTag <- true
+                                    else
+                                        zeroizeIntBuf tagOut
+                                    let emitStart = s.EmittedLen
+                                    let emitCnt = sr.BytesWritten - emitStart
+                                    let wr =
+                                        if emitCnt > 0 then copySliceIntoBuf fullOut emitStart emitCnt outBuf
+                                        else Ok ()
+                                    zeroizeIntBuf fullOut
+                                    match wr with
+                                    | Error r -> s.Retired <- true; pushError ERR_LIB_EVP r; 0
+                                    | Ok () ->
+                                        s.EmittedLen <- sr.BytesWritten
+                                        s.DoneInUpdate <- true
+                                        outlCell.[0] <- if emitCnt > 0 then emitCnt else 0
+                                        1
+                            elif alg = CIPH_AES_256_CBC_DEC then
+                                // Hold back the last 16-byte block when PKCS#7 padding is enabled so
+                                // `EVP_DecryptFinal_ex` writes at most 16 bytes (<= EVP_MAX_BLOCK_LENGTH).
+                                let emitEnd =
+                                    if s.Padding then
+                                        if newLen > 16 then ((newLen - 1) / 16) * 16 else 0
+                                    else
+                                        (newLen / 16) * 16
+                                if emitEnd <= s.EmittedLen then
+                                    outlCell.[0] <- 0
+                                    1
+                                else
+                                    let prefixIn : int array = Array.zeroCreate emitEnd
+                                    let mutable pi = 0
+                                    while pi < emitEnd do prefixIn.[pi] <- s.InputBuf.[pi]; pi <- pi + 1
+                                    let prefixOut : int array = Array.zeroCreate emitEnd
+                                    let symRes = Symmetric.decryptAes256CbcNoPadInto opts keyV ivV (View.asReadOnly (View.ofArray prefixIn)) (View.ofArray prefixOut)
+                                    zeroizeIntBuf prefixIn
+                                    match symRes with
+                                    | Error se ->
+                                        zeroizeIntBuf prefixOut
+                                        s.Retired <- true
+                                        pushError ERR_LIB_EVP (mapSymErrToReason se)
+                                        0
+                                    | Ok sr ->
+                                        recordLibCtxWarning s.LibCtxHandle sr.Admission.Warning
+                                        let emitCnt = emitEnd - s.EmittedLen
+                                        let wr = copySliceIntoBuf prefixOut s.EmittedLen emitCnt outBuf
+                                        zeroizeIntBuf prefixOut
+                                        match wr with
+                                        | Error r -> s.Retired <- true; pushError ERR_LIB_EVP r; 0
+                                        | Ok () ->
+                                            s.EmittedLen <- emitEnd
+                                            outlCell.[0] <- emitCnt
+                                            1
+                            elif isStreamAeadAlg alg then
+                                // Streaming AEAD decrypt (OpenSSL 3.5 contract): emit `inl` keystream-decrypted
+                                // chunk bytes in Update; tag authentication is ALWAYS enforced in `EVP_DecryptFinal_ex`.
+                                let fullOut : int array = Array.zeroCreate newLen
+                                let dummyTag : int array = Array.zeroCreate 16
+                                let symRes = runSymSealOrStream opts alg keyV ivV aadV inV (View.ofArray fullOut) (View.ofArray dummyTag)
+                                zeroizeIntBuf dummyTag
+                                match symRes with
+                                | Error se ->
+                                    zeroizeIntBuf fullOut
+                                    s.Retired <- true
+                                    pushError ERR_LIB_EVP (mapSymErrToReason se)
+                                    0
+                                | Ok sr ->
+                                    recordLibCtxWarning s.LibCtxHandle sr.Admission.Warning
+                                    let emitStart = s.EmittedLen
+                                    let emitCnt = sr.BytesWritten - emitStart
+                                    let wr =
+                                        if emitCnt > 0 then copySliceIntoBuf fullOut emitStart emitCnt outBuf
+                                        else Ok ()
+                                    zeroizeIntBuf fullOut
+                                    match wr with
+                                    | Error r -> s.Retired <- true; pushError ERR_LIB_EVP r; 0
+                                    | Ok () ->
+                                        s.EmittedLen <- sr.BytesWritten
+                                        s.AuthVerified <- 0
+                                        s.DoneInUpdate <- true
+                                        outlCell.[0] <- if emitCnt > 0 then emitCnt else 0
+                                        1
+                            else
+                                // Single-shot decrypt modes (GCM-SIV, CCM, KW, KWP, CTR, XTS)
+                                let outCap =
+                                    if alg = CIPH_AES_256_KW || alg = CIPH_AES_256_KWP then (if newLen >= 8 then newLen - 8 else 0)
+                                    else newLen
+                                let exactOut : int array = Array.zeroCreate outCap
+                                let tagInV = View.asReadOnly (View.ofArray s.TagBuf)
+                                let symRes = runSymOpen opts alg s.Padding keyV ivV aadV inV tagInV (View.ofArray exactOut)
+                                match symRes with
+                                | Error se ->
+                                    zeroizeIntBuf exactOut
+                                    let rsn = mapSymErrToReason se
+                                    if alg = CIPH_AES_256_CCM then
+                                        // OpenSSL 3.5 CCM contract: authentication failure fails immediately in DecryptUpdate
+                                        // and retires the context with ZERO unauthenticated plaintext emitted.
+                                        s.Retired <- true
+                                        s.DoneInUpdate <- true
+                                        outlCell.[0] <- 0
+                                        pushError ERR_LIB_EVP rsn
+                                        0
+                                    elif alg = CIPH_AES_256_GCM_SIV then
+                                        // GCM-SIV: retire Update against second calls, defer Final failure with 0 bytes written
+                                        s.AuthVerified <- -1
+                                        s.AuthErrReason <- rsn
+                                        s.DoneInUpdate <- true
+                                        outlCell.[0] <- 0
+                                        1
+                                    else
+                                        s.Retired <- true
+                                        pushError ERR_LIB_EVP rsn
+                                        0
+                                | Ok sr ->
+                                    recordLibCtxWarning s.LibCtxHandle sr.Admission.Warning
+                                    let emitStart = s.EmittedLen
+                                    let emitCnt = sr.BytesWritten - emitStart
+                                    let wr =
+                                        if emitCnt > 0 then copySliceIntoBuf exactOut emitStart emitCnt outBuf
+                                        else Ok ()
+                                    zeroizeIntBuf exactOut
+                                    match wr with
+                                    | Error r -> s.Retired <- true; pushError ERR_LIB_EVP r; 0
+                                    | Ok () ->
+                                        s.EmittedLen <- sr.BytesWritten
+                                        s.AuthVerified <- 1
+                                        s.DoneInUpdate <- true
+                                        outlCell.[0] <- if emitCnt > 0 then emitCnt else 0
+                                        1
+
+let evpCipherFinalEx (ctxH: int) (outBuf: int array) (outlCell: int array) : int =
+    require (outlCell.Length >= 1)
+    outlCell.[0] <- 0
+    match ensureCiphCtxTable () with
+    | None -> pushError ERR_LIB_EVP ERR_R_INIT_FAIL; 0
+    | Some tbl ->
+        match cabiValidateHandle tbl ctxH TAG_EVP_CIPH_CTX with
+        | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+        | Ok slot ->
+            let s = ciphCtxSlots.[slot]
+            if s.AlgId = 0 || s.Retired || s.Key.Length = 0 then
+                pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL
+                0
+            else
+                match libCtxPolicyOptions s.LibCtxHandle with
+                | Error r -> pushError ERR_LIB_EVP r; 0
+                | Ok opts ->
+                    let alg = s.AlgId
+                    let keyV = View.asReadOnly (View.ofArray s.Key)
+                    let ivV = View.asReadOnly (View.ofArray s.Iv)
+                    let aadV = View.asReadOnly (View.ofArray s.Aad)
+                    let inV = View.asReadOnly (View.ofArray s.InputBuf)
+                    if s.Encrypting then
+                        if s.DoneInUpdate then
+                            s.Retired <- true
+                            zeroizeIntBuf s.InputBuf
+                            s.InputLen <- 0
+                            outlCell.[0] <- 0
+                            1
+                        else
+                            // 0-byte AAD-only encryption (Update was never called with data)
+                            let emptyOut : int array = Array.zeroCreate 0
+                            let tagOut : int array = Array.zeroCreate (if s.TagLen > 0 then s.TagLen else 16)
+                            let symRes = runSymSealOrStream opts alg keyV ivV aadV inV (View.ofArray emptyOut) (View.ofArray tagOut)
+                            s.Retired <- true
+                            zeroizeIntBuf s.InputBuf
+                            s.InputLen <- 0
+                            match symRes with
+                            | Error se ->
+                                zeroizeIntBuf tagOut
+                                pushError ERR_LIB_EVP (mapSymErrToReason se)
+                                0
+                            | Ok sr ->
+                                recordLibCtxWarning s.LibCtxHandle sr.Admission.Warning
+                                if isAnyAeadAlg alg then
+                                    zeroizeIntBuf s.TagBuf
+                                    s.TagBuf <- tagOut
+                                    s.HasTag <- true
+                                else
+                                    zeroizeIntBuf tagOut
+                                outlCell.[0] <- 0
+                                1
+                    elif alg = CIPH_AES_256_CBC_DEC then
+                        // Finalize remaining <= 16 bytes (at most 1 AES block, strictly <= EVP_MAX_BLOCK_LENGTH)
+                        let fullOut : int array = Array.zeroCreate s.InputLen
+                        let tagInV = View.asReadOnly (View.ofArray s.TagBuf)
+                        let symRes = runSymOpen opts alg s.Padding keyV ivV aadV inV tagInV (View.ofArray fullOut)
+                        s.Retired <- true
+                        zeroizeIntBuf s.InputBuf
+                        s.InputLen <- 0
+                        match symRes with
+                        | Error se ->
+                            zeroizeIntBuf fullOut
+                            pushError ERR_LIB_EVP (mapSymErrToReason se)
+                            0
+                        | Ok sr ->
+                            recordLibCtxWarning s.LibCtxHandle sr.Admission.Warning
+                            let rem = sr.BytesWritten - s.EmittedLen
+                            if rem < 0 || rem > 16 then
+                                zeroizeIntBuf fullOut
+                                pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR
+                                0
+                            else
+                            let wr =
+                                if rem > 0 then copySliceIntoBuf fullOut s.EmittedLen rem outBuf
+                                else Ok ()
+                            zeroizeIntBuf fullOut
+                            match wr with
+                            | Error r -> pushError ERR_LIB_EVP r; 0
+                            | Ok () ->
+                                outlCell.[0] <- rem
+                                1
+                    elif isStreamAeadAlg alg then
+                        // Authenticate accumulated (AAD, ciphertext, tag) via SafeSSL.Symmetric; writes 0 bytes!
+                        let verifyOut : int array = Array.zeroCreate s.InputLen
+                        let tagInV = View.asReadOnly (View.ofArray s.TagBuf)
+                        let symRes = runSymOpen opts alg false keyV ivV aadV inV tagInV (View.ofArray verifyOut)
+                        zeroizeIntBuf verifyOut
+                        s.Retired <- true
+                        zeroizeIntBuf s.InputBuf
+                        s.InputLen <- 0
+                        match symRes with
+                        | Error se ->
+                            pushError ERR_LIB_EVP (mapSymErrToReason se)
+                            0
+                        | Ok sr ->
+                            recordLibCtxWarning s.LibCtxHandle sr.Admission.Warning
+                            outlCell.[0] <- 0
+                            1
+                    else
+                        // Single-shot decrypt modes (GCM-SIV, CCM, KW, KWP, CTR, XTS)
+                        let authState = s.AuthVerified
+                        let authErr = s.AuthErrReason
+                        let wasDone = s.DoneInUpdate
+                        if wasDone then
+                            s.Retired <- true
+                            zeroizeIntBuf s.InputBuf
+                            s.InputLen <- 0
+                            if authState < 0 then
+                                pushError ERR_LIB_EVP (if authErr <> 0 then authErr else SAFESSL_ERR_R_AUTH_TAG_FAILED)
+                                0
+                            else
+                                outlCell.[0] <- 0
+                                1
+                        else
+                            // 0-byte AAD-only single-shot decrypt
+                            let emptyOut : int array = Array.zeroCreate 0
+                            let tagInV = View.asReadOnly (View.ofArray s.TagBuf)
+                            let symRes = runSymOpen opts alg false keyV ivV aadV inV tagInV (View.ofArray emptyOut)
+                            s.Retired <- true
+                            zeroizeIntBuf s.InputBuf
+                            s.InputLen <- 0
+                            match symRes with
+                            | Error se ->
+                                pushError ERR_LIB_EVP (mapSymErrToReason se)
+                                0
+                            | Ok sr ->
+                                recordLibCtxWarning s.LibCtxHandle sr.Admission.Warning
+                                outlCell.[0] <- 0
+                                1
+
+// =========================================================================
+// 4. EVP_MAC & EVP_MAC_CTX (HMAC, KMAC128/256, BLAKE3-MAC, AES-256-CMAC)
+// =========================================================================
+
+let literal MAC_HMAC_SHA256 = 1
+let literal MAC_HMAC_SHA384 = 2
+let literal MAC_HMAC_SHA512 = 3
+let literal MAC_KMAC128     = 4
+let literal MAC_KMAC256     = 5
+let literal MAC_BLAKE3      = 6
+let literal MAC_AES256_CMAC = 7
+
+let literal MAC_FETCH_CAP = 64
+let macFetchInit : int array = Array.zeroCreate 1
+let macFetchTbl : option<HandleTable> array = Array.create 1 None
+let macFetchAlg : int array = Array.zeroCreate MAC_FETCH_CAP
+let macFetchCtx : int array = Array.zeroCreate MAC_FETCH_CAP
+
+let ensureMacFetchTable () : option<HandleTable> =
+    if Atomic.Acquire.loadAt macFetchInit 0 = 2 then macFetchTbl.[0]
+    else
+        if Atomic.SeqCst.compareExchangeAt macFetchInit 0 0 1 = 0 then
+            match CAbi.createTable MAC_FETCH_CAP with
+            | Ok t -> macFetchTbl.[0] <- Some t; registerHandleTable TAG_EVP_MAC t
+            | Error _ -> ()
+            Atomic.Release.storeAt macFetchInit 0 2
+        else
+            while Atomic.Acquire.loadAt macFetchInit 0 <> 2 do ()
+        macFetchTbl.[0]
+
+let parseMacAlg (name: string) (subalg: string) : int =
+    let u = toUpperAscii name
+    let s = toUpperAscii subalg
+    if u = "HMAC" then
+        if s = "SHA384" || s = "SHA2-384" || s = "SHA-384" then MAC_HMAC_SHA384
+        elif s = "SHA512" || s = "SHA2-512" || s = "SHA-512" then MAC_HMAC_SHA512
+        elif s = "" || s = "SHA256" || s = "SHA2-256" || s = "SHA-256" then MAC_HMAC_SHA256
+        else 0
+    elif u = "HMAC-SHA256" then MAC_HMAC_SHA256
+    elif u = "HMAC-SHA384" then MAC_HMAC_SHA384
+    elif u = "HMAC-SHA512" then MAC_HMAC_SHA512
+    elif u = "KMAC128" || u = "KMAC-128" then MAC_KMAC128
+    elif u = "KMAC256" || u = "KMAC-256" then MAC_KMAC256
+    elif u = "BLAKE3" || u = "BLAKE3-MAC" then MAC_BLAKE3
+    elif u = "CMAC" || u = "AES-256-CMAC" then
+        if s = "" || s = "AES-256-CBC" || s = "AES-256" || s = "AES256" then MAC_AES256_CMAC
+        else 0
+    else 0
+
+let macPrimOf (alg: int) : CorePrimitive =
+    if alg = MAC_HMAC_SHA256 then PrimHmacSha256
+    elif alg = MAC_HMAC_SHA384 then PrimHmacSha384
+    elif alg = MAC_HMAC_SHA512 then PrimHmacSha512
+    elif alg = MAC_KMAC128 then PrimKmac128
+    elif alg = MAC_KMAC256 then PrimKmac256
+    elif alg = MAC_BLAKE3 then PrimBlake3
+    else PrimAes256Cmac
+
+let macDefaultSizeOf (alg: int) : int =
+    if alg = MAC_HMAC_SHA256 || alg = MAC_KMAC128 || alg = MAC_BLAKE3 then 32
+    elif alg = MAC_HMAC_SHA384 then 48
+    elif alg = MAC_HMAC_SHA512 || alg = MAC_KMAC256 then 64
+    elif alg = MAC_AES256_CMAC then 16
+    else 0
+
+let evpMacFetch (ctxH: int) (name: string) (_prop: string) : int =
+    match libCtxPolicyOptions ctxH with
+    | Error r -> pushError ERR_LIB_EVP r; 0
+    | Ok _ ->
+        let alg = parseMacAlg name ""
+        if alg = 0 then pushError ERR_LIB_EVP ERR_R_UNSUPPORTED; 0
+        else
+            match ensureMacFetchTable () with
+            | None -> pushError ERR_LIB_EVP ERR_R_INIT_FAIL; 0
+            | Some tbl ->
+                match cabiAllocHandle tbl TAG_EVP_MAC with
+                | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+                | Ok h ->
+                    match cabiValidateHandle tbl h TAG_EVP_MAC with
+                    | Ok slot ->
+                        macFetchAlg.[slot] <- alg
+                        macFetchCtx.[slot] <- ctxH
+                        h
+                    | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+
+let evpMacFree (h: int) : unit =
+    if h <> 0 then
+        match ensureMacFetchTable () with
+        | None -> ()
+        | Some tbl ->
+            match cabiValidateHandle tbl h TAG_EVP_MAC with
+            | Ok slot ->
+                macFetchAlg.[slot] <- 0
+                macFetchCtx.[slot] <- 0
+                let _ = cabiFreeHandle tbl h TAG_EVP_MAC
+                ()
+            | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he)
+
+let literal MAC_CTX_CAP = 128
+type MacCtxSlot = {
+    mutable BaseAlg: int
+    mutable EffAlg: int
+    mutable LibCtxHandle: int
+    mutable OutLen: int
+    mutable Retired: bool
+    mutable Key: int array
+    mutable Custom: int array
+    mutable Data: int array
+    mutable DataLen: int
+}
+
+let mkEmptyMacCtx () : MacCtxSlot =
+    { BaseAlg = 0; EffAlg = 0; LibCtxHandle = 0; OutLen = 0; Retired = false; Key = Array.zeroCreate 0; Custom = Array.zeroCreate 0; Data = Array.zeroCreate 0; DataLen = 0 }
+
+let macCtxInit : int array = Array.zeroCreate 1
+let macCtxTbl : option<HandleTable> array = Array.create 1 None
+let macCtxSlots : MacCtxSlot array = Array.create MAC_CTX_CAP (mkEmptyMacCtx ())
+
+let ensureMacCtxTable () : option<HandleTable> =
+    if Atomic.Acquire.loadAt macCtxInit 0 = 2 then macCtxTbl.[0]
+    else
+        if Atomic.SeqCst.compareExchangeAt macCtxInit 0 0 1 = 0 then
+            match CAbi.createTable MAC_CTX_CAP with
+            | Ok t -> macCtxTbl.[0] <- Some t; registerHandleTable TAG_EVP_MAC_CTX t
+            | Error _ -> ()
+            let mutable i = 0
+            while i < MAC_CTX_CAP do macCtxSlots.[i] <- mkEmptyMacCtx (); i <- i + 1
+            Atomic.Release.storeAt macCtxInit 0 2
+        else
+            while Atomic.Acquire.loadAt macCtxInit 0 <> 2 do ()
+        macCtxTbl.[0]
+
+let resetMacCtxSlot (s: MacCtxSlot) : unit =
+    zeroizeIntBuf s.Key
+    zeroizeIntBuf s.Custom
+    zeroizeIntBuf s.Data
+    s.BaseAlg <- 0; s.EffAlg <- 0; s.LibCtxHandle <- 0; s.OutLen <- 0; s.Retired <- false
+    s.Key <- Array.zeroCreate 0; s.Custom <- Array.zeroCreate 0; s.Data <- Array.zeroCreate 0; s.DataLen <- 0
+
+let evpMacCtxNew (macH: int) : int =
+    match ensureMacFetchTable () with
+    | None -> pushError ERR_LIB_EVP ERR_R_INIT_FAIL; 0
+    | Some mTbl ->
+        match cabiValidateHandle mTbl macH TAG_EVP_MAC with
+        | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+        | Ok mSlot ->
+            let alg = macFetchAlg.[mSlot]
+            let libCtxH = macFetchCtx.[mSlot]
+            match ensureMacCtxTable () with
+            | None -> pushError ERR_LIB_EVP ERR_R_INIT_FAIL; 0
+            | Some cTbl ->
+                match cabiAllocHandle cTbl TAG_EVP_MAC_CTX with
+                | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+                | Ok h ->
+                    match cabiValidateHandle cTbl h TAG_EVP_MAC_CTX with
+                    | Ok cSlot ->
+                        let s = mkEmptyMacCtx ()
+                        s.BaseAlg <- alg
+                        s.EffAlg <- alg
+                        s.LibCtxHandle <- libCtxH
+                        s.OutLen <- macDefaultSizeOf alg
+                        macCtxSlots.[cSlot] <- s
+                        h
+                    | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+
+let evpMacCtxFree (ctxH: int) : unit =
+    if ctxH <> 0 then
+        match ensureMacCtxTable () with
+        | None -> ()
+        | Some tbl ->
+            match cabiValidateHandle tbl ctxH TAG_EVP_MAC_CTX with
+            | Ok slot ->
+                resetMacCtxSlot macCtxSlots.[slot]
+                let _ = cabiFreeHandle tbl ctxH TAG_EVP_MAC_CTX
+                ()
+            | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he)
+
+let evpMacCtxGetSize (ctxH: int) : int =
+    match ensureMacCtxTable () with
+    | None -> 0
+    | Some tbl ->
+        match cabiValidateHandle tbl ctxH TAG_EVP_MAC_CTX with
+        | Ok slot -> macCtxSlots.[slot].OutLen
+        | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+
+let macInitInternal (ctxH: int) (subAlgStr: string) (keyIn: int array) (customIn: int array) (outLenReq: int) : int =
+    match ensureMacCtxTable () with
+    | None -> pushError ERR_LIB_EVP ERR_R_INIT_FAIL; 0
+    | Some tbl ->
+        match cabiValidateHandle tbl ctxH TAG_EVP_MAC_CTX with
+        | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+        | Ok slot ->
+            let s = macCtxSlots.[slot]
+            let effAlg =
+                if subAlgStr.Length > 0 && s.BaseAlg = MAC_HMAC_SHA256 then
+                    parseMacAlg "HMAC" subAlgStr
+                else s.BaseAlg
+            if effAlg = 0 then pushError ERR_LIB_EVP ERR_R_UNSUPPORTED; 0
+            else
+                match libCtxPolicyOptions s.LibCtxHandle with
+                | Error r -> pushError ERR_LIB_EVP r; 0
+                | Ok opts ->
+                    match Policy.admit opts (macPrimOf effAlg) RoleMacOrKdf with
+                    | Error pe -> pushError ERR_LIB_EVP (mapPolicyErrToReason pe); 0
+                    | Ok adm ->
+                        recordLibCtxWarning s.LibCtxHandle adm.Warning
+                        // Copy key and custom into owned slot arrays because Farscape scrubs transient staging buffers on return.
+                        let kb : int array = Array.zeroCreate keyIn.Length
+                        let mutable ki = 0
+                        while ki < keyIn.Length do kb.[ki] <- keyIn.[ki] &&& 255; ki <- ki + 1
+                        let cb : int array = Array.zeroCreate customIn.Length
+                        let mutable ci = 0
+                        while ci < customIn.Length do cb.[ci] <- customIn.[ci] &&& 255; ci <- ci + 1
+                        zeroizeIntBuf s.Key
+                        zeroizeIntBuf s.Custom
+                        zeroizeIntBuf s.Data
+                        s.EffAlg <- effAlg
+                        s.Key <- kb
+                        s.Custom <- cb
+                        s.Data <- Array.zeroCreate 0
+                        s.DataLen <- 0
+                        s.Retired <- false
+                        s.OutLen <- if outLenReq > 0 then outLenReq else macDefaultSizeOf effAlg
+                        1
+
+let evpMacInitWithParams (ctxH: int) (defaultSubAlg: string) (keyIn: int array) (_keyLen: int) (mp: OsslMacParsed) : int =
+    let effSub = if mp.SubAlg.Length > 0 then mp.SubAlg else defaultSubAlg
+    macInitInternal ctxH effSub keyIn mp.Custom mp.OutReq
+
+let evpMacInit (ctxH: int) (keyIn: int array) (keyLen: int) (mp: OsslMacParsed) : int =
+    evpMacInitWithParams ctxH "" keyIn keyLen mp
+
+let safesslMacInitEx (ctxH: int) (subS: string) (keyIn: int array) (_keyLen: int) (customIn: int array) (_customLen: int) (outLen: int) : int =
+    macInitInternal ctxH subS keyIn customIn outLen
+
+let evpMacUpdate (ctxH: int) (dataSnap: int array) (dataLen: int) : int =
+    if dataLen < 0 || dataLen > dataSnap.Length || dataLen > MAX_MD_ACCUM then pushError ERR_LIB_EVP ERR_R_PASSED_INVALID_ARGUMENT; 0
+    else
+        match ensureMacCtxTable () with
+        | None -> pushError ERR_LIB_EVP ERR_R_INIT_FAIL; 0
+        | Some tbl ->
+            match cabiValidateHandle tbl ctxH TAG_EVP_MAC_CTX with
+            | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+            | Ok slot ->
+                let s = macCtxSlots.[slot]
+                if s.Retired || s.EffAlg = 0 then pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL; 0
+                elif dataLen = 0 then 1
+                else
+                    match appendBuf s.Data s.DataLen dataSnap dataLen MAX_MD_ACCUM with
+                    | Error r -> pushError ERR_LIB_EVP r; 0
+                    | Ok (nb, nl) ->
+                        zeroizeIntBuf s.Data
+                        s.Data <- nb
+                        s.DataLen <- nl
+                        1
+
+let evpMacFinal (ctxH: int) (outBuf: int array) (outPresent: bool) (outlCell: int array) (outSize: int) : int =
+    require (outlCell.Length >= 1)
+    outlCell.[0] <- 0
+    match ensureMacCtxTable () with
+    | None -> pushError ERR_LIB_EVP ERR_R_INIT_FAIL; 0
+    | Some tbl ->
+        match cabiValidateHandle tbl ctxH TAG_EVP_MAC_CTX with
+        | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+        | Ok slot ->
+            let s = macCtxSlots.[slot]
+            if s.Retired || s.EffAlg = 0 then pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL; 0
+            elif not outPresent then
+                outlCell.[0] <- s.OutLen
+                1
+            elif outSize < s.OutLen || outBuf.Length < s.OutLen || s.OutLen <= 0 || s.OutLen > 128 then
+                pushError ERR_LIB_EVP ERR_R_PASSED_INVALID_ARGUMENT
+                0
+            else
+                match libCtxPolicyOptions s.LibCtxHandle with
+                | Error r -> pushError ERR_LIB_EVP r; 0
+                | Ok opts ->
+                    let tmp : int array = Array.zeroCreate s.OutLen
+                    let kv = View.asReadOnly (View.ofArray s.Key)
+                    let dv = View.asReadOnly (View.ofArray s.Data)
+                    let cv = View.asReadOnly (View.ofArray s.Custom)
+                    let ov = View.ofArray tmp
+                    let ok =
+                        if s.EffAlg = MAC_HMAC_SHA256 then
+                            match HmacSha256.computeInto kv dv ov with | Ok () -> true | Error _ -> false
+                        elif s.EffAlg = MAC_HMAC_SHA384 then
+                            match HmacSha384.computeInto kv dv ov with | Ok () -> true | Error _ -> false
+                        elif s.EffAlg = MAC_HMAC_SHA512 then
+                            match HmacSha512.computeInto kv dv ov with | Ok () -> true | Error _ -> false
+                        elif s.EffAlg = MAC_KMAC128 then
+                            match Kmac.mac128Into kv cv dv ov with | Ok () -> true | Error _ -> false
+                        elif s.EffAlg = MAC_KMAC256 then
+                            match Kmac.mac256Into kv cv dv ov with | Ok () -> true | Error _ -> false
+                        elif s.EffAlg = MAC_BLAKE3 then
+                            match Blake3.keyedHashInto kv dv ov with | Ok () -> true | Error _ -> false
+                        elif s.EffAlg = MAC_AES256_CMAC then
+                            match Symmetric.macAes256CmacInto opts kv dv ov with | Ok _ -> true | Error _ -> false
+                        else false
+                    s.Retired <- true
+                    zeroizeIntBuf s.Data
+                    s.DataLen <- 0
+                    if not ok then
+                        zeroizeIntBuf tmp
+                        pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL
+                        0
+                    else
+                        let mutable i = 0
+                        while i < s.OutLen do outBuf.[i] <- tmp.[i] &&& 255; i <- i + 1
+                        zeroizeIntBuf tmp
+                        outlCell.[0] <- s.OutLen
+                        1
+
+let evpQMac (libCtxH: int) (name: string) (prop: string) (subS: string) (mp: OsslMacParsed) (keyIn: int array) (keyLen: int) (dataIn: int array) (dataLen: int) (outBuf: int array) (outPresent: bool) (outSize: int) (outLenCell: int array) : int =
+    require (outLenCell.Length >= 1)
+    // Upstream OpenSSL 3.5 contract: *outlen = 0 on failure; Farscape return_out_param returns `out` iff `_res = 1`.
+    outLenCell.[0] <- 0
+    if not outPresent then
+        pushError ERR_LIB_EVP ERR_R_PASSED_NULL_PARAMETER
+        0
+    else
+        let macH = evpMacFetch libCtxH name prop
+        if macH = 0 then 0
+        else
+            let ctxH = evpMacCtxNew macH
+            if ctxH = 0 then evpMacFree macH; 0
+            else
+                let ok1 = evpMacInitWithParams ctxH subS keyIn keyLen mp
+                let ok2 = if ok1 = 1 then evpMacUpdate ctxH dataIn dataLen else 0
+                let ok3 = if ok2 = 1 then evpMacFinal ctxH outBuf outPresent outLenCell outSize else 0
+                evpMacCtxFree ctxH
+                evpMacFree macH
+                ok3
+
+// =========================================================================
+// 5. EVP_KDF & Password KDFs (HKDF, BLAKE3-KDF, Argon2id, scrypt, PBKDF2)
+// =========================================================================
+
+let literal KDF_HKDF     = 1
+let literal KDF_BLAKE3   = 2
+let literal KDF_ARGON2ID = 3
+let literal KDF_SCRYPT   = 4
+let literal KDF_PBKDF2   = 5
+
+let literal KDF_FETCH_CAP = 64
+let kdfFetchInit : int array = Array.zeroCreate 1
+let kdfFetchTbl : option<HandleTable> array = Array.create 1 None
+let kdfFetchAlg : int array = Array.zeroCreate KDF_FETCH_CAP
+let kdfFetchCtx : int array = Array.zeroCreate KDF_FETCH_CAP
+
+let ensureKdfFetchTable () : option<HandleTable> =
+    if Atomic.Acquire.loadAt kdfFetchInit 0 = 2 then kdfFetchTbl.[0]
+    else
+        if Atomic.SeqCst.compareExchangeAt kdfFetchInit 0 0 1 = 0 then
+            match CAbi.createTable KDF_FETCH_CAP with
+            | Ok t -> kdfFetchTbl.[0] <- Some t; registerHandleTable TAG_EVP_KDF t
+            | Error _ -> ()
+            Atomic.Release.storeAt kdfFetchInit 0 2
+        else
+            while Atomic.Acquire.loadAt kdfFetchInit 0 <> 2 do ()
+        kdfFetchTbl.[0]
+
+let kdfCtxInit : int array = Array.zeroCreate 1
+let kdfCtxTbl : option<HandleTable> array = Array.create 1 None
+let kdfCtxAlg : int array = Array.zeroCreate KDF_FETCH_CAP
+let kdfCtxLib : int array = Array.zeroCreate KDF_FETCH_CAP
+
+let ensureKdfCtxTable () : option<HandleTable> =
+    if Atomic.Acquire.loadAt kdfCtxInit 0 = 2 then kdfCtxTbl.[0]
+    else
+        if Atomic.SeqCst.compareExchangeAt kdfCtxInit 0 0 1 = 0 then
+            match CAbi.createTable KDF_FETCH_CAP with
+            | Ok t -> kdfCtxTbl.[0] <- Some t; registerHandleTable TAG_EVP_KDF_CTX t
+            | Error _ -> ()
+            Atomic.Release.storeAt kdfCtxInit 0 2
+        else
+            while Atomic.Acquire.loadAt kdfCtxInit 0 <> 2 do ()
+        kdfCtxTbl.[0]
+
+let evpKdfFetch (ctxH: int) (name: string) (_prop: string) : int =
+    match libCtxPolicyOptions ctxH with
+    | Error r -> pushError ERR_LIB_EVP r; 0
+    | Ok _ ->
+        let u = toUpperAscii name
+        let alg =
+            if u = "HKDF" then KDF_HKDF
+            elif u = "BLAKE3-KDF" || u = "BLAKE3" then KDF_BLAKE3
+            elif u = "ARGON2ID" then KDF_ARGON2ID
+            elif u = "SCRYPT" then KDF_SCRYPT
+            elif u = "PBKDF2" then KDF_PBKDF2
+            else 0
+        if alg = 0 then pushError ERR_LIB_EVP ERR_R_UNSUPPORTED; 0
+        else
+            match ensureKdfFetchTable () with
+            | None -> pushError ERR_LIB_EVP ERR_R_INIT_FAIL; 0
+            | Some tbl ->
+                match cabiAllocHandle tbl TAG_EVP_KDF with
+                | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+                | Ok h ->
+                    match cabiValidateHandle tbl h TAG_EVP_KDF with
+                    | Ok slot ->
+                        kdfFetchAlg.[slot] <- alg
+                        kdfFetchCtx.[slot] <- ctxH
+                        h
+                    | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+
+let evpKdfFree (h: int) : unit =
+    if h <> 0 then
+        match ensureKdfFetchTable () with
+        | None -> ()
+        | Some tbl ->
+            match cabiValidateHandle tbl h TAG_EVP_KDF with
+            | Ok slot ->
+                kdfFetchAlg.[slot] <- 0
+                kdfFetchCtx.[slot] <- 0
+                let _ = cabiFreeHandle tbl h TAG_EVP_KDF
+                ()
+            | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he)
+
+let evpKdfCtxNew (kdfH: int) : int =
+    match ensureKdfFetchTable () with
+    | None -> pushError ERR_LIB_EVP ERR_R_INIT_FAIL; 0
+    | Some fTbl ->
+        match cabiValidateHandle fTbl kdfH TAG_EVP_KDF with
+        | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+        | Ok fSlot ->
+            match ensureKdfCtxTable () with
+            | None -> pushError ERR_LIB_EVP ERR_R_INIT_FAIL; 0
+            | Some cTbl ->
+                match cabiAllocHandle cTbl TAG_EVP_KDF_CTX with
+                | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+                | Ok h ->
+                    match cabiValidateHandle cTbl h TAG_EVP_KDF_CTX with
+                    | Ok cSlot ->
+                        kdfCtxAlg.[cSlot] <- kdfFetchAlg.[fSlot]
+                        kdfCtxLib.[cSlot] <- kdfFetchCtx.[fSlot]
+                        h
+                    | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+
+let evpKdfCtxFree (h: int) : unit =
+    if h <> 0 then
+        match ensureKdfCtxTable () with
+        | None -> ()
+        | Some tbl ->
+            match cabiValidateHandle tbl h TAG_EVP_KDF_CTX with
+            | Ok slot ->
+                kdfCtxAlg.[slot] <- 0
+                kdfCtxLib.[slot] <- 0
+                let _ = cabiFreeHandle tbl h TAG_EVP_KDF_CTX
+                ()
+            | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he)
+
+let evpKdfCtxReset (h: int) : unit =
+    match ensureKdfCtxTable () with
+    | None -> ()
+    | Some tbl ->
+        match cabiValidateHandle tbl h TAG_EVP_KDF_CTX with
+        | Ok _ -> ()
+        | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he)
+
+let evpKdfDerive (ctxH: int) (outArr: int array) (outLen: int) (kp: OsslKdfParsed) : int =
+    if outLen <= 0 || outLen > 4096 || outLen > outArr.Length then pushError ERR_LIB_EVP ERR_R_PASSED_INVALID_ARGUMENT; 0
+    else
+        match ensureKdfCtxTable () with
+        | None -> pushError ERR_LIB_EVP ERR_R_INIT_FAIL; 0
+        | Some tbl ->
+            match cabiValidateHandle tbl ctxH TAG_EVP_KDF_CTX with
+            | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
+            | Ok slot ->
+                let alg = kdfCtxAlg.[slot]
+                let libCtxH = kdfCtxLib.[slot]
+                match libCtxPolicyOptions libCtxH with
+                | Error r -> pushError ERR_LIB_EVP r; 0
+                | Ok opts ->
+                    let mutable mdAlg = MD_SHA256
+                    let mutable hkdfMode = 0  // 0=EXTRACT_AND_EXPAND, 1=EXTRACT_ONLY, 2=EXPAND_ONLY
+                    let mutable semErr = 0
+                    if kp.DigestName.Length > 0 then
+                        let ma = parseMdAlgName kp.DigestName
+                        if ma = MD_SHA256 || ma = MD_SHA384 || ma = MD_SHA512 then mdAlg <- ma
+                        else semErr <- ERR_R_UNSUPPORTED
+                    if semErr = 0 && (kp.HasModeStr || kp.HasModeInt) && alg <> KDF_HKDF then
+                        semErr <- ERR_R_UNSUPPORTED
+                    elif semErr = 0 && kp.HasModeStr then
+                        let mu = toUpperAscii kp.ModeStr
+                        if mu = "EXTRACT_AND_EXPAND" then hkdfMode <- 0
+                        elif mu = "EXTRACT_ONLY" then hkdfMode <- 1
+                        elif mu = "EXPAND_ONLY" then hkdfMode <- 2
+                        else semErr <- ERR_R_UNSUPPORTED
+                    elif semErr = 0 && kp.HasModeInt then
+                        if kp.ModeInt >= 0 && kp.ModeInt <= 2 then hkdfMode <- kp.ModeInt
+                        else semErr <- ERR_R_UNSUPPORTED
+                    let keyB = kp.KeyB
+                    let saltB = kp.SaltB
+                    let infoB = kp.InfoB
+                    let iter = kp.Iter
+                    let nCost = kp.NCost
+                    let rParam = kp.RParam
+                    let pParam = kp.PParam
+                    let mCost = kp.MCost
+                    let lanes = kp.Lanes
+                    let threads = kp.Threads
+                    let maxMem = kp.MaxMem
+                    if semErr <> 0 then
+                        pushError ERR_LIB_EVP semErr
+                        0
+                    else
+                        let outBuf : int array = Array.zeroCreate outLen
+                        let kv = View.asReadOnly (View.ofArray keyB)
+                        let sv = View.asReadOnly (View.ofArray saltB)
+                        let iv = View.asReadOnly (View.ofArray infoB)
+                        let ov = View.ofArray outBuf
+                        let resErr : int =
+                            if alg = KDF_HKDF then
+                                let prim =
+                                    if mdAlg = MD_SHA256 then PrimHkdfSha256
+                                    elif mdAlg = MD_SHA384 then PrimHkdfSha384
+                                    else PrimHkdfSha512
+                                match Policy.admit opts prim RoleMacOrKdf with
+                                | Error pe -> mapPolicyErrToReason pe
+                                | Ok _ ->
+                                    let ok =
+                                        if hkdfMode = 1 then
+                                            if mdAlg = MD_SHA256 then match HkdfSha256.extractInto sv kv ov with | Ok () -> true | Error _ -> false
+                                            elif mdAlg = MD_SHA384 then match HkdfSha384.extractInto sv kv ov with | Ok () -> true | Error _ -> false
+                                            else match HkdfSha512.extractInto sv kv ov with | Ok () -> true | Error _ -> false
+                                        elif hkdfMode = 2 then
+                                            if mdAlg = MD_SHA256 then match HkdfSha256.expandInto kv iv ov with | Ok () -> true | Error _ -> false
+                                            elif mdAlg = MD_SHA384 then match HkdfSha384.expandInto kv iv ov with | Ok () -> true | Error _ -> false
+                                            else match HkdfSha512.expandInto kv iv ov with | Ok () -> true | Error _ -> false
+                                        else
+                                            if mdAlg = MD_SHA256 then match HkdfSha256.deriveInto sv kv iv ov with | Ok () -> true | Error _ -> false
+                                            elif mdAlg = MD_SHA384 then match HkdfSha384.deriveInto sv kv iv ov with | Ok () -> true | Error _ -> false
+                                            else match HkdfSha512.deriveInto sv kv iv ov with | Ok () -> true | Error _ -> false
+                                    if ok then 0 else ERR_R_OPERATION_FAIL
+                            elif alg = KDF_BLAKE3 then
+                                match Blake3.deriveKeyInto iv kv ov with
+                                | Ok () -> 0
+                                | Error _ -> ERR_R_OPERATION_FAIL
+                            elif alg = KDF_PBKDF2 then
+                                let kr =
+                                    if mdAlg = MD_SHA256 then Kdf.derivePbkdf2Sha256Into opts kv sv iter ov
+                                    elif mdAlg = MD_SHA384 then Kdf.derivePbkdf2Sha384Into opts kv sv iter ov
+                                    else Kdf.derivePbkdf2Sha512Into opts kv sv iter ov
+                                match kr with
+                                | Ok _ -> 0
+                                | Error (KdfPolicyRejected pe) -> mapPolicyErrToReason pe
+                                | Error (KdfCryptoFailed _) -> ERR_R_OPERATION_FAIL
+                            elif alg = KDF_SCRYPT then
+                                let kr =
+                                    if maxMem > 0 then Kdf.deriveScryptWithBudgetInto opts kv sv nCost rParam pParam maxMem ov
+                                    else Kdf.deriveScryptInto opts kv sv nCost rParam pParam ov
+                                match kr with
+                                | Ok _ -> 0
+                                | Error (KdfPolicyRejected pe) -> mapPolicyErrToReason pe
+                                | Error (KdfCryptoFailed _) -> ERR_R_OPERATION_FAIL
+                            elif alg = KDF_ARGON2ID then
+                                let tC = if iter > 0 then iter else 1
+                                let mC = if mCost > 0 then mCost else 64
+                                let lC = if lanes > 0 then lanes else 1
+                                // RFC 9106 distinguishes parallelism (`lanes`) from execution `threads` (<= lanes).
+                                if threads < 0 || (threads > 0 && threads > lC) then ERR_R_PASSED_INVALID_ARGUMENT
+                                else
+                                    match Kdf.deriveArgon2idInto opts kv sv mC tC lC ov with
+                                    | Ok _ -> 0
+                                    | Error (KdfPolicyRejected pe) -> mapPolicyErrToReason pe
+                                    | Error (KdfCryptoFailed _) -> ERR_R_OPERATION_FAIL
+                            else
+                                ERR_R_UNSUPPORTED
+                        zeroizeIntBuf keyB; zeroizeIntBuf saltB; zeroizeIntBuf infoB
+                        if resErr <> 0 then
+                            zeroizeIntBuf outBuf
+                            pushError ERR_LIB_EVP resErr
+                            0
+                        else
+                            let mutable wi = 0
+                            while wi < outLen do outArr.[wi] <- outBuf.[wi] &&& 255; wi <- wi + 1
+                            zeroizeIntBuf outBuf
+                            1
+
+let pkcs5Pbkdf2Hmac (passB: int array) (_passLen: int) (saltB: int array) (_saltLen: int) (iter: int) (mdH: int) (keyLen: int) (outArr: int array) : int =
+    if keyLen <= 0 || keyLen > 4096 || keyLen > outArr.Length then
+        pushError ERR_LIB_EVP ERR_R_PASSED_INVALID_ARGUMENT
+        0
+    else
+        match resolveMdHandle mdH with
+        | Error r -> pushError ERR_LIB_EVP r; 0
+        | Ok (algId, libCtxH) ->
+            match libCtxPolicyOptions libCtxH with
+            | Error r -> pushError ERR_LIB_EVP r; 0
+            | Ok opts ->
+                let outBuf : int array = Array.zeroCreate keyLen
+                let pv = View.asReadOnly (View.ofArray passB)
+                let sv = View.asReadOnly (View.ofArray saltB)
+                let ov = View.ofArray outBuf
+                let kr =
+                    if algId = MD_SHA256 then Kdf.derivePbkdf2Sha256Into opts pv sv iter ov
+                    elif algId = MD_SHA384 then Kdf.derivePbkdf2Sha384Into opts pv sv iter ov
+                    elif algId = MD_SHA512 then Kdf.derivePbkdf2Sha512Into opts pv sv iter ov
+                    else Error (KdfPolicyRejected ErrTierRedPermanentlyExcluded)
+                match kr with
+                | Error (KdfPolicyRejected pe) ->
+                    zeroizeIntBuf outBuf
+                    pushError ERR_LIB_EVP (mapPolicyErrToReason pe)
+                    0
+                | Error (KdfCryptoFailed _) ->
+                    zeroizeIntBuf outBuf
+                    pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL
+                    0
+                | Ok _ ->
+                    let mutable wi = 0
+                    while wi < keyLen do outArr.[wi] <- outBuf.[wi] &&& 255; wi <- wi + 1
+                    zeroizeIntBuf outBuf
+                    1
+
+let evpPbeScrypt (passB: int array) (_passLen: int) (saltB: int array) (_saltLen: int) (nCost: int) (rParam: int) (pParam: int) (maxMem: int) (outArr: int array) (keyLen: int) : int =
+    if keyLen <= 0 || keyLen > 4096 || keyLen > outArr.Length then
+        pushError ERR_LIB_EVP ERR_R_PASSED_INVALID_ARGUMENT
+        0
+    else
+        match libCtxPolicyOptions 0 with
+        | Error r -> pushError ERR_LIB_EVP r; 0
+        | Ok opts ->
+            let outBuf : int array = Array.zeroCreate keyLen
+            let pv = View.asReadOnly (View.ofArray passB)
+            let sv = View.asReadOnly (View.ofArray saltB)
+            let ov = View.ofArray outBuf
+            let kr =
+                if maxMem > 0 then Kdf.deriveScryptWithBudgetInto opts pv sv nCost rParam pParam maxMem ov
+                else Kdf.deriveScryptInto opts pv sv nCost rParam pParam ov
+            match kr with
+            | Error (KdfPolicyRejected pe) -> zeroizeIntBuf outBuf; pushError ERR_LIB_EVP (mapPolicyErrToReason pe); 0
+            | Error (KdfCryptoFailed _) -> zeroizeIntBuf outBuf; pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL; 0
+            | Ok _ ->
+                let mutable wi = 0
+                while wi < keyLen do outArr.[wi] <- outBuf.[wi] &&& 255; wi <- wi + 1
+                zeroizeIntBuf outBuf
+                1
+
+let safesslKdfHkdf (mdH: int) (saltB: int array) (_saltLen: int) (ikmB: int array) (_ikmLen: int) (infoB: int array) (_infoLen: int) (outArr: int array) (outLen: int) : int =
+    if outLen <= 0 || outLen > 4096 || outLen > outArr.Length then pushError ERR_LIB_EVP ERR_R_PASSED_INVALID_ARGUMENT; 0
+    else
+        match resolveMdHandle mdH with
+        | Error r -> pushError ERR_LIB_EVP r; 0
+        | Ok (algId, libCtxH) ->
+            match libCtxPolicyOptions libCtxH with
+            | Error r -> pushError ERR_LIB_EVP r; 0
+            | Ok opts ->
+                let prim =
+                    if algId = MD_SHA256 then PrimHkdfSha256
+                    elif algId = MD_SHA384 then PrimHkdfSha384
+                    elif algId = MD_SHA512 then PrimHkdfSha512
+                    else PrimMd5
+                if algId <> MD_SHA256 && algId <> MD_SHA384 && algId <> MD_SHA512 then
+                    pushError ERR_LIB_EVP ERR_R_UNSUPPORTED
+                    0
+                else
+                    match Policy.admit opts prim RoleMacOrKdf with
+                    | Error pe -> pushError ERR_LIB_EVP (mapPolicyErrToReason pe); 0
+                    | Ok _ ->
+                        let outBuf : int array = Array.zeroCreate outLen
+                        let sv = View.asReadOnly (View.ofArray saltB)
+                        let iv = View.asReadOnly (View.ofArray ikmB)
+                        let infv = View.asReadOnly (View.ofArray infoB)
+                        let ov = View.ofArray outBuf
+                        let ok =
+                            if algId = MD_SHA256 then
+                                match HkdfSha256.deriveInto sv iv infv ov with | Ok () -> true | Error _ -> false
+                            elif algId = MD_SHA384 then
+                                match HkdfSha384.deriveInto sv iv infv ov with | Ok () -> true | Error _ -> false
+                            else
+                                match HkdfSha512.deriveInto sv iv infv ov with | Ok () -> true | Error _ -> false
+                        if not ok then
+                            zeroizeIntBuf outBuf
+                            pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL
+                            0
+                        else
+                            let mutable wi = 0
+                            while wi < outLen do outArr.[wi] <- outBuf.[wi] &&& 255; wi <- wi + 1
+                            zeroizeIntBuf outBuf
+                            1
+
+let safesslKdfBlake3 (ctxB: int array) (_ctxLen: int) (ikmB: int array) (_ikmLen: int) (outArr: int array) (outLen: int) : int =
+    if outLen <= 0 || outLen > 4096 || outLen > outArr.Length then pushError ERR_LIB_EVP ERR_R_PASSED_INVALID_ARGUMENT; 0
+    else
+        let outBuf : int array = Array.zeroCreate outLen
+        let ok =
+            match Blake3.deriveKeyInto (View.asReadOnly (View.ofArray ctxB)) (View.asReadOnly (View.ofArray ikmB)) (View.ofArray outBuf) with
+            | Ok () -> true
+            | Error _ -> false
+        if not ok then zeroizeIntBuf outBuf; pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL; 0
+        else
+            let mutable wi = 0
+            while wi < outLen do outArr.[wi] <- outBuf.[wi] &&& 255; wi <- wi + 1
+            zeroizeIntBuf outBuf
+            1
+
+let safesslKdfArgon2id (passB: int array) (_passLen: int) (saltB: int array) (_saltLen: int) (tCost: int) (mCostKib: int) (lanes: int) (outArr: int array) (outLen: int) : int =
+    if outLen <= 0 || outLen > 4096 || outLen > outArr.Length then pushError ERR_LIB_EVP ERR_R_PASSED_INVALID_ARGUMENT; 0
+    else
+        match libCtxPolicyOptions 0 with
+        | Error r -> pushError ERR_LIB_EVP r; 0
+        | Ok opts ->
+            let outBuf : int array = Array.zeroCreate outLen
+            let kr = Kdf.deriveArgon2idInto opts (View.asReadOnly (View.ofArray passB)) (View.asReadOnly (View.ofArray saltB)) mCostKib tCost lanes (View.ofArray outBuf)
+            match kr with
+            | Error (KdfPolicyRejected pe) -> zeroizeIntBuf outBuf; pushError ERR_LIB_EVP (mapPolicyErrToReason pe); 0
+            | Error (KdfCryptoFailed _) -> zeroizeIntBuf outBuf; pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL; 0
+            | Ok _ ->
+                let mutable wi = 0
+                while wi < outLen do outArr.[wi] <- outBuf.[wi] &&& 255; wi <- wi + 1
+                zeroizeIntBuf outBuf
+                1

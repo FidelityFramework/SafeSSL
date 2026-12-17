@@ -1,0 +1,597 @@
+///{ SafeSSL.CAbi.LibCryptoBio: Generation-tagged opaque BIO* C-ABI facade
+     supporting memory BIOs (`BIO_s_mem`, `BIO_new_mem_buf`) and RFC 4648 Base64
+     filter BIO chains (`BIO_f_base64`, `BIO_push`, `BIO_pop`, `BIO_FLAGS_BASE64_NO_NL`)
+     for OpenSSL `90-test_bio_base64` and `90-test_bio_memleak` (SafeSSL#11,
+     SAFESSL-ADL-02, SAFESSL-ADL-07, SAFESSL-ADL-08).
+     - Zero raw pointers: BIO* and BIO_METHOD* are generation-tagged SafeSSL.CAbi handles.
+     - Deterministic zeroization of BIO memory buffers upon BIO_free / BIO_free_all.
+     - Thread-safe per-slot exclusive ownership via SafeSSL.CAbi hardware-atomic tables.
+     gradeZero.
+}///
+module SafeSSL.CAbi.LibCryptoBio
+
+open SafeSSL.CAbi.CAbi
+open SafeSSL.CAbi.BoundaryMem
+
+let literal BIO_METHOD_MEM    = 0x42494F01
+let literal BIO_METHOD_BASE64 = 0x42494F02
+
+let literal BIO_CTRL_RESET               = 1
+let literal BIO_CTRL_EOF                 = 2
+let literal BIO_CTRL_PENDING             = 10
+let literal BIO_CTRL_FLUSH               = 11
+let literal BIO_CTRL_WPENDING            = 13
+let literal BIO_C_SET_BUF_MEM_EOF_RETURN = 130
+
+let literal BIO_FLAGS_BASE64_NO_NL = 0x100
+let literal BIO_CAP = 256
+let literal MAX_BIO_BYTES = 4194304
+
+type BioSlotState = {
+    mutable Kind: int          // 1 = mem, 2 = base64 filter
+    mutable Flags: int
+    mutable ReadOnly: bool
+    mutable EofReturn: int
+    mutable NextHandle: int    // chained BIO handle (0 = none)
+    mutable Buf: int array
+    mutable Len: int
+    mutable ReadPos: int
+    mutable B64Pending: int array
+    mutable B64PendingLen: int
+}
+
+let mkEmptyBio () : BioSlotState =
+    {
+        Kind = 0
+        Flags = 0
+        ReadOnly = false
+        EofReturn = 0
+        NextHandle = 0
+        Buf = Array.zeroCreate 0
+        Len = 0
+        ReadPos = 0
+        B64Pending = Array.zeroCreate 0
+        B64PendingLen = 0
+    }
+
+let bioInit : int array = Array.zeroCreate 1
+let bioTbl : option<HandleTable> array = Array.create 1 None
+let bioSlots : BioSlotState array = Array.create BIO_CAP (mkEmptyBio ())
+
+let ensureBioTable () : option<HandleTable> =
+    if Atomic.Acquire.loadAt bioInit 0 = 2 then
+        bioTbl.[0]
+    else
+        if Atomic.SeqCst.compareExchangeAt bioInit 0 0 1 = 0 then
+            match CAbi.createTable BIO_CAP with
+            | Ok t -> bioTbl.[0] <- Some t; registerHandleTable TAG_BIO t
+            | Error _ -> ()
+            let mutable i = 0
+            while i < BIO_CAP do
+                bioSlots.[i] <- mkEmptyBio ()
+                i <- i + 1
+            Atomic.Release.storeAt bioInit 0 2
+        else
+            while Atomic.Acquire.loadAt bioInit 0 <> 2 do ()
+        bioTbl.[0]
+
+// RFC 4648 Base64 codec for BIO_f_base64 (90-test_bio_base64)
+let b64Alpha : int array =
+    [ 65; 66; 67; 68; 69; 70; 71; 72; 73; 74; 75; 76; 77; 78; 79; 80
+      81; 82; 83; 84; 85; 86; 87; 88; 89; 90; 97; 98; 99; 100; 101; 102
+      103; 104; 105; 106; 107; 108; 109; 110; 111; 112; 113; 114; 115; 116
+      117; 118; 119; 120; 121; 122; 48; 49; 50; 51; 52; 53; 54; 55; 56; 57
+      43; 47 ]
+
+let b64Val (c: int) : int =
+    if c >= 65 && c <= 90 then c - 65
+    elif c >= 97 && c <= 122 then c - 97 + 26
+    elif c >= 48 && c <= 57 then c - 48 + 52
+    elif c = 43 then 62
+    elif c = 47 then 63
+    else -1
+
+let b64EncodeBytes (src: int array) (srcLen: int) (noNl: bool) : int array =
+    if srcLen <= 0 then Array.zeroCreate 0
+    else
+        let groups = (srcLen + 2) / 3
+        let rawChars = groups * 4
+        let nlCount = if noNl then 0 else ((rawChars + 63) / 64)
+        let out : int array = Array.zeroCreate (rawChars + nlCount)
+        let mutable si = 0
+        let mutable oi = 0
+        let mutable col = 0
+        while si < srcLen do
+            let b0 = src.[si] &&& 255
+            let has1 = si + 1 < srcLen
+            let has2 = si + 2 < srcLen
+            let b1 = if has1 then src.[si + 1] &&& 255 else 0
+            let b2 = if has2 then src.[si + 2] &&& 255 else 0
+            let c0 = b64Alpha.[(b0 >>> 2) &&& 63]
+            let c1 = b64Alpha.[(((b0 &&& 3) <<< 4) ||| ((b1 >>> 4) &&& 15)) &&& 63]
+            let c2 = if has1 then b64Alpha.[(((b1 &&& 15) <<< 2) ||| ((b2 >>> 6) &&& 3)) &&& 63] else 61
+            let c3 = if has2 then b64Alpha.[b2 &&& 63] else 61
+            let quad : int array = [ c0; c1; c2; c3 ]
+            let mutable qi = 0
+            while qi < 4 do
+                out.[oi] <- quad.[qi]
+                oi <- oi + 1
+                col <- col + 1
+                if not noNl && col = 64 then
+                    out.[oi] <- 10
+                    oi <- oi + 1
+                    col <- 0
+                qi <- qi + 1
+            si <- si + 3
+        if not noNl && col > 0 && oi < out.Length then
+            out.[oi] <- 10
+            oi <- oi + 1
+        if oi = out.Length then out
+        else
+            let exact : int array = Array.zeroCreate oi
+            let mutable k = 0
+            while k < oi do exact.[k] <- out.[k]; k <- k + 1
+            exact
+
+let b64DecodeBytes (src: int array) (srcLen: int) (noNl: bool) : Result<int array, int> =
+    let clean : int array = Array.zeroCreate srcLen
+    let mutable cn = 0
+    let mutable bad = false
+    let mutable i = 0
+    while i < srcLen && not bad do
+        let c = src.[i] &&& 255
+        if c = 10 || c = 13 then
+            if noNl then bad <- true
+        elif c = 32 || c = 9 then
+            ()
+        else
+            clean.[cn] <- c
+            cn <- cn + 1
+        i <- i + 1
+    if bad || (cn % 4) <> 0 then
+        Error ERR_R_PASSED_INVALID_ARGUMENT
+    elif cn = 0 then
+        Ok (Array.zeroCreate 0)
+    else
+        let out : int array = Array.zeroCreate ((cn / 4) * 3)
+        let mutable oi = 0
+        let mutable ci = 0
+        let mutable sawPad = false
+        while ci < cn && not bad do
+            let c0 = clean.[ci]
+            let c1 = clean.[ci + 1]
+            let c2 = clean.[ci + 2]
+            let c3 = clean.[ci + 3]
+            let v0 = b64Val c0
+            let v1 = b64Val c1
+            if sawPad || v0 < 0 || v1 < 0 then
+                bad <- true
+            elif c2 = 61 then
+                if c3 <> 61 || (v1 &&& 15) <> 0 then bad <- true
+                else
+                    out.[oi] <- ((v0 <<< 2) ||| (v1 >>> 4)) &&& 255
+                    oi <- oi + 1
+                    sawPad <- true
+            elif c3 = 61 then
+                let v2 = b64Val c2
+                if v2 < 0 || (v2 &&& 3) <> 0 then bad <- true
+                else
+                    out.[oi] <- ((v0 <<< 2) ||| (v1 >>> 4)) &&& 255
+                    out.[oi + 1] <- (((v1 &&& 15) <<< 4) ||| (v2 >>> 2)) &&& 255
+                    oi <- oi + 2
+                    sawPad <- true
+            else
+                let v2 = b64Val c2
+                let v3 = b64Val c3
+                if v2 < 0 || v3 < 0 then bad <- true
+                else
+                    out.[oi] <- ((v0 <<< 2) ||| (v1 >>> 4)) &&& 255
+                    out.[oi + 1] <- (((v1 &&& 15) <<< 4) ||| (v2 >>> 2)) &&& 255
+                    out.[oi + 2] <- (((v2 &&& 3) <<< 6) ||| v3) &&& 255
+                    oi <- oi + 3
+            ci <- ci + 4
+        if bad then
+            zeroizeIntBuf out
+            Error ERR_R_PASSED_INVALID_ARGUMENT
+        else
+            let exact : int array = Array.zeroCreate oi
+            let mutable k = 0
+            while k < oi do exact.[k] <- out.[k]; k <- k + 1
+            zeroizeIntBuf out
+            Ok exact
+
+let bioAppendBytes (slot: BioSlotState) (data: int array) (dlen: int) : bool =
+    if dlen < 0 || slot.Len + dlen > MAX_BIO_BYTES then false
+    elif dlen = 0 then true
+    else
+        let newLen = slot.Len + dlen
+        if newLen > slot.Buf.Length then
+            let mutable newCap = if slot.Buf.Length > 0 then slot.Buf.Length * 2 else 256
+            while newCap < newLen && newCap < MAX_BIO_BYTES do
+                newCap <- newCap * 2
+            if newCap < newLen then newCap <- newLen
+            let nb : int array = Array.zeroCreate newCap
+            let mutable i = 0
+            while i < slot.Len do
+                nb.[i] <- slot.Buf.[i]
+                i <- i + 1
+            zeroizeIntBuf slot.Buf
+            slot.Buf <- nb
+        let mutable k = 0
+        while k < dlen do
+            slot.Buf.[slot.Len + k] <- data.[k] &&& 255
+            k <- k + 1
+        slot.Len <- newLen
+        true
+
+let bioSnapshotContents (bioHandle: int) : Result<int array, int> =
+    match ensureBioTable () with
+    | None -> Error ERR_R_INIT_FAIL
+    | Some tbl ->
+        match cabiValidateHandle tbl bioHandle TAG_BIO with
+        | Error he -> Error (mapHandleErrToReason he)
+        | Ok sIdx ->
+            let st = bioSlots.[sIdx]
+            let avail = st.Len - st.ReadPos
+            if avail <= 0 then Ok (Array.zeroCreate 0)
+            else
+                let out : int array = Array.zeroCreate avail
+                let mutable i = 0
+                while i < avail do
+                    out.[i] <- st.Buf.[st.ReadPos + i] &&& 255
+                    i <- i + 1
+                Ok out
+
+let bioWriteInternalBytes (bioHandle: int) (bytes: int array) : Result<int, int> =
+    match ensureBioTable () with
+    | None -> Error ERR_R_INIT_FAIL
+    | Some tbl ->
+        match cabiValidateHandle tbl bioHandle TAG_BIO with
+        | Error he -> Error (mapHandleErrToReason he)
+        | Ok sIdx ->
+            let st = bioSlots.[sIdx]
+            if st.ReadOnly then Error ERR_R_OPERATION_FAIL
+            elif bioAppendBytes st bytes bytes.Length then Ok bytes.Length
+            else Error ERR_R_MALLOC_FAILURE
+
+// =========================================================================
+// Public C-ABI BIO Entrypoints
+// =========================================================================
+
+let bioSMem () : int = BIO_METHOD_MEM
+let bioFBase64 () : int = BIO_METHOD_BASE64
+
+let bioNew (methodH: int) : int =
+    if methodH <> BIO_METHOD_MEM && methodH <> BIO_METHOD_BASE64 then
+        pushError ERR_LIB_BIO ERR_R_PASSED_INVALID_ARGUMENT
+        0
+    else
+        match ensureBioTable () with
+        | None -> pushError ERR_LIB_BIO ERR_R_INIT_FAIL; 0
+        | Some tbl ->
+            match cabiAllocHandle tbl TAG_BIO with
+            | Error he -> pushError ERR_LIB_BIO (mapHandleErrToReason he); 0
+            | Ok h ->
+                match cabiValidateHandle tbl h TAG_BIO with
+                | Ok sIdx ->
+                    let s = mkEmptyBio ()
+                    s.Kind <- if methodH = BIO_METHOD_MEM then 1 else 2
+                    s.EofReturn <- -1
+                    bioSlots.[sIdx] <- s
+                    h
+                | Error he -> pushError ERR_LIB_BIO (mapHandleErrToReason he); 0
+
+let bioNewMemBuf (buf: int array) (_len: int) : int =
+    let effLen = buf.Length
+    let owned : int array = Array.zeroCreate effLen
+    let mutable ci = 0
+    while ci < effLen do
+        owned.[ci] <- buf.[ci] &&& 255
+        ci <- ci + 1
+    let h = bioNew BIO_METHOD_MEM
+    if h = 0 then
+        zeroizeIntBuf owned
+        0
+    else
+        match ensureBioTable () with
+        | None -> zeroizeIntBuf owned; 0
+        | Some tbl ->
+            match cabiValidateHandle tbl h TAG_BIO with
+            | Ok sIdx ->
+                let st = bioSlots.[sIdx]
+                st.Buf <- owned
+                st.Len <- effLen
+                st.ReadPos <- 0
+                st.ReadOnly <- true
+                st.EofReturn <- 0
+                h
+            | Error he ->
+                zeroizeIntBuf owned
+                pushError ERR_LIB_BIO (mapHandleErrToReason he)
+                0
+
+let bioFreeOne (bioHandle: int) : int =
+    if bioHandle = 0 then 1
+    else
+        match ensureBioTable () with
+        | None -> 0
+        | Some tbl ->
+            match cabiValidateHandle tbl bioHandle TAG_BIO with
+            | Error he ->
+                pushError ERR_LIB_BIO (mapHandleErrToReason he)
+                0
+            | Ok sIdx ->
+                let st = bioSlots.[sIdx]
+                zeroizeIntBuf st.Buf
+                zeroizeIntBuf st.B64Pending
+                bioSlots.[sIdx] <- mkEmptyBio ()
+                match cabiFreeHandle tbl bioHandle TAG_BIO with
+                | Ok () -> 1
+                | Error he -> pushError ERR_LIB_BIO (mapHandleErrToReason he); 0
+
+let bioFreeAll (bioHandle: int) : unit =
+    let mutable cur = bioHandle
+    let mutable depth = 0
+    while cur <> 0 && depth < 16 do
+        let mutable nxt = 0
+        match ensureBioTable () with
+        | Some tbl ->
+            match cabiValidateHandle tbl cur TAG_BIO with
+            | Ok sIdx -> nxt <- bioSlots.[sIdx].NextHandle
+            | Error _ -> ()
+        | None -> ()
+        let _ = bioFreeOne cur
+        cur <- nxt
+        depth <- depth + 1
+
+let bioPush (bHandle: int) (nextHandle: int) : int =
+    if bHandle = 0 then nextHandle
+    else
+        match ensureBioTable () with
+        | None -> pushError ERR_LIB_BIO ERR_R_INIT_FAIL; 0
+        | Some tbl ->
+            match cabiValidateHandle tbl bHandle TAG_BIO with
+            | Error he -> pushError ERR_LIB_BIO (mapHandleErrToReason he); 0
+            | Ok startIdx ->
+                let nextValid =
+                    if nextHandle = 0 then Ok ()
+                    else
+                        match cabiValidateHandle tbl nextHandle TAG_BIO with
+                        | Error he -> Error (mapHandleErrToReason he)
+                        | Ok _ -> Ok ()
+                match nextValid with
+                | Error r -> pushError ERR_LIB_BIO r; 0
+                | Ok () ->
+                    if nextHandle = 0 then bHandle
+                    else
+                        // OpenSSL BIO_push semantics: walk bHandle's chain to its tail and append nextHandle
+                        // while rejecting self-cycles or chains exceeding bounded depth.
+                        let mutable curH = bHandle
+                        let mutable curIdx = startIdx
+                        let mutable depth = 0
+                        let mutable errReason = 0
+                        let mutable atTail = false
+                        while not atTail && errReason = 0 && depth < 16 do
+                            if curH = nextHandle then
+                                errReason <- ERR_R_PASSED_INVALID_ARGUMENT
+                            else
+                                let nxtH = bioSlots.[curIdx].NextHandle
+                                if nxtH = 0 then
+                                    atTail <- true
+                                else
+                                    match cabiValidateHandle tbl nxtH TAG_BIO with
+                                    | Error he -> errReason <- mapHandleErrToReason he
+                                    | Ok nIdx ->
+                                        curH <- nxtH
+                                        curIdx <- nIdx
+                                        depth <- depth + 1
+                        if errReason <> 0 then
+                            pushError ERR_LIB_BIO errReason
+                            0
+                        elif not atTail then
+                            pushError ERR_LIB_BIO ERR_R_INTERNAL_ERROR
+                            0
+                        else
+                            bioSlots.[curIdx].NextHandle <- nextHandle
+                            bHandle
+
+let bioPop (bHandle: int) : int =
+    if bHandle = 0 then 0
+    else
+        match ensureBioTable () with
+        | None -> 0
+        | Some tbl ->
+            match cabiValidateHandle tbl bHandle TAG_BIO with
+            | Error he -> pushError ERR_LIB_BIO (mapHandleErrToReason he); 0
+            | Ok sIdx ->
+                let nxt = bioSlots.[sIdx].NextHandle
+                bioSlots.[sIdx].NextHandle <- 0
+                nxt
+
+let bioSetFlags (bHandle: int) (flags: int) : unit =
+    match ensureBioTable () with
+    | None -> ()
+    | Some tbl ->
+        match cabiValidateHandle tbl bHandle TAG_BIO with
+        | Ok sIdx -> bioSlots.[sIdx].Flags <- bioSlots.[sIdx].Flags ||| flags
+        | Error he -> pushError ERR_LIB_BIO (mapHandleErrToReason he)
+
+let bioClearFlags (bHandle: int) (flags: int) : unit =
+    match ensureBioTable () with
+    | None -> ()
+    | Some tbl ->
+        match cabiValidateHandle tbl bHandle TAG_BIO with
+        | Ok sIdx -> bioSlots.[sIdx].Flags <- bioSlots.[sIdx].Flags &&& (~~~flags)
+        | Error he -> pushError ERR_LIB_BIO (mapHandleErrToReason he)
+
+let bioTestFlags (bHandle: int) (flags: int) : int =
+    match ensureBioTable () with
+    | None -> 0
+    | Some tbl ->
+        match cabiValidateHandle tbl bHandle TAG_BIO with
+        | Ok sIdx -> bioSlots.[sIdx].Flags &&& flags
+        | Error he -> pushError ERR_LIB_BIO (mapHandleErrToReason he); 0
+
+let rec bioWriteDepth (bHandle: int) (data: int array) (dlen: int) (depth: int) : int =
+    if depth > 8 then pushError ERR_LIB_BIO ERR_R_INTERNAL_ERROR; -1
+    elif dlen < 0 || dlen > data.Length || dlen > MAX_BIO_BYTES then pushError ERR_LIB_BIO ERR_R_PASSED_INVALID_ARGUMENT; -1
+    elif dlen = 0 then 0
+    else
+        match ensureBioTable () with
+        | None -> pushError ERR_LIB_BIO ERR_R_INIT_FAIL; -1
+        | Some tbl ->
+            match cabiValidateHandle tbl bHandle TAG_BIO with
+            | Error he -> pushError ERR_LIB_BIO (mapHandleErrToReason he); -1
+            | Ok sIdx ->
+                let st = bioSlots.[sIdx]
+                if st.Kind = 1 then
+                    if st.ReadOnly then
+                        pushError ERR_LIB_BIO ERR_R_OPERATION_FAIL
+                        -1
+                    else
+                        let ok = bioAppendBytes st data dlen
+                        if ok then dlen
+                        else pushError ERR_LIB_BIO ERR_R_MALLOC_FAILURE; -1
+                elif st.Kind = 2 then
+                    // Base64 filter BIO: stage raw plaintext bytes until BIO_flush encodes into NextHandle
+                    let newLen = st.B64PendingLen + dlen
+                    if newLen > MAX_BIO_BYTES then
+                        pushError ERR_LIB_BIO ERR_R_MALLOC_FAILURE
+                        -1
+                    else
+                        let nb : int array = Array.zeroCreate newLen
+                        let mutable i = 0
+                        while i < st.B64PendingLen do nb.[i] <- st.B64Pending.[i]; i <- i + 1
+                        let mutable k = 0
+                        while k < dlen do nb.[st.B64PendingLen + k] <- data.[k] &&& 255; k <- k + 1
+                        zeroizeIntBuf st.B64Pending
+                        st.B64Pending <- nb
+                        st.B64PendingLen <- newLen
+                        dlen
+                else
+                    pushError ERR_LIB_BIO ERR_R_INTERNAL_ERROR
+                    -1
+
+let bioWrite (bHandle: int) (data: int array) (dlen: int) : int =
+    bioWriteDepth bHandle data dlen 0
+
+let bioPuts (bHandle: int) (s: string) : int =
+    let bs = String.toBytes s
+    let rc = bioWrite bHandle bs bs.Length
+    zeroizeIntBuf bs
+    rc
+
+let bioRead (bHandle: int) (outBuf: int array) (outPresent: bool) (dlen: int) : int =
+    if dlen < 0 || dlen > MAX_BIO_BYTES then pushError ERR_LIB_BIO ERR_R_PASSED_INVALID_ARGUMENT; -1
+    elif dlen = 0 then 0
+    elif not outPresent then pushError ERR_LIB_BIO ERR_R_PASSED_NULL_PARAMETER; -1
+    else
+        let cap = if dlen < outBuf.Length then dlen else outBuf.Length
+        match ensureBioTable () with
+        | None -> pushError ERR_LIB_BIO ERR_R_INIT_FAIL; -1
+        | Some tbl ->
+            match cabiValidateHandle tbl bHandle TAG_BIO with
+            | Error he -> pushError ERR_LIB_BIO (mapHandleErrToReason he); -1
+            | Ok sIdx ->
+                let st = bioSlots.[sIdx]
+                if st.Kind = 1 then
+                    let avail = st.Len - st.ReadPos
+                    if avail <= 0 then st.EofReturn
+                    else
+                        let take = if cap < avail then cap else avail
+                        let mutable i = 0
+                        while i < take do
+                            outBuf.[i] <- st.Buf.[st.ReadPos + i] &&& 255
+                            i <- i + 1
+                        st.ReadPos <- st.ReadPos + take
+                        take
+                elif st.Kind = 2 then
+                    // Base64 filter BIO read: if decoded buffer empty, decode entire underlying BIO once
+                    if st.Len = 0 && st.NextHandle <> 0 then
+                        match bioSnapshotContents st.NextHandle with
+                        | Error r -> pushError ERR_LIB_BIO r; -1
+                        | Ok rawB64 ->
+                            // Consume underlying BIO
+                            match cabiValidateHandle tbl st.NextHandle TAG_BIO with
+                            | Ok nIdx -> bioSlots.[nIdx].ReadPos <- bioSlots.[nIdx].Len
+                            | Error _ -> ()
+                            let noNl = (st.Flags &&& BIO_FLAGS_BASE64_NO_NL) <> 0
+                            match b64DecodeBytes rawB64 rawB64.Length noNl with
+                            | Error r ->
+                                zeroizeIntBuf rawB64
+                                pushError ERR_LIB_BIO r
+                                -1
+                            | Ok decoded ->
+                                zeroizeIntBuf rawB64
+                                st.Buf <- decoded
+                                st.Len <- decoded.Length
+                                st.ReadPos <- 0
+                                let avail = st.Len - st.ReadPos
+                                if avail <= 0 then 0
+                                else
+                                    let take = if cap < avail then cap else avail
+                                    let mutable i = 0
+                                    while i < take do outBuf.[i] <- st.Buf.[st.ReadPos + i] &&& 255; i <- i + 1
+                                    st.ReadPos <- st.ReadPos + take
+                                    take
+                    else
+                        let avail = st.Len - st.ReadPos
+                        if avail <= 0 then 0
+                        else
+                            let take = if cap < avail then cap else avail
+                            let mutable i = 0
+                            while i < take do outBuf.[i] <- st.Buf.[st.ReadPos + i] &&& 255; i <- i + 1
+                            st.ReadPos <- st.ReadPos + take
+                            take
+                else
+                    pushError ERR_LIB_BIO ERR_R_INTERNAL_ERROR
+                    -1
+
+let bioCtrl (bHandle: int) (cmd: int) (larg: int) : int =
+    match ensureBioTable () with
+    | None -> pushError ERR_LIB_BIO ERR_R_INIT_FAIL; 0
+    | Some tbl ->
+        match cabiValidateHandle tbl bHandle TAG_BIO with
+        | Error he -> pushError ERR_LIB_BIO (mapHandleErrToReason he); 0
+        | Ok sIdx ->
+            let st = bioSlots.[sIdx]
+            if cmd = BIO_CTRL_RESET then
+                if st.ReadOnly then
+                    st.ReadPos <- 0
+                else
+                    zeroizeIntBuf st.Buf
+                    st.Len <- 0
+                    st.ReadPos <- 0
+                zeroizeIntBuf st.B64Pending
+                st.B64PendingLen <- 0
+                1
+            elif cmd = BIO_CTRL_EOF then
+                if st.ReadPos >= st.Len then 1 else 0
+            elif cmd = BIO_CTRL_PENDING || cmd = BIO_CTRL_WPENDING then
+                let avail = st.Len - st.ReadPos
+                if avail > 0 then avail else 0
+            elif cmd = BIO_C_SET_BUF_MEM_EOF_RETURN then
+                st.EofReturn <- larg
+                1
+            elif cmd = BIO_CTRL_FLUSH then
+                if st.Kind = 2 && st.NextHandle <> 0 then
+                    let noNl = (st.Flags &&& BIO_FLAGS_BASE64_NO_NL) <> 0
+                    let enc = b64EncodeBytes st.B64Pending st.B64PendingLen noNl
+                    zeroizeIntBuf st.B64Pending
+                    st.B64Pending <- Array.zeroCreate 0
+                    st.B64PendingLen <- 0
+                    match bioWriteInternalBytes st.NextHandle enc with
+                    | Ok _ ->
+                        zeroizeIntBuf enc
+                        1
+                    | Error r ->
+                        zeroizeIntBuf enc
+                        pushError ERR_LIB_BIO r
+                        0
+                else
+                    1
+            else
+                0
+
+let bioCtrlPending (bHandle: int) : int =
+    bioCtrl bHandle BIO_CTRL_PENDING 0

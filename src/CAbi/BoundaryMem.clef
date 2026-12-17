@@ -1,0 +1,1688 @@
+///{ SafeSSL.CAbi.BoundaryMem: audited Zone B C-ABI active-marshaling boundary shell,
+     OpenSSL 3.x error queue (02-test_errstr), OSSL_LIB_CTX policy/warning registry,
+     and flat bounded secure memory arena (90-test_secmem) (SafeSSL#11, SAFESSL-ADL-02,
+     SAFESSL-ADL-07, SAFESSL-ADL-08, SAFESSL-ADL-10).
+     - Active marshaling: every inbound C pointer is checked non-NULL and length-bounded
+       and snapshotted into a SafeSSL-owned flat array before invoking Pure-NTU core.
+     - Thread-safe across concurrent C pthreads (90-test_threads): atomic spinlocks on
+       error ring, secure-memory arena, and lazy one-time handle-table initialization.
+     - Deterministic volatile erasure via explicit_bzero on OPENSSL_cleanse and every
+       retired secret/secmem allocation.
+     - Zero Ptr<T>, zero nativeptr/voidptr, zero hand-written C glue.
+}///
+module SafeSSL.CAbi.BoundaryMem
+
+open Fidelity.Cryptography.Core.Octets
+open SafeSSL.Policy.Policy
+open SafeSSL.CAbi.CAbi
+open SafeSSL.Platform.Linux.LinuxAdapter
+
+// Narrow audited libc boundary primitives (sole cExtern owner for libcrypto)
+[<FidelityExtern("c", "memcpy", Ret = Uint64)>]
+val c_memcpy_from_c ([<Abi(Uint8)>] dst: outref<int array>) ([<Abi(Uint64)>] srcAddr: int) ([<Abi(Uint64)>] n: int) : int
+
+[<FidelityExtern("c", "memcpy", Ret = Uint64)>]
+val c_memcpy_to_c ([<Abi(Uint64)>] dstAddr: int) ([<Abi(Uint8)>] src: inref<int array>) ([<Abi(Uint64)>] n: int) : int
+
+[<FidelityExtern("c", "explicit_bzero")>]
+val c_explicit_bzero_addr ([<Abi(Uint64)>] dstAddr: int) ([<Abi(Uint64)>] n: int) : unit
+
+[<FidelityExtern("c", "strnlen", Ret = Uint64)>]
+val c_strnlen_addr ([<Abi(Uint64)>] sAddr: int) ([<Abi(Uint64)>] maxlen: int) : int
+
+[<FidelityExtern("c", "mmap", Ret = Uint64)>]
+val c_mmap_anon ([<Abi(Uint64)>] addr: int) ([<Abi(Uint64)>] len: int) ([<Abi(Sint32)>] prot: int) ([<Abi(Sint32)>] flags: int) ([<Abi(Sint32)>] fd: int) ([<Abi(Sint64)>] off: int) : int
+
+[<FidelityExtern("c", "munmap", Ret = Sint32)>]
+val c_munmap_addr ([<Abi(Uint64)>] addr: int) ([<Abi(Uint64)>] len: int) : int
+
+[<FidelityExtern("c", "mlock", Ret = Sint32)>]
+val c_mlock_addr ([<Abi(Uint64)>] addr: int) ([<Abi(Uint64)>] len: int) : int
+
+[<FidelityExtern("c", "gettid", Ret = Sint32)>]
+val c_gettid () : int
+
+[<FidelityExtern("c", "pthread_key_create", Ret = Sint32)>]
+val c_pthread_key_create ([<Abi(Uint64)>] keyOut: byref<int array>) (dtor: FnPtr<int -> int>) : int
+    require (keyOut.Length >= 1)
+
+[<FidelityExtern("c", "pthread_setspecific", Ret = Sint32)>]
+val c_pthread_setspecific ([<Abi(Uint32)>] key: int) ([<Abi(Uint64)>] value: int) : int
+
+[<FidelityExtern("c", "calloc", Ret = Uint64)>]
+val c_calloc_for_c ([<Abi(Uint64)>] nmemb: int) ([<Abi(Uint64)>] size: int) : int
+
+[<FidelityExtern("c", "realloc", Ret = Uint64)>]
+val c_realloc_for_c ([<Abi(Uint64)>] ptr: int) ([<Abi(Uint64)>] size: int) : int
+
+// Note: Alex's runtime already declares `@free`, so `[<FidelityExtern("c", "free")>]` triggers MLIR
+// symbol collision renaming (`free_0..`). On Linux/glibc (current M4 target), `realloc(ptr, 0)` frees cleanly;
+// direct `free` extern deduplication in Alex is tracked in Alex#80 (and portable C23 allocator cleanup in SafeSSL#42).
+let c_free_for_c (ptr: int) : unit =
+    if ptr <> 0 then
+        let _ = c_realloc_for_c ptr 0
+        ()
+
+// =========================================================================
+// OpenSSL 3.5+ Exact Numeric Error Codes & SafeSSL Structured Reason Codes
+// =========================================================================
+
+let literal ERR_LIB_NONE   = 1
+let literal ERR_LIB_SYS    = 2
+let literal ERR_LIB_EVP    = 6
+let literal ERR_LIB_X509   = 11
+let literal ERR_LIB_CRYPTO = 15
+let literal ERR_LIB_BIO    = 32
+let literal ERR_LIB_RAND   = 36
+let literal ERR_LIB_CMS    = 46
+
+let literal ERR_RFLAG_FATAL  = 262144   // 0x1 << 18
+let literal ERR_RFLAG_COMMON = 524288   // 0x2 << 18
+let literal ERR_R_FATAL      = 786432   // ERR_RFLAG_FATAL | ERR_RFLAG_COMMON
+
+let literal ERR_R_MALLOC_FAILURE              = 786688  // 256 | ERR_R_FATAL
+let literal ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED = 786689  // 257 | ERR_R_FATAL
+let literal ERR_R_PASSED_NULL_PARAMETER       = 786690  // 258 | ERR_R_FATAL
+let literal ERR_R_INTERNAL_ERROR              = 786691  // 259 | ERR_R_FATAL
+let literal ERR_R_DISABLED                    = 786692  // 260 | ERR_R_FATAL
+let literal ERR_R_INIT_FAIL                   = 786693  // 261 | ERR_R_FATAL
+let literal ERR_R_PASSED_INVALID_ARGUMENT     = 524550  // 262 | ERR_RFLAG_COMMON
+let literal ERR_R_OPERATION_FAIL              = 786695  // 263 | ERR_R_FATAL
+let literal ERR_R_INVALID_PROVIDER_FUNCTIONS  = 786696  // 264 | ERR_R_FATAL
+let literal ERR_R_INTERRUPTED_OR_CANCELLED    = 524553  // 265 | ERR_RFLAG_COMMON
+let literal ERR_R_NESTED_ASN1_ERROR           = 524554  // 266 | ERR_RFLAG_COMMON
+let literal ERR_R_MISSING_ASN1_EOS            = 524555  // 267 | ERR_RFLAG_COMMON
+let literal ERR_R_UNSUPPORTED                 = 524556  // 268 | ERR_RFLAG_COMMON
+
+let literal SAFESSL_ERR_R_TIER_RED_EXCLUDED      = 4096
+let literal SAFESSL_ERR_R_AMBER_OPT_IN_REQUIRED  = 4097
+let literal SAFESSL_ERR_R_BLOCKED_BY_PROFILE     = 4098
+let literal SAFESSL_ERR_R_LEGACY_KEY_RETIRED     = 4099
+let literal SAFESSL_ERR_R_HANDLE_INVALID         = 4100
+let literal SAFESSL_ERR_R_HANDLE_STALE           = 4101
+let literal SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH   = 4102
+let literal SAFESSL_ERR_R_HANDLE_RETIRED         = 4103
+let literal SAFESSL_ERR_R_AUTH_TAG_FAILED        = 4104
+
+// Handle type tags (distinct per object family inside SafeSSL.CAbi)
+let literal TAG_LIB_CTX        = 1
+let literal TAG_EVP_MD_STATIC  = 2
+let literal TAG_EVP_MD_FETCHED = 3
+let literal TAG_EVP_MD_CTX     = 4
+let literal TAG_EVP_CIPH_STAT  = 5
+let literal TAG_EVP_CIPH_FETCH = 6
+let literal TAG_EVP_CIPH_CTX   = 7
+let literal TAG_EVP_MAC        = 8
+let literal TAG_EVP_MAC_CTX    = 9
+let literal TAG_EVP_KDF        = 10
+let literal TAG_EVP_KDF_CTX    = 11
+let literal TAG_EVP_PKEY       = 12
+let literal TAG_EVP_PKEY_CTX   = 13
+let literal TAG_BIO_METHOD     = 14
+let literal TAG_BIO            = 15
+let literal TAG_X509           = 16
+let literal TAG_X509_STORE     = 17
+let literal TAG_X509_STORE_CTX = 18
+let literal TAG_OSSL_STACK     = 19
+
+// SafeSSL Warning codes (safessl.h)
+let literal SAFESSL_WARN_NONE                 = 0
+let literal SAFESSL_WARN_GROVER_128_MARGIN    = 1
+let literal SAFESSL_WARN_UNAUTHENTICATED_MODE = 2
+let literal SAFESSL_WARN_CBC_PADDING_RISK     = 3
+let literal SAFESSL_WARN_LEGACY_CHECKSUM_ONLY = 4
+
+let literal MAX_C_SNAPSHOT_BYTES = 16777216  // 16 MiB bounded active-marshaling cap
+let literal MAX_C_STR_BYTES = 4096
+
+// =========================================================================
+// Atomic Spinlock Primitives (Pure-NTU Clef Atomic.AcquireRelease / Release)
+// =========================================================================
+
+let spinAcquire (lockArr: int array) : unit =
+    while Atomic.AcquireRelease.exchangeAt lockArr 0 1 <> 0 do
+        ()
+
+let spinRelease (lockArr: int array) : unit =
+    Atomic.Release.storeAt lockArr 0 0
+
+// =========================================================================
+// Active-Marshaling C-Memory Snapshot & Write Helpers
+// =========================================================================
+
+let zeroizeIntBuf (buf: int array) : unit =
+    if buf.Length > 0 then
+        Octets.zeroize (View.ofArray buf)
+        LinuxAdapter.zeroizeArrayVolatile buf
+
+let snapshotBytesFromC (srcAddr: int) (len: int) (maxLen: int) : Result<int array, int> =
+    let cap = if maxLen > 0 && maxLen <= MAX_C_SNAPSHOT_BYTES then maxLen else MAX_C_SNAPSHOT_BYTES
+    if len < 0 || len > cap then
+        Error ERR_R_PASSED_INVALID_ARGUMENT
+    elif len = 0 then
+        Ok (Array.zeroCreate 0)
+    elif srcAddr = 0 then
+        Error ERR_R_PASSED_NULL_PARAMETER
+    else
+        let dst : int array = Array.zeroCreate len
+        let _ = c_memcpy_from_c dst srcAddr len
+        Ok dst
+
+let writeBytesToC (dstAddr: int) (src: int array) (len: int) : Result<unit, int> =
+    if len < 0 || len > src.Length then
+        Error ERR_R_PASSED_INVALID_ARGUMENT
+    elif len = 0 then
+        Ok ()
+    elif dstAddr = 0 then
+        Error ERR_R_PASSED_NULL_PARAMETER
+    else
+        let tmp : int array =
+            if len = src.Length then src
+            else
+                let t : int array = Array.zeroCreate len
+                let mutable i = 0
+                while i < len do
+                    t.[i] <- src.[i] &&& 255
+                    i <- i + 1
+                t
+        let _ = c_memcpy_to_c dstAddr tmp len
+        if len <> src.Length then zeroizeIntBuf tmp
+        Ok ()
+
+let writeViewToC (dstAddr: int) (src: ReadOnlyView<int>) (len: int) : Result<unit, int> =
+    if len < 0 || len > View.length src then
+        Error ERR_R_PASSED_INVALID_ARGUMENT
+    elif len = 0 then
+        Ok ()
+    elif dstAddr = 0 then
+        Error ERR_R_PASSED_NULL_PARAMETER
+    else
+        let tmp : int array = Array.zeroCreate len
+        let mutable i = 0
+        while i < len do
+            tmp.[i] <- src.[i] &&& 255
+            i <- i + 1
+        let _ = c_memcpy_to_c dstAddr tmp len
+        zeroizeIntBuf tmp
+        Ok ()
+
+let writeCStringToBuf (dstAddr: int) (dstCap: int) (s: string) : unit =
+    if dstAddr <> 0 && dstCap > 0 then
+        let raw = String.toBytes s
+        let maxCopy = if raw.Length < dstCap - 1 then raw.Length else dstCap - 1
+        let out : int array = Array.zeroCreate (maxCopy + 1)
+        let mutable i = 0
+        while i < maxCopy do
+            out.[i] <- raw.[i] &&& 255
+            i <- i + 1
+        out.[maxCopy] <- 0
+        let _ = c_memcpy_to_c dstAddr out (maxCopy + 1)
+        ()
+
+let cStrLenBounded (srcAddr: int) (maxLen: int) : Result<int, int> =
+    let lim = if maxLen > 0 && maxLen <= MAX_C_SNAPSHOT_BYTES then maxLen else MAX_C_STR_BYTES
+    if srcAddr = 0 then Error ERR_R_PASSED_NULL_PARAMETER
+    else
+        let n = c_strnlen_addr srcAddr lim
+        if n < 0 || n >= lim then Error ERR_R_PASSED_INVALID_ARGUMENT
+        else Ok n
+
+let readCStringBounded (srcAddr: int) (maxLen: int) : Result<string, int> =
+    let lim = if maxLen > 0 && maxLen <= MAX_C_STR_BYTES then maxLen else MAX_C_STR_BYTES
+    if srcAddr = 0 then
+        Error ERR_R_PASSED_NULL_PARAMETER
+    else
+        let n = c_strnlen_addr srcAddr lim
+        if n < 0 || n >= lim then
+            Error ERR_R_PASSED_INVALID_ARGUMENT
+        elif n = 0 then
+            Ok ""
+        else
+            let buf : int array = Array.zeroCreate n
+            let _ = c_memcpy_from_c buf srcAddr n
+            let s = String.fromBytes buf
+            zeroizeIntBuf buf
+            Ok s
+
+let readU32FromC (srcAddr: int) : Result<int, int> =
+    if srcAddr = 0 then Error ERR_R_PASSED_NULL_PARAMETER
+    else
+        let b : int array = Array.zeroCreate 4
+        let _ = c_memcpy_from_c b srcAddr 4
+        let v = (b.[0] &&& 255) ||| ((b.[1] &&& 255) <<< 8) ||| ((b.[2] &&& 255) <<< 16) ||| ((b.[3] &&& 255) <<< 24)
+        Ok v
+
+let writeU32ToC (dstAddr: int) (v: int) : Result<unit, int> =
+    if dstAddr = 0 then Error ERR_R_PASSED_NULL_PARAMETER
+    else
+        let b : int array = Array.zeroCreate 4
+        b.[0] <- v &&& 255
+        b.[1] <- (v >>> 8) &&& 255
+        b.[2] <- (v >>> 16) &&& 255
+        b.[3] <- (v >>> 24) &&& 255
+        let _ = c_memcpy_to_c dstAddr b 4
+        Ok ()
+
+let readU64FromC (srcAddr: int) : Result<int, int> =
+    if srcAddr = 0 then Error ERR_R_PASSED_NULL_PARAMETER
+    else
+        let b : int array = Array.zeroCreate 8
+        let _ = c_memcpy_from_c b srcAddr 8
+        let v =
+            (b.[0] &&& 255)
+            ||| ((b.[1] &&& 255) <<< 8)
+            ||| ((b.[2] &&& 255) <<< 16)
+            ||| ((b.[3] &&& 255) <<< 24)
+            ||| ((b.[4] &&& 255) <<< 32)
+            ||| ((b.[5] &&& 255) <<< 40)
+            ||| ((b.[6] &&& 255) <<< 48)
+            ||| ((b.[7] &&& 255) <<< 56)
+        Ok v
+
+let writeU64ToC (dstAddr: int) (v: int) : Result<unit, int> =
+    if dstAddr = 0 then Error ERR_R_PASSED_NULL_PARAMETER
+    else
+        let b : int array = Array.zeroCreate 8
+        b.[0] <- v &&& 255
+        b.[1] <- (v >>> 8) &&& 255
+        b.[2] <- (v >>> 16) &&& 255
+        b.[3] <- (v >>> 24) &&& 255
+        b.[4] <- (v >>> 32) &&& 255
+        b.[5] <- (v >>> 40) &&& 255
+        b.[6] <- (v >>> 48) &&& 255
+        b.[7] <- (v >>> 56) &&& 255
+        let _ = c_memcpy_to_c dstAddr b 8
+        Ok ()
+
+let cleanseCBuffer (dstAddr: int) (len: int) : unit =
+    if dstAddr <> 0 && len > 0 then
+        c_explicit_bzero_addr dstAddr len
+
+// Read one 40-byte LP64 `OSSL_PARAM` entry at `paramsAddr + idx * 40`:
+// layout: key(8B @0), data_type(u32 @8), pad(4B @12), data(8B @16), data_size(8B @24), return_size(8B @32).
+// Returns `Ok None` at the NULL-key terminator.
+let readOsslParamEntry (paramsAddr: int) (idx: int) : Result<option<string * int * int * int>, int> =
+    if paramsAddr = 0 || idx < 0 || idx >= 32 then Ok None
+    else
+        let baseAddr = paramsAddr + idx * 40
+        match readU64FromC baseAddr with
+        | Error r -> Error r
+        | Ok keyPtr ->
+            if keyPtr = 0 then Ok None
+            else
+                match readCStringBounded keyPtr 128 with
+                | Error r -> Error r
+                | Ok keyStr ->
+                    match readU32FromC (baseAddr + 8) with
+                    | Error r -> Error r
+                    | Ok dataType ->
+                        match readU64FromC (baseAddr + 16) with
+                        | Error r -> Error r
+                        | Ok dataPtr ->
+                            match readU64FromC (baseAddr + 24) with
+                            | Error r -> Error r
+                            | Ok dataSize ->
+                                Ok (Some (keyStr, dataType, dataPtr, dataSize))
+
+let readOsslParamUIntVal (dataPtr: int) (dataSize: int) : Result<int, int> =
+    if dataPtr = 0 then Error ERR_R_PASSED_NULL_PARAMETER
+    elif dataSize = 4 then readU32FromC dataPtr
+    elif dataSize = 8 then readU64FromC dataPtr
+    else Error ERR_R_PASSED_INVALID_ARGUMENT
+
+let readOsslParamStrVal (dataPtr: int) (dataSize: int) : Result<string, int> =
+    if dataPtr = 0 then Error ERR_R_PASSED_NULL_PARAMETER
+    elif dataSize < 0 || dataSize > MAX_C_STR_BYTES then Error ERR_R_PASSED_INVALID_ARGUMENT
+    elif dataSize = 0 then readCStringBounded dataPtr 128
+    else
+        match snapshotBytesFromC dataPtr dataSize MAX_C_STR_BYTES with
+        | Error r -> Error r
+        | Ok bs ->
+            // Trim at first NUL byte within the declared data_size extent
+            let mutable eff = 0
+            while eff < bs.Length && bs.[eff] <> 0 do eff <- eff + 1
+            if eff = bs.Length then
+                let s = String.fromBytes bs
+                zeroizeIntBuf bs
+                Ok s
+            else
+                let exact : int array = Array.zeroCreate eff
+                let mutable i = 0
+                while i < eff do exact.[i] <- bs.[i]; i <- i + 1
+                let s = String.fromBytes exact
+                zeroizeIntBuf exact
+                zeroizeIntBuf bs
+                Ok s
+
+let toUpperAscii (s: string) : string =
+    let bs = String.toBytes s
+    let n = bs.Length
+    let out : int array = Array.zeroCreate n
+    let mutable i = 0
+    while i < n do
+        let c = bs.[i] &&& 255
+        out.[i] <- if c >= 97 && c <= 122 then c - 32 else c
+        i <- i + 1
+    String.fromBytes out
+
+// =========================================================================
+// Typed Zone-B Boundary Decoders (so Zone-A CAbi modules never invoke raw C memory helpers)
+// =========================================================================
+
+// Fail closed unless `paramsAddr` is NULL or points to an immediately terminated empty OSSL_PARAM array.
+let verifyOsslParamsEmpty (paramsAddr: int) : Result<unit, int> =
+    if paramsAddr = 0 then Ok ()
+    else
+        match readOsslParamEntry paramsAddr 0 with
+        | Error r -> Error r
+        | Ok None -> Ok ()
+        | Ok (Some _) -> Error ERR_R_UNSUPPORTED
+
+type OsslMacParsed = {
+    SubAlg: string
+    Custom: int array
+    OutReq: int
+}
+
+let parseOsslMacParams (defaultSubAlg: string) (paramsAddr: int) (maxBytes: int) : Result<OsslMacParsed, int> =
+    if maxBytes <= 0 then Error ERR_R_PASSED_INVALID_ARGUMENT
+    else
+        let mutable subAlg = defaultSubAlg
+        let mutable custArr : int array = Array.zeroCreate 0
+        let mutable outReq = 0
+        let mutable parseErr = 0
+        let mutable usedBytes = 0
+        if paramsAddr <> 0 then
+            let mutable doneP = false
+            let mutable pi = 0
+            while not doneP && parseErr = 0 && pi < 32 do
+                if 40 > maxBytes - usedBytes then
+                    parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+                else
+                    usedBytes <- usedBytes + 40
+                    match readOsslParamEntry paramsAddr pi with
+                    | Error r -> parseErr <- r
+                    | Ok None -> doneP <- true
+                    | Ok (Some (kStr, dType, dPtr, dSz)) ->
+                        let ku = toUpperAscii kStr
+                        let rem = maxBytes - usedBytes
+                        if ku = "DIGEST" || ku = "CIPHER" then
+                            if dType <> 4 || dSz < 0 || dSz > rem then parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+                            else
+                                match readOsslParamStrVal dPtr dSz with
+                                | Error r -> parseErr <- r
+                                | Ok s ->
+                                    let addSz = if dSz > 0 then dSz else s.Length + 1
+                                    if addSz > rem then parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+                                    else
+                                        usedBytes <- usedBytes + addSz
+                                        subAlg <- s
+                        elif ku = "CUSTOM" then
+                            if (dType <> 5 && dType <> 4) || dSz < 0 || dSz > rem then parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+                            else
+                                let cap = if rem < 1024 then rem else 1024
+                                match snapshotBytesFromC dPtr dSz cap with
+                                | Error r -> parseErr <- r
+                                | Ok ca ->
+                                    usedBytes <- usedBytes + dSz
+                                    zeroizeIntBuf custArr
+                                    custArr <- ca
+                        elif ku = "SIZE" then
+                            if (dType <> 1 && dType <> 2) || dSz < 0 || dSz > rem then parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+                            else
+                                match readOsslParamUIntVal dPtr dSz with
+                                | Error r -> parseErr <- r
+                                | Ok v ->
+                                    usedBytes <- usedBytes + dSz
+                                    outReq <- v
+                        else
+                            parseErr <- ERR_R_UNSUPPORTED
+                pi <- pi + 1
+            if parseErr = 0 && not doneP then
+                parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+        if parseErr <> 0 then
+            zeroizeIntBuf custArr
+            Error parseErr
+        else
+            Ok { SubAlg = subAlg; Custom = custArr; OutReq = outReq }
+
+type OsslKdfParsed = {
+    DigestName: string
+    HasModeStr: bool
+    ModeStr: string
+    HasModeInt: bool
+    ModeInt: int
+    KeyB: int array
+    SaltB: int array
+    InfoB: int array
+    Iter: int
+    NCost: int
+    RParam: int
+    PParam: int
+    MCost: int
+    Lanes: int
+    Threads: int
+    MaxMem: int
+}
+
+let mkEmptyMacParsed () : OsslMacParsed =
+    { SubAlg = ""; Custom = Array.zeroCreate 0; OutReq = 0 }
+
+let mkEmptyKdfParsed () : OsslKdfParsed =
+    {
+        DigestName = ""
+        HasModeStr = false; ModeStr = ""
+        HasModeInt = false; ModeInt = 0
+        KeyB = Array.zeroCreate 0; SaltB = Array.zeroCreate 0; InfoB = Array.zeroCreate 0
+        Iter = 0; NCost = 0; RParam = 0; PParam = 0
+        MCost = 0; Lanes = 0; Threads = 0; MaxMem = 0
+    }
+
+let parseOsslKdfParams (paramsAddr: int) (maxBytes: int) : Result<OsslKdfParsed, int> =
+    if paramsAddr = 0 then Error ERR_R_PASSED_NULL_PARAMETER
+    elif maxBytes <= 0 then Error ERR_R_PASSED_INVALID_ARGUMENT
+    else
+        let mutable digestName = ""
+        let mutable hasModeStr = false
+        let mutable modeStr = ""
+        let mutable hasModeInt = false
+        let mutable modeInt = 0
+        let mutable keyB : int array = Array.zeroCreate 0
+        let mutable saltB : int array = Array.zeroCreate 0
+        let mutable infoB : int array = Array.zeroCreate 0
+        let mutable iter = 0
+        let mutable nCost = 0
+        let mutable rParam = 0
+        let mutable pParam = 0
+        let mutable mCost = 0
+        let mutable lanes = 0
+        let mutable threads = 0
+        let mutable maxMem = 0
+        let mutable parseErr = 0
+        let mutable usedBytes = 0
+        let mutable doneP = false
+        let mutable pi = 0
+        while not doneP && parseErr = 0 && pi < 32 do
+            if 40 > maxBytes - usedBytes then
+                parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+            else
+                usedBytes <- usedBytes + 40
+                match readOsslParamEntry paramsAddr pi with
+                | Error r -> parseErr <- r
+                | Ok None -> doneP <- true
+                | Ok (Some (kStr, dType, dPtr, dSz)) ->
+                    let ku = toUpperAscii kStr
+                    let rem = maxBytes - usedBytes
+                    let byteCap = if rem < 4096 then rem else 4096
+                    if ku = "DIGEST" then
+                        if dType <> 4 || dSz < 0 || dSz > rem then parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+                        else
+                            match readOsslParamStrVal dPtr dSz with
+                            | Error r -> parseErr <- r
+                            | Ok dName ->
+                                let addSz = if dSz > 0 then dSz else dName.Length + 1
+                                if addSz > rem then parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+                                else usedBytes <- usedBytes + addSz; digestName <- dName
+                    elif ku = "MODE" then
+                        if dType = 4 then
+                            if dSz < 0 || dSz > rem then parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+                            else
+                                match readOsslParamStrVal dPtr dSz with
+                                | Error r -> parseErr <- r
+                                | Ok mStr ->
+                                    let addSz = if dSz > 0 then dSz else mStr.Length + 1
+                                    if addSz > rem then parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+                                    else usedBytes <- usedBytes + addSz; hasModeStr <- true; modeStr <- mStr
+                        elif dType = 1 || dType = 2 then
+                            if dSz < 0 || dSz > rem then parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+                            else
+                                match readOsslParamUIntVal dPtr dSz with
+                                | Error r -> parseErr <- r
+                                | Ok mv -> usedBytes <- usedBytes + dSz; hasModeInt <- true; modeInt <- mv
+                        else parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+                    elif ku = "KEY" || ku = "PASS" then
+                        if (dType <> 5 && dType <> 4) || dSz < 0 || dSz > rem then parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+                        else
+                            match snapshotBytesFromC dPtr dSz byteCap with
+                            | Error r -> parseErr <- r
+                            | Ok b -> usedBytes <- usedBytes + dSz; zeroizeIntBuf keyB; keyB <- b
+                    elif ku = "SALT" then
+                        if (dType <> 5 && dType <> 4) || dSz < 0 || dSz > rem then parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+                        else
+                            match snapshotBytesFromC dPtr dSz byteCap with
+                            | Error r -> parseErr <- r
+                            | Ok b -> usedBytes <- usedBytes + dSz; zeroizeIntBuf saltB; saltB <- b
+                    elif ku = "INFO" || ku = "CONTEXT" then
+                        if (dType <> 5 && dType <> 4) || dSz < 0 || dSz > rem then parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+                        else
+                            match snapshotBytesFromC dPtr dSz byteCap with
+                            | Error r -> parseErr <- r
+                            | Ok b -> usedBytes <- usedBytes + dSz; zeroizeIntBuf infoB; infoB <- b
+                    elif ku = "ITER" then
+                        if (dType <> 1 && dType <> 2) || dSz < 0 || dSz > rem then parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+                        else
+                            match readOsslParamUIntVal dPtr dSz with
+                            | Error r -> parseErr <- r
+                            | Ok v -> usedBytes <- usedBytes + dSz; iter <- v
+                    elif ku = "N" then
+                        if (dType <> 1 && dType <> 2) || dSz < 0 || dSz > rem then parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+                        else
+                            match readOsslParamUIntVal dPtr dSz with
+                            | Error r -> parseErr <- r
+                            | Ok v -> usedBytes <- usedBytes + dSz; nCost <- v
+                    elif ku = "R" then
+                        if (dType <> 1 && dType <> 2) || dSz < 0 || dSz > rem then parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+                        else
+                            match readOsslParamUIntVal dPtr dSz with
+                            | Error r -> parseErr <- r
+                            | Ok v -> usedBytes <- usedBytes + dSz; rParam <- v
+                    elif ku = "P" then
+                        if (dType <> 1 && dType <> 2) || dSz < 0 || dSz > rem then parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+                        else
+                            match readOsslParamUIntVal dPtr dSz with
+                            | Error r -> parseErr <- r
+                            | Ok v -> usedBytes <- usedBytes + dSz; pParam <- v
+                    elif ku = "MEMCOST" then
+                        if (dType <> 1 && dType <> 2) || dSz < 0 || dSz > rem then parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+                        else
+                            match readOsslParamUIntVal dPtr dSz with
+                            | Error r -> parseErr <- r
+                            | Ok v -> usedBytes <- usedBytes + dSz; mCost <- v
+                    elif ku = "LANES" then
+                        if (dType <> 1 && dType <> 2) || dSz < 0 || dSz > rem then parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+                        else
+                            match readOsslParamUIntVal dPtr dSz with
+                            | Error r -> parseErr <- r
+                            | Ok v -> usedBytes <- usedBytes + dSz; lanes <- v
+                    elif ku = "THREADS" then
+                        if (dType <> 1 && dType <> 2) || dSz < 0 || dSz > rem then parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+                        else
+                            match readOsslParamUIntVal dPtr dSz with
+                            | Error r -> parseErr <- r
+                            | Ok v -> usedBytes <- usedBytes + dSz; threads <- v
+                    elif ku = "MAXMEM_BYTES" then
+                        if (dType <> 1 && dType <> 2) || dSz < 0 || dSz > rem then parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+                        else
+                            match readOsslParamUIntVal dPtr dSz with
+                            | Error r -> parseErr <- r
+                            | Ok v -> usedBytes <- usedBytes + dSz; maxMem <- v
+                    else
+                        parseErr <- ERR_R_UNSUPPORTED
+            pi <- pi + 1
+        if parseErr = 0 && not doneP then
+            parseErr <- ERR_R_PASSED_INVALID_ARGUMENT
+        if parseErr <> 0 then
+            zeroizeIntBuf keyB; zeroizeIntBuf saltB; zeroizeIntBuf infoB
+            Error parseErr
+        else
+            Ok {
+                DigestName = digestName
+                HasModeStr = hasModeStr; ModeStr = modeStr
+                HasModeInt = hasModeInt; ModeInt = modeInt
+                KeyB = keyB; SaltB = saltB; InfoB = infoB
+                Iter = iter; NCost = nCost; RParam = rParam; PParam = pParam
+                MCost = mCost; Lanes = lanes; Threads = threads; MaxMem = maxMem
+            }
+
+// Sole Zone-B static C-string interner for `return_cstr = "static"` Farscape-generated shims.
+// Allocates each canonical string once in process-lifetime C memory (zero stack-pointer lifetime risk,
+// zero raw C addresses crossing Zone A). Empty string maps to C NULL (0).
+let literal CSTR_INTERN_CAP = 256
+let cstrInternLock : int array = Array.zeroCreate 1
+let cstrInternKeys : string array = Array.create CSTR_INTERN_CAP ""
+let cstrInternPtrs : int array = Array.zeroCreate CSTR_INTERN_CAP
+let cstrInternCnt  : int array = Array.zeroCreate 1
+
+let fsMarshalStaticCStrPtr (s: string) : int =
+    if s.Length = 0 then 0
+    else
+        spinAcquire cstrInternLock
+        let n = cstrInternCnt.[0]
+        let mutable found = 0
+        let mutable i = 0
+        while i < n && found = 0 do
+            if cstrInternKeys.[i] = s then found <- cstrInternPtrs.[i]
+            i <- i + 1
+        let res =
+            if found <> 0 then found
+            elif n >= CSTR_INTERN_CAP then 0
+            else
+                let raw = String.toBytes s
+                let len = raw.Length
+                let addr = c_calloc_for_c 1 (len + 1)
+                if addr = 0 then 0
+                else
+                    if len > 0 then
+                        let tmp : int array = Array.zeroCreate len
+                        let mutable k = 0
+                        while k < len do tmp.[k] <- raw.[k] &&& 255; k <- k + 1
+                        let _ = c_memcpy_to_c addr tmp len
+                        ()
+                    cstrInternKeys.[n] <- s
+                    cstrInternPtrs.[n] <- addr
+                    cstrInternCnt.[0] <- n + 1
+                    addr
+        spinRelease cstrInternLock
+        res
+
+let strContainsAscii (hay: string) (needle: string) : bool =
+    let hb = String.toBytes hay
+    let nb = String.toBytes needle
+    let hn = hb.Length
+    let nn = nb.Length
+    if nn = 0 then true
+    elif nn > hn then false
+    else
+        let lim = hn - nn
+        let mutable i = 0
+        let mutable found = false
+        while i <= lim && not found do
+            let mutable k = 0
+            while k < nn && (hb.[i + k] &&& 255) = (nb.[k] &&& 255) do
+                k <- k + 1
+            if k = nn then found <- true
+            i <- i + 1
+        found
+
+// =========================================================================
+// OpenSSL 3.5+ Per-Thread Error Queue (Keyed by OS TID, 02-test_errstr & 90-test_threads)
+// =========================================================================
+
+let literal ERR_MAX_THREADS    = 128
+let literal ERR_PER_THREAD_CAP = 16
+let errLock : int array = Array.zeroCreate 1
+let errTids : int array = Array.zeroCreate ERR_MAX_THREADS
+let errHead : int array = Array.zeroCreate ERR_MAX_THREADS
+let errCnt  : int array = Array.zeroCreate ERR_MAX_THREADS
+let errTail : int array = Array.zeroCreate ERR_MAX_THREADS
+let errRings : int array = Array.zeroCreate (ERR_MAX_THREADS * ERR_PER_THREAD_CAP)
+let errTlsInit : int array = Array.zeroCreate 1
+let errTlsKey  : int array = Array.zeroCreate 1
+
+// Registered with pthread_key_create: retires & zeroes a thread's ERR slot on pthread exit
+// strictly if the slot is still owned by the exiting thread (prevents clearing a reassigned slot).
+let errThreadExitDtor (slotPlus1: int) : int =
+    let slot = slotPlus1 - 1
+    if slot >= 0 && slot < ERR_MAX_THREADS then
+        let tid =
+            let t = c_gettid ()
+            if t > 0 then t else 1
+        spinAcquire errLock
+        if errTids.[slot] = tid then
+            let baseIdx = slot * ERR_PER_THREAD_CAP
+            let mutable i = 0
+            while i < ERR_PER_THREAD_CAP do
+                errRings.[baseIdx + i] <- 0
+                i <- i + 1
+            errHead.[slot] <- 0
+            errCnt.[slot] <- 0
+            errTail.[slot] <- 0
+            errTids.[slot] <- 0
+        spinRelease errLock
+    0
+
+let ensureErrTlsKey () : bool =
+    if Atomic.Acquire.loadAt errTlsInit 0 = 2 then true
+    else
+        if Atomic.SeqCst.compareExchangeAt errTlsInit 0 0 1 = 0 then
+            let rc = if errTlsKey.Length >= 1 then c_pthread_key_create errTlsKey (FnPtr.ofFunction errThreadExitDtor) else -1
+            if rc = 0 then Atomic.Release.storeAt errTlsInit 0 2
+            else Atomic.Release.storeAt errTlsInit 0 0
+        else
+            while Atomic.Acquire.loadAt errTlsInit 0 = 1 do ()
+        Atomic.Acquire.loadAt errTlsInit 0 = 2
+
+let currentThreadKey () : int =
+    let t = c_gettid ()
+    if t > 0 then t else 1
+
+let errFindSlotLocked (tid: int) (allocIfMissing: bool) : int =
+    let mutable found = -1
+    let mutable empty = -1
+    let mutable i = 0
+    while i < ERR_MAX_THREADS && found < 0 do
+        let st = errTids.[i]
+        if st = tid then found <- i
+        elif st = 0 && empty < 0 then empty <- i
+        i <- i + 1
+    if found >= 0 then found
+    elif not allocIfMissing then -1
+    else
+        let slot =
+            if empty >= 0 then empty
+            else
+                // Reclaim first drained thread slot if table reached capacity
+                let mutable recSlot = -1
+                let mutable j = 0
+                while j < ERR_MAX_THREADS && recSlot < 0 do
+                    if errCnt.[j] = 0 then recSlot <- j
+                    j <- j + 1
+                recSlot
+        if slot >= 0 then
+            errTids.[slot] <- tid
+            errHead.[slot] <- 0
+            errCnt.[slot] <- 0
+            errTail.[slot] <- 0
+        slot
+
+let packErrCode (lib: int) (reason: int) : int =
+    ((lib &&& 255) <<< 23) ||| (reason &&& 8388607)
+
+let errLibOf (e: int) : int =
+    if (e &&& 2147483648) <> 0 then ERR_LIB_SYS
+    else (e >>> 23) &&& 255
+
+let errReasonOf (e: int) : int =
+    if (e &&& 2147483648) <> 0 then e &&& 2147483647
+    else e &&& 8388607
+
+let pushError (lib: int) (reason: int) : unit =
+    let code = packErrCode lib reason
+    let tid = currentThreadKey ()
+    let hasTls = ensureErrTlsKey ()
+    spinAcquire errLock
+    let slot = errFindSlotLocked tid true
+    if slot >= 0 then
+        let baseIdx = slot * ERR_PER_THREAD_CAP
+        let cnt = errCnt.[slot]
+        let tail = errTail.[slot]
+        errRings.[baseIdx + tail] <- code
+        errTail.[slot] <- (tail + 1) &&& (ERR_PER_THREAD_CAP - 1)
+        if cnt < ERR_PER_THREAD_CAP then
+            errCnt.[slot] <- cnt + 1
+        else
+            errHead.[slot] <- (errHead.[slot] + 1) &&& (ERR_PER_THREAD_CAP - 1)
+    spinRelease errLock
+    if slot >= 0 && hasTls then
+        let _ = c_pthread_setspecific errTlsKey.[0] (slot + 1)
+        ()
+
+let mapHandleErrToReason (he: HandleError) : int =
+    match he with
+    | HandleStaleGeneration -> SAFESSL_ERR_R_HANDLE_STALE
+    | HandleTypeMismatch -> SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH
+    | HandleOwnerMismatch -> SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH
+    | HandleRetired -> SAFESSL_ERR_R_HANDLE_RETIRED
+    | HandleTableFull -> ERR_R_MALLOC_FAILURE
+    | _ -> SAFESSL_ERR_R_HANDLE_INVALID
+
+// Domain sentinel in bits 52..59 (0x53 = 'S') applied strictly at the external C-ABI boundary:
+// disjoint from all 48-bit canonical user-space C pointers, so forged heap/stack pointers
+// deterministically fail with HandleNonCanonicalToken -> SAFESSL_ERR_R_HANDLE_INVALID, while
+// genuine cross-family SafeSSL handles deterministically fail with SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH.
+let literal CABI_DOMAIN_SENTINEL = 373798769071751168  // 0x53 <<< 52
+let literal CABI_DOMAIN_MASK     = 1148417904979476480 // 0xFF <<< 52
+
+// Layer-2 Boundary Handle Registry: indexed by TAG_* (1..19) so Farscape-generated active-marshaling
+// wrappers validate handle domain, type tag, active state, AND generation counter in Phase 1a BEFORE
+// entering Zone-A implementation modules (SafeSSL#11 boundary contract).
+let handleTablesByTag : option<HandleTable> array = Array.create 20 None
+
+let registerHandleTable (tag: int) (tbl: HandleTable) : unit =
+    if tag >= 1 && tag < 20 then
+        handleTablesByTag.[tag] <- Some tbl
+        Atomic.fenceRelease ()
+
+let fsMarshalCheckHandle (tok: int) (handleType: string) : int =
+    if tok = 0 then 0
+    elif handleType = "BioMethod" then
+        if tok = 0x42494F01 || tok = 0x42494F02 then 0
+        elif (tok &&& CABI_DOMAIN_MASK) = CABI_DOMAIN_SENTINEL || (tok &&& (~~~255)) = 0x4D440000 || (tok &&& (~~~255)) = 0x43490000 then SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH
+        else ERR_R_PASSED_INVALID_ARGUMENT
+    elif handleType = "EvpMd" && (tok &&& (~~~255)) = 0x4D440000 then
+        let id = tok &&& 255
+        if id >= 1 && id <= 11 then 0 else SAFESSL_ERR_R_HANDLE_INVALID
+    elif handleType = "EvpCipher" && (tok &&& (~~~255)) = 0x43490000 then
+        let id = tok &&& 255
+        if id >= 1 && id <= 12 then 0 else SAFESSL_ERR_R_HANDLE_INVALID
+    else
+        let expectedTag =
+            if handleType = "OsslLibCtx" then TAG_LIB_CTX
+            elif handleType = "EvpMd" then TAG_EVP_MD_FETCHED
+            elif handleType = "EvpMdCtx" then TAG_EVP_MD_CTX
+            elif handleType = "EvpCipher" then TAG_EVP_CIPH_FETCH
+            elif handleType = "EvpCipherCtx" then TAG_EVP_CIPH_CTX
+            elif handleType = "EvpMac" then TAG_EVP_MAC
+            elif handleType = "EvpMacCtx" then TAG_EVP_MAC_CTX
+            elif handleType = "EvpKdf" then TAG_EVP_KDF
+            elif handleType = "EvpKdfCtx" then TAG_EVP_KDF_CTX
+            elif handleType = "EvpPkey" then TAG_EVP_PKEY
+            elif handleType = "EvpPkeyCtx" then TAG_EVP_PKEY_CTX
+            elif handleType = "BioHandle" then TAG_BIO
+            elif handleType = "X509Handle" then TAG_X509
+            elif handleType = "X509StoreHandle" then TAG_X509_STORE
+            elif handleType = "X509StoreCtxHandle" then TAG_X509_STORE_CTX
+            elif handleType = "OsslStackHandle" || handleType = "X509StackHandle" then TAG_OSSL_STACK
+            else 0
+        if expectedTag <= 0 || expectedTag >= 20 then SAFESSL_ERR_R_HANDLE_INVALID
+        elif tok = 0x42494F01 || tok = 0x42494F02 || (tok &&& (~~~255)) = 0x4D440000 || (tok &&& (~~~255)) = 0x43490000 then
+            SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH
+        elif (tok &&& CABI_DOMAIN_MASK) <> CABI_DOMAIN_SENTINEL then
+            SAFESSL_ERR_R_HANDLE_INVALID
+        else
+            let rawTag = tok &&& 255
+            if rawTag <> expectedTag then SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH
+            else
+                Atomic.fenceAcquire ()
+                match handleTablesByTag.[expectedTag] with
+                | None -> SAFESSL_ERR_R_HANDLE_INVALID
+                | Some tbl ->
+                    match CAbi.validateHandle tbl (tok ^^^ CABI_DOMAIN_SENTINEL) expectedTag with
+                    | Ok _ -> 0
+                    | Error he -> mapHandleErrToReason he
+
+let cabiAllocHandle (tbl: HandleTable) (typeTag: int) : Result<int, HandleError> =
+    match CAbi.allocHandle tbl typeTag with
+    | Error he -> Error he
+    | Ok raw -> Ok (raw ||| CABI_DOMAIN_SENTINEL)
+
+let cabiValidateHandle (tbl: HandleTable) (cHandle: int) (expectedTag: int) : Result<int, HandleError> =
+    if (cHandle &&& CABI_DOMAIN_MASK) <> CABI_DOMAIN_SENTINEL then
+        Error HandleNonCanonicalToken
+    else
+        CAbi.validateHandle tbl (cHandle ^^^ CABI_DOMAIN_SENTINEL) expectedTag
+
+let cabiFreeHandle (tbl: HandleTable) (cHandle: int) (expectedTag: int) : Result<unit, HandleError> =
+    if (cHandle &&& CABI_DOMAIN_MASK) <> CABI_DOMAIN_SENTINEL then
+        Error HandleNonCanonicalToken
+    else
+        CAbi.freeHandle tbl (cHandle ^^^ CABI_DOMAIN_SENTINEL) expectedTag
+
+let mapPolicyErrToReason (pe: PolicyError) : int =
+    match pe with
+    | ErrLegacyClassicalKeyRetired -> SAFESSL_ERR_R_LEGACY_KEY_RETIRED
+    | ErrTierRedPermanentlyExcluded -> ERR_R_UNSUPPORTED
+    | ErrAmberOptInRequired -> SAFESSL_ERR_R_AMBER_OPT_IN_REQUIRED
+    | ErrBlockedByProfile -> SAFESSL_ERR_R_BLOCKED_BY_PROFILE
+    | ErrProhibitedForUsageRole -> ERR_R_UNSUPPORTED
+    | ErrHybridDisabledInPurePq -> SAFESSL_ERR_R_BLOCKED_BY_PROFILE
+
+let warnCodeToInt (w: WarningCode) : int =
+    match w with
+    | WarnNone -> SAFESSL_WARN_NONE
+    | WarnReducedSymmetricMargin -> SAFESSL_WARN_GROVER_128_MARGIN
+    | WarnUnauthenticatedCipherMode -> SAFESSL_WARN_UNAUTHENTICATED_MODE
+    | WarnCbcPaddingRisk -> SAFESSL_WARN_CBC_PADDING_RISK
+    | WarnCollisionBrokenDigest -> SAFESSL_WARN_LEGACY_CHECKSUM_ONLY
+
+let errLibStr (lib: int) : string =
+    if lib = ERR_LIB_NONE then "none"
+    elif lib = ERR_LIB_SYS then "system library"
+    elif lib = ERR_LIB_EVP then "digital envelope routines"
+    elif lib = ERR_LIB_X509 then "x509 certificate routines"
+    elif lib = ERR_LIB_CRYPTO then "common libcrypto routines"
+    elif lib = ERR_LIB_BIO then "BIO routines"
+    elif lib = ERR_LIB_RAND then "random number generator"
+    elif lib = ERR_LIB_CMS then "CMS routines"
+    else "libcrypto"
+
+let errLibOptStr (lib: int) : string =
+    if lib = ERR_LIB_NONE then "none"
+    elif lib = ERR_LIB_SYS then "system library"
+    elif lib = ERR_LIB_EVP then "digital envelope routines"
+    elif lib = ERR_LIB_X509 then "x509 certificate routines"
+    elif lib = ERR_LIB_CRYPTO then "common libcrypto routines"
+    elif lib = ERR_LIB_BIO then "BIO routines"
+    elif lib = ERR_LIB_RAND then "random number generator"
+    elif lib = ERR_LIB_CMS then "CMS routines"
+    else ""
+
+let errReasonStr (reason: int) : string =
+    if reason = ERR_R_FATAL then "fatal"
+    elif reason = ERR_R_MALLOC_FAILURE then "malloc failure"
+    elif reason = ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED then "called a function you should not call"
+    elif reason = ERR_R_PASSED_NULL_PARAMETER then "passed a null parameter"
+    elif reason = ERR_R_INTERNAL_ERROR then "internal error"
+    elif reason = ERR_R_DISABLED then "called a function that was disabled at compile-time"
+    elif reason = ERR_R_INIT_FAIL then "init fail"
+    elif reason = ERR_R_PASSED_INVALID_ARGUMENT then "passed invalid argument"
+    elif reason = ERR_R_OPERATION_FAIL then "operation fail"
+    elif reason = ERR_R_NESTED_ASN1_ERROR then "nested asn1 error"
+    elif reason = ERR_R_MISSING_ASN1_EOS then "missing asn1 eos"
+    elif reason = ERR_R_UNSUPPORTED then "unsupported"
+    elif reason = SAFESSL_ERR_R_TIER_RED_EXCLUDED then "tier red algorithm permanently excluded"
+    elif reason = SAFESSL_ERR_R_AMBER_OPT_IN_REQUIRED then "tier amber explicit opt-in required"
+    elif reason = SAFESSL_ERR_R_BLOCKED_BY_PROFILE then "algorithm blocked by security profile"
+    elif reason = SAFESSL_ERR_R_LEGACY_KEY_RETIRED then "legacy classical key retired"
+    elif reason = SAFESSL_ERR_R_HANDLE_INVALID then "invalid opaque handle"
+    elif reason = SAFESSL_ERR_R_HANDLE_STALE then "stale or freed opaque handle"
+    elif reason = SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH then "opaque handle type mismatch"
+    elif reason = SAFESSL_ERR_R_HANDLE_RETIRED then "opaque handle permanently retired"
+    elif reason = SAFESSL_ERR_R_AUTH_TAG_FAILED then "authentication tag verification failed"
+    else "reason"
+
+let errReasonOptStr (reason: int) : string =
+    if reason = ERR_R_FATAL then "fatal"
+    elif reason = ERR_R_MALLOC_FAILURE then "malloc failure"
+    elif reason = ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED then "called a function you should not call"
+    elif reason = ERR_R_PASSED_NULL_PARAMETER then "passed a null parameter"
+    elif reason = ERR_R_INTERNAL_ERROR then "internal error"
+    elif reason = ERR_R_DISABLED then "called a function that was disabled at compile-time"
+    elif reason = ERR_R_INIT_FAIL then "init fail"
+    elif reason = ERR_R_PASSED_INVALID_ARGUMENT then "passed invalid argument"
+    elif reason = ERR_R_OPERATION_FAIL then "operation fail"
+    elif reason = ERR_R_NESTED_ASN1_ERROR then "nested asn1 error"
+    elif reason = ERR_R_MISSING_ASN1_EOS then "missing asn1 eos"
+    elif reason = ERR_R_UNSUPPORTED then "unsupported"
+    elif reason = SAFESSL_ERR_R_TIER_RED_EXCLUDED then "tier red algorithm permanently excluded"
+    elif reason = SAFESSL_ERR_R_AMBER_OPT_IN_REQUIRED then "tier amber explicit opt-in required"
+    elif reason = SAFESSL_ERR_R_BLOCKED_BY_PROFILE then "algorithm blocked by security profile"
+    elif reason = SAFESSL_ERR_R_LEGACY_KEY_RETIRED then "legacy classical key retired"
+    elif reason = SAFESSL_ERR_R_HANDLE_INVALID then "invalid opaque handle"
+    elif reason = SAFESSL_ERR_R_HANDLE_STALE then "stale or freed opaque handle"
+    elif reason = SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH then "opaque handle type mismatch"
+    elif reason = SAFESSL_ERR_R_HANDLE_RETIRED then "opaque handle permanently retired"
+    elif reason = SAFESSL_ERR_R_AUTH_TAG_FAILED then "authentication tag verification failed"
+    else ""
+
+let hexUpper8 (v: int) : string =
+    let digits = "0123456789ABCDEF"
+    let db = String.toBytes digits
+    let out : int array = Array.zeroCreate 8
+    let mutable i = 0
+    while i < 8 do
+        let shift = (7 - i) * 4
+        let nib = (v >>> shift) &&& 15
+        out.[i] <- db.[nib]
+        i <- i + 1
+    String.fromBytes out
+
+let errGetError () : int =
+    let tid = currentThreadKey ()
+    spinAcquire errLock
+    let slot = errFindSlotLocked tid false
+    let res =
+        if slot < 0 || errCnt.[slot] <= 0 then 0
+        else
+            let h = errHead.[slot]
+            let v = errRings.[slot * ERR_PER_THREAD_CAP + h]
+            errHead.[slot] <- (h + 1) &&& (ERR_PER_THREAD_CAP - 1)
+            let rem = errCnt.[slot] - 1
+            errCnt.[slot] <- rem
+            if rem = 0 then errTids.[slot] <- 0
+            v
+    spinRelease errLock
+    res
+
+let errPeekError () : int =
+    let tid = currentThreadKey ()
+    spinAcquire errLock
+    let slot = errFindSlotLocked tid false
+    let res =
+        if slot < 0 || errCnt.[slot] <= 0 then 0
+        else errRings.[slot * ERR_PER_THREAD_CAP + errHead.[slot]]
+    spinRelease errLock
+    res
+
+let errPeekLastError () : int =
+    let tid = currentThreadKey ()
+    spinAcquire errLock
+    let slot = errFindSlotLocked tid false
+    let res =
+        if slot < 0 || errCnt.[slot] <= 0 then 0
+        else
+            let lastIdx = (errTail.[slot] + ERR_PER_THREAD_CAP - 1) &&& (ERR_PER_THREAD_CAP - 1)
+            errRings.[slot * ERR_PER_THREAD_CAP + lastIdx]
+    spinRelease errLock
+    res
+
+let errClearError () : unit =
+    let tid = currentThreadKey ()
+    spinAcquire errLock
+    let slot = errFindSlotLocked tid false
+    if slot >= 0 then
+        errHead.[slot] <- 0
+        errCnt.[slot] <- 0
+        errTail.[slot] <- 0
+        errTids.[slot] <- 0
+    spinRelease errLock
+
+let errLibErrorString (e: int) : string =
+    errLibOptStr (errLibOf e)
+
+let errReasonErrorString (e: int) : string =
+    errReasonOptStr (errReasonOf e)
+
+let errErrorStringN (e: int) (buf: int array) (bufPresent: bool) (_len: int) : unit =
+    if bufPresent && buf.Length > 0 then
+        let libS = errLibStr (errLibOf e)
+        let rsnS = errReasonStr (errReasonOf e)
+        let hexS = hexUpper8 e
+        let formatted = $"error:{hexS}:{libS}::{rsnS}"
+        let raw = String.toBytes formatted
+        let maxCopy = if raw.Length < buf.Length - 1 then raw.Length else buf.Length - 1
+        let mutable i = 0
+        while i < maxCopy do
+            buf.[i] <- raw.[i] &&& 255
+            i <- i + 1
+        buf.[maxCopy] <- 0
+
+// =========================================================================
+// OSSL_LIB_CTX Registry (Policy Profile, Amber Opt-In, Warnings)
+// =========================================================================
+
+let literal LIB_CTX_CAP = 64
+let libCtxInit : int array = Array.zeroCreate 1
+let libCtxTbl : option<HandleTable> array = Array.create 1 None
+let libCtxProfile : int array = Array.zeroCreate (LIB_CTX_CAP + 1)  // slot LIB_CTX_CAP = default global ctx (NULL)
+let libCtxAmberMask : int array = Array.zeroCreate (LIB_CTX_CAP + 1)
+let libCtxLastWarn : int array = Array.zeroCreate (LIB_CTX_CAP + 1)
+
+let ensureLibCtxTable () : option<HandleTable> =
+    if Atomic.Acquire.loadAt libCtxInit 0 = 2 then
+        libCtxTbl.[0]
+    else
+        if Atomic.SeqCst.compareExchangeAt libCtxInit 0 0 1 = 0 then
+            match CAbi.createTable LIB_CTX_CAP with
+            | Ok t -> libCtxTbl.[0] <- Some t; registerHandleTable TAG_LIB_CTX t
+            | Error _ -> ()
+            Atomic.Release.storeAt libCtxInit 0 2
+        else
+            while Atomic.Acquire.loadAt libCtxInit 0 <> 2 do ()
+        libCtxTbl.[0]
+
+let resolveLibCtxSlot (ctxHandle: int) : Result<int, int> =
+    if ctxHandle = 0 then Ok LIB_CTX_CAP
+    else
+        match ensureLibCtxTable () with
+        | None -> Error ERR_R_INIT_FAIL
+        | Some tbl ->
+            match cabiValidateHandle tbl ctxHandle TAG_LIB_CTX with
+            | Ok slot -> Ok slot
+            | Error he -> Error (mapHandleErrToReason he)
+
+let libCtxPolicyOptions (ctxHandle: int) : Result<PolicyOptions, int> =
+    match resolveLibCtxSlot ctxHandle with
+    | Error r -> Error r
+    | Ok slot ->
+        let p = Atomic.Acquire.loadAt libCtxProfile slot
+        let m = Atomic.Acquire.loadAt libCtxAmberMask slot
+        let prof =
+            if p = 1 then ProfileCnsa20
+            elif p = 2 then ProfilePurePq
+            elif p = 3 then ProfilePqStrict
+            elif p = 4 then ProfileNistGeneralInterop
+            else ProfileDefaultPq
+        Ok {
+            Profile = prof
+            AllowAes128 = (m &&& 1) <> 0
+            AllowUnauthenticatedModes = (m &&& 2) <> 0
+            AllowLegacyCbcDecrypt = (m &&& 4) <> 0
+            AllowNonCryptoChecksums = (m &&& 8) <> 0
+        }
+
+let recordLibCtxWarning (ctxHandle: int) (w: WarningCode) : unit =
+    let wi = warnCodeToInt w
+    match resolveLibCtxSlot ctxHandle with
+    | Ok slot -> Atomic.Release.storeAt libCtxLastWarn slot wi
+    | Error _ -> ()
+
+let libCtxNew () : int =
+    match ensureLibCtxTable () with
+    | None -> pushError ERR_LIB_CRYPTO ERR_R_INIT_FAIL; 0
+    | Some tbl ->
+        match cabiAllocHandle tbl TAG_LIB_CTX with
+        | Error he -> pushError ERR_LIB_CRYPTO (mapHandleErrToReason he); 0
+        | Ok h ->
+            match cabiValidateHandle tbl h TAG_LIB_CTX with
+            | Ok slot ->
+                Atomic.Release.storeAt libCtxProfile slot 0
+                Atomic.Release.storeAt libCtxAmberMask slot 0
+                Atomic.Release.storeAt libCtxLastWarn slot 0
+                h
+            | Error he -> pushError ERR_LIB_CRYPTO (mapHandleErrToReason he); 0
+
+let libCtxFree (ctxHandle: int) : unit =
+    if ctxHandle <> 0 then
+        match ensureLibCtxTable () with
+        | None -> ()
+        | Some tbl ->
+            match cabiValidateHandle tbl ctxHandle TAG_LIB_CTX with
+            | Ok slot ->
+                Atomic.Release.storeAt libCtxProfile slot 0
+                Atomic.Release.storeAt libCtxAmberMask slot 0
+                Atomic.Release.storeAt libCtxLastWarn slot 0
+                let _ = cabiFreeHandle tbl ctxHandle TAG_LIB_CTX
+                ()
+            | Error he ->
+                pushError ERR_LIB_CRYPTO (mapHandleErrToReason he)
+
+let libCtxSetProfile (ctxHandle: int) (profile: int) : int =
+    if profile < 0 || profile > 4 then
+        pushError ERR_LIB_CRYPTO ERR_R_PASSED_INVALID_ARGUMENT
+        0
+    else
+        match resolveLibCtxSlot ctxHandle with
+        | Error r -> pushError ERR_LIB_CRYPTO r; 0
+        | Ok slot ->
+            Atomic.Release.storeAt libCtxProfile slot profile
+            1
+
+let libCtxSetAmberOptIn (ctxHandle: int) (mask: int) : int =
+    if (mask &&& (~~~15)) <> 0 then
+        pushError ERR_LIB_CRYPTO ERR_R_PASSED_INVALID_ARGUMENT
+        0
+    else
+        match resolveLibCtxSlot ctxHandle with
+        | Error r -> pushError ERR_LIB_CRYPTO r; 0
+        | Ok slot ->
+            Atomic.Release.storeAt libCtxAmberMask slot mask
+            1
+
+let libCtxGetLastWarning (ctxHandle: int) : int =
+    match resolveLibCtxSlot ctxHandle with
+    | Error r -> pushError ERR_LIB_CRYPTO r; 0
+    | Ok slot -> Atomic.Acquire.loadAt libCtxLastWarn slot
+
+let libCtxClearWarnings (ctxHandle: int) : unit =
+    match resolveLibCtxSlot ctxHandle with
+    | Error r -> pushError ERR_LIB_CRYPTO r
+    | Ok slot -> Atomic.Release.storeAt libCtxLastWarn slot 0
+
+// =========================================================================
+// OpenSSL Version & Constant-Time CRYPTO_memcmp
+// =========================================================================
+
+let openSslVersionNum () : int = 0x30500000
+
+let openSslVersion (vtype: int) : string =
+    if vtype = 0 then "SafeSSL 3.5.0 (Post-Quantum Pure-NTU Clef)"
+    elif vtype = 1 then "compiler: clef 0.5.0-selfhost (LLVM+LLD native)"
+    elif vtype = 2 then "built on: reproducible Pure-NTU Clef"
+    elif vtype = 3 then "platform: linux-x86_64"
+    elif vtype = 4 then "OPENSSLDIR: \"/etc/ssl\""
+    elif vtype = 5 then "ENGINESDIR: \"disabled-by-design\""
+    elif vtype = 6 then "3.5.0"
+    elif vtype = 7 then "3.5.0-safessl"
+    elif vtype = 8 then "MODULESDIR: \"static-pq-core\""
+    else "not available"
+
+let cryptoMemcmp (aBuf: int array) (bBuf: int array) (len: int) : int =
+    if len <= 0 then 0
+    elif len > aBuf.Length || len > bBuf.Length then
+        pushError ERR_LIB_CRYPTO ERR_R_PASSED_INVALID_ARGUMENT
+        1
+    else
+        let mutable diff = 0
+        let mutable i = 0
+        while i < len do
+            diff <- diff ||| ((aBuf.[i] &&& 255) ^^^ (bBuf.[i] &&& 255))
+            i <- i + 1
+        if diff = 0 then 0 else 1
+
+// =========================================================================
+// Secure Memory Arena (90-test_secmem): Flat Bounded, mlock + explicit_bzero
+// =========================================================================
+
+let literal SECMEM_MAX_BLOCKS = 256
+let secLock : int array = Array.zeroCreate 1
+let secState : int array = Array.zeroCreate 5  // [0]=init(0/1), [1]=baseAddr, [2]=totalSz, [3]=minSz, [4]=usedBytes
+let secBlkOff : int array = Array.zeroCreate SECMEM_MAX_BLOCKS
+let secBlkSz : int array = Array.zeroCreate SECMEM_MAX_BLOCKS
+let secBlkUsed : int array = Array.zeroCreate SECMEM_MAX_BLOCKS
+
+let isPow2 (x: int) : bool =
+    x > 0 && (x &&& (x - 1)) = 0
+
+let roundUpPow2 (v: int) (minUnit: int) : int =
+    let mutable sz = if minUnit > 0 then minUnit else 16
+    while sz < v && sz < 16777216 do
+        sz <- sz <<< 1
+    sz
+
+let secFindFreeOffset (needSz: int) (totalSz: int) : int =
+    // Simple deterministic first-fit over aligned slots in flat arena (zero free-list pointers!)
+    let mutable cand = 0
+    let mutable found = -1
+    while cand + needSz <= totalSz && found < 0 do
+        let mutable conflict = -1
+        let mutable i = 0
+        while i < SECMEM_MAX_BLOCKS && conflict < 0 do
+            if secBlkUsed.[i] <> 0 then
+                let bo = secBlkOff.[i]
+                let be = bo + secBlkSz.[i]
+                if cand < be && cand + needSz > bo then
+                    conflict <- be
+            i <- i + 1
+        if conflict < 0 then
+            found <- cand
+        else
+            // Advance past conflicting block, aligned to needSz
+            let rem = conflict % needSz
+            cand <- if rem = 0 then conflict else conflict + (needSz - rem)
+    found
+
+let secmemInit (sz: int) (minsize: int) : int =
+    if sz < 64 || sz > 16777216 || not (isPow2 sz) then
+        pushError ERR_LIB_CRYPTO ERR_R_PASSED_INVALID_ARGUMENT
+        0
+    else
+        let effMin = if minsize <= 0 then 16 elif isPow2 minsize && minsize < sz then minsize else 0
+        if effMin = 0 then
+            pushError ERR_LIB_CRYPTO ERR_R_PASSED_INVALID_ARGUMENT
+            0
+        else
+            spinAcquire secLock
+            let res =
+                if secState.[0] <> 0 then 0
+                else
+                    // PROT_READ|PROT_WRITE (3), MAP_PRIVATE|MAP_ANONYMOUS (0x22 = 34)
+                    let baseA = c_mmap_anon 0 sz 3 34 (-1) 0
+                    if baseA = 0 || baseA = -1 then 0
+                    else
+                        let _ = c_mlock_addr baseA sz  // best-effort mlock (returns 1 even if RLIMIT_MEMLOCK caps mlock, matching OpenSSL 90-test_secmem)
+                        c_explicit_bzero_addr baseA sz
+                        secState.[0] <- 1
+                        secState.[1] <- baseA
+                        secState.[2] <- sz
+                        secState.[3] <- effMin
+                        secState.[4] <- 0
+                        let mutable i = 0
+                        while i < SECMEM_MAX_BLOCKS do
+                            secBlkUsed.[i] <- 0
+                            secBlkOff.[i] <- 0
+                            secBlkSz.[i] <- 0
+                            i <- i + 1
+                        1
+            spinRelease secLock
+            res
+
+let secmemDone () : int =
+    spinAcquire secLock
+    let res =
+        if secState.[0] = 0 then 1
+        elif secState.[4] <> 0 then 0  // refuse teardown while live allocations remain (90-test_secmem!)
+        else
+            let baseA = secState.[1]
+            let sz = secState.[2]
+            c_explicit_bzero_addr baseA sz
+            let _ = c_munmap_addr baseA sz
+            secState.[0] <- 0
+            secState.[1] <- 0
+            secState.[2] <- 0
+            secState.[3] <- 0
+            secState.[4] <- 0
+            1
+    spinRelease secLock
+    res
+
+let secmemInitialized () : int =
+    spinAcquire secLock
+    let r = secState.[0]
+    spinRelease secLock
+    r
+
+let cryptoMalloc (num: int) : int =
+    if num <= 0 || num > MAX_C_SNAPSHOT_BYTES then 0
+    else c_calloc_for_c 1 num
+
+let cryptoFree (ptr: int) : unit =
+    if ptr <> 0 then c_free_for_c ptr
+
+let cryptoClearFree (ptr: int) (num: int) : unit =
+    if ptr <> 0 then
+        if num > 0 && num <= MAX_C_SNAPSHOT_BYTES then
+            c_explicit_bzero_addr ptr num
+        c_free_for_c ptr
+
+let secmemAlloc (num: int) (zeroFill: bool) : int =
+    if num <= 0 || num > MAX_C_SNAPSHOT_BYTES then 0
+    else
+        spinAcquire secLock
+        let inited = secState.[0]
+        let res =
+            if inited = 0 then 0
+            else
+                let totalSz = secState.[2]
+                let minSz = secState.[3]
+                let needSz = roundUpPow2 num minSz
+                if needSz < num || needSz > totalSz then 0
+                else
+                    let mutable slot = -1
+                    let mutable i = 0
+                    while i < SECMEM_MAX_BLOCKS && slot < 0 do
+                        if secBlkUsed.[i] = 0 then slot <- i
+                        i <- i + 1
+                    if slot < 0 then 0
+                    else
+                        let off = secFindFreeOffset needSz totalSz
+                        if off < 0 then 0
+                        else
+                            secBlkUsed.[slot] <- 1
+                            secBlkOff.[slot] <- off
+                            secBlkSz.[slot] <- needSz
+                            secState.[4] <- secState.[4] + needSz
+                            let ptr = secState.[1] + off
+                            if zeroFill then c_explicit_bzero_addr ptr needSz
+                            ptr
+        spinRelease secLock
+        // OpenSSL 3.5 90-test_secmem contract: before CRYPTO_secure_malloc_init(),
+        // CRYPTO_secure_malloc allocates standard heap memory (CRYPTO_secure_allocated == 0).
+        if inited = 0 then c_calloc_for_c 1 num
+        else res
+
+let secmemFindSlotLocked (ptr: int) : int =
+    if secState.[0] = 0 || ptr = 0 then -1
+    else
+        let baseA = secState.[1]
+        let totalSz = secState.[2]
+        if ptr < baseA || ptr >= baseA + totalSz then -1
+        else
+            let rel = ptr - baseA
+            let mutable found = -1
+            let mutable i = 0
+            while i < SECMEM_MAX_BLOCKS && found < 0 do
+                if secBlkUsed.[i] <> 0 && secBlkOff.[i] = rel then found <- i
+                i <- i + 1
+            found
+
+let secmemFree (ptr: int) : unit =
+    if ptr <> 0 then
+        spinAcquire secLock
+        let slot = secmemFindSlotLocked ptr
+        let wasSecure = slot >= 0
+        if wasSecure then
+            let sz = secBlkSz.[slot]
+            c_explicit_bzero_addr ptr sz
+            secBlkUsed.[slot] <- 0
+            secBlkOff.[slot] <- 0
+            secBlkSz.[slot] <- 0
+            secState.[4] <- secState.[4] - sz
+        spinRelease secLock
+        if not wasSecure then
+            c_free_for_c ptr
+
+let secmemClearFree (ptr: int) (num: int) : unit =
+    if ptr <> 0 then
+        spinAcquire secLock
+        let slot = secmemFindSlotLocked ptr
+        let wasSecure = slot >= 0
+        if wasSecure then
+            let sz = secBlkSz.[slot]
+            c_explicit_bzero_addr ptr sz
+            secBlkUsed.[slot] <- 0
+            secBlkOff.[slot] <- 0
+            secBlkSz.[slot] <- 0
+            secState.[4] <- secState.[4] - sz
+        spinRelease secLock
+        if not wasSecure then
+            if num > 0 && num <= MAX_C_SNAPSHOT_BYTES then
+                c_explicit_bzero_addr ptr num
+            c_free_for_c ptr
+
+let secmemAllocated (ptr: int) : int =
+    spinAcquire secLock
+    let slot = secmemFindSlotLocked ptr
+    spinRelease secLock
+    if slot >= 0 then 1 else 0
+
+let secmemUsed () : int =
+    spinAcquire secLock
+    let u = secState.[4]
+    spinRelease secLock
+    u
+
+let secmemActualSize (ptr: int) : int =
+    spinAcquire secLock
+    let slot = secmemFindSlotLocked ptr
+    let sz = if slot >= 0 then secBlkSz.[slot] else 0
+    spinRelease secLock
+    sz
+
+// =========================================================================
+// Farscape M13 Active-Marshaling Runtime (`--marshal-module SafeSSL.CAbi.BoundaryMem`)
+// Narrow audited Zone-B surface consumed exclusively by Farscape-generated
+// `LibCryptoExports.clef` / `LibSslExports.clef`.
+// =========================================================================
+
+let literal FS_ERR_NULL        = ERR_R_PASSED_NULL_PARAMETER
+let literal FS_ERR_INVALID     = ERR_R_PASSED_INVALID_ARGUMENT
+let literal FS_ERR_UNSUPPORTED = ERR_R_UNSUPPORTED
+let literal FS_ERR_INTERNAL    = ERR_R_INTERNAL_ERROR
+
+let fsMarshalFail (errLib: int) (errReason: int) : unit =
+    let lib = if errLib > 0 then errLib else ERR_LIB_CRYPTO
+    pushError lib errReason
+
+let fsMarshalCheckCStr (ptr: int) (maxBytes: int) : int =
+    let lim = if maxBytes > 0 && maxBytes <= MAX_C_SNAPSHOT_BYTES then maxBytes else MAX_C_STR_BYTES
+    if ptr = 0 then -1
+    else
+        let n = c_strnlen_addr ptr (lim + 1)
+        if n < 0 || n > lim then -1 else n
+
+let fsMarshalReadCStr (ptr: int) (len: int) : string =
+    if ptr = 0 || len <= 0 then ""
+    else
+        let buf : int array = Array.zeroCreate len
+        let _ = c_memcpy_from_c buf ptr len
+        // Clamp at first NUL byte inside the owned snapshot so no embedded NUL enters Zone A,
+        // and deterministically zeroize staging buffers before returning (Wiki 15 §3.6).
+        let mutable eff = 0
+        while eff < len && (buf.[eff] &&& 255) <> 0 do eff <- eff + 1
+        if eff = len then
+            let s = String.fromBytes buf
+            zeroizeIntBuf buf
+            s
+        else
+            let exact : int array = Array.zeroCreate eff
+            let mutable i = 0
+            while i < eff do exact.[i] <- buf.[i] &&& 255; i <- i + 1
+            let s = String.fromBytes exact
+            zeroizeIntBuf exact
+            zeroizeIntBuf buf
+            s
+
+let fsMarshalSnapshotIn (ptr: int) (len: int) : int array =
+    if ptr = 0 || len <= 0 then Array.zeroCreate 0
+    else
+        let dst : int array = Array.zeroCreate len
+        let _ = c_memcpy_from_c dst ptr len
+        dst
+
+let fsMarshalWriteOut (ptr: int) (buf: int array) (len: int) : unit =
+    if ptr <> 0 && len > 0 && len <= buf.Length then
+        if len = buf.Length then
+            let _ = c_memcpy_to_c ptr buf len
+            ()
+        else
+            let tmp : int array = Array.zeroCreate len
+            let mutable i = 0
+            while i < len do
+                tmp.[i] <- buf.[i] &&& 255
+                i <- i + 1
+            let _ = c_memcpy_to_c ptr tmp len
+            zeroizeIntBuf tmp
+
+let fsMarshalZeroize (buf: int array) : unit =
+    zeroizeIntBuf buf
+
+let fsMarshalReadU32 (ptr: int) : int =
+    if ptr = 0 then 0
+    else
+        let b : int array = Array.zeroCreate 4
+        let _ = c_memcpy_from_c b ptr 4
+        (b.[0] &&& 255) ||| ((b.[1] &&& 255) <<< 8) ||| ((b.[2] &&& 255) <<< 16) ||| ((b.[3] &&& 255) <<< 24)
+
+let fsMarshalReadS32 (ptr: int) : int =
+    let u = fsMarshalReadU32 ptr
+    if u >= 2147483648 then u - 4294967296 else u
+
+let fsMarshalWriteU32 (ptr: int) (v: int) : unit =
+    if ptr <> 0 then
+        let b : int array = Array.zeroCreate 4
+        b.[0] <- v &&& 255
+        b.[1] <- (v >>> 8) &&& 255
+        b.[2] <- (v >>> 16) &&& 255
+        b.[3] <- (v >>> 24) &&& 255
+        let _ = c_memcpy_to_c ptr b 4
+        ()
+
+let fsMarshalReadU64 (ptr: int) : int =
+    if ptr = 0 then 0
+    else
+        let b : int array = Array.zeroCreate 8
+        let _ = c_memcpy_from_c b ptr 8
+        (b.[0] &&& 255)
+        ||| ((b.[1] &&& 255) <<< 8)
+        ||| ((b.[2] &&& 255) <<< 16)
+        ||| ((b.[3] &&& 255) <<< 24)
+        ||| ((b.[4] &&& 255) <<< 32)
+        ||| ((b.[5] &&& 255) <<< 40)
+        ||| ((b.[6] &&& 255) <<< 48)
+        ||| ((b.[7] &&& 255) <<< 56)
+
+let fsMarshalWriteU64 (ptr: int) (v: int) : unit =
+    if ptr <> 0 then
+        let b : int array = Array.zeroCreate 8
+        b.[0] <- v &&& 255
+        b.[1] <- (v >>> 8) &&& 255
+        b.[2] <- (v >>> 16) &&& 255
+        b.[3] <- (v >>> 24) &&& 255
+        b.[4] <- (v >>> 32) &&& 255
+        b.[5] <- (v >>> 40) &&& 255
+        b.[6] <- (v >>> 48) &&& 255
+        b.[7] <- (v >>> 56) &&& 255
+        let _ = c_memcpy_to_c ptr b 8
+        ()
+
+// Farscape M13 Layer-2 Boundary Codecs (called strictly by generated LibCryptoExports.clef):
+// Zero raw C addresses cross into Zone-A SafeSSL modules.
+
+let fsMarshalCheckEmptyOsslParams (paramsAddr: int) : int =
+    match verifyOsslParamsEmpty paramsAddr with
+    | Ok () -> 0
+    | Error r -> r
+
+let fsMarshalIgnoreThunk (_thunkAddr: int) : int = 0
+
+let fsMarshalCheckHandleToken (tok: int) : int =
+    if tok = 0 then ERR_R_PASSED_NULL_PARAMETER
+    elif (tok &&& CABI_DOMAIN_MASK) <> CABI_DOMAIN_SENTINEL then SAFESSL_ERR_R_HANDLE_INVALID
+    else
+        let rawTag = tok &&& 255
+        if rawTag <= 0 || rawTag >= 20 then SAFESSL_ERR_R_HANDLE_INVALID
+        else
+            Atomic.fenceAcquire ()
+            match handleTablesByTag.[rawTag] with
+            | None -> SAFESSL_ERR_R_HANDLE_INVALID
+            | Some tbl ->
+                match CAbi.validateHandle tbl (tok ^^^ CABI_DOMAIN_SENTINEL) rawTag with
+                | Ok _ -> 0
+                | Error he -> mapHandleErrToReason he
+
+let fsMarshalDecodeMacParams (okIn: bool) (paramsAddr: int) (maxBytes: int) : int * OsslMacParsed =
+    if not okIn then (0, mkEmptyMacParsed ())
+    else
+        match parseOsslMacParams "" paramsAddr maxBytes with
+        | Ok mp -> (0, mp)
+        | Error r -> (r, mkEmptyMacParsed ())
+
+let fsMarshalZeroizeMacParams (mp: OsslMacParsed) : unit =
+    zeroizeIntBuf mp.Custom
+
+let fsMarshalDecodeKdfParams (okIn: bool) (paramsAddr: int) (maxBytes: int) : int * OsslKdfParsed =
+    if not okIn then (0, mkEmptyKdfParsed ())
+    else
+        match parseOsslKdfParams paramsAddr maxBytes with
+        | Ok kp -> (0, kp)
+        | Error r -> (r, mkEmptyKdfParsed ())
+
+let fsMarshalZeroizeKdfParams (kp: OsslKdfParsed) : unit =
+    zeroizeIntBuf kp.KeyB
+    zeroizeIntBuf kp.SaltB
+    zeroizeIntBuf kp.InfoB
+
+let fsMarshalCipherCtrlIn (okIn: bool) (ptrAddr: int) (maxBytes: int) (ctrlType: int) (arg: int) : int * int array =
+    if not okIn then (0, Array.zeroCreate 0)
+    elif maxBytes <= 0 then (ERR_R_PASSED_INVALID_ARGUMENT, Array.zeroCreate 0)
+    elif ctrlType = 0x11 then
+        // EVP_CTRL_AEAD_SET_TAG: arg in 1..min(16, maxBytes); ptr == NULL sets tag length only, non-NULL snapshots tag bytes
+        let cap = if maxBytes < 16 then maxBytes else 16
+        if arg <= 0 || arg > cap then (ERR_R_PASSED_INVALID_ARGUMENT, Array.zeroCreate 0)
+        elif ptrAddr = 0 then (0, Array.zeroCreate 0)
+        else
+            match snapshotBytesFromC ptrAddr arg cap with
+            | Ok tb -> (0, tb)
+            | Error r -> (r, Array.zeroCreate 0)
+    elif ctrlType = 0x10 then
+        // EVP_CTRL_AEAD_GET_TAG: stage bounded tag buffer; reject NULL or invalid length fail-closed
+        let cap = if maxBytes < 16 then maxBytes else 16
+        if arg <= 0 || arg > cap || ptrAddr = 0 then (ERR_R_OPERATION_FAIL, Array.zeroCreate 0)
+        else (0, Array.zeroCreate arg)
+    elif ctrlType = 0x9 then
+        // EVP_CTRL_AEAD_SET_IVLEN: ptr must be NULL
+        if ptrAddr <> 0 then (ERR_R_PASSED_INVALID_ARGUMENT, Array.zeroCreate 0)
+        else (0, Array.zeroCreate 0)
+    else
+        (ERR_R_UNSUPPORTED, Array.zeroCreate 0)
+
+let fsMarshalCipherCtrlOut (ptrAddr: int) (ctrlType: int) (arg: int) (tagBuf: int array) : int =
+    if ctrlType = 0x10 && ptrAddr <> 0 && arg > 0 && arg <= tagBuf.Length then
+        match writeBytesToC ptrAddr tagBuf arg with
+        | Ok () -> 0
+        | Error r -> r
+    else 0
+
+let fsMarshalDerCursorIn (okIn: bool) (ppAddr: int) (len: int) (cap: int) : int * int * int array =
+    if not okIn then (0, 0, Array.zeroCreate 0)
+    elif ppAddr = 0 || len <= 0 || len > cap then (ERR_R_PASSED_INVALID_ARGUMENT, 0, Array.zeroCreate 0)
+    else
+        match readU64FromC ppAddr with
+        | Error r -> (r, 0, Array.zeroCreate 0)
+        | Ok derAddr ->
+            match snapshotBytesFromC derAddr len cap with
+            | Error r -> (r, 0, Array.zeroCreate 0)
+            | Ok der -> (0, derAddr, der)
+
+let fsMarshalDerCursorAdvance (ppAddr: int) (derAddr: int) (consumed: int) : unit =
+    if ppAddr <> 0 && consumed > 0 then
+        let _ = writeU64ToC ppAddr (derAddr + consumed)
+        ()
+
+// Implements OpenSSL i2d_X509 cursor semantics strictly inside Layer-2 BoundaryMem:
+// - *out != NULL: copies DER into *out and advances *out += len
+// - *out == NULL: allocates via libc calloc (freeable with standard free/OPENSSL_free), copies DER, stores start in *out
+let fsMarshalDerCursorOut (outPtrAddr: int) (der: int array) (len: int) : int =
+    if outPtrAddr = 0 || len <= 0 || len > der.Length then ERR_R_INTERNAL_ERROR
+    else
+        match readU64FromC outPtrAddr with
+        | Error r -> r
+        | Ok dstAddr ->
+            if dstAddr = 0 then
+                let allocAddr = c_calloc_for_c 1 len
+                if allocAddr = 0 then ERR_R_MALLOC_FAILURE
+                else
+                    match writeBytesToC allocAddr der len with
+                    | Error r -> c_free_for_c allocAddr; r
+                    | Ok () ->
+                        match writeU64ToC outPtrAddr allocAddr with
+                        | Error r -> c_free_for_c allocAddr; r
+                        | Ok () -> 0
+            else
+                match writeBytesToC dstAddr der len with
+                | Error r -> r
+                | Ok () ->
+                    let _ = writeU64ToC outPtrAddr (dstAddr + len)
+                    0
+
+// =========================================================================
+// Zone-B Memory Primitive Entrypoints (Strictly Confined to Layer 2 BoundaryMem)
+// Every `zone_b_memory_primitive = true` function in `exports/libcrypto.farscape.toml`
+// terminates here so ZERO raw C addresses enter Zone-A implementation modules.
+// =========================================================================
+let impl_OPENSSL_cleanse (ptr: int) (len: int) : unit = cleanseCBuffer ptr len
+let impl_CRYPTO_malloc (num: int) (_file: int) (_line: int) : int = cryptoMalloc num
+let impl_CRYPTO_zalloc (num: int) (_file: int) (_line: int) : int = cryptoMalloc num
+let impl_CRYPTO_free (ptr: int) (_file: int) (_line: int) : unit = cryptoFree ptr
+let impl_CRYPTO_clear_free (ptr: int) (num: int) (_file: int) (_line: int) : unit = cryptoClearFree ptr num
+let impl_CRYPTO_secure_malloc_init (sz: int) (minsize: int) : int = secmemInit sz minsize
+let impl_CRYPTO_secure_malloc_done () : int = secmemDone ()
+let impl_CRYPTO_secure_malloc_initialized () : int = secmemInitialized ()
+let impl_CRYPTO_secure_malloc (num: int) (_file: int) (_line: int) : int = secmemAlloc num false
+let impl_CRYPTO_secure_zalloc (num: int) (_file: int) (_line: int) : int = secmemAlloc num true
+let impl_CRYPTO_secure_free (ptr: int) (_file: int) (_line: int) : unit = secmemFree ptr
+let impl_CRYPTO_secure_clear_free (ptr: int) (num: int) (_file: int) (_line: int) : unit = secmemClearFree ptr num
+let impl_CRYPTO_secure_allocated (ptr: int) : int = secmemAllocated ptr
+let impl_CRYPTO_secure_used () : int = secmemUsed ()
+let impl_CRYPTO_secure_actual_size (ptr: int) : int = secmemActualSize ptr
