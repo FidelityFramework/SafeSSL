@@ -1003,7 +1003,8 @@ int main(int argc, char **argv) {
         check(PKCS5_PBKDF2_HMAC("password", 8, salt16, 16, 1000, EVP_sha256(), 32, dk1) == 1, "PKCS5_PBKDF2_HMAC SHA-256");
         /* Short salt (<16B) floor rejected */
         check(PKCS5_PBKDF2_HMAC("password", 8, salt16, 8, 1000, EVP_sha256(), 32, dk1) == 0, "Negative: PBKDF2 short salt (<16B) rejected");
-        check(EVP_PBE_scrypt("password", 8, salt16, 16, 1024, 8, 1, 0, dk2, 32) == 1, "EVP_PBE_scrypt");
+        check(EVP_PBE_scrypt("password", 8, salt16, 16, 2048, 8, 1, 0, dk2, 32) == 1, "EVP_PBE_scrypt");
+        check(EVP_PBE_scrypt("password", 8, salt16, 16, 1024, 8, 1, 0, dk2, 32) == 0, "Negative: EVP_PBE_scrypt below SAFESSL-ADL-14 floor (N*r*p < 16384) rejected");
         check(SAFESSL_KDF_hkdf(EVP_sha256(), salt16, 16, k32, 32, abc, 3, dk3, 32) == 1, "SAFESSL_KDF_hkdf SHA-256");
         check(SAFESSL_KDF_blake3("SafeSSL-KDF-Test", 16, k32, 32, dk4, 32) == 1, "SAFESSL_KDF_blake3");
         check(SAFESSL_KDF_argon2id((const unsigned char *)"password", 8, salt16, 16, 2, 1024, 1, dk4, 32) == 1, "SAFESSL_KDF_argon2id");

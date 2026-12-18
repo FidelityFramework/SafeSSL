@@ -17,6 +17,7 @@
 module SafeSSL.Pkcs.Cms
 
 open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Random.Drbg
 open Fidelity.Cryptography.Hash.Sha256
 open Fidelity.Cryptography.Hash.Sha384
 open Fidelity.Cryptography.Hash.Sha512
@@ -72,6 +73,7 @@ type CmsError =
     | CmsInvalidOctet
     | CmsBufferTooSmall
     | CmsCryptoFailed
+    | CmsHandleZeroized
 
 signature
     type VerifiedCmsSignedData
@@ -90,6 +92,7 @@ signature
     val decryptedHasUkm (d: DecryptedCmsEnvelopedData) : bool
     val decryptedPlaintextLength (d: DecryptedCmsEnvelopedData) : int
     val copyDecryptedPlaintextInto (d: DecryptedCmsEnvelopedData) (dst: View<int>) : Result<int, CmsError>
+    val zeroizeDecryptedCmsWith (wipe: int array -> unit) (d: DecryptedCmsEnvelopedData) : unit
     val zeroizeDecryptedCms (d: DecryptedCmsEnvelopedData) : unit
     val signMlDsaCmsDerInto
         (opts: PolicyOptions)
@@ -101,6 +104,17 @@ signature
         (rnd32: ReadOnlyView<int>)
         (content: ReadOnlyView<int>)
         (outCmsDer: View<int>) : Result<int, CmsError>
+    val signMlDsaCmsDerWithDrbgInto
+        (wipe: int array -> unit)
+        (opts: PolicyOptions)
+        (param: MlDsaParameterSet)
+        (digestAlg: CmsDigestAlg)
+        (includeSignedAttrs: bool)
+        (drbg: CtrDrbgState)
+        (signerCertDer: ReadOnlyView<int>)
+        (sk: ReadOnlyView<int>)
+        (content: ReadOnlyView<int>)
+        (outCmsDer: View<int>) : Result<int, CmsError>
     val signSlhDsaCmsDerInto
         (opts: PolicyOptions)
         (alg: PqSignatureAlg)
@@ -109,6 +123,17 @@ signature
         (signerCertDer: ReadOnlyView<int>)
         (sk: ReadOnlyView<int>)
         (optRandN: ReadOnlyView<int>)
+        (content: ReadOnlyView<int>)
+        (outCmsDer: View<int>) : Result<int, CmsError>
+    val signSlhDsaCmsDerWithDrbgInto
+        (wipe: int array -> unit)
+        (opts: PolicyOptions)
+        (alg: PqSignatureAlg)
+        (digestAlg: CmsDigestAlg)
+        (includeSignedAttrs: bool)
+        (drbg: CtrDrbgState)
+        (signerCertDer: ReadOnlyView<int>)
+        (sk: ReadOnlyView<int>)
         (content: ReadOnlyView<int>)
         (outCmsDer: View<int>) : Result<int, CmsError>
     val verifyCmsSignedDataDer
@@ -123,6 +148,15 @@ signature
         (m32: ReadOnlyView<int>)
         (cek32: ReadOnlyView<int>)
         (nonce12: ReadOnlyView<int>)
+        (plaintext: ReadOnlyView<int>)
+        (outCmsDer: View<int>) : Result<int, CmsError>
+    val encryptKemAuthEnvelopedDerWithDrbgInto
+        (wipe: int array -> unit)
+        (opts: PolicyOptions)
+        (hkdfAlg: CmsHkdfAlg)
+        (drbg: CtrDrbgState)
+        (recipientCertDer: ReadOnlyView<int>)
+        (ukm: ReadOnlyView<int>)
         (plaintext: ReadOnlyView<int>)
         (outCmsDer: View<int>) : Result<int, CmsError>
     val decryptKemAuthEnvelopedDer
@@ -157,6 +191,7 @@ module Cms : gradeZero =
     let oidAes256Cbc : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x01; 0x2A ]
     let oidDesEde3Cbc : int array = [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x03; 0x07 ]
     let oidRc2Cbc : int array = [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x03; 0x02 ]
+    let oidExtSki : int array = [ 0x55; 0x1D; 0x0E ]
 
     type VerifiedCmsSignedData = {
         Alg: PqSignatureAlg
@@ -170,6 +205,7 @@ module Cms : gradeZero =
         HkdfAlg: CmsHkdfAlg
         HasUkm: bool
         PlaintextBuf: int array
+        Wiped: int array
     }
 
     type KemCertIdentity = {
@@ -177,6 +213,7 @@ module Cms : gradeZero =
         IssuerDer: int array
         SerialVal: int array
         PublicKey: int array
+        Ski: int array
     }
 
     let verifiedSignerAlg (v: VerifiedCmsSignedData) : PqSignatureAlg = v.Alg
@@ -187,10 +224,18 @@ module Cms : gradeZero =
     let decryptedKemAlg (d: DecryptedCmsEnvelopedData) : PkcsKeyAlg = d.KemAlg
     let decryptedHkdfAlg (d: DecryptedCmsEnvelopedData) : CmsHkdfAlg = d.HkdfAlg
     let decryptedHasUkm (d: DecryptedCmsEnvelopedData) : bool = d.HasUkm
-    let decryptedPlaintextLength (d: DecryptedCmsEnvelopedData) : int = d.PlaintextBuf.Length
+    let decryptedPlaintextLength (d: DecryptedCmsEnvelopedData) : int =
+        if d.Wiped.[0] <> 0 then 0 else d.PlaintextBuf.Length
+
+    let wipeCmsDefault (buf: int array) : unit =
+        Octets.zeroize (View.ofArray buf)
+
+    let zeroizeDecryptedCmsWith (wipe: int array -> unit) (d: DecryptedCmsEnvelopedData) : unit =
+        d.Wiped.[0] <- 1
+        wipe d.PlaintextBuf
 
     let zeroizeDecryptedCms (d: DecryptedCmsEnvelopedData) : unit =
-        Octets.zeroize (View.ofArray d.PlaintextBuf)
+        zeroizeDecryptedCmsWith wipeCmsDefault d
 
     let copyCmsArr (src: int array) (dst: View<int>) : Result<int, CmsError> =
         let n = src.Length
@@ -208,7 +253,11 @@ module Cms : gradeZero =
         copyCmsArr v.ContentBuf dst
 
     let copyDecryptedPlaintextInto (d: DecryptedCmsEnvelopedData) (dst: View<int>) : Result<int, CmsError> =
-        copyCmsArr d.PlaintextBuf dst
+        if d.Wiped.[0] <> 0 then
+            Octets.zeroize dst
+            Error CmsHandleZeroized
+        else
+            copyCmsArr d.PlaintextBuf dst
 
     let cmsDigestCode (d: CmsDigestAlg) : int =
         match d with
@@ -245,6 +294,7 @@ module Cms : gradeZero =
         | CmsInvalidOctet -> 413
         | CmsBufferTooSmall -> 414
         | CmsCryptoFailed -> 415
+        | CmsHandleZeroized -> 416
 
     let mapPkcsToCmsError (pe: PkcsError) : CmsError =
         match pe with
@@ -309,6 +359,29 @@ module Cms : gradeZero =
     let checkDigestPolicyInSet (opts: PolicyOptions) (daMask: int) (d: CmsDigestAlg) : Result<unit, CmsError> =
         if (daMask &&& digestBitOf d) = 0 then Error CmsAlgorithmMismatch
         else checkDigestPolicy opts d
+
+    // RFC 9882 / RFC 9814 digest-strength pairing (SAFESSL-ADL-14 §4):
+    // Category 3/5 signatures (ML-DSA-65/87, SLH-DSA-*-192*/256*, FN-DSA-1024) require >= 192-bit digests
+    // (SHA-384, SHA-512, or SHAKE256), rejecting SHA-256 and SHAKE128 with CmsAlgorithmMismatch (404).
+    let requiresHighStrengthDigest (alg: PqSignatureAlg) : bool =
+        match alg with
+        | AlgMlDsa44 -> false
+        | AlgSlhDsaSha2_128s | AlgSlhDsaSha2_128f -> false
+        | AlgSlhDsaShake_128s | AlgSlhDsaShake_128f -> false
+        | AlgFnDsa512 -> false
+        | AlgMlDsa65 | AlgMlDsa87 -> true
+        | AlgSlhDsaSha2_192s | AlgSlhDsaSha2_192f -> true
+        | AlgSlhDsaSha2_256s | AlgSlhDsaSha2_256f -> true
+        | AlgSlhDsaShake_192s | AlgSlhDsaShake_192f -> true
+        | AlgSlhDsaShake_256s | AlgSlhDsaShake_256f -> true
+        | AlgFnDsa1024 -> true
+
+    let checkDigestStrengthForAlg (alg: PqSignatureAlg) (d: CmsDigestAlg) : Result<unit, CmsError> =
+        if not (requiresHighStrengthDigest alg) then Ok ()
+        else
+            match d with
+            | CmsSha384 | CmsSha512 | CmsShake256 -> Ok ()
+            | CmsSha256 | CmsShake128 -> Error CmsAlgorithmMismatch
 
     let mapKemParam (alg: PkcsKeyAlg) : Result<MlKemParameterSet, CmsError> =
         match alg with
@@ -495,21 +568,127 @@ module Cms : gradeZero =
         Octets.zeroize (View.ofArray recip.IssuerDer)
         Octets.zeroize (View.ofArray recip.SerialVal)
         Octets.zeroize (View.ofArray recip.PublicKey)
+        Octets.zeroize (View.ofArray recip.Ski)
 
-    let skipRemainingTlvs (dec: FlatDecoder) : Result<unit, CmsError> =
-        let mutable errOpt : Option<CmsError> = None
-        let mutable cont = true
-        while cont && (match errOpt with | None -> true | Some _ -> false) do
-            match Asn1.remaining dec with
-            | Error ae -> errOpt <- Some (CmsAsn1Error ae)
-            | Ok 0 -> cont <- false
-            | Ok _ ->
-                match DerCodec.readTlv dec with
-                | Ok _ -> ()
-                | Error ae -> errOpt <- Some (CmsAsn1Error ae)
-        match errOpt with
+    // Parse remaining optional TBSCertificate fields after SubjectPublicKeyInfo ([1] issuerUniqueID,
+    // [2] subjectUniqueID, [3] EXPLICIT SEQUENCE OF Extension) and extract SubjectKeyIdentifier if present.
+    let extractOptionalSkiFromRemainingTbs (rootDec: FlatDecoder) (tbsDec: FlatDecoder) : Result<int array, CmsError> =
+        let mutable preErr : Option<CmsError> = None
+        match DerCodec.peekTag tbsDec with
+        | Error ae -> preErr <- Some (CmsAsn1Error ae)
+        | Ok (Some t1) when t1.TagClass = DerCodec.classContext && not t1.Constructed && t1.TagNumber = 1 ->
+            match DerCodec.readContextImplicitPrimitive tbsDec 1 with
+            | Error ae -> preErr <- Some (CmsAsn1Error ae)
+            | Ok _ -> ()
+        | Ok _ -> ()
+        match preErr with
         | Some ce -> Error ce
-        | None -> Ok ()
+        | None ->
+            match DerCodec.peekTag tbsDec with
+            | Error ae -> preErr <- Some (CmsAsn1Error ae)
+            | Ok (Some t2) when t2.TagClass = DerCodec.classContext && not t2.Constructed && t2.TagNumber = 2 ->
+                match DerCodec.readContextImplicitPrimitive tbsDec 2 with
+                | Error ae -> preErr <- Some (CmsAsn1Error ae)
+                | Ok _ -> ()
+            | Ok _ -> ()
+            match preErr with
+            | Some ce -> Error ce
+            | None ->
+                match DerCodec.peekTag tbsDec with
+                | Error ae -> Error (CmsAsn1Error ae)
+                | Ok None -> Ok (Array.zeroCreate 0)
+                | Ok (Some t3) when t3.TagClass = DerCodec.classContext && t3.Constructed && t3.TagNumber = 3 ->
+                    match DerCodec.enterContextExplicit tbsDec 3 with
+                    | Error ae -> Error (CmsAsn1Error ae)
+                    | Ok extWrap ->
+                        match DerCodec.enterSequence extWrap with
+                        | Error ae -> Error (CmsAsn1Error ae)
+                        | Ok extsDec ->
+                            let mutable hasSki = false
+                            let mutable skiBuf : int array = Array.zeroCreate 0
+                            let mutable errOpt : Option<CmsError> = None
+                            let mutable cont = true
+                            while cont && (match errOpt with | None -> true | Some _ -> false) do
+                                match Asn1.remaining extsDec with
+                                | Error ae -> errOpt <- Some (CmsAsn1Error ae)
+                                | Ok 0 -> cont <- false
+                                | Ok _ ->
+                                    match DerCodec.enterSequence extsDec with
+                                    | Error ae -> errOpt <- Some (CmsAsn1Error ae)
+                                    | Ok extSeq ->
+                                        match DerCodec.readOid extSeq with
+                                        | Error ae -> errOpt <- Some (CmsAsn1Error ae)
+                                        | Ok extOidTok ->
+                                            let mutable isCrit = false
+                                            let mutable critErr : Option<CmsError> = None
+                                            match DerCodec.peekTag extSeq with
+                                            | Error ae -> critErr <- Some (CmsAsn1Error ae)
+                                            | Ok (Some tb) when tb.TagClass = DerCodec.classUniversal && not tb.Constructed && tb.TagNumber = DerCodec.tagNumBoolean ->
+                                                match DerCodec.readBoolean extSeq with
+                                                | Error ae -> critErr <- Some (CmsAsn1Error ae)
+                                                | Ok false -> critErr <- Some CmsMalformedStructure
+                                                | Ok true -> isCrit <- true
+                                            | Ok _ -> ()
+                                            match critErr with
+                                            | Some ce -> errOpt <- Some ce
+                                            | None ->
+                                                match DerCodec.readOctetString extSeq, Asn1.expectEnd extSeq with
+                                                | Error ae, _ -> errOpt <- Some (CmsAsn1Error ae)
+                                                | _, Error ae -> errOpt <- Some (CmsAsn1Error ae)
+                                                | Ok evSp, Ok () ->
+                                                    match DerCodec.oidMatches extSeq extOidTok (View.asReadOnly (View.ofArray oidExtSki)) with
+                                                    | Error ae -> errOpt <- Some (CmsAsn1Error ae)
+                                                    | Ok false -> ()
+                                                    | Ok true ->
+                                                        if hasSki || isCrit || evSp.ValueLength <= 0 then
+                                                            errOpt <- Some CmsMalformedStructure
+                                                        else
+                                                            let evRaw : int array = Array.zeroCreate evSp.ValueLength
+                                                            match DerCodec.copySpanInto rootDec evSp (View.ofArray evRaw) with
+                                                            | Error ae -> errOpt <- Some (CmsAsn1Error ae)
+                                                            | Ok _ ->
+                                                                match Asn1.initDecoderForSlice (View.asReadOnly (View.ofArray evRaw)) with
+                                                                | Error ae -> errOpt <- Some (CmsAsn1Error ae)
+                                                                | Ok skiRoot ->
+                                                                    let sr : Result<int array, CmsError> =
+                                                                        match DerCodec.readOctetString skiRoot, Asn1.expectEnd skiRoot with
+                                                                        | Ok skSp, Ok () ->
+                                                                            if skSp.ValueLength < 1 || skSp.ValueLength > 64 then
+                                                                                Error CmsMalformedStructure
+                                                                            else
+                                                                                let outSki : int array = Array.zeroCreate skSp.ValueLength
+                                                                                match DerCodec.copySpanInto skiRoot skSp (View.ofArray outSki) with
+                                                                                | Ok _ -> Ok outSki
+                                                                                | Error ae ->
+                                                                                    Octets.zeroize (View.ofArray outSki)
+                                                                                    Error (CmsAsn1Error ae)
+                                                                        | Error ae, _ -> Error (CmsAsn1Error ae)
+                                                                        | _, Error ae -> Error (CmsAsn1Error ae)
+                                                                    Asn1.retireDecoder skiRoot
+                                                                    if not (Asn1.isRetiredAndZeroized skiRoot) then
+                                                                        match sr with
+                                                                        | Ok a -> Octets.zeroize (View.ofArray a)
+                                                                        | Error _ -> ()
+                                                                        errOpt <- Some (CmsAsn1Error Asn1DecoderRetired)
+                                                                    else
+                                                                        match sr with
+                                                                        | Error ce -> errOpt <- Some ce
+                                                                        | Ok a ->
+                                                                            hasSki <- true
+                                                                            skiBuf <- a
+                                                            Octets.zeroize (View.ofArray evRaw)
+                            match errOpt, Asn1.expectEnd extWrap, Asn1.expectEnd tbsDec with
+                            | Some ce, _, _ ->
+                                Octets.zeroize (View.ofArray skiBuf)
+                                Error ce
+                            | None, Error ae, _ ->
+                                Octets.zeroize (View.ofArray skiBuf)
+                                Error (CmsAsn1Error ae)
+                            | None, _, Error ae ->
+                                Octets.zeroize (View.ofArray skiBuf)
+                                Error (CmsAsn1Error ae)
+                            | None, Ok (), Ok () -> Ok skiBuf
+                | Ok (Some _) -> Error CmsMalformedStructure
 
     // Build DER(IssuerAndSerialNumber ::= SEQUENCE { issuer Name, serialNumber INTEGER }).
     let buildIssuerAndSerialDer (issuerDer: ReadOnlyView<int>) (serialBytes: ReadOnlyView<int>) : Result<int array, CmsError> =
@@ -869,6 +1048,14 @@ module Cms : gradeZero =
             | Error pe -> Error (mapPkcsToCmsError pe)
             | Ok _ -> Ok cert
 
+    let checkSignPolicyAndStrength (opts: PolicyOptions) (alg: PqSignatureAlg) (digestAlg: CmsDigestAlg) : Result<unit, CmsError> =
+        match Pkcs.checkKeyAlgorithm opts (KeySignature alg) with
+        | Error pe -> Error (mapPkcsToCmsError pe)
+        | Ok _ ->
+            match checkDigestPolicy opts digestAlg with
+            | Error ce -> Error ce
+            | Ok () -> checkDigestStrengthForAlg alg digestAlg
+
     let signMlDsaCmsDerInto
         (opts: PolicyOptions)
         (param: MlDsaParameterSet)
@@ -881,14 +1068,11 @@ module Cms : gradeZero =
         (outCmsDer: View<int>) : Result<int, CmsError> =
         let alg = match param with | MlDsa44Param -> AlgMlDsa44 | MlDsa65Param -> AlgMlDsa65 | MlDsa87Param -> AlgMlDsa87
         let p = mlDsaParamsOf param
-        match Pkcs.checkKeyAlgorithm opts (KeySignature alg), checkDigestPolicy opts digestAlg with
-        | Error pe, _ ->
-            Octets.zeroize outCmsDer
-            Error (mapPkcsToCmsError pe)
-        | _, Error ce ->
+        match checkSignPolicyAndStrength opts alg digestAlg with
+        | Error ce ->
             Octets.zeroize outCmsDer
             Error ce
-        | Ok _, Ok () ->
+        | Ok () ->
             if View.length sk <> p.SecretKeyBytes || View.length rnd32 <> 32 || View.length content <= 0 then
                 Octets.zeroize outCmsDer
                 Error CmsInvalidLength
@@ -908,44 +1092,71 @@ module Cms : gradeZero =
                         let pkArr : int array = Array.zeroCreate p.PublicKeyBytes
                         let issArr : int array = Array.zeroCreate (X509Parser.issuerLength cert)
                         let serArr : int array = Array.zeroCreate (X509Parser.serialLength cert)
-                        let compTr : int array = Array.zeroCreate 64
                         let res : Result<int, CmsError> =
                             match X509Parser.copyPublicKeyInto cert (View.ofArray pkArr), X509Parser.copyIssuerDerInto cert (View.ofArray issArr), X509Parser.copySerialInto cert (View.ofArray serArr) with
                             | Ok _, Ok _, Ok _ ->
-                                match Shake.shake256Into (View.asReadOnly (View.ofArray pkArr)) (View.ofArray compTr) with
-                                | Error _ -> Error CmsCryptoFailed
+                                match Pkcs8.verifyMlDsaExpandedKeyMatchesPublicKey (View.asReadOnly (View.ofArray pkArr)) sk with
+                                | Error pe -> Error (mapPkcsToCmsError pe)
                                 | Ok () ->
-                                    if not (Octets.constantTimeEqual (View.asReadOnly (View.ofArray compTr)) (View.slice 64 127 sk)) then
-                                        Error (CmsPkcsError PkcsKeyConsistencyMismatch)
-                                    else
-                                        match buildIssuerAndSerialDer (View.asReadOnly (View.ofArray issArr)) (View.asReadOnly (View.ofArray serArr)), prepareCmsSigningInput digestAlg includeSignedAttrs content with
-                                        | Ok iasDer, Ok (attrsBody, toSign) ->
-                                            let sigBuf : int array = Array.zeroCreate p.SignatureBytes
-                                            let emptyCtx : int array = Array.zeroCreate 0
-                                            let sr : Result<int, CmsError> =
-                                                match MlDsa.signPureInternal param sk (View.asReadOnly (View.ofArray toSign)) (View.asReadOnly (View.ofArray emptyCtx)) rnd32 (View.ofArray sigBuf) with
-                                                | Error _ -> Error CmsCryptoFailed
-                                                | Ok () ->
-                                                    assembleSignedDataDerInto alg digestAlg signerCertDer (View.asReadOnly (View.ofArray iasDer)) content includeSignedAttrs (View.asReadOnly (View.ofArray attrsBody)) (View.asReadOnly (View.ofArray sigBuf)) outCmsDer
-                                            Octets.zeroize (View.ofArray sigBuf)
-                                            Octets.zeroize (View.ofArray iasDer)
-                                            Octets.zeroize (View.ofArray attrsBody)
-                                            Octets.zeroize (View.ofArray toSign)
-                                            sr
-                                        | Error ce, _ -> Error ce
-                                        | _, Error ce -> Error ce
+                                    match buildIssuerAndSerialDer (View.asReadOnly (View.ofArray issArr)) (View.asReadOnly (View.ofArray serArr)), prepareCmsSigningInput digestAlg includeSignedAttrs content with
+                                    | Ok iasDer, Ok (attrsBody, toSign) ->
+                                        let sigBuf : int array = Array.zeroCreate p.SignatureBytes
+                                        let emptyCtx : int array = Array.zeroCreate 0
+                                        let sr : Result<int, CmsError> =
+                                            match MlDsa.signPureInternal param sk (View.asReadOnly (View.ofArray toSign)) (View.asReadOnly (View.ofArray emptyCtx)) rnd32 (View.ofArray sigBuf) with
+                                            | Error _ -> Error CmsCryptoFailed
+                                            | Ok () ->
+                                                assembleSignedDataDerInto alg digestAlg signerCertDer (View.asReadOnly (View.ofArray iasDer)) content includeSignedAttrs (View.asReadOnly (View.ofArray attrsBody)) (View.asReadOnly (View.ofArray sigBuf)) outCmsDer
+                                        Octets.zeroize (View.ofArray sigBuf)
+                                        Octets.zeroize (View.ofArray iasDer)
+                                        Octets.zeroize (View.ofArray attrsBody)
+                                        Octets.zeroize (View.ofArray toSign)
+                                        sr
+                                    | Error ce, _ -> Error ce
+                                    | _, Error ce -> Error ce
                             | Error pe, _, _ -> Error (mapPkixToCmsError pe)
                             | _, Error pe, _ -> Error (mapPkixToCmsError pe)
                             | _, _, Error pe -> Error (mapPkixToCmsError pe)
                         Octets.zeroize (View.ofArray pkArr)
                         Octets.zeroize (View.ofArray issArr)
                         Octets.zeroize (View.ofArray serArr)
-                        Octets.zeroize (View.ofArray compTr)
                         match res with
                         | Ok n -> Ok n
                         | Error ce ->
                             Octets.zeroize outCmsDer
                             Error ce
+
+    let signMlDsaCmsDerWithDrbgInto
+        (wipe: int array -> unit)
+        (opts: PolicyOptions)
+        (param: MlDsaParameterSet)
+        (digestAlg: CmsDigestAlg)
+        (includeSignedAttrs: bool)
+        (drbg: CtrDrbgState)
+        (signerCertDer: ReadOnlyView<int>)
+        (sk: ReadOnlyView<int>)
+        (content: ReadOnlyView<int>)
+        (outCmsDer: View<int>) : Result<int, CmsError> =
+        let alg = match param with | MlDsa44Param -> AlgMlDsa44 | MlDsa65Param -> AlgMlDsa65 | MlDsa87Param -> AlgMlDsa87
+        match checkSignPolicyAndStrength opts alg digestAlg with
+        | Error ce ->
+            Octets.zeroize outCmsDer
+            Error ce
+        | Ok () ->
+            let rnd32 : int array = Array.zeroCreate 32
+            let emptyAdd : int array = Array.zeroCreate 0
+            let mutable genOk = false
+            match Drbg.ctrDrbgGenerateInto drbg (View.asReadOnly (View.ofArray emptyAdd)) (View.ofArray rnd32) with
+            | Error _ -> ()
+            | Ok () -> genOk <- true
+            if not genOk then
+                wipe rnd32
+                Octets.zeroize outCmsDer
+                Error CmsCryptoFailed
+            else
+                let res = signMlDsaCmsDerInto opts param digestAlg includeSignedAttrs signerCertDer sk (View.asReadOnly (View.ofArray rnd32)) content outCmsDer
+                wipe rnd32
+                res
 
     let signSlhDsaCmsDerInto
         (opts: PolicyOptions)
@@ -963,14 +1174,11 @@ module Cms : gradeZero =
             Error CmsUnsupportedAlgorithm
         | Some param ->
             let p = slhDsaParamsOf param
-            match Pkcs.checkKeyAlgorithm opts (KeySignature alg), checkDigestPolicy opts digestAlg with
-            | Error pe, _ ->
-                Octets.zeroize outCmsDer
-                Error (mapPkcsToCmsError pe)
-            | _, Error ce ->
+            match checkSignPolicyAndStrength opts alg digestAlg with
+            | Error ce ->
                 Octets.zeroize outCmsDer
                 Error ce
-            | Ok _, Ok () ->
+            | Ok () ->
                 if View.length sk <> p.SecretKeyBytes || (View.length optRandN <> 0 && View.length optRandN <> p.N) || View.length content <= 0 then
                     Octets.zeroize outCmsDer
                     Error CmsInvalidLength
@@ -1000,9 +1208,8 @@ module Cms : gradeZero =
                                         | Ok iasDer, Ok (attrsBody, toSign) ->
                                             let sigBuf : int array = Array.zeroCreate p.SignatureBytes
                                             let emptyCtx : int array = Array.zeroCreate 0
-                                            let optRandArg : Option<ReadOnlyView<int>> = if View.length optRandN = 0 then None else Some optRandN
                                             let sr : Result<int, CmsError> =
-                                                match SlhDsa.signPureInternal param sk (View.asReadOnly (View.ofArray toSign)) (View.asReadOnly (View.ofArray emptyCtx)) optRandArg (View.ofArray sigBuf) with
+                                                match SlhDsa.signPureWithOptRand param sk (View.asReadOnly (View.ofArray toSign)) (View.asReadOnly (View.ofArray emptyCtx)) optRandN (View.ofArray sigBuf) with
                                                 | Error _ -> Error CmsCryptoFailed
                                                 | Ok () ->
                                                     assembleSignedDataDerInto alg digestAlg signerCertDer (View.asReadOnly (View.ofArray iasDer)) content includeSignedAttrs (View.asReadOnly (View.ofArray attrsBody)) (View.asReadOnly (View.ofArray sigBuf)) outCmsDer
@@ -1024,6 +1231,77 @@ module Cms : gradeZero =
                             | Error ce ->
                                 Octets.zeroize outCmsDer
                                 Error ce
+
+    let signSlhDsaCmsDerWithDrbgInto
+        (wipe: int array -> unit)
+        (opts: PolicyOptions)
+        (alg: PqSignatureAlg)
+        (digestAlg: CmsDigestAlg)
+        (includeSignedAttrs: bool)
+        (drbg: CtrDrbgState)
+        (signerCertDer: ReadOnlyView<int>)
+        (sk: ReadOnlyView<int>)
+        (content: ReadOnlyView<int>)
+        (outCmsDer: View<int>) : Result<int, CmsError> =
+        match Pkcs.mapSlhDsaParam alg with
+        | None ->
+            Octets.zeroize outCmsDer
+            Error CmsUnsupportedAlgorithm
+        | Some param ->
+            match checkSignPolicyAndStrength opts alg digestAlg with
+            | Error ce ->
+                Octets.zeroize outCmsDer
+                Error ce
+            | Ok () ->
+                let p = slhDsaParamsOf param
+                // Branch on FIPS 205 constant p.N (16/24/32) with direct View.ofArray so Clef
+                // stack-promotes the randomization scratch (zero heap allocation, exact wipe on all paths).
+                let emptyAdd : int array = Array.zeroCreate 0
+                if p.N = 16 then
+                    let optRand16 : int array = Array.zeroCreate 16
+                    let mutable genOk = false
+                    match Drbg.ctrDrbgGenerateInto drbg (View.asReadOnly (View.ofArray emptyAdd)) (View.ofArray optRand16) with
+                    | Error _ -> ()
+                    | Ok () -> genOk <- true
+                    if not genOk then
+                        wipe optRand16
+                        Octets.zeroize outCmsDer
+                        Error CmsCryptoFailed
+                    else
+                        let res = signSlhDsaCmsDerInto opts alg digestAlg includeSignedAttrs signerCertDer sk (View.asReadOnly (View.ofArray optRand16)) content outCmsDer
+                        wipe optRand16
+                        res
+                elif p.N = 24 then
+                    let optRand24 : int array = Array.zeroCreate 24
+                    let mutable genOk = false
+                    match Drbg.ctrDrbgGenerateInto drbg (View.asReadOnly (View.ofArray emptyAdd)) (View.ofArray optRand24) with
+                    | Error _ -> ()
+                    | Ok () -> genOk <- true
+                    if not genOk then
+                        wipe optRand24
+                        Octets.zeroize outCmsDer
+                        Error CmsCryptoFailed
+                    else
+                        let res = signSlhDsaCmsDerInto opts alg digestAlg includeSignedAttrs signerCertDer sk (View.asReadOnly (View.ofArray optRand24)) content outCmsDer
+                        wipe optRand24
+                        res
+                elif p.N = 32 then
+                    let optRand32 : int array = Array.zeroCreate 32
+                    let mutable genOk = false
+                    match Drbg.ctrDrbgGenerateInto drbg (View.asReadOnly (View.ofArray emptyAdd)) (View.ofArray optRand32) with
+                    | Error _ -> ()
+                    | Ok () -> genOk <- true
+                    if not genOk then
+                        wipe optRand32
+                        Octets.zeroize outCmsDer
+                        Error CmsCryptoFailed
+                    else
+                        let res = signSlhDsaCmsDerInto opts alg digestAlg includeSignedAttrs signerCertDer sk (View.asReadOnly (View.ofArray optRand32)) content outCmsDer
+                        wipe optRand32
+                        res
+                else
+                    Octets.zeroize outCmsDer
+                    Error CmsUnsupportedAlgorithm
 
     // Verify CMS signedAttrs: require id-contentType == id-data AND id-messageDigest == H(eContent), return re-tagged 0x31 SET OF DER bytes.
     let validateAndRetagSignedAttrs (rootDec: FlatDecoder) (saDec: FlatDecoder) (saBodyStart: int) (saBodyLen: int) (digestAlg: CmsDigestAlg) (content: ReadOnlyView<int>) : Result<int array, CmsError> =
@@ -1298,9 +1576,13 @@ module Cms : gradeZero =
                                     match Asn1.expectEnd sigAlgDec with
                                     | Error ae -> Error (CmsAsn1Error ae)
                                     | Ok () ->
-                                        match Pkcs.checkKeyAlgorithm opts (KeySignature sigAlg) with
-                                        | Error pe -> Error (mapPkcsToCmsError pe)
-                                        | Ok _ ->
+                                        let sigPolRes : Result<unit, CmsError> =
+                                            match Pkcs.checkKeyAlgorithm opts (KeySignature sigAlg) with
+                                            | Error pe -> Error (mapPkcsToCmsError pe)
+                                            | Ok _ -> checkDigestStrengthForAlg sigAlg siDigestAlg
+                                        match sigPolRes with
+                                        | Error ce -> Error ce
+                                        | Ok () ->
                                             match DerCodec.readOctetString siDec with
                                             | Error ae -> Error (CmsAsn1Error ae)
                                             | Ok _ ->
@@ -1414,7 +1696,11 @@ module Cms : gradeZero =
                         match classifyDigestAlgId siDigDec with
                         | Error ce -> Error ce
                         | Ok siDigestAlg ->
-                            match checkDigestPolicyInSet opts daMask siDigestAlg with
+                            let digCheck : Result<unit, CmsError> =
+                                match checkDigestPolicyInSet opts daMask siDigestAlg with
+                                | Error ce -> Error ce
+                                | Ok () -> checkDigestStrengthForAlg signerAlg siDigestAlg
+                            match digCheck with
                             | Error ce -> Error ce
                             | Ok () ->
                                 let toVerifyRes : Result<bool * int array, CmsError> =
@@ -1455,9 +1741,13 @@ module Cms : gradeZero =
                                                         if PkixOids.pqAlgCode sigAlg <> PkixOids.pqAlgCode signerAlg then
                                                             Error CmsAlgorithmMismatch
                                                         else
-                                                            match Pkcs.checkKeyAlgorithm opts (KeySignature sigAlg) with
-                                                            | Error pe -> Error (mapPkcsToCmsError pe)
-                                                            | Ok _ ->
+                                                            let sigPolRes : Result<unit, CmsError> =
+                                                                match Pkcs.checkKeyAlgorithm opts (KeySignature sigAlg) with
+                                                                | Error pe -> Error (mapPkcsToCmsError pe)
+                                                                | Ok _ -> checkDigestStrengthForAlg sigAlg siDigestAlg
+                                                            match sigPolRes with
+                                                            | Error ce -> Error ce
+                                                            | Ok () ->
                                                                 match DerCodec.readOctetString siDec with
                                                                 | Error ae -> Error (CmsAsn1Error ae)
                                                                 | Ok sigSp ->
@@ -1700,7 +1990,9 @@ module Cms : gradeZero =
                 Octets.zeroize (View.ofArray signerPk)
                 Octets.zeroize (View.ofArray signerIss)
                 Octets.zeroize (View.ofArray signerSer)
-                mainRes
+                match mainRes with
+                | Ok v -> Ok v
+                | Error ce -> Error ce
 
     // Classify an X.509 certificate signature AlgorithmIdentifier per SAFESSL-ADL-01 & RFC 9881/9909:
     // - Classical / weak-hash OID -> ErrLegacyClassicalKeyRetired (102)
@@ -1835,17 +2127,19 @@ module Cms : gradeZero =
                                                                                         Octets.zeroize (View.ofArray pkBuf)
                                                                                         failRetireKemId rootDec (CmsAsn1Error ae)
                                                                                     | Ok _ ->
-                                                                                        match skipRemainingTlvs tbsDec, parseCertPqSigAlgId opts certSeq, DerCodec.readBitString certSeq, Asn1.expectEnd certSeq, Asn1.expectEnd rootDec with
-                                                                                        | Ok (), Ok outerSigAlg, Ok sigBs, Ok (), Ok () ->
+                                                                                        match extractOptionalSkiFromRemainingTbs rootDec tbsDec, parseCertPqSigAlgId opts certSeq, DerCodec.readBitString certSeq, Asn1.expectEnd certSeq, Asn1.expectEnd rootDec with
+                                                                                        | Ok skiBuf, Ok outerSigAlg, Ok sigBs, Ok (), Ok () ->
                                                                                             if PkixOids.pqAlgCode innerSigAlg <> PkixOids.pqAlgCode outerSigAlg then
                                                                                                 Octets.zeroize (View.ofArray issBuf)
                                                                                                 Octets.zeroize (View.ofArray serBuf)
                                                                                                 Octets.zeroize (View.ofArray pkBuf)
+                                                                                                Octets.zeroize (View.ofArray skiBuf)
                                                                                                 failRetireKemId rootDec CmsAlgorithmMismatch
                                                                                             elif sigBs.UnusedBits <> 0 || sigBs.BytesLength <= 0 then
                                                                                                 Octets.zeroize (View.ofArray issBuf)
                                                                                                 Octets.zeroize (View.ofArray serBuf)
                                                                                                 Octets.zeroize (View.ofArray pkBuf)
+                                                                                                Octets.zeroize (View.ofArray skiBuf)
                                                                                                 failRetireKemId rootDec CmsInvalidLength
                                                                                             else
                                                                                                 Asn1.retireDecoder rootDec
@@ -1853,33 +2147,38 @@ module Cms : gradeZero =
                                                                                                     Octets.zeroize (View.ofArray issBuf)
                                                                                                     Octets.zeroize (View.ofArray serBuf)
                                                                                                     Octets.zeroize (View.ofArray pkBuf)
+                                                                                                    Octets.zeroize (View.ofArray skiBuf)
                                                                                                     Error (CmsAsn1Error Asn1DecoderRetired)
                                                                                                 else
-                                                                                                    Ok { KemAlg = kemAlg; IssuerDer = issBuf; SerialVal = serBuf; PublicKey = pkBuf }
+                                                                                                    Ok { KemAlg = kemAlg; IssuerDer = issBuf; SerialVal = serBuf; PublicKey = pkBuf; Ski = skiBuf }
                                                                                         | Error ce, _, _, _, _ ->
                                                                                             Octets.zeroize (View.ofArray issBuf)
                                                                                             Octets.zeroize (View.ofArray serBuf)
                                                                                             Octets.zeroize (View.ofArray pkBuf)
                                                                                             failRetireKemId rootDec ce
-                                                                                        | _, Error ce, _, _, _ ->
+                                                                                        | Ok skiBuf, Error ce, _, _, _ ->
                                                                                             Octets.zeroize (View.ofArray issBuf)
                                                                                             Octets.zeroize (View.ofArray serBuf)
                                                                                             Octets.zeroize (View.ofArray pkBuf)
+                                                                                            Octets.zeroize (View.ofArray skiBuf)
                                                                                             failRetireKemId rootDec ce
-                                                                                        | _, _, Error ae, _, _ ->
+                                                                                        | Ok skiBuf, _, Error ae, _, _ ->
                                                                                             Octets.zeroize (View.ofArray issBuf)
                                                                                             Octets.zeroize (View.ofArray serBuf)
                                                                                             Octets.zeroize (View.ofArray pkBuf)
+                                                                                            Octets.zeroize (View.ofArray skiBuf)
                                                                                             failRetireKemId rootDec (CmsAsn1Error ae)
-                                                                                        | _, _, _, Error ae, _ ->
+                                                                                        | Ok skiBuf, _, _, Error ae, _ ->
                                                                                             Octets.zeroize (View.ofArray issBuf)
                                                                                             Octets.zeroize (View.ofArray serBuf)
                                                                                             Octets.zeroize (View.ofArray pkBuf)
+                                                                                            Octets.zeroize (View.ofArray skiBuf)
                                                                                             failRetireKemId rootDec (CmsAsn1Error ae)
-                                                                                        | _, _, _, _, Error ae ->
+                                                                                        | Ok skiBuf, _, _, _, Error ae ->
                                                                                             Octets.zeroize (View.ofArray issBuf)
                                                                                             Octets.zeroize (View.ofArray serBuf)
                                                                                             Octets.zeroize (View.ofArray pkBuf)
+                                                                                            Octets.zeroize (View.ofArray skiBuf)
                                                                                             failRetireKemId rootDec (CmsAsn1Error ae)
                                                                             | Error ae, _ ->
                                                                                 Octets.zeroize (View.ofArray issBuf)
@@ -2175,62 +2474,98 @@ module Cms : gradeZero =
                     Octets.zeroize outCmsDer
                     Error ce
                 | Ok recip ->
-                    let kemParamRes = mapKemParam recip.KemAlg
-                    let kemParam =
-                        match kemParamRes with
-                        | Ok kp -> kp
-                        | Error _ -> MlKem768Param
-                    if (match kemParamRes with | Error _ -> true | Ok _ -> false) then
+                    match mapKemParam recip.KemAlg with
+                    | Error ce ->
                         zeroizeKemCertIdentity recip
                         Octets.zeroize outCmsDer
-                        Error (CmsPolicyRejected ErrProhibitedForUsageRole)
-                    else
-                    let sz = mlKemSizes kemParam
-                    let kemCt : int array = Array.zeroCreate sz.CiphertextBytes
-                    let ss32 : int array = Array.zeroCreate 32
-                    let kek32 : int array = Array.zeroCreate 32
-                    let wrapped40 : int array = Array.zeroCreate 40
-                    let ctBuf : int array = Array.zeroCreate (View.length plaintext)
-                    let tag16 : int array = Array.zeroCreate 16
-                    let emptyAad : int array = Array.zeroCreate 0
-                    let res : Result<int, CmsError> =
-                        match MlKem.encapsInternal kemParam (View.asReadOnly (View.ofArray recip.PublicKey)) m32 (View.ofArray kemCt) (View.ofArray ss32) with
-                        | Error _ -> Error CmsCryptoFailed
-                        | Ok () ->
-                            match buildKemOtherInfoDer ukm, buildIssuerAndSerialDer (View.asReadOnly (View.ofArray recip.IssuerDer)) (View.asReadOnly (View.ofArray recip.SerialVal)) with
-                            | Ok otherInfo, Ok iasDer ->
-                                let r : Result<int, CmsError> =
-                                    match deriveHkdfKek32Into hkdfAlg (View.asReadOnly (View.ofArray ss32)) (View.asReadOnly (View.ofArray otherInfo)) (View.ofArray kek32) with
-                                    | Error ce -> Error ce
-                                    | Ok () ->
-                                        match Symmetric.wrapAes256KwInto opts (View.asReadOnly (View.ofArray kek32)) cek32 (View.ofArray wrapped40) with
-                                        | Error (PolicyRejected pe) -> Error (CmsPolicyRejected pe)
-                                        | Error (CryptoFailed _) -> Error CmsCryptoFailed
-                                        | Ok _ ->
-                                            match Symmetric.sealAes256GcmInto opts RoleGeneralAead cek32 nonce12 (View.asReadOnly (View.ofArray emptyAad)) plaintext (View.ofArray ctBuf) (View.ofArray tag16) with
+                        Error ce
+                    | Ok kemParam ->
+                        let sz = mlKemSizes kemParam
+                        let kemCt : int array = Array.zeroCreate sz.CiphertextBytes
+                        let ss32 : int array = Array.zeroCreate 32
+                        let kek32 : int array = Array.zeroCreate 32
+                        let wrapped40 : int array = Array.zeroCreate 40
+                        let ctBuf : int array = Array.zeroCreate (View.length plaintext)
+                        let tag16 : int array = Array.zeroCreate 16
+                        let emptyAad : int array = Array.zeroCreate 0
+                        let res : Result<int, CmsError> =
+                            match MlKem.encapsInternal kemParam (View.asReadOnly (View.ofArray recip.PublicKey)) m32 (View.ofArray kemCt) (View.ofArray ss32) with
+                            | Error _ -> Error CmsCryptoFailed
+                            | Ok () ->
+                                match buildKemOtherInfoDer ukm, buildIssuerAndSerialDer (View.asReadOnly (View.ofArray recip.IssuerDer)) (View.asReadOnly (View.ofArray recip.SerialVal)) with
+                                | Ok otherInfo, Ok iasDer ->
+                                    let r : Result<int, CmsError> =
+                                        match deriveHkdfKek32Into hkdfAlg (View.asReadOnly (View.ofArray ss32)) (View.asReadOnly (View.ofArray otherInfo)) (View.ofArray kek32) with
+                                        | Error ce -> Error ce
+                                        | Ok () ->
+                                            match Symmetric.wrapAes256KwInto opts (View.asReadOnly (View.ofArray kek32)) cek32 (View.ofArray wrapped40) with
                                             | Error (PolicyRejected pe) -> Error (CmsPolicyRejected pe)
                                             | Error (CryptoFailed _) -> Error CmsCryptoFailed
                                             | Ok _ ->
-                                                assembleAuthEnvelopedDerInto recip.KemAlg hkdfAlg (View.asReadOnly (View.ofArray iasDer)) (View.asReadOnly (View.ofArray kemCt)) ukm (View.asReadOnly (View.ofArray wrapped40)) nonce12 (View.asReadOnly (View.ofArray ctBuf)) (View.asReadOnly (View.ofArray tag16)) outCmsDer
-                                Octets.zeroize (View.ofArray otherInfo)
-                                Octets.zeroize (View.ofArray iasDer)
-                                r
-                            | Error ce, _ -> Error ce
-                            | _, Error ce -> Error ce
-                    Octets.zeroize (View.ofArray ss32)
-                    Octets.zeroize (View.ofArray kek32)
-                    Octets.zeroize (View.ofArray wrapped40)
-                    Octets.zeroize (View.ofArray kemCt)
-                    Octets.zeroize (View.ofArray ctBuf)
-                    Octets.zeroize (View.ofArray tag16)
-                    Octets.zeroize (View.ofArray recip.IssuerDer)
-                    Octets.zeroize (View.ofArray recip.SerialVal)
-                    Octets.zeroize (View.ofArray recip.PublicKey)
-                    match res with
-                    | Ok n -> Ok n
-                    | Error ce ->
-                        Octets.zeroize outCmsDer
-                        Error ce
+                                                match Symmetric.sealAes256GcmInto opts RoleGeneralAead cek32 nonce12 (View.asReadOnly (View.ofArray emptyAad)) plaintext (View.ofArray ctBuf) (View.ofArray tag16) with
+                                                | Error (PolicyRejected pe) -> Error (CmsPolicyRejected pe)
+                                                | Error (CryptoFailed _) -> Error CmsCryptoFailed
+                                                | Ok _ ->
+                                                    assembleAuthEnvelopedDerInto recip.KemAlg hkdfAlg (View.asReadOnly (View.ofArray iasDer)) (View.asReadOnly (View.ofArray kemCt)) ukm (View.asReadOnly (View.ofArray wrapped40)) nonce12 (View.asReadOnly (View.ofArray ctBuf)) (View.asReadOnly (View.ofArray tag16)) outCmsDer
+                                    Octets.zeroize (View.ofArray otherInfo)
+                                    Octets.zeroize (View.ofArray iasDer)
+                                    r
+                                | Error ce, _ -> Error ce
+                                | _, Error ce -> Error ce
+                        Octets.zeroize (View.ofArray ss32)
+                        Octets.zeroize (View.ofArray kek32)
+                        Octets.zeroize (View.ofArray wrapped40)
+                        Octets.zeroize (View.ofArray kemCt)
+                        Octets.zeroize (View.ofArray ctBuf)
+                        Octets.zeroize (View.ofArray tag16)
+                        zeroizeKemCertIdentity recip
+                        match res with
+                        | Ok n -> Ok n
+                        | Error ce ->
+                            Octets.zeroize outCmsDer
+                            Error ce
+
+    let encryptKemAuthEnvelopedDerWithDrbgInto
+        (wipe: int array -> unit)
+        (opts: PolicyOptions)
+        (hkdfAlg: CmsHkdfAlg)
+        (drbg: CtrDrbgState)
+        (recipientCertDer: ReadOnlyView<int>)
+        (ukm: ReadOnlyView<int>)
+        (plaintext: ReadOnlyView<int>)
+        (outCmsDer: View<int>) : Result<int, CmsError> =
+        match checkHkdfPolicy opts hkdfAlg with
+        | Error ce ->
+            Octets.zeroize outCmsDer
+            Error ce
+        | Ok () ->
+            let m32 : int array = Array.zeroCreate 32
+            let cek32 : int array = Array.zeroCreate 32
+            let nonce12 : int array = Array.zeroCreate 12
+            let emptyAdd : int array = Array.zeroCreate 0
+            let addRo = View.asReadOnly (View.ofArray emptyAdd)
+            let mutable genOk = false
+            match Drbg.ctrDrbgGenerateInto drbg addRo (View.ofArray m32) with
+            | Error _ -> ()
+            | Ok () ->
+                match Drbg.ctrDrbgGenerateInto drbg addRo (View.ofArray cek32) with
+                | Error _ -> ()
+                | Ok () ->
+                    match Drbg.ctrDrbgGenerateInto drbg addRo (View.ofArray nonce12) with
+                    | Error _ -> ()
+                    | Ok () -> genOk <- true
+            if not genOk then
+                wipe m32
+                wipe cek32
+                wipe nonce12
+                Octets.zeroize outCmsDer
+                Error CmsCryptoFailed
+            else
+                let res = encryptKemAuthEnvelopedDerInto opts hkdfAlg recipientCertDer ukm (View.asReadOnly (View.ofArray m32)) (View.asReadOnly (View.ofArray cek32)) (View.asReadOnly (View.ofArray nonce12)) plaintext outCmsDer
+                wipe m32
+                wipe cek32
+                wipe nonce12
+                res
 
     // Parse one KEMRecipientInfo inside [4] IMPLICIT OtherRecipientInfo; if matching recip, decapsulate & unwrap CEK32.
     let tryMatchAndUnwrapKemRecipient
@@ -2285,12 +2620,20 @@ module Cms : gradeZero =
                                         | _, Error ae, _ -> Error (CmsAsn1Error ae)
                                         | _, _, Error ae -> Error (CmsAsn1Error ae)
                                 | Ok (Some t) when t.TagClass = DerCodec.classContext && not t.Constructed && t.TagNumber = 0 ->
-                                    // [0] IMPLICIT SubjectKeyIdentifier (RFC 5652 / RFC 9629): valid RecipientIdentifier alternative (unmatched by issuerAndSerialNumber)
+                                    // [0] IMPLICIT SubjectKeyIdentifier (RFC 5652 / RFC 9629): match constant-time against recipient cert SKI
                                     match DerCodec.readContextImplicitPrimitive kriDec 0 with
                                     | Error ae -> Error (CmsAsn1Error ae)
                                     | Ok skiSp ->
                                         if skiSp.ValueLength <= 0 then Error CmsMalformedStructure
-                                        else Ok false
+                                        elif alreadyMatched || recip.Ski.Length = 0 || skiSp.ValueLength <> recip.Ski.Length then Ok false
+                                        else
+                                            let sBuf : int array = Array.zeroCreate skiSp.ValueLength
+                                            let eqRes : Result<bool, CmsError> =
+                                                match DerCodec.copySpanInto rootDec skiSp (View.ofArray sBuf) with
+                                                | Ok _ -> Ok (Octets.constantTimeEqual (View.asReadOnly (View.ofArray sBuf)) (View.asReadOnly (View.ofArray recip.Ski)))
+                                                | Error ae -> Error (CmsAsn1Error ae)
+                                            Octets.zeroize (View.ofArray sBuf)
+                                            eqRes
                                 | Ok (Some _) -> Error CmsMalformedStructure
                                 | Ok None -> Error CmsMalformedStructure
                             match ridMatched with
@@ -2308,17 +2651,14 @@ module Cms : gradeZero =
                                         | Error pe, _ -> Error (mapPkcsToCmsError pe)
                                         | _, Error ae -> Error (CmsAsn1Error ae)
                                         | Ok wireKemAlg, Ok () ->
-                                            match Pkcs.checkKeyAlgorithm opts wireKemAlg with
-                                            | Error pe -> Error (mapPkcsToCmsError pe)
-                                            | Ok _ ->
-                                                let kemParamRes = mapKemParam wireKemAlg
-                                                let kemParam =
-                                                    match kemParamRes with
-                                                    | Ok kp -> kp
-                                                    | Error _ -> MlKem768Param
-                                                if (match kemParamRes with | Error _ -> true | Ok _ -> false) then
-                                                    Error (CmsPolicyRejected ErrProhibitedForUsageRole)
-                                                elif isMatch && Pkcs.pkcsAlgCode wireKemAlg <> Pkcs.pkcsAlgCode recip.KemAlg then
+                                            let kemPolRes : Result<MlKemParameterSet, CmsError> =
+                                                match Pkcs.checkKeyAlgorithm opts wireKemAlg with
+                                                | Error pe -> Error (mapPkcsToCmsError pe)
+                                                | Ok _ -> mapKemParam wireKemAlg
+                                            match kemPolRes with
+                                            | Error ce -> Error ce
+                                            | Ok kemParam ->
+                                                if isMatch && Pkcs.pkcsAlgCode wireKemAlg <> Pkcs.pkcsAlgCode recip.KemAlg then
                                                     Error CmsAlgorithmMismatch
                                                 else
                                                     let sz = mlKemSizes kemParam
@@ -2461,9 +2801,7 @@ module Cms : gradeZero =
                     match keyReadyRes with
                     | Error ce ->
                         Octets.zeroize (View.ofArray dkBuf)
-                        Octets.zeroize (View.ofArray recip.IssuerDer)
-                        Octets.zeroize (View.ofArray recip.SerialVal)
-                        Octets.zeroize (View.ofArray recip.PublicKey)
+                        zeroizeKemCertIdentity recip
                         Error ce
                     | Ok () ->
                         let mainRes : Result<DecryptedCmsEnvelopedData, CmsError> =
@@ -2479,7 +2817,8 @@ module Cms : gradeZero =
                                         match DerCodec.oidMatches ciDec ctTok (View.asReadOnly (View.ofArray oidAuthEnvelopedData)) with
                                         | Error ae -> failRetireDecrypted rootDec (CmsAsn1Error ae)
                                         | Ok false ->
-                                            // Reject legacy non-AEAD EnvelopedData explicitly
+                                            // SAFESSL-ADL-14 §3: Outer ContentType gate (id-envelopedData -> ErrBlockedByProfile 101)
+                                            // precedes inner RecipientInfo parsing (AuthEnvelopedData + RSA KeyTrans -> ErrLegacyClassicalKeyRetired 102).
                                             match DerCodec.oidMatches ciDec ctTok (View.asReadOnly (View.ofArray oidPkcs7EnvelopedData)) with
                                             | Error ae -> failRetireDecrypted rootDec (CmsAsn1Error ae)
                                             | Ok true -> failRetireDecrypted rootDec (CmsPolicyRejected ErrBlockedByProfile)
@@ -2676,6 +3015,7 @@ module Cms : gradeZero =
                                                                                                                                                                     HkdfAlg = hkdfAlg
                                                                                                                                                                     HasUkm = hasUkm
                                                                                                                                                                     PlaintextBuf = ptBuf
+                                                                                                                                                                    Wiped = Array.zeroCreate 1
                                                                                                                                                                 }
                                                                                                                                                             | Error (PolicyRejected pe) ->
                                                                                                                                                                 Octets.zeroize (View.ofArray ptBuf)
@@ -2703,7 +3043,7 @@ module Cms : gradeZero =
                                                                         else
                                                                             Ok decData
                         Octets.zeroize (View.ofArray dkBuf)
-                        Octets.zeroize (View.ofArray recip.IssuerDer)
-                        Octets.zeroize (View.ofArray recip.SerialVal)
-                        Octets.zeroize (View.ofArray recip.PublicKey)
-                        mainRes
+                        zeroizeKemCertIdentity recip
+                        match mainRes with
+                        | Ok decData -> Ok decData
+                        | Error ce -> Error ce

@@ -20,6 +20,7 @@ module SafeSSL.Pkcs.Pkcs12
 open Fidelity.Cryptography.Core.Octets
 open Fidelity.Cryptography.Mac.HmacSha384
 open Fidelity.Cryptography.Mac.HmacSha512
+open Fidelity.Cryptography.Random.Drbg
 open SafeSSL.Policy.Policy
 open SafeSSL.Asn1.Asn1
 open SafeSSL.Asn1.DerCodec
@@ -53,18 +54,25 @@ type Pkcs12Error =
     | P12InvalidOctet
     | P12BufferTooSmall
     | P12CryptoFailed
+    | P12SaltOrNonceReuse
+    | P12HandleZeroized
 
 signature
     type DecodedPkcs12
     val maxPfxDerBytes : int
+    val maxPfxCaCerts : int
     val pkcs12ErrCode (e: Pkcs12Error) : int
     val pkcs12KeyLength (p12: DecodedPkcs12) : int
     val pkcs12CertLength (p12: DecodedPkcs12) : int
+    val pkcs12CaCertCount (p12: DecodedPkcs12) : int
+    val pkcs12CaCertLength (p12: DecodedPkcs12) (idx: int) : int
     val pkcs12KdfCode (p12: DecodedPkcs12) : int
     val pkcs12MacCode (p12: DecodedPkcs12) : int
     val pkcs12WarningTag (p12: DecodedPkcs12) : string
     val copyPkcs12KeyInto (p12: DecodedPkcs12) (dst: View<int>) : Result<int, Pkcs12Error>
     val copyPkcs12CertInto (p12: DecodedPkcs12) (dst: View<int>) : Result<int, Pkcs12Error>
+    val copyPkcs12CaCertInto (p12: DecodedPkcs12) (idx: int) (dst: View<int>) : Result<int, Pkcs12Error>
+    val zeroizePkcs12With (wipe: int array -> unit) (p12: DecodedPkcs12) : unit
     val zeroizePkcs12 (p12: DecodedPkcs12) : unit
     val verifyPfxMacOnly (opts: PolicyOptions) (password: ReadOnlyView<int>) (pfxDer: ReadOnlyView<int>) : Result<int, Pkcs12Error>
     val exportPkcs12DerInto
@@ -79,6 +87,16 @@ signature
         (pkcs8Der: ReadOnlyView<int>)
         (certDer: ReadOnlyView<int>)
         (outPfx: View<int>) : Result<int, Pkcs12Error>
+    val exportPkcs12DerWithDrbgInto
+        (wipe: int array -> unit)
+        (opts: PolicyOptions)
+        (drbg: CtrDrbgState)
+        (password: ReadOnlyView<int>)
+        (kdfAlg: Pkcs12KdfAlg)
+        (macAlg: Pkcs12MacAlg)
+        (pkcs8Der: ReadOnlyView<int>)
+        (certDer: ReadOnlyView<int>)
+        (outPfx: View<int>) : Result<int, Pkcs12Error>
     val importPkcs12Der
         (opts: PolicyOptions)
         (password: ReadOnlyView<int>)
@@ -86,6 +104,8 @@ signature
 end
 module Pkcs12 : gradeZero =
     let maxPfxDerBytes : int = 262144
+    let maxPfxCaCerts : int = 8
+    let maxPfxTotalCerts : int = 9
 
     // PKCS#7 / PKCS#12 / PKCS#5 / NIST OIDs
     let oidPkcs7Data : int array = [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ]
@@ -125,20 +145,49 @@ module Pkcs12 : gradeZero =
     type DecodedPkcs12 = {
         Pkcs8Der: int array
         CertDer: int array
+        CaCertsDer: int array
+        CaCertOffsets: int array
+        CaCertLens: int array
+        CaCertCount: int
         KdfCode: int
         MacCode: int
         WarningTag: string
+        Wiped: int array
     }
 
-    let pkcs12KeyLength (p12: DecodedPkcs12) : int = p12.Pkcs8Der.Length
-    let pkcs12CertLength (p12: DecodedPkcs12) : int = p12.CertDer.Length
+    let isWiped (p12: DecodedPkcs12) : bool =
+        p12.Wiped.Length = 0 || p12.Wiped.[0] <> 0
+
+    let pkcs12KeyLength (p12: DecodedPkcs12) : int =
+        if isWiped p12 then 0 else p12.Pkcs8Der.Length
+
+    let pkcs12CertLength (p12: DecodedPkcs12) : int =
+        if isWiped p12 then 0 else p12.CertDer.Length
+
+    let pkcs12CaCertCount (p12: DecodedPkcs12) : int =
+        if isWiped p12 then 0 else p12.CaCertCount
+
+    let pkcs12CaCertLength (p12: DecodedPkcs12) (idx: int) : int =
+        if isWiped p12 || idx < 0 || idx >= p12.CaCertCount || idx >= p12.CaCertLens.Length then 0
+        else p12.CaCertLens.[idx]
+
     let pkcs12KdfCode (p12: DecodedPkcs12) : int = p12.KdfCode
     let pkcs12MacCode (p12: DecodedPkcs12) : int = p12.MacCode
     let pkcs12WarningTag (p12: DecodedPkcs12) : string = p12.WarningTag
 
+    let wipeP12Default (buf: int array) : unit =
+        Octets.zeroize (View.ofArray buf)
+
+    let zeroizePkcs12With (wipe: int array -> unit) (p12: DecodedPkcs12) : unit =
+        wipe p12.Pkcs8Der
+        wipe p12.CertDer
+        wipe p12.CaCertsDer
+        wipe p12.CaCertOffsets
+        wipe p12.CaCertLens
+        if p12.Wiped.Length > 0 then p12.Wiped.[0] <- 1
+
     let zeroizePkcs12 (p12: DecodedPkcs12) : unit =
-        Octets.zeroize (View.ofArray p12.Pkcs8Der)
-        Octets.zeroize (View.ofArray p12.CertDer)
+        zeroizePkcs12With wipeP12Default p12
 
     let copyP12Arr (src: int array) (dst: View<int>) : Result<int, Pkcs12Error> =
         let n = src.Length
@@ -153,10 +202,41 @@ module Pkcs12 : gradeZero =
             Ok n
 
     let copyPkcs12KeyInto (p12: DecodedPkcs12) (dst: View<int>) : Result<int, Pkcs12Error> =
-        copyP12Arr p12.Pkcs8Der dst
+        if isWiped p12 then
+            Octets.zeroize dst
+            Error P12HandleZeroized
+        else
+            copyP12Arr p12.Pkcs8Der dst
 
     let copyPkcs12CertInto (p12: DecodedPkcs12) (dst: View<int>) : Result<int, Pkcs12Error> =
-        copyP12Arr p12.CertDer dst
+        if isWiped p12 then
+            Octets.zeroize dst
+            Error P12HandleZeroized
+        else
+            copyP12Arr p12.CertDer dst
+
+    let copyPkcs12CaCertInto (p12: DecodedPkcs12) (idx: int) (dst: View<int>) : Result<int, Pkcs12Error> =
+        if isWiped p12 then
+            Octets.zeroize dst
+            Error P12HandleZeroized
+        elif idx < 0 || idx >= p12.CaCertCount || idx >= p12.CaCertOffsets.Length || idx >= p12.CaCertLens.Length then
+            Octets.zeroize dst
+            Error P12InvalidLength
+        else
+            let off = p12.CaCertOffsets.[idx]
+            let len = p12.CaCertLens.[idx]
+            if off < 0 || len <= 0 || off + len > p12.CaCertsDer.Length then
+                Octets.zeroize dst
+                Error P12InvalidLength
+            elif View.length dst < len then
+                Octets.zeroize dst
+                Error P12BufferTooSmall
+            else
+                let mutable i = 0
+                while i < len do
+                    dst.[i] <- p12.CaCertsDer.[off + i]
+                    i <- i + 1
+                Ok len
 
     let pkcs12ErrCode (e: Pkcs12Error) : int =
         match e with
@@ -173,6 +253,8 @@ module Pkcs12 : gradeZero =
         | P12InvalidOctet -> 308
         | P12BufferTooSmall -> 309
         | P12CryptoFailed -> 310
+        | P12SaltOrNonceReuse -> 311
+        | P12HandleZeroized -> 312
 
     let failRetireP12 (dec: FlatDecoder) (e: Pkcs12Error) : Result<DecodedPkcs12, Pkcs12Error> =
         Asn1.retireDecoder dec
@@ -303,13 +385,18 @@ module Pkcs12 : gradeZero =
                 | Ok _ -> Ok ()
                 | Error ke -> Error (mapKdfError ke)
         | ImpScrypt (nCost, r, p) ->
-            if nCost <= 1 || nCost > 65536 || r <= 0 || r > 16 || p <= 0 || p > 16 then
+            match Policy.admit opts PrimScrypt RoleMacOrKdf with
+            | Error pe ->
                 Octets.zeroize outKey
-                Error P12InvalidLength
-            else
-                match Kdf.deriveScryptInto opts password salt nCost r p outKey with
-                | Ok _ -> Ok ()
-                | Error ke -> Error (mapKdfError ke)
+                Error (P12PolicyRejected pe)
+            | Ok _ ->
+                if not (Kdf.isScryptWorkFactorAdmitted nCost r p) || nCost > 65536 || r > 16 || p > 16 then
+                    Octets.zeroize outKey
+                    Error P12InvalidLength
+                else
+                    match Kdf.deriveScryptInto opts password salt nCost r p outKey with
+                    | Ok _ -> Ok ()
+                    | Error ke -> Error (mapKdfError ke)
 
     let deriveP12KeyInto (opts: PolicyOptions) (alg: Pkcs12KdfAlg) (password: ReadOnlyView<int>) (salt: ReadOnlyView<int>) (outKey: View<int>) : Result<unit, Pkcs12Error> =
         match alg with
@@ -1404,10 +1491,11 @@ module Pkcs12 : gradeZero =
              || not (Octets.allOctetsValid keyNonce12) || not (Octets.allOctetsValid certNonce12) then
             Octets.zeroize outPfx
             Error P12InvalidOctet
-        elif Octets.constantTimeEqual keyNonce12 certNonce12 then
-            // Never reuse the same AES-256-GCM nonce under the same derived PBES2 key!
+        elif Octets.constantTimeEqual keyNonce12 certNonce12
+             || (View.length kdfSalt = View.length macSalt && Octets.constantTimeEqual kdfSalt macSalt) then
+            // SAFESSL-ADL-14 §2: Never reuse AEAD nonces under the same PBES2 key or reuse kdfSalt == macSalt!
             Octets.zeroize outPfx
-            Error P12InvalidLength
+            Error P12SaltOrNonceReuse
         else
             // Validate PKCS#8 private key, X.509v3 certificate policy, and key-cert public-key consistency under opts BEFORE exporting!
             match Pkcs8.decodePkcs8Der opts pkcs8Der with
@@ -1545,6 +1633,59 @@ module Pkcs12 : gradeZero =
                         Octets.zeroize outPfx
                         Error P12CryptoFailed
 
+    // DRBG-backed randomized PKCS#12 export (SAFESSL-ADL-14 §2, SAFESSL-ADL-08): generates fresh independent
+    // 16-octet kdfSalt and macSalt plus distinct 12-octet AEAD nonces from CtrDrbgState using sequential matches
+    // (zero temporary Result tuple boxing) and retires every secret buffer via the mandatory platform volatile wipe callback.
+    let exportPkcs12DerWithDrbgInto
+        (wipe: int array -> unit)
+        (opts: PolicyOptions)
+        (drbg: CtrDrbgState)
+        (password: ReadOnlyView<int>)
+        (kdfAlg: Pkcs12KdfAlg)
+        (macAlg: Pkcs12MacAlg)
+        (pkcs8Der: ReadOnlyView<int>)
+        (certDer: ReadOnlyView<int>)
+        (outPfx: View<int>) : Result<int, Pkcs12Error> =
+        let emptyAdd : int array = Array.zeroCreate 0
+        let emptyAddRo = View.asReadOnly (View.ofArray emptyAdd)
+        let kdfSalt : int array = Array.zeroCreate 16
+        let macSalt : int array = Array.zeroCreate 16
+        let keyNonce12 : int array = Array.zeroCreate 12
+        let certNonce12 : int array = Array.zeroCreate 12
+        let mutable genOk = false
+        match Drbg.ctrDrbgGenerateInto drbg emptyAddRo (View.ofArray kdfSalt) with
+        | Error _ -> ()
+        | Ok () ->
+            match Drbg.ctrDrbgGenerateInto drbg emptyAddRo (View.ofArray macSalt) with
+            | Error _ -> ()
+            | Ok () ->
+                match Drbg.ctrDrbgGenerateInto drbg emptyAddRo (View.ofArray keyNonce12) with
+                | Error _ -> ()
+                | Ok () ->
+                    match Drbg.ctrDrbgGenerateInto drbg emptyAddRo (View.ofArray certNonce12) with
+                    | Error _ -> ()
+                    | Ok () -> genOk <- true
+        if not genOk then
+            wipe kdfSalt
+            wipe macSalt
+            wipe keyNonce12
+            wipe certNonce12
+            Octets.zeroize outPfx
+            Error P12CryptoFailed
+        else
+            let res =
+                exportPkcs12DerInto opts password kdfAlg macAlg
+                    (View.asReadOnly (View.ofArray kdfSalt))
+                    (View.asReadOnly (View.ofArray macSalt))
+                    (View.asReadOnly (View.ofArray keyNonce12))
+                    (View.asReadOnly (View.ofArray certNonce12))
+                    pkcs8Der certDer outPfx
+            wipe kdfSalt
+            wipe macSalt
+            wipe keyNonce12
+            wipe certNonce12
+            res
+
     let verifyPfxMacOnly (opts: PolicyOptions) (password: ReadOnlyView<int>) (pfxDer: ReadOnlyView<int>) : Result<int, Pkcs12Error> =
         if View.length password <= 0 || View.length password > 1024 || View.length pfxDer <= 0 || View.length pfxDer > maxPfxDerBytes then
             Error P12InvalidLength
@@ -1642,77 +1783,150 @@ module Pkcs12 : gradeZero =
                     | Error ae -> Error (P12Asn1Error ae)
         | Ok (Some _) -> Error (P12Asn1Error Asn1UnexpectedTag)
 
-    // Parse SafeContents containing a single certBag (x509Certificate) and return validated certificate DER copy under opts.
-    let extractCertFromSafeContents (opts: PolicyOptions) (scBytes: ReadOnlyView<int>) : Result<int array, Pkcs12Error> =
+    // Parse SafeContents containing 1..maxPfxTotalCerts certBags (x509Certificate) and return validated flat cert DER buffer + offsets/lens/count.
+    let extractCertsFromSafeContents (opts: PolicyOptions) (scBytes: ReadOnlyView<int>) : Result<int array * int array * int array * int, Pkcs12Error> =
         match Asn1.initDecoderForSlice scBytes with
         | Error ae -> Error (P12Asn1Error ae)
         | Ok scRoot ->
-            let res : Result<int array, Pkcs12Error> =
+            let res : Result<int array * int array * int array * int, Pkcs12Error> =
                 match DerCodec.enterSequence scRoot with
                 | Error ae -> Error (P12Asn1Error ae)
                 | Ok scSeq ->
-                    match DerCodec.enterSequence scSeq with
-                    | Error ae -> Error (P12Asn1Error ae)
-                    | Ok bagDec ->
-                        match DerCodec.readOid bagDec with
-                        | Error ae -> Error (P12Asn1Error ae)
-                        | Ok bTok ->
-                            match DerCodec.oidMatches bagDec bTok (View.asReadOnly (View.ofArray oidCertBag)) with
-                            | Error ae -> Error (P12Asn1Error ae)
-                            | Ok false -> Error P12MalformedPfx
-                            | Ok true ->
-                                match DerCodec.enterContextExplicit bagDec 0 with
-                                | Error ae -> Error (P12Asn1Error ae)
-                                | Ok bvDec ->
-                                    match DerCodec.enterSequence bvDec with
-                                    | Error ae -> Error (P12Asn1Error ae)
-                                    | Ok cbDec ->
-                                        match DerCodec.readOid cbDec with
-                                        | Error ae -> Error (P12Asn1Error ae)
-                                        | Ok cTok ->
-                                            match DerCodec.oidMatches cbDec cTok (View.asReadOnly (View.ofArray oidX509Certificate)) with
-                                            | Error ae -> Error (P12Asn1Error ae)
-                                            | Ok false -> Error P12UnsupportedAlgorithm
-                                            | Ok true ->
-                                                match DerCodec.enterContextExplicit cbDec 0 with
-                                                | Error ae -> Error (P12Asn1Error ae)
-                                                | Ok cvDec ->
-                                                    match DerCodec.readOctetString cvDec, Asn1.expectEnd cvDec, Asn1.expectEnd cbDec, Asn1.expectEnd bvDec with
-                                                    | Ok certSp, Ok (), Ok (), Ok () ->
-                                                        match consumeOptionalBagAttrs bagDec, Asn1.expectEnd scSeq, Asn1.expectEnd scRoot with
-                                                        | Ok (), Ok (), Ok () ->
-                                                            if certSp.ValueLength <= 0 then Error P12MalformedPfx
-                                                            else
-                                                                let cBuf : int array = Array.zeroCreate certSp.ValueLength
-                                                                match DerCodec.copySpanInto scRoot certSp (View.ofArray cBuf) with
-                                                                | Error ae ->
-                                                                    Octets.zeroize (View.ofArray cBuf)
-                                                                    Error (P12Asn1Error ae)
-                                                                | Ok _ ->
-                                                                    match X509Parser.parseCertificate (View.asReadOnly (View.ofArray cBuf)) with
-                                                                    | Ok parsedCert ->
-                                                                        match Pkcs.checkKeyAlgorithm opts (KeySignature (X509Parser.publicKeyAlgorithm parsedCert)), Pkcs.checkKeyAlgorithm opts (KeySignature (X509Parser.signatureAlgorithm parsedCert)) with
-                                                                        | Ok _, Ok _ -> Ok cBuf
-                                                                        | Error pe, _ ->
+                    let cap = if View.length scBytes > 0 then View.length scBytes else 1
+                    let flatBuf : int array = Array.zeroCreate cap
+                    let offs : int array = Array.zeroCreate maxPfxTotalCerts
+                    let lens : int array = Array.zeroCreate maxPfxTotalCerts
+                    let mutable cCount = 0
+                    let mutable writePos = 0
+                    let mutable hasErr = false
+                    let mutable errV = P12MalformedPfx
+                    let mutable cont = true
+                    while cont && not hasErr do
+                        match Asn1.remaining scSeq with
+                        | Error ae ->
+                            hasErr <- true
+                            errV <- P12Asn1Error ae
+                        | Ok 0 -> cont <- false
+                        | Ok _ ->
+                            if cCount >= maxPfxTotalCerts then
+                                hasErr <- true
+                                errV <- P12MalformedPfx
+                            else
+                                match DerCodec.enterSequence scSeq with
+                                | Error ae ->
+                                    hasErr <- true
+                                    errV <- P12Asn1Error ae
+                                | Ok bagDec ->
+                                    match DerCodec.readOid bagDec with
+                                    | Error ae ->
+                                        hasErr <- true
+                                        errV <- P12Asn1Error ae
+                                    | Ok bTok ->
+                                        match DerCodec.oidMatches bagDec bTok (View.asReadOnly (View.ofArray oidCertBag)) with
+                                        | Error ae ->
+                                            hasErr <- true
+                                            errV <- P12Asn1Error ae
+                                        | Ok false ->
+                                            hasErr <- true
+                                            errV <- P12MalformedPfx
+                                        | Ok true ->
+                                            match DerCodec.enterContextExplicit bagDec 0 with
+                                            | Error ae ->
+                                                hasErr <- true
+                                                errV <- P12Asn1Error ae
+                                            | Ok bvDec ->
+                                                match DerCodec.enterSequence bvDec with
+                                                | Error ae ->
+                                                    hasErr <- true
+                                                    errV <- P12Asn1Error ae
+                                                | Ok cbDec ->
+                                                    match DerCodec.readOid cbDec with
+                                                    | Error ae ->
+                                                        hasErr <- true
+                                                        errV <- P12Asn1Error ae
+                                                    | Ok cTok ->
+                                                        match DerCodec.oidMatches cbDec cTok (View.asReadOnly (View.ofArray oidX509Certificate)) with
+                                                        | Error ae ->
+                                                            hasErr <- true
+                                                            errV <- P12Asn1Error ae
+                                                        | Ok false ->
+                                                            hasErr <- true
+                                                            errV <- P12UnsupportedAlgorithm
+                                                        | Ok true ->
+                                                            match DerCodec.enterContextExplicit cbDec 0 with
+                                                            | Error ae ->
+                                                                hasErr <- true
+                                                                errV <- P12Asn1Error ae
+                                                            | Ok cvDec ->
+                                                                match DerCodec.readOctetString cvDec, Asn1.expectEnd cvDec, Asn1.expectEnd cbDec, Asn1.expectEnd bvDec, consumeOptionalBagAttrs bagDec with
+                                                                | Ok certSp, Ok (), Ok (), Ok (), Ok () ->
+                                                                    if certSp.ValueLength <= 0 || writePos + certSp.ValueLength > cap then
+                                                                        hasErr <- true
+                                                                        errV <- P12MalformedPfx
+                                                                    else
+                                                                        let cBuf : int array = Array.zeroCreate certSp.ValueLength
+                                                                        match DerCodec.copySpanInto scRoot certSp (View.ofArray cBuf) with
+                                                                        | Error ae ->
                                                                             Octets.zeroize (View.ofArray cBuf)
-                                                                            Error (P12PkcsError pe)
-                                                                        | _, Error pe ->
-                                                                            Octets.zeroize (View.ofArray cBuf)
-                                                                            Error (P12PkcsError pe)
-                                                                    | Error pe ->
-                                                                        Octets.zeroize (View.ofArray cBuf)
-                                                                        Error (P12PkixError pe)
-                                                        | Error pe, _, _ -> Error pe
-                                                        | _, Error ae, _ -> Error (P12Asn1Error ae)
-                                                        | _, _, Error ae -> Error (P12Asn1Error ae)
-                                                    | Error ae, _, _, _ -> Error (P12Asn1Error ae)
-                                                    | _, Error ae, _, _ -> Error (P12Asn1Error ae)
-                                                    | _, _, Error ae, _ -> Error (P12Asn1Error ae)
-                                                    | _, _, _, Error ae -> Error (P12Asn1Error ae)
+                                                                            hasErr <- true
+                                                                            errV <- P12Asn1Error ae
+                                                                        | Ok _ ->
+                                                                            match X509Parser.parseCertificate (View.asReadOnly (View.ofArray cBuf)) with
+                                                                            | Ok parsedCert ->
+                                                                                match Pkcs.checkKeyAlgorithm opts (KeySignature (X509Parser.publicKeyAlgorithm parsedCert)), Pkcs.checkKeyAlgorithm opts (KeySignature (X509Parser.signatureAlgorithm parsedCert)) with
+                                                                                | Ok _, Ok _ ->
+                                                                                    offs.[cCount] <- writePos
+                                                                                    lens.[cCount] <- certSp.ValueLength
+                                                                                    let mutable ci = 0
+                                                                                    while ci < certSp.ValueLength do
+                                                                                        flatBuf.[writePos + ci] <- cBuf.[ci]
+                                                                                        ci <- ci + 1
+                                                                                    writePos <- writePos + certSp.ValueLength
+                                                                                    cCount <- cCount + 1
+                                                                                    Octets.zeroize (View.ofArray cBuf)
+                                                                                | Error pe, _ ->
+                                                                                    Octets.zeroize (View.ofArray cBuf)
+                                                                                    hasErr <- true
+                                                                                    errV <- P12PkcsError pe
+                                                                                | _, Error pe ->
+                                                                                    Octets.zeroize (View.ofArray cBuf)
+                                                                                    hasErr <- true
+                                                                                    errV <- P12PkcsError pe
+                                                                            | Error pe ->
+                                                                                Octets.zeroize (View.ofArray cBuf)
+                                                                                hasErr <- true
+                                                                                errV <- P12PkixError pe
+                                                                | Error ae, _, _, _, _ -> hasErr <- true; errV <- P12Asn1Error ae
+                                                                | _, Error ae, _, _, _ -> hasErr <- true; errV <- P12Asn1Error ae
+                                                                | _, _, Error ae, _, _ -> hasErr <- true; errV <- P12Asn1Error ae
+                                                                | _, _, _, Error ae, _ -> hasErr <- true; errV <- P12Asn1Error ae
+                                                                | _, _, _, _, Error pe -> hasErr <- true; errV <- pe
+                    if hasErr then
+                        Octets.zeroize (View.ofArray flatBuf)
+                        Error errV
+                    elif cCount = 0 then
+                        Octets.zeroize (View.ofArray flatBuf)
+                        Error P12MalformedPfx
+                    else
+                        match Asn1.expectEnd scSeq, Asn1.expectEnd scRoot with
+                        | Ok (), Ok () ->
+                            let trimmed : int array = Array.zeroCreate writePos
+                            let mutable ti = 0
+                            while ti < writePos do
+                                trimmed.[ti] <- flatBuf.[ti]
+                                ti <- ti + 1
+                            Octets.zeroize (View.ofArray flatBuf)
+                            Ok (trimmed, offs, lens, cCount)
+                        | Error ae, _ ->
+                            Octets.zeroize (View.ofArray flatBuf)
+                            Error (P12Asn1Error ae)
+                        | _, Error ae ->
+                            Octets.zeroize (View.ofArray flatBuf)
+                            Error (P12Asn1Error ae)
             Asn1.retireDecoder scRoot
             if not (Asn1.isRetiredAndZeroized scRoot) then
                 match res with
-                | Ok a -> Octets.zeroize (View.ofArray a)
+                | Ok (a, _, _, _) -> Octets.zeroize (View.ofArray a)
                 | Error _ -> ()
                 Error (P12Asn1Error Asn1DecoderRetired)
             else
@@ -1810,216 +2024,293 @@ module Pkcs12 : gradeZero =
             Pkcs8.zeroizePkcs8Key dk
             r
 
-    // Parse AuthenticatedSafe SEQUENCE OF ContentInfo (bag 1: shrouded PKCS#8 key; bag 2: encrypted certBag).
+    // Partition 1..maxPfxTotalCerts validated certs into the leaf matching keyArr plus 0..maxPfxCaCerts CA certs.
+    let splitLeafAndCaCerts
+        (opts: PolicyOptions)
+        (keyArr: int array)
+        (allCerts: int array)
+        (allOffs: int array)
+        (allLens: int array)
+        (totalCerts: int) : Result<int array * int array * int array * int array * int, Pkcs12Error> =
+        if totalCerts <= 0 || totalCerts > maxPfxTotalCerts then
+            Error P12MalformedPfx
+        else
+            let mutable leafIdx = -1
+            let mutable dupLeaf = false
+            let mutable firstErr : Pkcs12Error = P12PkcsError PkcsKeyConsistencyMismatch
+            let mutable ci = 0
+            while ci < totalCerts && not dupLeaf do
+                let off = allOffs.[ci]
+                let len = allLens.[ci]
+                let cSlice = View.slice off (off + len - 1) (View.asReadOnly (View.ofArray allCerts))
+                match verifyKeyCertPairConsistent opts (View.asReadOnly (View.ofArray keyArr)) cSlice with
+                | Ok () ->
+                    if leafIdx >= 0 then dupLeaf <- true
+                    else leafIdx <- ci
+                | Error pe ->
+                    if ci = 0 then firstErr <- pe
+                ci <- ci + 1
+            if dupLeaf then
+                Error P12MalformedPfx
+            elif leafIdx < 0 then
+                Error firstErr
+            else
+                let leafLen = allLens.[leafIdx]
+                let leafOff = allOffs.[leafIdx]
+                let leafArr : int array = Array.zeroCreate leafLen
+                let mutable li = 0
+                while li < leafLen do
+                    leafArr.[li] <- allCerts.[leafOff + li]
+                    li <- li + 1
+                let caCount = totalCerts - 1
+                let mutable caTotalLen = 0
+                let mutable k = 0
+                while k < totalCerts do
+                    if k <> leafIdx then caTotalLen <- caTotalLen + allLens.[k]
+                    k <- k + 1
+                let caBuf : int array = Array.zeroCreate caTotalLen
+                let caOffs : int array = Array.zeroCreate maxPfxCaCerts
+                let caLens : int array = Array.zeroCreate maxPfxCaCerts
+                let mutable caIdx = 0
+                let mutable caPos = 0
+                k <- 0
+                while k < totalCerts do
+                    if k <> leafIdx then
+                        let off = allOffs.[k]
+                        let len = allLens.[k]
+                        caOffs.[caIdx] <- caPos
+                        caLens.[caIdx] <- len
+                        let mutable bi = 0
+                        while bi < len do
+                            caBuf.[caPos + bi] <- allCerts.[off + bi]
+                            bi <- bi + 1
+                        caPos <- caPos + len
+                        caIdx <- caIdx + 1
+                    k <- k + 1
+                Ok (leafArr, caBuf, caOffs, caLens, caCount)
+
+    // Parse AuthenticatedSafe SEQUENCE OF ContentInfo (shrouded PKCS#8 key bag + 1..9 leaf/CA certBags across one or more EncryptedData items).
+    let parseAuthenticatedSafeWithRoot (opts: PolicyOptions) (password: ReadOnlyView<int>) (asRoot: FlatDecoder) (asCap: int) (macCode: int) : Result<DecodedPkcs12, Pkcs12Error> =
+        match DerCodec.enterSequence asRoot with
+        | Error ae -> Error (P12Asn1Error ae)
+        | Ok asSeq ->
+            let mutable hasKey = false
+            let mutable keyArr : int array = Array.zeroCreate 0
+            let certCap = if asCap > 0 then asCap else 1
+            let allCertsBuf : int array = Array.zeroCreate certCap
+            let allOffs : int array = Array.zeroCreate maxPfxTotalCerts
+            let allLens : int array = Array.zeroCreate maxPfxTotalCerts
+            let mutable totalCerts = 0
+            let mutable certPos = 0
+            let mutable kdfCode = 0
+            let mutable warnTag = ""
+            let mutable hasErr = false
+            let mutable errV = P12MalformedPfx
+            let mutable cont = true
+            while cont && not hasErr do
+                match Asn1.remaining asSeq with
+                | Error ae ->
+                    hasErr <- true
+                    errV <- P12Asn1Error ae
+                | Ok 0 -> cont <- false
+                | Ok _ ->
+                    match DerCodec.enterSequence asSeq with
+                    | Error ae ->
+                        hasErr <- true
+                        errV <- P12Asn1Error ae
+                    | Ok ciDec ->
+                        match DerCodec.readOid ciDec with
+                        | Error ae ->
+                            hasErr <- true
+                            errV <- P12Asn1Error ae
+                        | Ok ctTok ->
+                            match DerCodec.oidMatches ciDec ctTok (View.asReadOnly (View.ofArray oidPkcs7Data)) with
+                            | Error ae ->
+                                hasErr <- true
+                                errV <- P12Asn1Error ae
+                            | Ok true ->
+                                if hasKey then
+                                    hasErr <- true
+                                    errV <- P12MalformedPfx
+                                else
+                                    match DerCodec.enterContextExplicit ciDec 0 with
+                                    | Error ae ->
+                                        hasErr <- true
+                                        errV <- P12Asn1Error ae
+                                    | Ok c0Dec ->
+                                        match DerCodec.readOctetString c0Dec, Asn1.expectEnd c0Dec, Asn1.expectEnd ciDec with
+                                        | Ok scSp, Ok (), Ok () ->
+                                            let scBuf : int array = Array.zeroCreate scSp.ValueLength
+                                            let kr : Result<int array * int * string, Pkcs12Error> =
+                                                match DerCodec.copySpanInto asRoot scSp (View.ofArray scBuf) with
+                                                | Error ae -> Error (P12Asn1Error ae)
+                                                | Ok _ -> extractKeyFromSafeContents opts password (View.asReadOnly (View.ofArray scBuf))
+                                            Octets.zeroize (View.ofArray scBuf)
+                                            match kr with
+                                            | Ok (kBytes, kCode, wTag) ->
+                                                hasKey <- true
+                                                keyArr <- kBytes
+                                                kdfCode <- kCode
+                                                if wTag <> "" then warnTag <- wTag
+                                            | Error pe ->
+                                                hasErr <- true
+                                                errV <- pe
+                                        | Error ae, _, _ -> hasErr <- true; errV <- P12Asn1Error ae
+                                        | _, Error ae, _ -> hasErr <- true; errV <- P12Asn1Error ae
+                                        | _, _, Error ae -> hasErr <- true; errV <- P12Asn1Error ae
+                            | Ok false ->
+                                match DerCodec.oidMatches ciDec ctTok (View.asReadOnly (View.ofArray oidPkcs7EncryptedData)) with
+                                | Error ae ->
+                                    hasErr <- true
+                                    errV <- P12Asn1Error ae
+                                | Ok false ->
+                                    hasErr <- true
+                                    errV <- P12UnsupportedAlgorithm
+                                | Ok true ->
+                                    match DerCodec.enterContextExplicit ciDec 0 with
+                                    | Error ae ->
+                                        hasErr <- true
+                                        errV <- P12Asn1Error ae
+                                    | Ok e0Dec ->
+                                        match DerCodec.enterSequence e0Dec with
+                                        | Error ae ->
+                                            hasErr <- true
+                                            errV <- P12Asn1Error ae
+                                        | Ok edDec ->
+                                            match DerCodec.readNonNegativeSmallInt edDec with
+                                            | Error ae ->
+                                                hasErr <- true
+                                                errV <- P12Asn1Error ae
+                                            | Ok edVer ->
+                                                if edVer <> 0 then
+                                                    hasErr <- true
+                                                    errV <- P12UnsupportedVersion
+                                                else
+                                                    match DerCodec.enterSequence edDec with
+                                                    | Error ae ->
+                                                        hasErr <- true
+                                                        errV <- P12Asn1Error ae
+                                                    | Ok eciDec ->
+                                                        match DerCodec.readOid eciDec with
+                                                        | Error ae ->
+                                                            hasErr <- true
+                                                            errV <- P12Asn1Error ae
+                                                        | Ok ecTok ->
+                                                            match DerCodec.oidMatches eciDec ecTok (View.asReadOnly (View.ofArray oidPkcs7Data)) with
+                                                            | Error ae ->
+                                                                hasErr <- true
+                                                                errV <- P12Asn1Error ae
+                                                            | Ok false ->
+                                                                hasErr <- true
+                                                                errV <- P12MalformedPfx
+                                                            | Ok true ->
+                                                                match DerCodec.enterSequence eciDec with
+                                                                | Error ae ->
+                                                                    hasErr <- true
+                                                                    errV <- P12Asn1Error ae
+                                                                | Ok pbeDec ->
+                                                                    match DerCodec.readContextImplicitPrimitive eciDec 0, Asn1.expectEnd eciDec, Asn1.expectEnd edDec, Asn1.expectEnd e0Dec, Asn1.expectEnd ciDec with
+                                                                    | Ok ctSp, Ok (), Ok (), Ok (), Ok () ->
+                                                                        let ctBuf : int array = Array.zeroCreate ctSp.ValueLength
+                                                                        let ptCap = if ctSp.ValueLength > 0 then ctSp.ValueLength else 1
+                                                                        let ptBuf : int array = Array.zeroCreate ptCap
+                                                                        let cr : Result<int array * int array * int array * int * string, Pkcs12Error> =
+                                                                            match DerCodec.copySpanInto asRoot ctSp (View.ofArray ctBuf) with
+                                                                            | Error ae -> Error (P12Asn1Error ae)
+                                                                            | Ok _ ->
+                                                                                match decryptPbes2Bag opts asRoot pbeDec password (View.asReadOnly (View.ofArray ctBuf)) (View.ofArray ptBuf) with
+                                                                                | Error pe -> Error pe
+                                                                                | Ok (ptLen, _, wTag) ->
+                                                                                    match extractCertsFromSafeContents opts (View.slice 0 (ptLen - 1) (View.asReadOnly (View.ofArray ptBuf))) with
+                                                                                    | Ok (cFlat, cOffs, cLens, cCnt) -> Ok (cFlat, cOffs, cLens, cCnt, wTag)
+                                                                                    | Error pe -> Error pe
+                                                                        Octets.zeroize (View.ofArray ctBuf)
+                                                                        Octets.zeroize (View.ofArray ptBuf)
+                                                                        match cr with
+                                                                        | Ok (cFlat, cOffs, cLens, cCnt, wTag) ->
+                                                                            if totalCerts + cCnt > maxPfxTotalCerts || certPos + cFlat.Length > certCap then
+                                                                                hasErr <- true
+                                                                                errV <- P12MalformedPfx
+                                                                            else
+                                                                                let mutable bi = 0
+                                                                                while bi < cFlat.Length do
+                                                                                    allCertsBuf.[certPos + bi] <- cFlat.[bi]
+                                                                                    bi <- bi + 1
+                                                                                let mutable ci = 0
+                                                                                while ci < cCnt do
+                                                                                    allOffs.[totalCerts + ci] <- certPos + cOffs.[ci]
+                                                                                    allLens.[totalCerts + ci] <- cLens.[ci]
+                                                                                    ci <- ci + 1
+                                                                                certPos <- certPos + cFlat.Length
+                                                                                totalCerts <- totalCerts + cCnt
+                                                                                if wTag <> "" then warnTag <- wTag
+                                                                            Octets.zeroize (View.ofArray cFlat)
+                                                                        | Error pe ->
+                                                                            hasErr <- true
+                                                                            errV <- pe
+                                                                    | Error ae, _, _, _, _ -> hasErr <- true; errV <- P12Asn1Error ae
+                                                                    | _, Error ae, _, _, _ -> hasErr <- true; errV <- P12Asn1Error ae
+                                                                    | _, _, Error ae, _, _ -> hasErr <- true; errV <- P12Asn1Error ae
+                                                                    | _, _, _, Error ae, _ -> hasErr <- true; errV <- P12Asn1Error ae
+                                                                    | _, _, _, _, Error ae -> hasErr <- true; errV <- P12Asn1Error ae
+            if hasErr then
+                Octets.zeroize (View.ofArray keyArr)
+                Octets.zeroize (View.ofArray allCertsBuf)
+                Error errV
+            elif not hasKey || totalCerts = 0 then
+                Octets.zeroize (View.ofArray keyArr)
+                Octets.zeroize (View.ofArray allCertsBuf)
+                Error P12MalformedPfx
+            else
+                match Asn1.expectEnd asSeq, Asn1.expectEnd asRoot with
+                | Ok (), Ok () ->
+                    match splitLeafAndCaCerts opts keyArr allCertsBuf allOffs allLens totalCerts with
+                    | Error pe ->
+                        Octets.zeroize (View.ofArray keyArr)
+                        Octets.zeroize (View.ofArray allCertsBuf)
+                        Error pe
+                    | Ok (leafArr, caBuf, caOffs, caLens, caCnt) ->
+                        Octets.zeroize (View.ofArray allCertsBuf)
+                        let wipedCell : int array = Array.zeroCreate 1
+                        Ok {
+                            Pkcs8Der = keyArr
+                            CertDer = leafArr
+                            CaCertsDer = caBuf
+                            CaCertOffsets = caOffs
+                            CaCertLens = caLens
+                            CaCertCount = caCnt
+                            KdfCode = kdfCode
+                            MacCode = macCode
+                            WarningTag = warnTag
+                            Wiped = wipedCell
+                        }
+                | Error ae, _ ->
+                    Octets.zeroize (View.ofArray keyArr)
+                    Octets.zeroize (View.ofArray allCertsBuf)
+                    Error (P12Asn1Error ae)
+                | _, Error ae ->
+                    Octets.zeroize (View.ofArray keyArr)
+                    Octets.zeroize (View.ofArray allCertsBuf)
+                    Error (P12Asn1Error ae)
+
     let parseAuthenticatedSafe (opts: PolicyOptions) (password: ReadOnlyView<int>) (asBytes: ReadOnlyView<int>) (macCode: int) : Result<DecodedPkcs12, Pkcs12Error> =
         match Asn1.initDecoderForSlice asBytes with
         | Error ae -> Error (P12Asn1Error ae)
         | Ok asRoot ->
-            let res : Result<DecodedPkcs12, Pkcs12Error> =
-                match DerCodec.enterSequence asRoot with
-                | Error ae -> Error (P12Asn1Error ae)
-                | Ok asSeq ->
-                    let mutable hasKey = false
-                    let mutable hasCert = false
-                    let mutable keyArr : int array = Array.zeroCreate 0
-                    let mutable certArr : int array = Array.zeroCreate 0
-                    let mutable kdfCode = 0
-                    let mutable warnTag = ""
-                    let mutable hasErr = false
-                    let mutable errV = P12MalformedPfx
-                    let mutable cont = true
-                    while cont && not hasErr do
-                        match Asn1.remaining asSeq with
-                        | Error ae ->
-                            hasErr <- true
-                            errV <- P12Asn1Error ae
-                        | Ok 0 -> cont <- false
-                        | Ok _ ->
-                            match DerCodec.enterSequence asSeq with
-                            | Error ae ->
-                                hasErr <- true
-                                errV <- P12Asn1Error ae
-                            | Ok ciDec ->
-                                match DerCodec.readOid ciDec with
-                                | Error ae ->
-                                    hasErr <- true
-                                    errV <- P12Asn1Error ae
-                                | Ok ctTok ->
-                                    match DerCodec.oidMatches ciDec ctTok (View.asReadOnly (View.ofArray oidPkcs7Data)) with
-                                    | Error ae ->
-                                        hasErr <- true
-                                        errV <- P12Asn1Error ae
-                                    | Ok true ->
-                                        if hasKey then
-                                            hasErr <- true
-                                            errV <- P12MalformedPfx
-                                        else
-                                            match DerCodec.enterContextExplicit ciDec 0 with
-                                            | Error ae ->
-                                                hasErr <- true
-                                                errV <- P12Asn1Error ae
-                                            | Ok c0Dec ->
-                                                match DerCodec.readOctetString c0Dec, Asn1.expectEnd c0Dec, Asn1.expectEnd ciDec with
-                                                | Ok scSp, Ok (), Ok () ->
-                                                    let scBuf : int array = Array.zeroCreate scSp.ValueLength
-                                                    let kr : Result<int array * int * string, Pkcs12Error> =
-                                                        match DerCodec.copySpanInto asRoot scSp (View.ofArray scBuf) with
-                                                        | Error ae -> Error (P12Asn1Error ae)
-                                                        | Ok _ -> extractKeyFromSafeContents opts password (View.asReadOnly (View.ofArray scBuf))
-                                                    Octets.zeroize (View.ofArray scBuf)
-                                                    match kr with
-                                                    | Ok (kBytes, kCode, wTag) ->
-                                                        hasKey <- true
-                                                        keyArr <- kBytes
-                                                        kdfCode <- kCode
-                                                        if wTag <> "" then warnTag <- wTag
-                                                    | Error pe ->
-                                                        hasErr <- true
-                                                        errV <- pe
-                                                | Error ae, _, _ ->
-                                                    hasErr <- true
-                                                    errV <- P12Asn1Error ae
-                                                | _, Error ae, _ ->
-                                                    hasErr <- true
-                                                    errV <- P12Asn1Error ae
-                                                | _, _, Error ae ->
-                                                    hasErr <- true
-                                                    errV <- P12Asn1Error ae
-                                    | Ok false ->
-                                        match DerCodec.oidMatches ciDec ctTok (View.asReadOnly (View.ofArray oidPkcs7EncryptedData)) with
-                                        | Error ae ->
-                                            hasErr <- true
-                                            errV <- P12Asn1Error ae
-                                        | Ok false ->
-                                            hasErr <- true
-                                            errV <- P12UnsupportedAlgorithm
-                                        | Ok true ->
-                                            if hasCert then
-                                                hasErr <- true
-                                                errV <- P12MalformedPfx
-                                            else
-                                                match DerCodec.enterContextExplicit ciDec 0 with
-                                                | Error ae ->
-                                                    hasErr <- true
-                                                    errV <- P12Asn1Error ae
-                                                | Ok e0Dec ->
-                                                    match DerCodec.enterSequence e0Dec with
-                                                    | Error ae ->
-                                                        hasErr <- true
-                                                        errV <- P12Asn1Error ae
-                                                    | Ok edDec ->
-                                                        match DerCodec.readNonNegativeSmallInt edDec with
-                                                        | Error ae ->
-                                                            hasErr <- true
-                                                            errV <- P12Asn1Error ae
-                                                        | Ok edVer ->
-                                                            if edVer <> 0 then
-                                                                hasErr <- true
-                                                                errV <- P12UnsupportedVersion
-                                                            else
-                                                                match DerCodec.enterSequence edDec with
-                                                                | Error ae ->
-                                                                    hasErr <- true
-                                                                    errV <- P12Asn1Error ae
-                                                                | Ok eciDec ->
-                                                                    match DerCodec.readOid eciDec with
-                                                                    | Error ae ->
-                                                                        hasErr <- true
-                                                                        errV <- P12Asn1Error ae
-                                                                    | Ok ecTok ->
-                                                                        match DerCodec.oidMatches eciDec ecTok (View.asReadOnly (View.ofArray oidPkcs7Data)) with
-                                                                        | Error ae ->
-                                                                            hasErr <- true
-                                                                            errV <- P12Asn1Error ae
-                                                                        | Ok false ->
-                                                                            hasErr <- true
-                                                                            errV <- P12MalformedPfx
-                                                                        | Ok true ->
-                                                                            match DerCodec.enterSequence eciDec with
-                                                                            | Error ae ->
-                                                                                hasErr <- true
-                                                                                errV <- P12Asn1Error ae
-                                                                            | Ok pbeDec ->
-                                                                                match DerCodec.readContextImplicitPrimitive eciDec 0, Asn1.expectEnd eciDec, Asn1.expectEnd edDec, Asn1.expectEnd e0Dec, Asn1.expectEnd ciDec with
-                                                                                | Ok ctSp, Ok (), Ok (), Ok (), Ok () ->
-                                                                                    let ctBuf : int array = Array.zeroCreate ctSp.ValueLength
-                                                                                    let ptCap = if ctSp.ValueLength > 0 then ctSp.ValueLength else 1
-                                                                                    let ptBuf : int array = Array.zeroCreate ptCap
-                                                                                    let cr : Result<int array * string, Pkcs12Error> =
-                                                                                        match DerCodec.copySpanInto asRoot ctSp (View.ofArray ctBuf) with
-                                                                                        | Error ae -> Error (P12Asn1Error ae)
-                                                                                        | Ok _ ->
-                                                                                            match decryptPbes2Bag opts asRoot pbeDec password (View.asReadOnly (View.ofArray ctBuf)) (View.ofArray ptBuf) with
-                                                                                            | Error pe -> Error pe
-                                                                                            | Ok (ptLen, _, wTag) ->
-                                                                                                match extractCertFromSafeContents opts (View.slice 0 (ptLen - 1) (View.asReadOnly (View.ofArray ptBuf))) with
-                                                                                                | Ok cBytes -> Ok (cBytes, wTag)
-                                                                                                | Error pe -> Error pe
-                                                                                    Octets.zeroize (View.ofArray ctBuf)
-                                                                                    Octets.zeroize (View.ofArray ptBuf)
-                                                                                    match cr with
-                                                                                    | Ok (cBytes, wTag) ->
-                                                                                        hasCert <- true
-                                                                                        certArr <- cBytes
-                                                                                        if wTag <> "" then warnTag <- wTag
-                                                                                    | Error pe ->
-                                                                                        hasErr <- true
-                                                                                        errV <- pe
-                                                                                | Error ae, _, _, _, _ ->
-                                                                                    hasErr <- true
-                                                                                    errV <- P12Asn1Error ae
-                                                                                | _, Error ae, _, _, _ ->
-                                                                                    hasErr <- true
-                                                                                    errV <- P12Asn1Error ae
-                                                                                | _, _, Error ae, _, _ ->
-                                                                                    hasErr <- true
-                                                                                    errV <- P12Asn1Error ae
-                                                                                | _, _, _, Error ae, _ ->
-                                                                                    hasErr <- true
-                                                                                    errV <- P12Asn1Error ae
-                                                                                | _, _, _, _, Error ae ->
-                                                                                    hasErr <- true
-                                                                                    errV <- P12Asn1Error ae
-                    if hasErr then
-                        Octets.zeroize (View.ofArray keyArr)
-                        Octets.zeroize (View.ofArray certArr)
-                        Error errV
-                    elif not hasKey || not hasCert then
-                        Octets.zeroize (View.ofArray keyArr)
-                        Octets.zeroize (View.ofArray certArr)
-                        Error P12MalformedPfx
-                    else
-                        match Asn1.expectEnd asSeq, Asn1.expectEnd asRoot with
-                        | Ok (), Ok () ->
-                            match verifyKeyCertPairConsistent opts (View.asReadOnly (View.ofArray keyArr)) (View.asReadOnly (View.ofArray certArr)) with
-                            | Error pe ->
-                                Octets.zeroize (View.ofArray keyArr)
-                                Octets.zeroize (View.ofArray certArr)
-                                Error pe
-                            | Ok () ->
-                                Ok {
-                                    Pkcs8Der = keyArr
-                                    CertDer = certArr
-                                    KdfCode = kdfCode
-                                    MacCode = macCode
-                                    WarningTag = warnTag
-                                }
-                        | Error ae, _ ->
-                            Octets.zeroize (View.ofArray keyArr)
-                            Octets.zeroize (View.ofArray certArr)
-                            Error (P12Asn1Error ae)
-                        | _, Error ae ->
-                            Octets.zeroize (View.ofArray keyArr)
-                            Octets.zeroize (View.ofArray certArr)
-                            Error (P12Asn1Error ae)
-            Asn1.retireDecoder asRoot
-            if not (Asn1.isRetiredAndZeroized asRoot) then
-                match res with
-                | Ok d -> zeroizePkcs12 d
-                | Error _ -> ()
-                Error (P12Asn1Error Asn1DecoderRetired)
-            else
-                res
+            match parseAuthenticatedSafeWithRoot opts password asRoot (View.length asBytes) macCode with
+            | Ok decoded ->
+                Asn1.retireDecoder asRoot
+                if not (Asn1.isRetiredAndZeroized asRoot) then
+                    zeroizePkcs12 decoded
+                    Error (P12Asn1Error Asn1DecoderRetired)
+                else
+                    Ok decoded
+            | Error pe ->
+                Asn1.retireDecoder asRoot
+                if not (Asn1.isRetiredAndZeroized asRoot) then
+                    Error (P12Asn1Error Asn1DecoderRetired)
+                else
+                    Error pe
 
     let importPkcs12Der (opts: PolicyOptions) (password: ReadOnlyView<int>) (pfxDer: ReadOnlyView<int>) : Result<DecodedPkcs12, Pkcs12Error> =
         if View.length password <= 0 || View.length password > 1024 || View.length pfxDer <= 0 || View.length pfxDer > maxPfxDerBytes then
@@ -2064,7 +2355,7 @@ module Pkcs12 : gradeZero =
                                                     | _, Error ae -> failRetireP12 rootDec (P12Asn1Error ae)
                                                     | Ok (), Ok () ->
                                                         let asBuf : int array = Array.zeroCreate asSp.ValueLength
-                                                        let res : Result<DecodedPkcs12, Pkcs12Error> =
+                                                        let parseRes : Result<DecodedPkcs12, Pkcs12Error> =
                                                             match DerCodec.copySpanInto rootDec asSp (View.ofArray asBuf) with
                                                             | Error ae -> Error (P12Asn1Error ae)
                                                             | Ok _ ->
@@ -2074,10 +2365,15 @@ module Pkcs12 : gradeZero =
                                                                 | Ok macCode -> parseAuthenticatedSafe opts password (View.asReadOnly (View.ofArray asBuf)) macCode
                                                         Octets.zeroize (View.ofArray asBuf)
                                                         Asn1.retireDecoder rootDec
-                                                        if not (Asn1.isRetiredAndZeroized rootDec) then
-                                                            match res with
-                                                            | Ok d -> zeroizePkcs12 d
-                                                            | Error _ -> ()
-                                                            Error (P12Asn1Error Asn1DecoderRetired)
-                                                        else
-                                                            res
+                                                        match parseRes with
+                                                        | Ok decoded ->
+                                                            if not (Asn1.isRetiredAndZeroized rootDec) then
+                                                                zeroizePkcs12 decoded
+                                                                Error (P12Asn1Error Asn1DecoderRetired)
+                                                            else
+                                                                Ok decoded
+                                                        | Error pe ->
+                                                            if not (Asn1.isRetiredAndZeroized rootDec) then
+                                                                Error (P12Asn1Error Asn1DecoderRetired)
+                                                            else
+                                                                Error pe

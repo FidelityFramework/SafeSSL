@@ -199,7 +199,7 @@ check "$([[ -x "$WORK/consumer_static" ]] && echo 1 || echo 0)" "ISO C11 consume
 
 DYN_OUT="$("$WORK/consumer_dyn" "$WORK")"
 echo "  dynamic: $DYN_OUT"
-check "$([[ "$DYN_OUT" == "cabi_libcrypto_consumer: passed=261, failed=0" ]] && echo 1 || echo 0)" "Dynamic libcrypto.so.3 consumer suite passed exact count ($DYN_OUT)"
+check "$([[ "$DYN_OUT" == "cabi_libcrypto_consumer: passed=262, failed=0" ]] && echo 1 || echo 0)" "Dynamic libcrypto.so.3 consumer suite passed exact count ($DYN_OUT)"
 
 # Cross-verify SafeSSL's ML-DSA-65 public key & signature with LIVE OpenSSL 4.1.1!
 printf 'abc' > "$WORK/abc.bin"
@@ -208,9 +208,9 @@ check "$([[ "$OSSL_VER_OK" -eq 1 ]] && echo 1 || echo 0)" "Live OpenSSL 4.1.1 pk
 
 STAT_OUT="$("$WORK/consumer_static" "$WORK")"
 echo "  static:  $STAT_OUT"
-check "$([[ "$STAT_OUT" == "cabi_libcrypto_consumer: passed=261, failed=0" ]] && echo 1 || echo 0)" "Static libcrypto.a consumer suite passed exact count ($STAT_OUT)"
+check "$([[ "$STAT_OUT" == "cabi_libcrypto_consumer: passed=262, failed=0" ]] && echo 1 || echo 0)" "Static libcrypto.a consumer suite passed exact count ($STAT_OUT)"
 
-# SafeSSL#44 + Composer#221: ASan + LSan zero-error / zero-leak gate on cabi_libcrypto_consumer (261/261)
+# SafeSSL#44 + Composer#221: ASan + LSan zero-error / zero-leak gate on cabi_libcrypto_consumer (262/262)
 cc -std=c11 -Wall -Wextra -Werror -g -O1 -fsanitize=address,leak -fno-omit-frame-pointer -I"$ROOT_DIR/include" \
     tests/cabi_libcrypto_consumer.c \
     "$ROOT_DIR/build/libcrypto.a" -lpthread \
@@ -226,8 +226,8 @@ fi
 LC_ASAN_SUM="$(tail -n 1 "$WORK/libcrypto_asan_lsan.log" || true)"
 LC_ASAN_LEAKS="$(grep -cE '^(Direct|Indirect) leak' "$WORK/libcrypto_asan_lsan.log" || true)"
 echo "  asan+lsan: $LC_ASAN_SUM (rc=$LC_ASAN_RC, leak_groups=$LC_ASAN_LEAKS)"
-check "$([[ "$LC_ASAN_RC" -eq 0 && "$LC_ASAN_LEAKS" -eq 0 && "$LC_ASAN_SUM" == "cabi_libcrypto_consumer: passed=261, failed=0" ]] && echo 1 || echo 0)" \
-    "ASan+LSan libcrypto.a consumer passed exact 261/0 with 0 memory errors and EXACT 0 bytes leaked (rc=$LC_ASAN_RC, leak_groups=$LC_ASAN_LEAKS, Composer#221 + SafeSSL#44)"
+check "$([[ "$LC_ASAN_RC" -eq 0 && "$LC_ASAN_LEAKS" -eq 0 && "$LC_ASAN_SUM" == "cabi_libcrypto_consumer: passed=262, failed=0" ]] && echo 1 || echo 0)" \
+    "ASan+LSan libcrypto.a consumer passed exact 262/0 with 0 memory errors and EXACT 0 bytes leaked (rc=$LC_ASAN_RC, leak_groups=$LC_ASAN_LEAKS, Composer#221 + SafeSSL#44)"
 
 echo "=== 6. True binary drop-in (compiled & linked against stock OpenSSL 3.5 /usr/lib/libcrypto.so.3, swapped via LD_LIBRARY_PATH) ==="
 cc -std=c11 -Wall -Wextra -Werror \

@@ -104,6 +104,8 @@ signature
         (outDer: View<int>) : Result<int, PkcsError>
     val encodePkcs8PemFromDerInto (der: ReadOnlyView<int>) (outPem: View<int>) : Result<int, PkcsError>
     val decodePkcs8PemToDerInto (pem: ReadOnlyView<int>) (outDer: View<int>) : Result<int, PkcsError>
+    val verifyMlDsaExpandedKeyMatchesPublicKeyWith (wipe: int array -> unit) (pk: ReadOnlyView<int>) (expandedSk: ReadOnlyView<int>) : Result<unit, PkcsError>
+    val verifyMlDsaExpandedKeyMatchesPublicKey (pk: ReadOnlyView<int>) (expandedSk: ReadOnlyView<int>) : Result<unit, PkcsError>
 end
 module Pkcs8 : gradeZero =
     // "PRIVATE KEY" (11 ASCII bytes)
@@ -588,29 +590,36 @@ module Pkcs8 : gradeZero =
                 else
                     failRetirePkcs8Meta wipe dec PkcsMalformedKey
 
-    // FIPS 204 ML-DSA expanded-only optional [1] publicKey check:
+    // Shared FIPS 204 ML-DSA public-key-to-expanded-secret-key tr = SHAKE256(pk, 64) consistency check (SafeSSL#32).
     // sk = rho (32) || K (32) || tr (64) || ... where tr = SHAKE256(pk, 64).
-    let verifyMlDsaPublicKeyMatchesTrWith (wipe: int array -> unit) (skArr: int array) (pkArr: int array) : Result<unit, PkcsError> =
-        if skArr.Length < 128 || isAllZeroArr pkArr then
+    let verifyMlDsaExpandedKeyMatchesPublicKeyWith (wipe: int array -> unit) (pk: ReadOnlyView<int>) (expandedSk: ReadOnlyView<int>) : Result<unit, PkcsError> =
+        if View.length expandedSk < 128 || View.length pk <= 0 then
             Error PkcsMalformedKey
+        elif not (Octets.allOctetsValid pk) || not (Octets.allOctetsValid expandedSk) then
+            Error PkcsInvalidOctet
         else
-            let computedTr : int array = Array.zeroCreate 64
-            let storedTr : int array = Array.zeroCreate 64
+            let mutable pkAcc = 0
             let mutable i = 0
-            while i < 64 do
-                storedTr.[i] <- skArr.[64 + i]
+            while i < View.length pk do
+                pkAcc <- pkAcc ||| pk.[i]
                 i <- i + 1
-            let res : Result<unit, PkcsError> =
-                match Shake.shake256Into (View.asReadOnly (View.ofArray pkArr)) (View.ofArray computedTr) with
-                | Error _ -> Error PkcsCryptoFailed
-                | Ok () ->
-                    if Octets.constantTimeEqual (View.asReadOnly (View.ofArray computedTr)) (View.asReadOnly (View.ofArray storedTr)) then
-                        Ok ()
-                    else
-                        Error PkcsKeyConsistencyMismatch
-            wipe computedTr
-            wipe storedTr
-            res
+            if pkAcc = 0 then
+                Error PkcsMalformedKey
+            else
+                let computedTr : int array = Array.zeroCreate 64
+                let res : Result<unit, PkcsError> =
+                    match Shake.shake256Into pk (View.ofArray computedTr) with
+                    | Error _ -> Error PkcsCryptoFailed
+                    | Ok () ->
+                        if Octets.constantTimeEqual (View.asReadOnly (View.ofArray computedTr)) (View.slice 64 127 expandedSk) then
+                            Ok ()
+                        else
+                            Error PkcsKeyConsistencyMismatch
+                wipe computedTr
+                res
+
+    let verifyMlDsaExpandedKeyMatchesPublicKey (pk: ReadOnlyView<int>) (expandedSk: ReadOnlyView<int>) : Result<unit, PkcsError> =
+        verifyMlDsaExpandedKeyMatchesPublicKeyWith wipeDefault pk expandedSk
 
     // Decode ML-DSA inner RFC 9881 CHOICE into caller-owned output views with volatile wipe:
     //   [0] IMPLICIT OCTET STRING (32B seed) | OCTET STRING (skLen) | SEQUENCE { OCTET STRING (32B), OCTET STRING (skLen) }
@@ -703,7 +712,7 @@ module Pkcs8 : gradeZero =
                                         failRetirePkcs8Meta wipe dec (PkcsAsn1Error ae)
                                     | Ok _ ->
                                         let embCheck =
-                                            if hasEmbPk then verifyMlDsaPublicKeyMatchesTrWith wipe skArr1 embPk
+                                            if hasEmbPk then verifyMlDsaExpandedKeyMatchesPublicKeyWith wipe (View.asReadOnly (View.ofArray embPk)) (View.asReadOnly (View.ofArray skArr1))
                                             else Ok ()
                                         match embCheck with
                                         | Error pe ->
