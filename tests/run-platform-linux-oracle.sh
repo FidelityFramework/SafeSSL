@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BIN="$REPO_ROOT/tests/build/SafeSSL.PlatformTests"
+CLEF_BIN="${CLEF_BIN:-/home/hhh/.local/bin/clef}"
 OPENSSL_BIN="${OPENSSL_BIN:-$(command -v openssl)}"
 CC_BIN="${CC_BIN:-$(command -v cc)}"
 WORKDIR="$REPO_ROOT/tests/build/platform-oracle-work"
@@ -17,7 +18,7 @@ if [[ ! -x "$BIN" ]]; then
 fi
 
 PASS=0
-EXPECTED=49
+EXPECTED=76
 
 assert_exact_line() {
     local name="$1"
@@ -174,12 +175,178 @@ echo "PASS [elf_send_zero_heap]"
 
 RECV_SYM="$(sym_of_suffix tcpRecvInto)"
 llvm-objdump -d --disassemble-symbols="$RECV_SYM" "$BIN" > "$WORKDIR/recv_disasm.txt"
-if ! grep -Eq "callq?[[:space:]].*zeroizeArrayVolatile" "$WORKDIR/recv_disasm.txt"; then
-    echo "FAIL [elf_tcpRecvInto_zeroize_call]: zeroizeArrayVolatile call absent in $RECV_SYM" >&2
+RECV_ZERO_CNT="$(grep -Ec "callq?[[:space:]].*zeroizeArrayVolatile" "$WORKDIR/recv_disasm.txt" || true)"
+if [[ "$RECV_ZERO_CNT" -lt 3 ]]; then
+    echo "FAIL [elf_tcpRecvInto_zeroize_call]: expected >=3 zeroizeArrayVolatile calls (nr>0, nr=0, nr<0 exits) in $RECV_SYM, got $RECV_ZERO_CNT" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 echo "PASS [elf_tcpRecvInto_zeroize_call]"
+
+CLOSE_SYM="$(sym_of_suffix tcpCloseSocket)"
+llvm-objdump -d --disassemble-symbols="$CLOSE_SYM" "$BIN" > "$WORKDIR/close_disasm.txt"
+CLOSE_ZERO_CNT="$(grep -Ec "callq?[[:space:]].*zeroizeArrayVolatile" "$WORKDIR/close_disasm.txt" || true)"
+if [[ "$CLOSE_ZERO_CNT" -lt 2 ]]; then
+    echo "FAIL [elf_tcpCloseSocket_zeroize_tx_rx]: expected >=2 zeroizeArrayVolatile calls (TxWords+RxWords) in $CLOSE_SYM, got $CLOSE_ZERO_CNT" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+echo "PASS [elf_tcpCloseSocket_zeroize_tx_rx]"
+
+# Mechanical LinuxHost sealing hygiene gate (SafeSSL#33 Item 6, SAFESSL-ADL-15 §4):
+# Exempt EXACTLY src/Platform/Linux/Generated/LinuxHost.clef and src/Platform/Linux/LinuxAdapter.clef;
+# any sibling file inside src/Platform/Linux/ or anywhere else in src/ or tests/ MUST fail closed!
+check_linux_host_boundary() {
+    local root="$1"
+    grep -rnE 'LinuxHost|c_getrandom_words|c_explicit_bzero_words|c_read_words|c_send_words|c_open_nonblock' \
+        "$root/src" "$root/tests" --include='*.clef' 2>/dev/null \
+        | grep -Ev "^${root}/src/Platform/Linux/(Generated/LinuxHost\.clef|LinuxAdapter\.clef):" || true
+}
+
+LEAKED_HOST_REFS="$(check_linux_host_boundary "$REPO_ROOT")"
+if [[ -n "$LEAKED_HOST_REFS" ]]; then
+    echo "FAIL [hygiene_linux_host_sealed_usage]: unexpected external LinuxHost reference:" >&2
+    echo "$LEAKED_HOST_REFS" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+echo "PASS [hygiene_linux_host_sealed_usage]"
+
+# Negative control: a forbidden sibling file inside src/Platform/Linux/ referencing LinuxHost MUST be caught!
+mkdir -p "$WORKDIR/mock_repo/src/Platform/Linux" "$WORKDIR/mock_repo/tests"
+echo "open SafeSSL.Platform.Linux.LinuxHost" > "$WORKDIR/mock_repo/src/Platform/Linux/SiblingBypass.clef"
+MOCK_LEAK="$(check_linux_host_boundary "$WORKDIR/mock_repo")"
+if [[ -z "$MOCK_LEAK" ]] || ! printf '%s\n' "$MOCK_LEAK" | grep -Fq "SiblingBypass.clef"; then
+    echo "FAIL [hygiene_linux_host_rejects_sibling]: gate failed to catch forbidden sibling caller inside src/Platform/Linux/" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+echo "PASS [hygiene_linux_host_rejects_sibling]"
+
+# Mechanical LinuxDrbg sealing hygiene gates (SAFESSL-ADL-15 §1):
+# (a) Zero public PID-setter (setAttestedPid) anywhere in src/ or tests/.
+PID_SETTER_HITS="$(grep -rnE 'setAttestedPid' "$REPO_ROOT/src" "$REPO_ROOT/tests" --include='*.clef' || true)"
+if [[ -n "$PID_SETTER_HITS" ]]; then
+    echo "FAIL [hygiene_linux_drbg_no_public_pid_setter]: unexpected setAttestedPid reference:" >&2
+    echo "$PID_SETTER_HITS" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+echo "PASS [hygiene_linux_drbg_no_public_pid_setter]"
+
+# (b) Compile-time sealed-type positive + 3 exact-diagnostic CCS8461 negative controls:
+#     Using the exact same Probe.fidproj: valid LinuxDrbg call MUST pass (rc=0, check: OK),
+#     while raw SafeSslDrbg bypass, AttestedPid mutation, and Inner escape MUST each fail
+#     with rc=1 and exact error[CCS8461] [AbstractTypeOpacity] (0 lex, 0 parse, 1 check/proof error(s)).
+mkdir -p "$WORKDIR/seal_probe"
+cat > "$WORKDIR/seal_probe/Probe.fidproj" <<EOF
+[package]
+name = "SafeSSL.LinuxDrbgSealProbe"
+version = "0.1.0"
+
+[compilation]
+kind = "library"
+
+[build]
+sources = ["Probe.clef"]
+
+[dependencies]
+SafeSSL.Policy = { path = "$REPO_ROOT/src/Policy" }
+SafeSSL.Platform = { path = "$REPO_ROOT/src/Platform" }
+SafeSSL.Platform.Linux = { path = "$REPO_ROOT/src/Platform/Linux" }
+EOF
+
+cat > "$WORKDIR/seal_probe/Probe.clef" <<'EOF'
+module SafeSSL.LinuxDrbgSealProbe
+open SafeSSL.Platform.Linux.LinuxAdapter
+let validUse (d: LinuxDrbg) (addIn: ReadOnlyView<int>) (outBuf: View<int>) =
+    LinuxAdapter.generateLinuxDrbgInto d addIn outBuf
+EOF
+set +e
+"$CLEF_BIN" compile "$WORKDIR/seal_probe/Probe.fidproj" --check-only --no-cache > "$WORKDIR/seal_probe/pos.out" 2>&1
+rc_pos=$?
+set -e
+if [[ -n "${SEAL_PROBE_LOG_DIR:-}" ]]; then
+    mkdir -p "$SEAL_PROBE_LOG_DIR"
+    cp "$WORKDIR/seal_probe/pos.out" "$SEAL_PROBE_LOG_DIR/seal-probe-pos.log"
+fi
+if [[ "$rc_pos" -ne 0 ]] || ! grep -Fq "check: OK" "$WORKDIR/seal_probe/pos.out"; then
+    echo "FAIL [hygiene_linux_drbg_seal_probe_positive]: rc_pos=$rc_pos" >&2
+    cat "$WORKDIR/seal_probe/pos.out" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+echo "PASS [hygiene_linux_drbg_seal_probe_positive] (rc=0, check: OK)"
+
+cat > "$WORKDIR/seal_probe/Probe.clef" <<'EOF'
+module SafeSSL.LinuxDrbgSealProbe
+open SafeSSL.Platform.DrbgAdapter
+open SafeSSL.Platform.Linux.LinuxAdapter
+let tryBypass (raw: SafeSslDrbg) (addIn: ReadOnlyView<int>) (outBuf: View<int>) =
+    LinuxAdapter.generateLinuxDrbgInto raw addIn outBuf
+EOF
+set +e
+"$CLEF_BIN" compile "$WORKDIR/seal_probe/Probe.fidproj" --check-only --no-cache > "$WORKDIR/seal_probe/raw.out" 2>&1
+rc_raw=$?
+set -e
+if [[ -n "${SEAL_PROBE_LOG_DIR:-}" ]]; then
+    cp "$WORKDIR/seal_probe/raw.out" "$SEAL_PROBE_LOG_DIR/seal-probe-raw.log"
+fi
+if [[ "$rc_raw" -ne 1 ]] \
+   || ! grep -Fq "error[CCS8461] [AbstractTypeOpacity]: Abstract type opacity violation outside defining module ('raw')" "$WORKDIR/seal_probe/raw.out" \
+   || ! grep -Fq "0 lex, 0 parse, 1 check/proof error(s)" "$WORKDIR/seal_probe/raw.out"; then
+    echo "FAIL [hygiene_linux_drbg_sealed_type_blocks_raw_bypass]: rc_raw=$rc_raw" >&2
+    cat "$WORKDIR/seal_probe/raw.out" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+echo "PASS [hygiene_linux_drbg_sealed_type_blocks_raw_bypass] (rc=1, CCS8461 AbstractTypeOpacity 'raw')"
+
+cat > "$WORKDIR/seal_probe/Probe.clef" <<'EOF'
+module SafeSSL.LinuxDrbgSealProbe
+open SafeSSL.Platform.Linux.LinuxAdapter
+let tryRebind (d: LinuxDrbg) : unit =
+    d.AttestedPid <- 1234
+EOF
+set +e
+"$CLEF_BIN" compile "$WORKDIR/seal_probe/Probe.fidproj" --check-only --no-cache > "$WORKDIR/seal_probe/mut.out" 2>&1
+rc_mut=$?
+set -e
+if [[ -n "${SEAL_PROBE_LOG_DIR:-}" ]]; then
+    cp "$WORKDIR/seal_probe/mut.out" "$SEAL_PROBE_LOG_DIR/seal-probe-mut.log"
+fi
+if [[ "$rc_mut" -ne 1 ]] \
+   || ! grep -Fq "error[CCS8461] [AbstractTypeOpacity]: Abstract type opacity violation outside defining module ('AttestedPid')" "$WORKDIR/seal_probe/mut.out" \
+   || ! grep -Fq "0 lex, 0 parse, 1 check/proof error(s)" "$WORKDIR/seal_probe/mut.out"; then
+    echo "FAIL [hygiene_linux_drbg_sealed_type_blocks_pid_mutation]: rc_mut=$rc_mut" >&2
+    cat "$WORKDIR/seal_probe/mut.out" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+echo "PASS [hygiene_linux_drbg_sealed_type_blocks_pid_mutation] (rc=1, CCS8461 AbstractTypeOpacity 'AttestedPid')"
+
+cat > "$WORKDIR/seal_probe/Probe.clef" <<'EOF'
+module SafeSSL.LinuxDrbgSealProbe
+open SafeSSL.Platform.Linux.LinuxAdapter
+let tryEscape (d: LinuxDrbg) =
+    d.Inner
+EOF
+set +e
+"$CLEF_BIN" compile "$WORKDIR/seal_probe/Probe.fidproj" --check-only --no-cache > "$WORKDIR/seal_probe/esc.out" 2>&1
+rc_esc=$?
+set -e
+if [[ -n "${SEAL_PROBE_LOG_DIR:-}" ]]; then
+    cp "$WORKDIR/seal_probe/esc.out" "$SEAL_PROBE_LOG_DIR/seal-probe-esc.log"
+fi
+if [[ "$rc_esc" -ne 1 ]] \
+   || ! grep -Fq "error[CCS8461] [AbstractTypeOpacity]: Abstract type opacity violation outside defining module ('Inner')" "$WORKDIR/seal_probe/esc.out" \
+   || ! grep -Fq "0 lex, 0 parse, 1 check/proof error(s)" "$WORKDIR/seal_probe/esc.out"; then
+    echo "FAIL [hygiene_linux_drbg_sealed_type_blocks_inner_escape]: rc_esc=$rc_esc" >&2
+    cat "$WORKDIR/seal_probe/esc.out" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+echo "PASS [hygiene_linux_drbg_sealed_type_blocks_inner_escape] (rc=1, CCS8461 AbstractTypeOpacity 'Inner')"
 
 llvm-objdump -d --disassemble-symbols="clef_c_read_words" "$BIN" > "$WORKDIR/read_words_disasm.txt"
 if ! grep -Eq "callq?[[:space:]].*<read@plt>" "$WORKDIR/read_words_disasm.txt"; then
@@ -212,10 +379,14 @@ cat > "$WORKDIR/fault_shim.c" <<'EOF'
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/random.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -223,6 +394,128 @@ static int gr_calls = 0;
 static int ent_avail_opens = 0;
 static int gr_eintr_count = 0;
 static int read_eintr_count = 0;
+static int tracked_sock_fd = -1;
+static int tracked_sock_closed = 0;
+static int poll_eintr_count = 0;
+static int poll_budget_calls = 0;
+static int poll_budget_bad = 0;
+static int poll_budget_mono_ms = 0;
+static int getpid_calls = 0;
+
+__attribute__((destructor))
+static void write_fd_check_report(void) {
+    const char *path = getenv("SAFESSL_FD_CHECK_FILE");
+    if (path && path[0] != '\0') {
+        FILE *f = fopen(path, "w");
+        if (f) {
+            fprintf(f, "tracked_fd=%d closed=%d\n", tracked_sock_fd, tracked_sock_closed);
+            fclose(f);
+        }
+    }
+    const char *tpath = getenv("SAFESSL_POLL_TRACE_FILE");
+    if (tpath && tpath[0] != '\0') {
+        FILE *f = fopen(tpath, "w");
+        if (f) {
+            fprintf(f, "calls=%d bad=%d\n", poll_budget_calls, poll_budget_bad);
+            fclose(f);
+        }
+    }
+}
+
+int socket(int domain, int type, int protocol) {
+    int (*real_sock)(int, int, int) = dlsym(RTLD_NEXT, "socket");
+    int fd = real_sock(domain, type, protocol);
+    const char *track = getenv("SAFESSL_TRACK_LAST_SOCKET");
+    if (track && track[0] == '1' && fd >= 0) {
+        tracked_sock_fd = fd;
+        tracked_sock_closed = 0;
+    }
+    return fd;
+}
+
+int close(int fd) {
+    if (tracked_sock_fd >= 0 && fd == tracked_sock_fd) {
+        tracked_sock_closed = 1;
+    }
+    int (*real_close)(int) = dlsym(RTLD_NEXT, "close");
+    return real_close(fd);
+}
+
+int setsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen) {
+    const char *fault = getenv("SAFESSL_FAULT_SETSOCKOPT");
+    if (fault && fault[0] == '1') {
+        errno = ENOPROTOOPT;
+        return -1;
+    }
+    int (*real_ss)(int, int, int, const void *, socklen_t) = dlsym(RTLD_NEXT, "setsockopt");
+    return real_ss(sockfd, level, optname, optval, optlen);
+}
+
+int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
+    int (*real_conn)(int, const struct sockaddr *, socklen_t) = dlsym(RTLD_NEXT, "connect");
+    const char *fault = getenv("SAFESSL_FAULT_CONNECT_EINPROGRESS");
+    if (fault && fault[0] == '1') {
+        /* Complete the real loopback connect first so if poll EINTR cap is weakened (M5),
+           the 34th poll succeeds cleanly with SO_ERROR==0 and triggers FAIL [os_connect_poll_eintr_exhaust_508]! */
+        (void)real_conn(sockfd, addr, addrlen);
+        errno = EINPROGRESS;
+        return -1;
+    }
+    return real_conn(sockfd, addr, addrlen);
+}
+
+int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
+    const char *eintr = getenv("SAFESSL_FAULT_POLL_EINTR");
+    if (eintr && nfds >= 1) {
+        int want = 0;
+        if (strcmp(eintr, "pollout") == 0 && (fds[0].events & POLLOUT)) want = 1;
+        else if (strcmp(eintr, "pollin") == 0 && (fds[0].events & POLLIN)) want = 1;
+        if (want && poll_eintr_count < 33) {
+            poll_eintr_count++;
+            errno = EINTR;
+            return -1;
+        }
+    }
+    const char *budget = getenv("SAFESSL_FAULT_POLL_TIMEOUT_BUDGET");
+    if (budget && budget[0] == '1' && nfds >= 1 && (fds[0].events & POLLIN)) {
+        poll_budget_calls++;
+        if (poll_budget_calls == 1) {
+            if (timeout != 100) poll_budget_bad = 1;
+            poll_budget_mono_ms += 60;
+        } else if (poll_budget_calls == 2) {
+            if (timeout <= 0 || timeout > 45) poll_budget_bad = 1;
+            poll_budget_mono_ms += 60;
+        } else {
+            poll_budget_bad = 1;
+        }
+        errno = EINTR;
+        return -1;
+    }
+    int (*real_poll)(struct pollfd *, nfds_t, int) = dlsym(RTLD_NEXT, "poll");
+    return real_poll(fds, nfds, timeout);
+}
+
+void explicit_bzero(void *s, size_t n) {
+    void (*real_eb)(void *, size_t) = dlsym(RTLD_NEXT, "explicit_bzero");
+    real_eb(s, n);
+    const char *clobber = getenv("SAFESSL_CLOBBER_ERRNO_IN_BZERO");
+    if (clobber && clobber[0] == '1') {
+        errno = ENOMEM;
+    }
+}
+
+pid_t getpid(void) {
+    pid_t (*real_gp)(void) = dlsym(RTLD_NEXT, "getpid");
+    pid_t p = real_gp();
+    const char *bump = getenv("SAFESSL_FAKE_PID_BUMP");
+    if (bump && bump[0] == '1') {
+        getpid_calls++;
+        if (getpid_calls >= 3) {
+            return p + 1;
+        }
+    }
+    return p;
+}
 
 ssize_t getrandom(void *buf, size_t buflen, unsigned int flags) {
     const char *strict_flags = getenv("SAFESSL_STRICT_GETRANDOM_FLAGS");
@@ -263,38 +556,62 @@ ssize_t read(int fd, void *buf, size_t count) {
     return real_read(fd, buf, count);
 }
 
-FILE *fopen(const char *path, const char *mode) {
+static int make_mem_fd_with_text(const char *txt, size_t len) {
+    FILE *tf = tmpfile();
+    if (!tf) { errno = ENOMEM; return -1; }
+    if (fwrite(txt, 1, len, tf) != len || fflush(tf) != 0) {
+        fclose(tf); errno = EIO; return -1;
+    }
+    int dupfd = dup(fileno(tf));
+    fclose(tf);
+    if (dupfd < 0) { errno = EIO; return -1; }
+    if (lseek(dupfd, 0, SEEK_SET) < 0) {
+        close(dupfd); errno = EIO; return -1;
+    }
+    return dupfd;
+}
+
+int __open_2(const char *path, int oflag) {
+    int (*real_open2)(const char *, int) = dlsym(RTLD_NEXT, "__open_2");
+    const char *strict_open = getenv("SAFESSL_STRICT_OPEN_NONBLOCK");
+    if (strict_open && strict_open[0] == '1') {
+        if ((oflag & O_NONBLOCK) == 0 || (oflag & O_CLOEXEC) == 0) {
+            errno = EINVAL;
+            return -1;
+        }
+    }
+    const char *swap_fifo = getenv("SAFESSL_SWAP_TO_FIFO_ON_OPEN");
+    if (swap_fifo && swap_fifo[0] != '\0' && path && strstr(path, "swap_target.pem") != NULL) {
+        /* Simulates worst-case atomic race replacing a verified regular file with a live FIFO right at open! */
+        return real_open2(swap_fifo, oflag);
+    }
     const char *fault = getenv("SAFESSL_FAULT_ENTROPY_AVAIL");
     if (fault && path && strcmp(path, "/proc/sys/kernel/random/entropy_avail") == 0) {
         ent_avail_opens++;
         if (strcmp(fault, "missing") == 0) {
             errno = ENOENT;
-            return NULL;
+            return -1;
         }
         if (strcmp(fault, "malformed") == 0) {
-            FILE *tf = tmpfile();
-            if (!tf) { errno = ENOMEM; return NULL; }
-            if (fwrite("abc\n", 1, 4, tf) != 4 || fflush(tf) != 0 || lseek(fileno(tf), 0, SEEK_SET) < 0) {
-                fclose(tf); errno = EIO; return NULL;
-            }
-            return tf;
+            return make_mem_fd_with_text("abc\n", 4);
         }
         if (strcmp(fault, "low") == 0 || (strcmp(fault, "reseed_low") == 0 && ent_avail_opens >= 2)) {
-            FILE *tf = tmpfile();
-            if (!tf) {
-                errno = ENOMEM;
-                return NULL;
+            return make_mem_fd_with_text("128\n", 4);
+        }
+        if (strcmp(fault, "pipe_4096") == 0) {
+            int pfd[2];
+            if (pipe(pfd) != 0) { errno = EMFILE; return -1; }
+            if (write(pfd[1], "4096\n", 5) != 5) {
+                close(pfd[0]); close(pfd[1]); errno = EIO; return -1;
             }
-            if (fwrite("128\n", 1, 4, tf) != 4 || fflush(tf) != 0 || lseek(fileno(tf), 0, SEEK_SET) < 0) {
-                fclose(tf);
-                errno = EIO;
-                return NULL;
-            }
-            return tf;
+            close(pfd[1]);
+            return pfd[0];
+        }
+        if (strcmp(fault, "fifo") == 0 && swap_fifo && swap_fifo[0] != '\0') {
+            return real_open2(swap_fifo, oflag);
         }
     }
-    FILE *(*real_fopen)(const char *, const char *) = dlsym(RTLD_NEXT, "fopen");
-    return real_fopen(path, mode);
+    return real_open2(path, oflag);
 }
 
 int clock_gettime(clockid_t clk_id, struct timespec *tp) {
@@ -308,7 +625,16 @@ int clock_gettime(clockid_t clk_id, struct timespec *tp) {
         return -1;
     }
     int (*real_cg)(clockid_t, struct timespec *) = dlsym(RTLD_NEXT, "clock_gettime");
-    return real_cg(clk_id, tp);
+    int r = real_cg(clk_id, tp);
+    if (r == 0 && clk_id == CLOCK_MONOTONIC && poll_budget_mono_ms > 0) {
+        long add_ns = (long)poll_budget_mono_ms * 1000000L;
+        tp->tv_nsec += add_ns;
+        while (tp->tv_nsec >= 1000000000L) {
+            tp->tv_nsec -= 1000000000L;
+            tp->tv_sec += 1;
+        }
+    }
+    return r;
 }
 EOF
 "$CC_BIN" -shared -fPIC -O2 "$WORKDIR/fault_shim.c" -o "$WORKDIR/fault_shim.so" -ldl
@@ -343,7 +669,22 @@ set -e
 assert_exact_line "os_getrandom_reseed_fail_latch" "$WORKDIR/os_gr_reseed_fail.out" "RESEED_FAULT_LATCH_OK 501 ENTROPY_UNAVAILABLE 502 ENTROPY_HEALTH_FAILED"
 if [[ "$rc" -ne 0 ]]; then echo "FAIL [os_getrandom_reseed_fail_latch]: expected rc=0 got rc=$rc" >&2; exit 1; fi
 
-# 6c. Live Linux kernel CRNG entropy_avail health-probe fault injection (low < 256, missing procfs, reseed degradation + latch)
+# 6c. Real clock_gettime(2) monotonic & realtime failures (UNSHADOWED BEFORE CRNG probe, SafeSSL#33 Item 1 -> M31a hits os_clock_monotonic_fail_506!)
+set +e
+LD_PRELOAD="$WORKDIR/fault_shim.so" SAFESSL_FAULT_CLOCK=1 "$BIN" --linux-clock-smoke > "$WORKDIR/os_clock_mono_fail.out"
+rc=$?
+set -e
+if [[ "$rc" -ne 1 ]]; then echo "FAIL [os_clock_monotonic_fail_506]: rc=$rc" >&2; exit 1; fi
+assert_exact_line "os_clock_monotonic_fail_506" "$WORKDIR/os_clock_mono_fail.out" "PLAT_ERR 506 CLOCK_UNAVAILABLE"
+
+set +e
+LD_PRELOAD="$WORKDIR/fault_shim.so" SAFESSL_FAULT_CLOCK=2 "$BIN" --linux-clock-smoke > "$WORKDIR/os_clock_real_fail.out"
+rc=$?
+set -e
+if [[ "$rc" -ne 1 ]]; then echo "FAIL [os_clock_realtime_fail_506]: rc=$rc" >&2; exit 1; fi
+assert_exact_line "os_clock_realtime_fail_506" "$WORKDIR/os_clock_real_fail.out" "PLAT_ERR 506 CLOCK_UNAVAILABLE"
+
+# 6d. Live Linux kernel CRNG entropy_avail health-probe fault injection (low < 256, missing procfs, reseed degradation + latch)
 set +e
 LD_PRELOAD="$WORKDIR/fault_shim.so" SAFESSL_FAULT_ENTROPY_AVAIL=low "$BIN" --linux-entropy-start-smoke > "$WORKDIR/os_ent_avail_low.out"
 rc=$?
@@ -369,7 +710,7 @@ set +e
 LD_PRELOAD="$WORKDIR/fault_shim.so" SAFESSL_FAULT_ENTROPY_AVAIL=malformed "$BIN" --linux-entropy-start-smoke > "$WORKDIR/os_ent_avail_malformed.out"
 rc=$?
 set -e
-if [[ "$rc" -ne 1 ]]; then echo "FAIL [os_entropy_avail_malformed_fail_502]: rc=$rc" >&2; exit 1; fi
+if [[ "$rc" -ne 1 ]]; then echo "FAIL [os_ent_avail_malformed_fail_502]: rc=$rc" >&2; exit 1; fi
 assert_exact_line "os_entropy_avail_malformed_fail_502" "$WORKDIR/os_ent_avail_malformed.out" "PLAT_ERR 502 ENTROPY_HEALTH_FAILED"
 
 set +e
@@ -386,20 +727,83 @@ set -e
 if [[ "$rc" -ne 1 ]]; then echo "FAIL [os_getrandom_eintr_exhaust_501]: rc=$rc" >&2; exit 1; fi
 assert_exact_line "os_getrandom_eintr_exhaust_501" "$WORKDIR/os_gr_eintr_exhaust.out" "PLAT_ERR 501 ENTROPY_UNAVAILABLE"
 
-# 6d. Real clock_gettime(2) monotonic & realtime failures (unshadowed!) -> PLAT_ERR 506 CLOCK_UNAVAILABLE
+# 6e. PID-epoch fork safety (SAFESSL-ADL-15 §1): getpid() change fails closed with 503 + zeroes output until reseedLinuxDrbg
 set +e
-LD_PRELOAD="$WORKDIR/fault_shim.so" SAFESSL_FAULT_CLOCK=1 "$BIN" --linux-clock-smoke > "$WORKDIR/os_clock_mono_fail.out"
+LD_PRELOAD="$WORKDIR/fault_shim.so" SAFESSL_FAKE_PID_BUMP=1 "$BIN" --linux-drbg-fork-pid-check > "$WORKDIR/os_fork_pid.out"
 rc=$?
 set -e
-if [[ "$rc" -ne 1 ]]; then echo "FAIL [os_clock_monotonic_fail_506]: rc=$rc" >&2; exit 1; fi
-assert_exact_line "os_clock_monotonic_fail_506" "$WORKDIR/os_clock_mono_fail.out" "PLAT_ERR 506 CLOCK_UNAVAILABLE"
+if [[ "$rc" -ne 0 ]]; then echo "FAIL [os_drbg_fork_pid_epoch_refused]: rc=$rc out='$(cat "$WORKDIR/os_fork_pid.out")'" >&2; exit 1; fi
+assert_exact_line "os_drbg_fork_pid_epoch_refused" "$WORKDIR/os_fork_pid.out" "FORK_PID_CHECK_OK 503 DRBG_RESEED_REQUIRED"
 
+# Failed post-fork reseedLinuxDrbg MUST NOT rebind AttestedPid, MUST latch fault, and MUST fail closed with 502 + wiped output!
 set +e
-LD_PRELOAD="$WORKDIR/fault_shim.so" SAFESSL_FAULT_CLOCK=2 "$BIN" --linux-clock-smoke > "$WORKDIR/os_clock_real_fail.out"
+LD_PRELOAD="$WORKDIR/fault_shim.so" SAFESSL_FAKE_PID_BUMP=1 SAFESSL_FAULT_GETRANDOM=2 "$BIN" --linux-drbg-fork-reseed-fail-check > "$WORKDIR/os_fork_reseed_fail.out"
 rc=$?
 set -e
-if [[ "$rc" -ne 1 ]]; then echo "FAIL [os_clock_realtime_fail_506]: rc=$rc" >&2; exit 1; fi
-assert_exact_line "os_clock_realtime_fail_506" "$WORKDIR/os_clock_real_fail.out" "PLAT_ERR 506 CLOCK_UNAVAILABLE"
+if [[ "$rc" -ne 0 ]]; then echo "FAIL [os_drbg_fork_reseed_fail_no_rebind]: rc=$rc out='$(cat "$WORKDIR/os_fork_reseed_fail.out")'" >&2; exit 1; fi
+assert_exact_line "os_drbg_fork_reseed_fail_no_rebind" "$WORKDIR/os_fork_reseed_fail.out" "FORK_RESEED_FAIL_OK 503 501 502"
+
+# 6f. Live socket fault-injection controls (SafeSSL#33 Items 2, 3, 4)
+#     setsockopt failure MUST fail closed with 508 AND close the socket fd!
+rm -f "$WORKDIR/fd_setsockopt.txt"
+set +e
+LD_PRELOAD="$WORKDIR/fault_shim.so" SAFESSL_TRACK_LAST_SOCKET=1 SAFESSL_FAULT_SETSOCKOPT=1 SAFESSL_FD_CHECK_FILE="$WORKDIR/fd_setsockopt.txt" "$BIN" --linux-listen-smoke > "$WORKDIR/os_setsockopt_fail.out"
+rc=$?
+set -e
+if [[ "$rc" -ne 1 ]]; then echo "FAIL [os_setsockopt_fail_508]: rc=$rc" >&2; exit 1; fi
+assert_exact_line "os_setsockopt_fail_508" "$WORKDIR/os_setsockopt_fail.out" "PLAT_ERR 508 SOCKET_IO_ERROR"
+if ! grep -Eq 'tracked_fd=[0-9]+ closed=1' "$WORKDIR/fd_setsockopt.txt"; then
+    echo "FAIL [os_setsockopt_fail_fd_closed]: socket fd leaked on setsockopt failure: $(cat "$WORKDIR/fd_setsockopt.txt" 2>/dev/null || true)" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+echo "PASS [os_setsockopt_fail_fd_closed]"
+
+#     connect(EINPROGRESS) + poll(33 EINTRs > MAX_POLL_EINTR_RETRIES=32) -> 508 + fd closed!
+rm -f "$WORKDIR/fd_conn_eintr.txt"
+set +e
+LD_PRELOAD="$WORKDIR/fault_shim.so" SAFESSL_TRACK_LAST_SOCKET=1 SAFESSL_FAULT_CONNECT_EINPROGRESS=1 SAFESSL_FAULT_POLL_EINTR=pollout SAFESSL_FD_CHECK_FILE="$WORKDIR/fd_conn_eintr.txt" "$BIN" --linux-connect-poll-smoke > "$WORKDIR/os_conn_poll_eintr.out"
+rc=$?
+set -e
+if [[ "$rc" -ne 1 ]]; then echo "FAIL [os_connect_poll_eintr_exhaust_508]: rc=$rc" >&2; exit 1; fi
+assert_exact_line "os_connect_poll_eintr_exhaust_508" "$WORKDIR/os_conn_poll_eintr.out" "PLAT_ERR 508 SOCKET_IO_ERROR"
+if ! grep -Eq 'tracked_fd=[0-9]+ closed=1' "$WORKDIR/fd_conn_eintr.txt"; then
+    echo "FAIL [os_connect_poll_eintr_fd_closed]: socket fd leaked on connect poll EINTR exhaustion: $(cat "$WORKDIR/fd_conn_eintr.txt" 2>/dev/null || true)" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+echo "PASS [os_connect_poll_eintr_fd_closed]"
+
+#     tcpPollReadable poll(33 EINTRs > MAX_POLL_EINTR_RETRIES=32) -> 508!
+set +e
+LD_PRELOAD="$WORKDIR/fault_shim.so" SAFESSL_FAULT_POLL_EINTR=pollin "$BIN" --linux-readable-poll-smoke > "$WORKDIR/os_read_poll_eintr.out"
+rc=$?
+set -e
+if [[ "$rc" -ne 1 ]]; then echo "FAIL [os_readable_poll_eintr_exhaust_508]: rc=$rc" >&2; exit 1; fi
+assert_exact_line "os_readable_poll_eintr_exhaust_508" "$WORKDIR/os_read_poll_eintr.out" "PLAT_ERR 508 SOCKET_IO_ERROR"
+
+#     Monotonic timeout budgeting across EINTR retries (100ms budget, +60ms per EINTR -> 2 calls, shrinking remMs <= 45, Ok false!)
+rm -f "$WORKDIR/poll_budget.txt"
+set +e
+LD_PRELOAD="$WORKDIR/fault_shim.so" SAFESSL_FAULT_POLL_TIMEOUT_BUDGET=1 SAFESSL_POLL_TRACE_FILE="$WORKDIR/poll_budget.txt" "$BIN" --linux-readable-poll-smoke > "$WORKDIR/os_poll_budget.out"
+rc=$?
+set -e
+if [[ "$rc" -ne 0 ]]; then echo "FAIL [os_poll_eintr_timeout_budget]: rc=$rc out='$(cat "$WORKDIR/os_poll_budget.out")'" >&2; exit 1; fi
+assert_exact_line "os_poll_eintr_timeout_budget" "$WORKDIR/os_poll_budget.out" "POLL_OK false"
+if ! grep -Fq "calls=2 bad=0" "$WORKDIR/poll_budget.txt"; then
+    echo "FAIL [os_poll_eintr_timeout_budget_trace]: expected 'calls=2 bad=0', got '$(cat "$WORKDIR/poll_budget.txt" 2>/dev/null || true)'" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+echo "PASS [os_poll_eintr_timeout_budget_trace]"
+
+#     errno captured BEFORE explicit_bzero(3) in tcpRecvInto and tcpSendInto (clobbering errno=ENOMEM inside explicit_bzero!)
+set +e
+LD_PRELOAD="$WORKDIR/fault_shim.so" SAFESSL_CLOBBER_ERRNO_IN_BZERO=1 "$BIN" --linux-errno-clobber-check > "$WORKDIR/os_errno_clobber.out"
+rc=$?
+set -e
+if [[ "$rc" -ne 0 ]]; then echo "FAIL [os_send_recv_errno_clobber_bzero]: rc=$rc out='$(cat "$WORKDIR/os_errno_clobber.out")'" >&2; exit 1; fi
+assert_exact_line "os_send_recv_errno_clobber_bzero" "$WORKDIR/os_errno_clobber.out" "ERRNO_CLOBBER_OK 509 510"
 
 # 7. Generate live OpenSSL 4.1.1 PQ Root + Leaf certificates (ML-DSA-87, SLH-DSA-SHA2-128f) and RSA-2048 root
 cat > "$WORKDIR/leaf_mldsa.ext" <<'EOF'
@@ -441,45 +845,13 @@ LEAF_SLH_HEX="$(od -An -tx1 -v "$WORKDIR/leaf_slh.der" | tr -d ' \n')"
     cat "$WORKDIR/root_slh.pem"
 } > "$WORKDIR/pq_bundle.pem"
 
-# 8. SSL_CERT_FILE: verify both OpenSSL 4.1.1 ML-DSA-87 and SLH-DSA-128f chains via SafeSSL.Pkix
-env -u SSL_CERT_DIR SSL_CERT_FILE="$WORKDIR/pq_bundle.pem" "$BIN" --verify-system-trust default "$LEAF87_HEX" "mldsa.oracle.test" > "$WORKDIR/file_mldsa.out"
-assert_exact_line "ssl_cert_file_mldsa87_chain" "$WORKDIR/file_mldsa.out" "CHAIN_OK 2 2 0"
-
-# 8a. Bounded EINTR retry cap on read(2) during trust-file load (33 EINTRs > MAX_FILE_EINTR_RETRIES=32 -> 511 TRUST_NOT_FOUND)
-set +e
-LD_PRELOAD="$WORKDIR/fault_shim.so" SAFESSL_FAULT_READ_EINTR=1 env -u SSL_CERT_DIR SSL_CERT_FILE="$WORKDIR/root87.pem" "$BIN" --load-system-trust default > "$WORKDIR/os_file_read_eintr.out"
-rc=$?
-set -e
-if [[ "$rc" -ne 1 ]]; then echo "FAIL [os_file_read_eintr_exhaust_511]: rc=$rc" >&2; exit 1; fi
-assert_exact_line "os_file_read_eintr_exhaust_511" "$WORKDIR/os_file_read_eintr.out" "PLAT_ERR 511 TRUST_NOT_FOUND"
-
-env -u SSL_CERT_DIR SSL_CERT_FILE="$WORKDIR/pq_bundle.pem" "$BIN" --verify-system-trust default "$LEAF_SLH_HEX" "slh.oracle.test" > "$WORKDIR/file_slh.out"
-assert_exact_line "ssl_cert_file_slhdsa_chain" "$WORKDIR/file_slh.out" "CHAIN_OK 2 2 1"
-
-# 9. SSL_CERT_FILE with CNSA-2.0
-env -u SSL_CERT_DIR SSL_CERT_FILE="$WORKDIR/root87.pem" "$BIN" --verify-system-trust cnsa20 "$LEAF87_HEX" "mldsa.oracle.test" > "$WORKDIR/file_cnsa_ok.out"
-assert_exact_line "ssl_cert_file_cnsa20_ok" "$WORKDIR/file_cnsa_ok.out" "CHAIN_OK 1 2 0"
-
-set +e
-env -u SSL_CERT_DIR SSL_CERT_FILE="$WORKDIR/pq_bundle.pem" "$BIN" --load-system-trust cnsa20 > "$WORKDIR/file_cnsa_refuse.out"
-rc=$?
-set -e
-if [[ "$rc" -ne 1 ]]; then echo "FAIL [ssl_cert_file_cnsa20_blocks_slh]: rc=$rc" >&2; exit 1; fi
-assert_exact_line "ssl_cert_file_cnsa20_blocks_slh" "$WORKDIR/file_cnsa_refuse.out" "PLAT_ERR 101 PKIX_POLICY_BLOCKED_BY_PROFILE"
-
-# 10. SSL_CERT_DIR: deterministic multi-file enumeration + subdirectory/dotfile skip
+# 8. Prepare certdir early so zero-fallback precedence runs UNSHADOWED BEFORE os_file_read_eintr_exhaust_511 (SafeSSL#33 Item 1 -> M26 hits precedence_no_fallback!)
 mkdir -p "$WORKDIR/certdir/nested_subdir"
 cp "$WORKDIR/root87.pem" "$WORKDIR/certdir/01-mldsa87.pem"
 cp "$WORKDIR/root_slh.pem" "$WORKDIR/certdir/02-slhdsa.crt"
 echo "not a cert" > "$WORKDIR/certdir/.hidden_ignore"
 
-env -u SSL_CERT_FILE SSL_CERT_DIR="$WORKDIR/certdir" "$BIN" --verify-system-trust default "$LEAF87_HEX" "mldsa.oracle.test" > "$WORKDIR/dir_mldsa.out"
-assert_exact_line "ssl_cert_dir_mldsa87_chain" "$WORKDIR/dir_mldsa.out" "CHAIN_OK 2 2 0"
-
-env -u SSL_CERT_FILE SSL_CERT_DIR="$WORKDIR/certdir" "$BIN" --verify-system-trust default "$LEAF_SLH_HEX" "slh.oracle.test" > "$WORKDIR/dir_slh.out"
-assert_exact_line "ssl_cert_dir_slhdsa_chain" "$WORKDIR/dir_slh.out" "CHAIN_OK 2 2 1"
-
-# 11. Zero-fallback precedence: missing, set-but-empty, overlong, or directory-as-file env vars MUST halt closed!
+# 8a. Zero-fallback precedence (UNSHADOWED FIRST!): missing, set-but-empty, overlong, directory-as-file, FIFO MUST halt closed!
 set +e
 SSL_CERT_FILE="$WORKDIR/does_not_exist.pem" SSL_CERT_DIR="$WORKDIR/certdir" "$BIN" --load-system-trust default > "$WORKDIR/precedence_no_fallback.out"
 rc=$?
@@ -515,6 +887,136 @@ rc=$?
 set -e
 if [[ "$rc" -ne 1 ]]; then echo "FAIL [eisdir_file_corrupt]: rc=$rc" >&2; exit 1; fi
 assert_exact_line "eisdir_file_corrupt" "$WORKDIR/eisdir_file_corrupt.out" "PLAT_ERR 513 TRUST_CORRUPT"
+
+# Non-blocking FIFO refusal via atomic __open_2(O_RDONLY|O_NONBLOCK|O_CLOEXEC) + fstat(S_IFREG) (SAFESSL-ADL-15 §3):
+# Both pre-existing FIFO AND controlled path-swap race (regular file swapped to FIFO at open) MUST NOT block!
+mkfifo "$WORKDIR/evil.fifo"
+set +e
+timeout 3s env -u SSL_CERT_DIR LD_PRELOAD="$WORKDIR/fault_shim.so" SAFESSL_STRICT_OPEN_NONBLOCK=1 SSL_CERT_FILE="$WORKDIR/evil.fifo" "$BIN" --load-system-trust default > "$WORKDIR/fifo_refused.out"
+rc=$?
+set -e
+if [[ "$rc" -ne 1 ]]; then echo "FAIL [os_trust_fifo_refused_nonblocking]: expected rc=1 (non-blocking) got rc=$rc" >&2; exit 1; fi
+assert_exact_line "os_trust_fifo_refused_nonblocking" "$WORKDIR/fifo_refused.out" "PLAT_ERR 513 TRUST_CORRUPT"
+
+cp "$WORKDIR/root87.pem" "$WORKDIR/swap_target.pem"
+set +e
+timeout 3s env -u SSL_CERT_DIR LD_PRELOAD="$WORKDIR/fault_shim.so" SAFESSL_STRICT_OPEN_NONBLOCK=1 SAFESSL_SWAP_TO_FIFO_ON_OPEN="$WORKDIR/evil.fifo" SSL_CERT_FILE="$WORKDIR/swap_target.pem" "$BIN" --load-system-trust default > "$WORKDIR/fifo_swap_refused.out"
+rc=$?
+set -e
+if [[ "$rc" -ne 1 ]]; then echo "FAIL [os_trust_fifo_path_swap_nonblocking]: expected rc=1 (non-blocking swap) got rc=$rc" >&2; exit 1; fi
+assert_exact_line "os_trust_fifo_path_swap_nonblocking" "$WORKDIR/fifo_swap_refused.out" "PLAT_ERR 513 TRUST_CORRUPT"
+
+# Existing Unix domain socket -> ENXIO -> PLAT_ERR 513 TRUST_CORRUPT (SAFESSL-ADL-15 §3)
+cat > "$WORKDIR/mk_unix_sock.c" <<'EOF'
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return 3;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, argv[1], sizeof(addr.sun_path) - 1);
+    unlink(argv[1]);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { close(fd); return 4; }
+    close(fd);
+    return 0;
+}
+EOF
+"$CC_BIN" -O2 "$WORKDIR/mk_unix_sock.c" -o "$WORKDIR/mk_unix_sock"
+"$WORKDIR/mk_unix_sock" "$WORKDIR/evil.sock"
+set +e
+timeout 3s env -u SSL_CERT_DIR LD_PRELOAD="$WORKDIR/fault_shim.so" SAFESSL_STRICT_OPEN_NONBLOCK=1 SSL_CERT_FILE="$WORKDIR/evil.sock" "$BIN" --load-system-trust default > "$WORKDIR/sock_refused.out"
+rc=$?
+set -e
+if [[ "$rc" -ne 1 ]]; then echo "FAIL [os_trust_unix_socket_513]: expected rc=1 got rc=$rc" >&2; exit 1; fi
+assert_exact_line "os_trust_unix_socket_513" "$WORKDIR/sock_refused.out" "PLAT_ERR 513 TRUST_CORRUPT"
+
+# Dedicated readSmallFileInto (probeLinuxKernelCrngHealth) non-blocking + S_IFREG controls (SAFESSL-ADL-15 §3):
+set +e
+LD_PRELOAD="$WORKDIR/fault_shim.so" SAFESSL_STRICT_OPEN_NONBLOCK=1 "$BIN" --linux-drbg-smoke > "$WORKDIR/crng_nonblock_ok.out" 2>&1
+rc=$?
+set -e
+if [[ "$rc" -ne 0 ]]; then
+    echo "FAIL [os_crng_probe_nonblock_required]: rc=$rc output='$(tr -d '\r' < "$WORKDIR/crng_nonblock_ok.out" | tail -n 1)'" >&2
+    exit 1
+fi
+assert_exact_line "os_crng_probe_nonblock_required" "$WORKDIR/crng_nonblock_ok.out" "DRBG_SMOKE_OK 1 1 2 2"
+
+set +e
+LD_PRELOAD="$WORKDIR/fault_shim.so" SAFESSL_STRICT_OPEN_NONBLOCK=1 SAFESSL_FAULT_ENTROPY_AVAIL=pipe_4096 "$BIN" --linux-entropy-start-smoke > "$WORKDIR/crng_pipe_nonreg.out" 2>&1
+rc=$?
+set -e
+if [[ "$rc" -ne 1 ]]; then echo "FAIL [os_crng_probe_pipe_nonregular_502]: expected rc=1 got rc=$rc output='$(tr -d '\r' < "$WORKDIR/crng_pipe_nonreg.out" | tail -n 1)'" >&2; exit 1; fi
+assert_exact_line "os_crng_probe_pipe_nonregular_502" "$WORKDIR/crng_pipe_nonreg.out" "PLAT_ERR 502 ENTROPY_HEALTH_FAILED"
+
+set +e
+timeout 3s env LD_PRELOAD="$WORKDIR/fault_shim.so" SAFESSL_STRICT_OPEN_NONBLOCK=1 SAFESSL_FAULT_ENTROPY_AVAIL=fifo SAFESSL_SWAP_TO_FIFO_ON_OPEN="$WORKDIR/evil.fifo" "$BIN" --linux-entropy-start-smoke > "$WORKDIR/crng_fifo_nonblock.out" 2>&1
+rc=$?
+set -e
+if [[ "$rc" -ne 1 ]]; then echo "FAIL [os_crng_probe_fifo_nonblocking]: expected rc=1 (non-blocking) got rc=$rc" >&2; exit 1; fi
+assert_exact_line "os_crng_probe_fifo_nonblocking" "$WORKDIR/crng_fifo_nonblock.out" "PLAT_ERR 502 ENTROPY_HEALTH_FAILED"
+
+# 8b. SSL_CERT_FILE: verify both OpenSSL 4.1.1 ML-DSA-87 and SLH-DSA-128f chains via SafeSSL.Pkix
+env -u SSL_CERT_DIR SSL_CERT_FILE="$WORKDIR/pq_bundle.pem" "$BIN" --verify-system-trust default "$LEAF87_HEX" "mldsa.oracle.test" > "$WORKDIR/file_mldsa.out"
+assert_exact_line "ssl_cert_file_mldsa87_chain" "$WORKDIR/file_mldsa.out" "CHAIN_OK 2 2 0"
+
+# 8c. Bounded EINTR retry cap on read(2) during trust-file load (33 EINTRs > MAX_FILE_EINTR_RETRIES=32 -> 511 TRUST_NOT_FOUND)
+set +e
+LD_PRELOAD="$WORKDIR/fault_shim.so" SAFESSL_FAULT_READ_EINTR=1 env -u SSL_CERT_DIR SSL_CERT_FILE="$WORKDIR/root87.pem" "$BIN" --load-system-trust default > "$WORKDIR/os_file_read_eintr.out"
+rc=$?
+set -e
+if [[ "$rc" -ne 1 ]]; then echo "FAIL [os_file_read_eintr_exhaust_511]: rc=$rc" >&2; exit 1; fi
+assert_exact_line "os_file_read_eintr_exhaust_511" "$WORKDIR/os_file_read_eintr.out" "PLAT_ERR 511 TRUST_NOT_FOUND"
+
+env -u SSL_CERT_DIR SSL_CERT_FILE="$WORKDIR/pq_bundle.pem" "$BIN" --verify-system-trust default "$LEAF_SLH_HEX" "slh.oracle.test" > "$WORKDIR/file_slh.out"
+assert_exact_line "ssl_cert_file_slhdsa_chain" "$WORKDIR/file_slh.out" "CHAIN_OK 2 2 1"
+
+# 9. SSL_CERT_FILE with CNSA-2.0
+env -u SSL_CERT_DIR SSL_CERT_FILE="$WORKDIR/root87.pem" "$BIN" --verify-system-trust cnsa20 "$LEAF87_HEX" "mldsa.oracle.test" > "$WORKDIR/file_cnsa_ok.out"
+assert_exact_line "ssl_cert_file_cnsa20_ok" "$WORKDIR/file_cnsa_ok.out" "CHAIN_OK 1 2 0"
+
+set +e
+env -u SSL_CERT_DIR SSL_CERT_FILE="$WORKDIR/pq_bundle.pem" "$BIN" --load-system-trust cnsa20 > "$WORKDIR/file_cnsa_refuse.out"
+rc=$?
+set -e
+if [[ "$rc" -ne 1 ]]; then echo "FAIL [ssl_cert_file_cnsa20_blocks_slh]: rc=$rc" >&2; exit 1; fi
+assert_exact_line "ssl_cert_file_cnsa20_blocks_slh" "$WORKDIR/file_cnsa_refuse.out" "PLAT_ERR 101 PKIX_POLICY_BLOCKED_BY_PROFILE"
+
+# 10. SSL_CERT_DIR: deterministic multi-file enumeration + subdirectory/dotfile skip + colon-separated multi-dir + >64 c_rehash symlink dedup
+env -u SSL_CERT_FILE SSL_CERT_DIR="$WORKDIR/certdir" "$BIN" --verify-system-trust default "$LEAF87_HEX" "mldsa.oracle.test" > "$WORKDIR/dir_mldsa.out"
+assert_exact_line "ssl_cert_dir_mldsa87_chain" "$WORKDIR/dir_mldsa.out" "CHAIN_OK 2 2 0"
+
+env -u SSL_CERT_FILE SSL_CERT_DIR="$WORKDIR/certdir" "$BIN" --verify-system-trust default "$LEAF_SLH_HEX" "slh.oracle.test" > "$WORKDIR/dir_slh.out"
+assert_exact_line "ssl_cert_dir_slhdsa_chain" "$WORKDIR/dir_slh.out" "CHAIN_OK 2 2 1"
+
+# 10a. Colon-separated multi-dir SSL_CERT_DIR (SAFESSL-ADL-15 §3)
+mkdir -p "$WORKDIR/dirA" "$WORKDIR/dirB"
+cp "$WORKDIR/root87.pem" "$WORKDIR/dirA/a-mldsa87.pem"
+cp "$WORKDIR/root_slh.pem" "$WORKDIR/dirB/b-slhdsa.pem"
+env -u SSL_CERT_FILE SSL_CERT_DIR="$WORKDIR/dirA:$WORKDIR/dirB" "$BIN" --verify-system-trust default "$LEAF_SLH_HEX" "slh.oracle.test" > "$WORKDIR/colon_multi.out"
+assert_exact_line "ssl_cert_dir_colon_multi_chain" "$WORKDIR/colon_multi.out" "CHAIN_OK 2 2 1"
+
+set +e
+env -u SSL_CERT_FILE SSL_CERT_DIR="$WORKDIR/dirA::$WORKDIR/dirB" "$BIN" --load-system-trust default > "$WORKDIR/colon_empty_seg.out"
+rc=$?
+set -e
+if [[ "$rc" -ne 1 ]]; then echo "FAIL [ssl_cert_dir_colon_empty_segment_512]: rc=$rc" >&2; exit 1; fi
+assert_exact_line "ssl_cert_dir_colon_empty_segment_512" "$WORKDIR/colon_empty_seg.out" "PLAT_ERR 512 TRUST_EMPTY"
+
+# 10b. > 64 entries with c_rehash symlinks (72 entries -> deduplicates cleanly to 2 unique PQ roots!)
+mkdir -p "$WORKDIR/rehashdir"
+cp "$WORKDIR/root87.pem" "$WORKDIR/rehashdir/root87.pem"
+cp "$WORKDIR/root_slh.pem" "$WORKDIR/rehashdir/root_slh.pem"
+for n in $(seq -w 1 70); do
+    ln -s "root87.pem" "$WORKDIR/rehashdir/deadbeef.${n}"
+done
+env -u SSL_CERT_FILE SSL_CERT_DIR="$WORKDIR/rehashdir" "$BIN" --load-system-trust default > "$WORKDIR/rehash_gt64.out"
+assert_exact_line "ssl_cert_dir_rehash_gt64_dedup" "$WORKDIR/rehash_gt64.out" "TRUST_OK 2"
 
 # 12. Negative controls: empty file, empty dir, corrupt file, corrupt file inside SSL_CERT_DIR, RSA root, wrong host
 : > "$WORKDIR/empty.pem"

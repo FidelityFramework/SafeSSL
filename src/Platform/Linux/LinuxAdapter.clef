@@ -18,6 +18,19 @@
        /etc/ssl/certs/ca-certificates.crt (zero fallback when explicitly set, including set-but-empty),
        handing raw PEM bytes directly into SafeSSL.Platform.TrustStore and SafeSSL.Pkix without linking
        or invoking any host TLS/X.509 stack.
+     - Single-owner concurrency & fork safety (SAFESSL-ADL-15 §1): LinuxDrbg, LinuxTcpListener,
+       and LinuxTcpSocket handles are signature-sealed opaque single-owner handles. LinuxDrbg
+       encapsulates SafeSslDrbg with a module-private AttestedPid bound exclusively by
+       instantiateLinuxDrbg and successful reseedLinuxDrbg (zero public PID setter and zero raw
+       SafeSslDrbg escape). generateLinuxDrbgInto checks getpid(2) before every draw and fails
+       closed with PlatDrbgReseedRequired (zeroizing outBytes) after a fork(2) PID change until
+       reseedLinuxDrbg re-attests the child process with fresh OS entropy.
+     - Non-blocking trust-store file admission & multi-dir SSL_CERT_DIR (SAFESSL-ADL-15 §§2-3):
+       atomic non-blocking __open_2(O_RDONLY | O_NONBLOCK | O_CLOEXEC) plus fstat(2) verify S_IFREG
+       with zero stat-before-open TOCTOU window so pre-existing or race-swapped FIFOs, directories,
+       sockets, and device nodes fail closed immediately without blocking; SSL_CERT_DIR supports
+       colon-separated directories (zero fallback on empty/bad segments), up to 512 entries per
+       directory, and byte-exact DER deduplication for c_rehash.
      Signature-sealed, gradeZero.
 }///
 module SafeSSL.Platform.Linux.LinuxAdapter
@@ -33,6 +46,7 @@ open SafeSSL.Platform.TrustStore
 open SafeSSL.Platform.Linux.LinuxHost
 
 signature
+    type LinuxDrbg
     type LinuxTcpListener
     type LinuxTcpSocket
     val defaultSystemCaBundlePath : string
@@ -45,15 +59,22 @@ signature
         (mode: DrbgMode)
         (personalization: ReadOnlyView<int>)
         (maxReseedInterval: int)
-        (maxBytesPerRequest: int) : Result<SafeSslDrbg, PlatformError>
-    val reseedLinuxDrbg (drbg: SafeSslDrbg) (additionalInput: ReadOnlyView<int>) : Result<unit, PlatformError>
-    val generateLinuxDrbgInto (drbg: SafeSslDrbg) (additionalInput: ReadOnlyView<int>) (outBytes: View<int>) : Result<unit, PlatformError>
+        (maxBytesPerRequest: int) : Result<LinuxDrbg, PlatformError>
+    val reseedLinuxDrbg (drbg: LinuxDrbg) (additionalInput: ReadOnlyView<int>) : Result<unit, PlatformError>
+    val generateLinuxDrbgInto (drbg: LinuxDrbg) (additionalInput: ReadOnlyView<int>) (outBytes: View<int>) : Result<unit, PlatformError>
+    val zeroizeLinuxDrbg (drbg: LinuxDrbg) : unit
+    val linuxDrbgAttestedPid (drbg: LinuxDrbg) : int
+    val linuxDrbgReseedCounter (drbg: LinuxDrbg) : int
+    val linuxDrbgReseedCount (drbg: LinuxDrbg) : int
+    val linuxDrbgIsFaulted (drbg: LinuxDrbg) : bool
+    val linuxDrbgIsRetired (drbg: LinuxDrbg) : bool
     val monotonicNow () : Result<MonotonicTime, PlatformError>
     val wallClockNow () : Result<WallClockTime, PlatformError>
     val wallClockNowDerTime () : Result<DerTime, PlatformError>
     val readEnvVar (name: string) : Result<option<string>, PlatformError>
     val loadTrustAnchorsFromFile (opts: PolicyOptions) (filePath: string) : Result<TrustAnchorBundle, PlatformError>
     val loadTrustAnchorsFromDir (opts: PolicyOptions) (dirPath: string) : Result<TrustAnchorBundle, PlatformError>
+    val loadTrustAnchorsFromDirList (opts: PolicyOptions) (dirSpec: string) : Result<TrustAnchorBundle, PlatformError>
     val loadSystemTrustAnchors (opts: PolicyOptions) : Result<TrustAnchorBundle, PlatformError>
     val tcpListenIpv4 (ipv4Str: string) (port: int) (backlog: int) : Result<LinuxTcpListener, PlatformError>
     val tcpListenerPort (listener: LinuxTcpListener) : int
@@ -81,11 +102,22 @@ module LinuxAdapter : gradeZero =
     let literal MAX_ENTROPY_REQUEST = 65536
     let literal FILE_IO_CHUNK = 4096
     let literal MAX_ENV_VAR_BYTES = 4096
-    let literal MAX_DIR_ENTRIES = 64
+    let literal MAX_DIR_ENTRIES = 512
+    let literal MAX_CERT_DIRS = 16
     let literal MAX_POLL_EINTR_RETRIES = 32
+    let literal STAT_BUF_BYTES = 144
+    let literal STAT_OFF_DEV = 0
+    let literal STAT_OFF_INO = 8
+    let literal STAT_OFF_MODE = 24
     let literal DT_DIR = 4
     let literal DT_UNKNOWN = 0
     let literal DT_LNK = 10
+    let literal ENXIO = 6
+
+    type LinuxDrbg = {
+        Inner: SafeSslDrbg
+        mutable AttestedPid: int
+    }
 
     type LinuxTcpListener = {
         mutable Fd: int
@@ -121,26 +153,6 @@ module LinuxAdapter : gradeZero =
         let p = c_errno_location ()
         let _ = c_memset_handle p 0 4
         ()
-
-    let readPlatLe32 (buf: int array) (off: int) : int =
-        if off < 0 || off + 3 >= buf.Length then 0
-        else
-            (buf.[off] &&& 255)
-            ||| ((buf.[off + 1] &&& 255) <<< 8)
-            ||| ((buf.[off + 2] &&& 255) <<< 16)
-            ||| ((buf.[off + 3] &&& 255) <<< 24)
-
-    let readPlatLe64 (buf: int array) (off: int) : int =
-        if off < 0 || off + 7 >= buf.Length then 0
-        else
-            (buf.[off] &&& 255)
-            ||| ((buf.[off + 1] &&& 255) <<< 8)
-            ||| ((buf.[off + 2] &&& 255) <<< 16)
-            ||| ((buf.[off + 3] &&& 255) <<< 24)
-            ||| ((buf.[off + 4] &&& 255) <<< 32)
-            ||| ((buf.[off + 5] &&& 255) <<< 40)
-            ||| ((buf.[off + 6] &&& 255) <<< 48)
-            ||| ((buf.[off + 7] &&& 255) <<< 56)
 
     let packPollFd (fd: int) (events: int) : int =
         (fd &&& 0xFFFFFFFF) ||| ((events &&& 0xFFFF) <<< 32)
@@ -201,8 +213,8 @@ module LinuxAdapter : gradeZero =
         if rc <> 0 then
             Error PlatClockUnavailable
         else
-            let sec = readPlatLe64 tp 0
-            let nsec = readPlatLe64 tp 8
+            let sec = Platform.readLe64 tp 0
+            let nsec = Platform.readLe64 tp 8
             if sec < 0 || nsec < 0 || nsec >= 1000000000 then
                 Error PlatClockUnavailable
             else
@@ -218,8 +230,8 @@ module LinuxAdapter : gradeZero =
         if rc <> 0 then
             Error PlatClockUnavailable
         else
-            let sec = readPlatLe64 tp 0
-            let nsec = readPlatLe64 tp 8
+            let sec = Platform.readLe64 tp 0
+            let nsec = Platform.readLe64 tp 8
             if sec < 0 || nsec < 0 || nsec >= 1000000000 then
                 Error PlatClockUnavailable
             else
@@ -237,20 +249,36 @@ module LinuxAdapter : gradeZero =
     // Bounded Read-Only File Helper & Live Kernel CRNG Readiness Probe
     // =========================================================================
 
+    // Atomic non-blocking descriptor acquisition (SAFESSL-ADL-15 §3): __open_2 with
+    // O_RDONLY | O_NONBLOCK | O_CLOEXEC eliminates any stat-before-open TOCTOU window
+    // so pre-existing or race-swapped FIFOs, directories, sockets (ENXIO), and device
+    // nodes fail closed immediately without blocking. Shared by both readFileBytesBounded
+    // and readSmallFileInto.
+    let openRegularFileReadOnlyNonBlock (filePath: string) : Result<int, PlatformError> =
+        let fd = c_open_nonblock filePath (O_RDONLY ||| O_NONBLOCK ||| O_CLOEXEC)
+        if fd < 0 then
+            if readErrno () = ENXIO then Error PlatTrustStoreCorrupt
+            else Error PlatTrustStoreNotFound
+        else
+            let stBuf : int array = Array.zeroCreate STAT_BUF_BYTES
+            if c_fstat fd stBuf <> 0 then
+                let _ = c_close fd
+                Error PlatTrustStoreNotFound
+            elif (Platform.readLe32 stBuf STAT_OFF_MODE &&& S_IFMT) <> S_IFREG then
+                let _ = c_close fd
+                Error PlatTrustStoreCorrupt
+            else
+                Ok fd
+
     let readFileBytesBounded (filePath: string) (maxBytes: int) : Result<int array, PlatformError> =
         if String.length filePath = 0 then
             Error PlatTrustStoreEmpty
         elif maxBytes <= 0 then
             Error PlatTrustStoreNotFound
         else
-            match c_fopen filePath "rbe" with
-            | None -> Error PlatTrustStoreNotFound
-            | Some fp ->
-                let fd = c_fileno fp
-                if fd < 0 then
-                    let _ = c_fclose fp
-                    Error PlatTrustStoreNotFound
-                else
+            match openRegularFileReadOnlyNonBlock filePath with
+            | Error pe -> Error pe
+            | Ok fd ->
                     let initCap = if maxBytes < 16384 then maxBytes else 16384
                     let mutable outBuf : int array = Array.zeroCreate initCap
                     let mutable cap = initCap
@@ -302,14 +330,9 @@ module LinuxAdapter : gradeZero =
                                         zeroizeArrayVolatile outBuf
                                         outBuf <- grown
                                         cap <- newCap
-                                    let mutable i = 0
-                                    while i < nr do
-                                        let wIdx = i >>> 3
-                                        let shift = (i &&& 7) * 8
-                                        outBuf.[total + i] <- (chunkWords.[wIdx] >>> shift) &&& 255
-                                        i <- i + 1
+                                    Platform.unpackWordsToOctets chunkWords nr outBuf total
                                     total <- total + nr
-                    let _ = c_fclose fp
+                    let _ = c_close fd
                     zeroizeArrayVolatile chunkWords
                     if tooBig then
                         zeroizeArrayVolatile outBuf
@@ -355,14 +378,9 @@ module LinuxAdapter : gradeZero =
         elif maxBytes <= 0 then
             Error PlatTrustStoreNotFound
         else
-            match c_fopen filePath "rbe" with
-            | None -> Error PlatTrustStoreNotFound
-            | Some fp ->
-                let fd = c_fileno fp
-                if fd < 0 then
-                    let _ = c_fclose fp
-                    Error PlatTrustStoreNotFound
-                else
+            match openRegularFileReadOnlyNonBlock filePath with
+            | Error pe -> Error pe
+            | Ok fd ->
                     let chunkWords : int array = Array.zeroCreate 16
                     let chunkCap = chunkWords.Length * 8
                     let mutable total = 0
@@ -390,14 +408,9 @@ module LinuxAdapter : gradeZero =
                             elif total + nr > maxBytes then
                                 tooBig <- true
                             else
-                                let mutable i = 0
-                                while i < nr do
-                                    let wIdx = i >>> 3
-                                    let shift = (i &&& 7) * 8
-                                    outBuf.[total + i] <- (chunkWords.[wIdx] >>> shift) &&& 255
-                                    i <- i + 1
+                                Platform.unpackWordsToOctets chunkWords nr outBuf total
                                 total <- total + nr
-                    let _ = c_fclose fp
+                    let _ = c_close fd
                     zeroizeArrayVolatile chunkWords
                     if tooBig then Error PlatTrustStoreCapacityExceeded
                     elif ioErr then Error PlatTrustStoreNotFound
@@ -460,12 +473,7 @@ module LinuxAdapter : gradeZero =
                 else
                     let nr = getrandomWordsChecked wordBuf want 0
                     if nr > 0 && nr <= want then
-                        let mutable i = 0
-                        while i < nr do
-                            let wIdx = i >>> 3
-                            let shift = (i &&& 7) * 8
-                            outBuf.[off + i] <- (wordBuf.[wIdx] >>> shift) &&& 255
-                            i <- i + 1
+                        Platform.unpackWordsToView wordBuf nr outBuf off
                         off <- off + nr
                     elif nr < 0 && readErrno () = EINTR then
                         eintrRetries <- eintrRetries + 1
@@ -485,55 +493,97 @@ module LinuxAdapter : gradeZero =
         (mode: DrbgMode)
         (personalization: ReadOnlyView<int>)
         (maxReseedInterval: int)
-        (maxBytesPerRequest: int) : Result<SafeSslDrbg, PlatformError> =
+        (maxBytesPerRequest: int) : Result<LinuxDrbg, PlatformError> =
         let raw1024 : int array = Array.zeroCreate DrbgAdapter.startupEntropyBytes
-        let res : Result<SafeSslDrbg, PlatformError> =
+        let res : Result<LinuxDrbg, PlatformError> =
             match probeLinuxKernelCrngHealth () with
             | Error pe -> Error pe
             | Ok health ->
                 match readOsEntropyInto (View.ofArray raw1024) with
                 | Error pe -> Error pe
                 | Ok () ->
-                    DrbgAdapter.instantiateFromRawEntropy
-                        opts
-                        mode
-                        (View.asReadOnly (View.ofArray raw1024))
-                        personalization
-                        health
-                        maxReseedInterval
-                        maxBytesPerRequest
+                    match DrbgAdapter.instantiateFromRawEntropy
+                            opts
+                            mode
+                            (View.asReadOnly (View.ofArray raw1024))
+                            personalization
+                            health
+                            maxReseedInterval
+                            maxBytesPerRequest with
+                    | Error pe -> Error pe
+                    | Ok inner ->
+                        let pid = c_getpid ()
+                        if pid <= 0 then
+                            DrbgAdapter.zeroizeDrbg inner
+                            Error PlatEntropyHealthFailed
+                        else
+                            Ok { Inner = inner; AttestedPid = pid }
         zeroizeArrayVolatile raw1024
         res
 
-    let reseedLinuxDrbg (drbg: SafeSslDrbg) (additionalInput: ReadOnlyView<int>) : Result<unit, PlatformError> =
+    let reseedLinuxDrbg (drbg: LinuxDrbg) (additionalInput: ReadOnlyView<int>) : Result<unit, PlatformError> =
         let raw512 : int array = Array.zeroCreate DrbgAdapter.reseedEntropyBytes
         let res : Result<unit, PlatformError> =
             match probeLinuxKernelCrngHealth () with
             | Error pe ->
                 // Halt closed on kernel CRNG degradation during reseed: latch fault and zeroize DRBG state.
-                DrbgAdapter.latchEntropyFault drbg
+                DrbgAdapter.latchEntropyFault drbg.Inner
                 Error pe
             | Ok health ->
                 match readOsEntropyInto (View.ofArray raw512) with
                 | Error pe ->
                     // Halt closed on OS entropy failure during reseed: latch fault and zeroize working DRBG state.
-                    DrbgAdapter.latchEntropyFault drbg
+                    DrbgAdapter.latchEntropyFault drbg.Inner
                     Error pe
                 | Ok () ->
-                    DrbgAdapter.reseedFromRawEntropy
-                        drbg
-                        (View.asReadOnly (View.ofArray raw512))
-                        additionalInput
-                        health
+                    match DrbgAdapter.reseedFromRawEntropy
+                            drbg.Inner
+                            (View.asReadOnly (View.ofArray raw512))
+                            additionalInput
+                            health with
+                    | Error pe ->
+                        // SAFESSL-ADL-15 §1: every failed reseedLinuxDrbg leaves AttestedPid unchanged and latches fault.
+                        DrbgAdapter.latchEntropyFault drbg.Inner
+                        Error pe
+                    | Ok () ->
+                        let pid = c_getpid ()
+                        if pid <= 0 then
+                            DrbgAdapter.latchEntropyFault drbg.Inner
+                            Error PlatEntropyHealthFailed
+                        else
+                            drbg.AttestedPid <- pid
+                            Ok ()
         zeroizeArrayVolatile raw512
         res
 
-    let generateLinuxDrbgInto (drbg: SafeSslDrbg) (additionalInput: ReadOnlyView<int>) (outBytes: View<int>) : Result<unit, PlatformError> =
-        match DrbgAdapter.generateInto drbg additionalInput outBytes with
-        | Ok () -> Ok ()
-        | Error pe ->
+    let generateLinuxDrbgInto (drbg: LinuxDrbg) (additionalInput: ReadOnlyView<int>) (outBytes: View<int>) : Result<unit, PlatformError> =
+        if DrbgAdapter.drbgIsFaulted drbg.Inner then
             Octets.zeroize outBytes
-            Error pe
+            Error PlatEntropyHealthFailed
+        elif DrbgAdapter.drbgIsRetired drbg.Inner then
+            Octets.zeroize outBytes
+            Error PlatDrbgRetired
+        else
+            let pid = c_getpid ()
+            if drbg.AttestedPid <= 0 || pid <= 0 || pid <> drbg.AttestedPid then
+                Octets.zeroize outBytes
+                Error PlatDrbgReseedRequired
+            else
+                match DrbgAdapter.generateInto drbg.Inner additionalInput outBytes with
+                | Ok () -> Ok ()
+                | Error pe ->
+                    Octets.zeroize outBytes
+                    Error pe
+
+    let zeroizeLinuxDrbg (drbg: LinuxDrbg) : unit =
+        drbg.AttestedPid <- 0
+        DrbgAdapter.zeroizeDrbg drbg.Inner
+
+    let linuxDrbgAttestedPid (drbg: LinuxDrbg) : int = drbg.AttestedPid
+    let linuxDrbgReseedCounter (drbg: LinuxDrbg) : int = DrbgAdapter.drbgReseedCounter drbg.Inner
+    let linuxDrbgReseedCount (drbg: LinuxDrbg) : int = DrbgAdapter.drbgReseedCount drbg.Inner
+    let linuxDrbgIsFaulted (drbg: LinuxDrbg) : bool = DrbgAdapter.drbgIsFaulted drbg.Inner
+    let linuxDrbgIsRetired (drbg: LinuxDrbg) : bool = DrbgAdapter.drbgIsRetired drbg.Inner
 
     // =========================================================================
     // Read-Only OS Environment (secure_getenv) & CA Trust-Store Enumeration
@@ -566,34 +616,6 @@ module LinuxAdapter : gradeZero =
             let res = TrustStore.parseTrustAnchorPemBundle opts (View.asReadOnly (View.ofArray rawBytes))
             zeroizeArrayVolatile rawBytes
             res
-
-    let compareAsciiStrings (a: string) (b: string) : int =
-        let ab = String.toBytes a
-        let bb = String.toBytes b
-        let na = ab.Length
-        let nb = bb.Length
-        let minLen = if na < nb then na else nb
-        let mutable cmp = 0
-        let mutable i = 0
-        while i < minLen && cmp = 0 do
-            if ab.[i] < bb.[i] then cmp <- -1
-            elif ab.[i] > bb.[i] then cmp <- 1
-            i <- i + 1
-        if cmp <> 0 then cmp
-        elif na < nb then -1
-        elif na > nb then 1
-        else 0
-
-    let sortStringsInPlace (arr: string array) (count: int) : unit =
-        let mutable i = 1
-        while i < count do
-            let key = arr.[i]
-            let mutable j = i - 1
-            while j >= 0 && compareAsciiStrings arr.[j] key > 0 do
-                arr.[j + 1] <- arr.[j]
-                j <- j - 1
-            arr.[j + 1] <- key
-            i <- i + 1
 
     let isDirectoryPath (path: string) : bool =
         match c_opendir path with
@@ -662,7 +684,7 @@ module LinuxAdapter : gradeZero =
                     if entryCount = 0 then
                         Error PlatTrustStoreEmpty
                     else
-                        sortStringsInPlace names entryCount
+                        Platform.sortStringsInPlace names entryCount
                         let mutable accOpt : option<TrustAnchorBundle> = None
                         let mutable loadErr : option<PlatformError> = None
                         let mutable idx = 0
@@ -683,6 +705,32 @@ module LinuxAdapter : gradeZero =
                         | None, Some b -> Ok b
                         | None, None -> Error PlatTrustStoreEmpty
 
+    // Colon-separated SSL_CERT_DIR support (SAFESSL-ADL-15 §3): splits dirSpec via Zone-A splitColonPaths
+    // (failing closed on empty segments) and merges deduplicated trust anchors across all directories.
+    let loadTrustAnchorsFromDirList (opts: PolicyOptions) (dirSpec: string) : Result<TrustAnchorBundle, PlatformError> =
+        let dirs : string array = Array.create MAX_CERT_DIRS ""
+        match Platform.splitColonPaths dirSpec dirs with
+        | Error pe -> Error pe
+        | Ok dirCount ->
+            let mutable accOpt : option<TrustAnchorBundle> = None
+            let mutable loadErr : option<PlatformError> = None
+            let mutable di = 0
+            while di < dirCount && (match loadErr with | None -> true | Some _ -> false) do
+                match loadTrustAnchorsFromDir opts dirs.[di] with
+                | Error pe -> loadErr <- Some pe
+                | Ok dirBundle ->
+                    match accOpt with
+                    | None -> accOpt <- Some dirBundle
+                    | Some prev ->
+                        match TrustStore.mergeTrustAnchorBundles prev dirBundle with
+                        | Error pe -> loadErr <- Some pe
+                        | Ok merged -> accOpt <- Some merged
+                di <- di + 1
+            match loadErr, accOpt with
+            | Some pe, _ -> Error pe
+            | None, Some b -> Ok b
+            | None, None -> Error PlatTrustStoreEmpty
+
     // Precedence: SSL_CERT_FILE -> SSL_CERT_DIR -> /etc/ssl/certs/ca-certificates.crt.
     // Zero silent fallback if an explicitly configured env var is set-but-empty, missing, overlong, or corrupt.
     let loadSystemTrustAnchors (opts: PolicyOptions) : Result<TrustAnchorBundle, PlatformError> =
@@ -696,7 +744,7 @@ module LinuxAdapter : gradeZero =
             | Error pe -> Error pe
             | Ok (Some certDir) ->
                 if String.length certDir = 0 then Error PlatTrustStoreEmpty
-                else loadTrustAnchorsFromDir opts certDir
+                else loadTrustAnchorsFromDirList opts certDir
             | Ok None -> loadTrustAnchorsFromFile opts defaultSystemCaBundlePath
 
     // =========================================================================
@@ -794,6 +842,52 @@ module LinuxAdapter : gradeZero =
             listener.Fd <- -1
             listener.Closed <- true
 
+    // Budgets remaining poll(2) timeout across EINTR retries using CLOCK_MONOTONIC.
+    // Returns Ok (-1) on timeout, Ok revents (>= 0) when ready, or Error PlatSocketIoError on error/EINTR exhaustion.
+    let pollWithRemainingTimeout (fd: int) (events: int) (timeoutMs: int) : Result<int, PlatformError> =
+        let mutable deadlineMs = 0
+        let mutable clockOk = true
+        if timeoutMs > 0 then
+            match monotonicNow () with
+            | Error _ -> clockOk <- false
+            | Ok t0 -> deadlineMs <- t0.TotalMs + timeoutMs
+        if not clockOk then
+            Error PlatSocketIoError
+        else
+            let pfd : int array = Array.zeroCreate 1
+            let mutable prc = -1
+            let mutable tries = 0
+            let mutable remMs = timeoutMs
+            let mutable timedOut = false
+            let mutable retrying = true
+            while retrying && tries < MAX_POLL_EINTR_RETRIES do
+                pfd.[0] <- packPollFd fd events
+                prc <- c_poll pfd 1 remMs
+                if prc < 0 && readErrno () = EINTR then
+                    tries <- tries + 1
+                    if timeoutMs > 0 && tries < MAX_POLL_EINTR_RETRIES then
+                        match monotonicNow () with
+                        | Error _ ->
+                            retrying <- false
+                            prc <- -1
+                        | Ok tNow ->
+                            let left = deadlineMs - tNow.TotalMs
+                            if left <= 0 then
+                                timedOut <- true
+                                retrying <- false
+                            else
+                                remMs <- left
+                else
+                    retrying <- false
+            if timedOut then
+                Ok (-1)
+            elif prc < 0 then
+                Error PlatSocketIoError
+            elif prc = 0 then
+                Ok (-1)
+            else
+                Ok (pollFdRevents pfd.[0])
+
     let tcpConnectIpv4 (ipv4Str: string) (port: int) (timeoutMs: int) : Result<LinuxTcpSocket, PlatformError> =
         if port <= 0 || port > 65535 || timeoutMs < 0 then
             Error PlatSocketInvalidArg
@@ -815,23 +909,12 @@ module LinuxAdapter : gradeZero =
                             let _ = c_close sfd
                             Error PlatSocketIoError
                         else
-                            let pfd : int array = Array.zeroCreate 1
-                            let mutable prc = -1
-                            let mutable tries = 0
-                            let mutable retrying = true
-                            while retrying && tries < MAX_POLL_EINTR_RETRIES do
-                                pfd.[0] <- packPollFd sfd POLLOUT
-                                prc <- c_poll pfd 1 timeoutMs
-                                if prc < 0 && readErrno () = EINTR then
-                                    tries <- tries + 1
-                                else
-                                    retrying <- false
-                            if prc <= 0 then
+                            match pollWithRemainingTimeout sfd POLLOUT timeoutMs with
+                            | Error pe ->
                                 let _ = c_close sfd
-                                Error PlatSocketIoError
-                            else
-                                let rev = pollFdRevents pfd.[0]
-                                if (rev &&& (POLLERR ||| POLLHUP ||| POLLNVAL)) <> 0 then
+                                Error pe
+                            | Ok rev ->
+                                if rev < 0 || (rev &&& (POLLERR ||| POLLHUP ||| POLLNVAL)) <> 0 then
                                     let _ = c_close sfd
                                     Error PlatSocketIoError
                                 else
@@ -841,7 +924,7 @@ module LinuxAdapter : gradeZero =
                                     if c_getsockopt_so_error sfd SOL_SOCKET SO_ERROR soErr soLen <> 0 then
                                         let _ = c_close sfd
                                         Error PlatSocketIoError
-                                    elif readPlatLe32 soErr 0 <> 0 then
+                                    elif Platform.readLe32 soErr 0 <> 0 then
                                         let _ = c_close sfd
                                         Error PlatSocketIoError
                                     else
@@ -889,27 +972,12 @@ module LinuxAdapter : gradeZero =
         elif timeoutMs < 0 then
             Error PlatSocketInvalidArg
         else
-            let pfd : int array = Array.zeroCreate 1
-            let mutable prc = -1
-            let mutable tries = 0
-            let mutable retrying = true
-            while retrying && tries < MAX_POLL_EINTR_RETRIES do
-                pfd.[0] <- packPollFd listener.Fd POLLIN
-                prc <- c_poll pfd 1 timeoutMs
-                if prc < 0 && readErrno () = EINTR then
-                    tries <- tries + 1
-                else
-                    retrying <- false
-            if prc < 0 then
-                Error PlatSocketIoError
-            elif prc = 0 then
-                Ok false
-            else
-                let rev = pollFdRevents pfd.[0]
-                if (rev &&& POLLNVAL) <> 0 then
-                    Error PlatSocketClosed
-                else
-                    Ok ((rev &&& (POLLIN ||| POLLHUP ||| POLLERR)) <> 0)
+            match pollWithRemainingTimeout listener.Fd POLLIN timeoutMs with
+            | Error pe -> Error pe
+            | Ok rev ->
+                if rev < 0 then Ok false
+                elif (rev &&& POLLNVAL) <> 0 then Error PlatSocketClosed
+                else Ok ((rev &&& (POLLIN ||| POLLHUP ||| POLLERR)) <> 0)
 
     let tcpPollReadable (sock: LinuxTcpSocket) (timeoutMs: int) : Result<bool, PlatformError> =
         if sock.Closed || sock.Fd < 0 then
@@ -917,31 +985,16 @@ module LinuxAdapter : gradeZero =
         elif timeoutMs < 0 then
             Error PlatSocketInvalidArg
         else
-            let pfd : int array = Array.zeroCreate 1
-            let mutable prc = -1
-            let mutable tries = 0
-            let mutable retrying = true
-            while retrying && tries < MAX_POLL_EINTR_RETRIES do
-                pfd.[0] <- packPollFd sock.Fd POLLIN
-                prc <- c_poll pfd 1 timeoutMs
-                if prc < 0 && readErrno () = EINTR then
-                    tries <- tries + 1
-                else
-                    retrying <- false
-            if prc < 0 then
-                Error PlatSocketIoError
-            elif prc = 0 then
-                Ok false
-            else
-                let rev = pollFdRevents pfd.[0]
-                if (rev &&& POLLNVAL) <> 0 then
-                    Error PlatSocketClosed
-                else
-                    Ok ((rev &&& (POLLIN ||| POLLHUP ||| POLLERR)) <> 0)
+            match pollWithRemainingTimeout sock.Fd POLLIN timeoutMs with
+            | Error pe -> Error pe
+            | Ok rev ->
+                if rev < 0 then Ok false
+                elif (rev &&& POLLNVAL) <> 0 then Error PlatSocketClosed
+                else Ok ((rev &&& (POLLIN ||| POLLHUP ||| POLLERR)) <> 0)
 
     // Per-call MSG_NOSIGNAL prevents SIGPIPE on peer-closed sockets cleanly across all threads.
-    // Reuses the socket-owned 64-bit word workspace (zero per-packet heap allocation, zero C-FFI marshaling
-    // heap copies) and erases it in place via explicit_bzero(3) before returning.
+    // Zero-assigns every touched 64-bit word via Platform.packOctetsIntoWordsZeroed, captures errno
+    // immediately after send(2) BEFORE volatile erasure, and erases txWords via explicit_bzero(3).
     let tcpSendInto (sock: LinuxTcpSocket) (data: ReadOnlyView<int>) : Result<int, PlatformError> =
         let n = View.length data
         if sock.Closed || sock.Fd < 0 then
@@ -955,20 +1008,15 @@ module LinuxAdapter : gradeZero =
             if txWords.Length < 1 || n > txWords.Length * 8 then
                 Error PlatSocketInvalidArg
             else
-                let mutable i = 0
-                while i < n do
-                    let wIdx = i >>> 3
-                    let shift = (i &&& 7) * 8
-                    txWords.[wIdx] <- txWords.[wIdx] ||| ((data.[i] &&& 255) <<< shift)
-                    i <- i + 1
+                let _ = Platform.packOctetsIntoWordsZeroed data txWords
                 let nw = sendWordsChecked sock.Fd txWords n MSG_NOSIGNAL
+                let err = if nw < 0 then readErrno () else 0
                 zeroizeArrayVolatile txWords
                 if nw > 0 then
                     Ok nw
                 elif nw = 0 then
                     Error PlatSocketClosed
                 else
-                    let err = readErrno ()
                     if err = EAGAIN || err = EWOULDBLOCK || err = EINTR then
                         Error PlatSocketWouldBlock
                     elif err = EPIPE || err = ECONNRESET || err = EBADF then
@@ -976,9 +1024,9 @@ module LinuxAdapter : gradeZero =
                     else
                         Error PlatSocketIoError
 
-    // Reads directly into the socket-owned 64-bit word workspace via read(2) zero-copy (zero per-packet
-    // heap allocation, zero C-FFI marshaling heap copies), unpacks octets into outBuf, and erases the
-    // workspace in place via explicit_bzero(3) on every exit path.
+    // Reads directly into the socket-owned 64-bit word workspace via read(2) zero-copy, captures
+    // errno immediately after read(2) BEFORE volatile erasure, unpacks octets into outBuf, and
+    // erases rxWords via explicit_bzero(3) on every exit path.
     let tcpRecvInto (sock: LinuxTcpSocket) (outBuf: View<int>) : Result<int, PlatformError> =
         let cap = View.length outBuf
         if sock.Closed || sock.Fd < 0 then
@@ -991,13 +1039,9 @@ module LinuxAdapter : gradeZero =
                 Error PlatSocketInvalidArg
             else
                 let nr = readWordsChecked sock.Fd rxWords cap
+                let err = if nr < 0 then readErrno () else 0
                 if nr > 0 && nr <= cap then
-                    let mutable i = 0
-                    while i < nr do
-                        let wIdx = i >>> 3
-                        let shift = (i &&& 7) * 8
-                        outBuf.[i] <- (rxWords.[wIdx] >>> shift) &&& 255
-                        i <- i + 1
+                    Platform.unpackWordsToView rxWords nr outBuf 0
                     zeroizeArrayVolatile rxWords
                     Ok nr
                 elif nr = 0 then
@@ -1005,7 +1049,6 @@ module LinuxAdapter : gradeZero =
                     Error PlatSocketClosed
                 else
                     zeroizeArrayVolatile rxWords
-                    let err = readErrno ()
                     if err = EAGAIN || err = EWOULDBLOCK || err = EINTR then
                         Error PlatSocketWouldBlock
                     elif err = ECONNRESET || err = EBADF then

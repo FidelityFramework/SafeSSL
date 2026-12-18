@@ -509,28 +509,44 @@ let runDrbgAndHealthTests () : unit =
 
     // 4. Live Linux CTR_DRBG (CNSA-2.0): instantiate -> generate -> exhaust -> reseed -> generate -> zeroize
     let pers = String.toBytes "SafeSSL-M2-CTR-DRBG"
+    // Zone-A direct exhaustion & retirement zeroization controls on SafeSslDrbg:
+    match DrbgAdapter.instantiateFromRawEntropy cnsaOpts DrbgCtrAes256Df (toRo (makeVariedBytes 29 1024)) (toRo pers) goodHealth 2 1024 with
+    | Error _ ->
+        expect "drbg.exhaustedDirectGenerateZeroizes" false
+        expect "drbg.retiredDirectGenerateZeroizes" false
+    | Ok rawCtr ->
+        let r1 : int array = Array.zeroCreate 32
+        let r2 : int array = Array.zeroCreate 32
+        let r3 : int array = Array.zeroCreate 32
+        let _ = DrbgAdapter.generateInto rawCtr (toRo emptyPers) (View.ofArray r1)
+        let _ = DrbgAdapter.generateInto rawCtr (toRo emptyPers) (View.ofArray r2)
+        fillPoison r3
+        let exhDirect = DrbgAdapter.generateInto rawCtr (toRo emptyPers) (View.ofArray r3)
+        expect "drbg.exhaustedDirectGenerateZeroizes" ((match exhDirect with | Error PlatDrbgReseedRequired -> true | _ -> false) && isAllZero r3)
+        DrbgAdapter.zeroizeDrbg rawCtr
+        fillPoison r3
+        let postZeroDirect = DrbgAdapter.generateInto rawCtr (toRo emptyPers) (View.ofArray r3)
+        expect "drbg.retiredDirectGenerateZeroizes" ((match postZeroDirect with | Error PlatDrbgRetired -> true | _ -> false) && isAllZero r3)
+        LinuxAdapter.zeroizeArrayVolatile r1
+        LinuxAdapter.zeroizeArrayVolatile r2
+
     match LinuxAdapter.instantiateLinuxDrbg cnsaOpts DrbgCtrAes256Df (toRo pers) 2 1024 with
     | Error _ ->
         expect "drbg.linuxCtrInstantiate" false
         expect "drbg.linuxCtrGenerateDistinct" false
-        expect "drbg.exhaustedDirectGenerateZeroizes" false
         expect "drbg.linuxCtrExhaustReseedRequired" false
         expect "drbg.linuxCtrReseedRestores" false
-        expect "drbg.retiredDirectGenerateZeroizes" false
         expect "drbg.linuxCtrZeroizeRetires" false
     | Ok ctr ->
-        expect "drbg.linuxCtrInstantiate" (DrbgAdapter.drbgReseedCounter ctr = 1 && not (DrbgAdapter.drbgIsFaulted ctr))
+        expect "drbg.linuxCtrInstantiate" (LinuxAdapter.linuxDrbgReseedCounter ctr = 1 && not (LinuxAdapter.linuxDrbgIsFaulted ctr) && LinuxAdapter.linuxDrbgAttestedPid ctr > 0)
         let out1 : int array = Array.zeroCreate 32
         let out2 : int array = Array.zeroCreate 32
         let out3 : int array = Array.zeroCreate 32
-        fillPoison out3
         match LinuxAdapter.generateLinuxDrbgInto ctr (toRo emptyPers) (View.ofArray out1), LinuxAdapter.generateLinuxDrbgInto ctr (toRo emptyPers) (View.ofArray out2) with
         | Ok (), Ok () ->
-            expect "drbg.linuxCtrGenerateDistinct" (not (arraysEqual out1 out2) && not (isAllZero out1) && DrbgAdapter.drbgReseedCounter ctr = 3)
+            expect "drbg.linuxCtrGenerateDistinct" (not (arraysEqual out1 out2) && not (isAllZero out1) && LinuxAdapter.linuxDrbgReseedCounter ctr = 3)
         | _ ->
             expect "drbg.linuxCtrGenerateDistinct" false
-        let exhDirect = DrbgAdapter.generateInto ctr (toRo emptyPers) (View.ofArray out3)
-        expect "drbg.exhaustedDirectGenerateZeroizes" ((match exhDirect with | Error PlatDrbgReseedRequired -> true | _ -> false) && isAllZero out3)
         fillPoison out3
         let exhRes = LinuxAdapter.generateLinuxDrbgInto ctr (toRo emptyPers) (View.ofArray out3)
         expect "drbg.linuxCtrExhaustReseedRequired" ((match exhRes with | Error PlatDrbgReseedRequired -> true | _ -> false) && isAllZero out3)
@@ -539,20 +555,16 @@ let runDrbgAndHealthTests () : unit =
             let out4 : int array = Array.zeroCreate 32
             match LinuxAdapter.generateLinuxDrbgInto ctr (toRo emptyPers) (View.ofArray out4) with
             | Ok () ->
-                expect "drbg.linuxCtrReseedRestores" (DrbgAdapter.drbgReseedCount ctr = 1 && DrbgAdapter.drbgReseedCounter ctr = 2 && not (arraysEqual out2 out4))
+                expect "drbg.linuxCtrReseedRestores" (LinuxAdapter.linuxDrbgReseedCount ctr = 1 && LinuxAdapter.linuxDrbgReseedCounter ctr = 2 && not (arraysEqual out2 out4))
             | Error _ -> expect "drbg.linuxCtrReseedRestores" false
             LinuxAdapter.zeroizeArrayVolatile out4
         | Error _ ->
             expect "drbg.linuxCtrReseedRestores" false
-        DrbgAdapter.zeroizeDrbg ctr
-        let out5 : int array = Array.zeroCreate 32
-        fillPoison out5
-        let postZeroDirect = DrbgAdapter.generateInto ctr (toRo emptyPers) (View.ofArray out5)
-        expect "drbg.retiredDirectGenerateZeroizes" ((match postZeroDirect with | Error PlatDrbgRetired -> true | _ -> false) && isAllZero out5)
+        LinuxAdapter.zeroizeLinuxDrbg ctr
         let out6 : int array = Array.zeroCreate 32
         fillPoison out6
         let postZeroRes = LinuxAdapter.generateLinuxDrbgInto ctr (toRo emptyPers) (View.ofArray out6)
-        expect "drbg.linuxCtrZeroizeRetires" (DrbgAdapter.drbgIsRetired ctr && (match postZeroRes with | Error PlatDrbgRetired -> true | _ -> false) && isAllZero out6)
+        expect "drbg.linuxCtrZeroizeRetires" (LinuxAdapter.linuxDrbgIsRetired ctr && LinuxAdapter.linuxDrbgAttestedPid ctr = 0 && (match postZeroRes with | Error PlatDrbgRetired -> true | _ -> false) && isAllZero out6)
         LinuxAdapter.zeroizeArrayVolatile out1
         LinuxAdapter.zeroizeArrayVolatile out2
 
@@ -566,8 +578,8 @@ let runDrbgAndHealthTests () : unit =
         let ok1 = match LinuxAdapter.generateLinuxDrbgInto hmacDrbg (toRo emptyPers) (View.ofArray h1) with | Ok () -> true | Error _ -> false
         let okR = match LinuxAdapter.reseedLinuxDrbg hmacDrbg (toRo emptyPers) with | Ok () -> true | Error _ -> false
         let ok2 = match LinuxAdapter.generateLinuxDrbgInto hmacDrbg (toRo emptyPers) (View.ofArray h2) with | Ok () -> true | Error _ -> false
-        DrbgAdapter.zeroizeDrbg hmacDrbg
-        expect "drbg.linuxHmacLifecycle" (ok1 && okR && ok2 && not (arraysEqual h1 h2) && DrbgAdapter.drbgReseedCount hmacDrbg = 1 && DrbgAdapter.drbgIsRetired hmacDrbg)
+        LinuxAdapter.zeroizeLinuxDrbg hmacDrbg
+        expect "drbg.linuxHmacLifecycle" (ok1 && okR && ok2 && not (arraysEqual h1 h2) && LinuxAdapter.linuxDrbgReseedCount hmacDrbg = 1 && LinuxAdapter.linuxDrbgIsRetired hmacDrbg)
         LinuxAdapter.zeroizeArrayVolatile h1
         LinuxAdapter.zeroizeArrayVolatile h2
 
@@ -705,6 +717,48 @@ let runDrbgAndHealthTests () : unit =
             && (match gInv with | Error PlatDrbgInvalidRequest -> true | _ -> false)
             && isAllZero pOut2)
 
+    // Invalid instantiate parameters (maxReseedInterval <= 0, maxBytesPerRequest <= 0, invalid personalization octets)
+    // Pass allZero1024 so DrbgAdapter's pre-health parameter guard (504) is strictly distinguished from downstream Drbg / health checks (502)!
+    expectPlatErr "drbg.invalidMaxReseedZeroRefused" 504 isDrbgInvalidRequest (DrbgAdapter.instantiateFromRawEntropy defOpts DrbgCtrAes256Df (toRo allZero1024) (toRo emptyPers) goodHealth 0 1024)
+    expectPlatErr "drbg.invalidMaxReseedNegRefused" 504 isDrbgInvalidRequest (DrbgAdapter.instantiateFromRawEntropy defOpts DrbgCtrAes256Df (toRo allZero1024) (toRo emptyPers) goodHealth (-5) 1024)
+    expectPlatErr "drbg.invalidMaxBytesZeroRefused" 504 isDrbgInvalidRequest (DrbgAdapter.instantiateFromRawEntropy defOpts DrbgCtrAes256Df (toRo allZero1024) (toRo emptyPers) goodHealth 16 0)
+    expectPlatErr "drbg.invalidMaxBytesNegRefused" 504 isDrbgInvalidRequest (DrbgAdapter.instantiateFromRawEntropy defOpts DrbgCtrAes256Df (toRo allZero1024) (toRo emptyPers) goodHealth 16 (-1))
+    let badPersHi : int array = [ 256 ]
+    let badPersNeg : int array = [ -1 ]
+    expectPlatErr "drbg.invalidPersonalizationHiRefused" 504 isDrbgInvalidRequest (DrbgAdapter.instantiateFromRawEntropy defOpts DrbgCtrAes256Df (toRo allZero1024) (toRo badPersHi) goodHealth 16 1024)
+    expectPlatErr "drbg.invalidPersonalizationNegRefused" 504 isDrbgInvalidRequest (DrbgAdapter.instantiateFromRawEntropy defOpts DrbgCtrAes256Df (toRo allZero1024) (toRo badPersNeg) goodHealth 16 1024)
+
+    // Sealed opaque LinuxDrbg PID-epoch binding, retire cleanup, and failed-reseed fault latch (SAFESSL-ADL-15 §1)
+    match LinuxAdapter.instantiateLinuxDrbg defOpts DrbgCtrAes256Df (toRo emptyPers) 16 1024 with
+    | Error _ -> expect "drbg.linuxPidBoundAndZeroizedOnRetire" false
+    | Ok pidDrbg ->
+        let pid1 = LinuxAdapter.linuxDrbgAttestedPid pidDrbg
+        let reseedOk = match LinuxAdapter.reseedLinuxDrbg pidDrbg (toRo emptyPers) with | Ok () -> true | Error _ -> false
+        let pid2 = LinuxAdapter.linuxDrbgAttestedPid pidDrbg
+        LinuxAdapter.zeroizeLinuxDrbg pidDrbg
+        expect "drbg.linuxPidBoundAndZeroizedOnRetire" (pid1 > 0 && reseedOk && pid2 = pid1 && LinuxAdapter.linuxDrbgAttestedPid pidDrbg = 0 && LinuxAdapter.linuxDrbgIsRetired pidDrbg)
+
+    match LinuxAdapter.instantiateLinuxDrbg defOpts DrbgCtrAes256Df (toRo emptyPers) 16 1024 with
+    | Error _ -> expect "drbg.linuxReseedInvalidAddInLatchesFault" false
+    | Ok badReseedDrbg ->
+        let pidInit = LinuxAdapter.linuxDrbgAttestedPid badReseedDrbg
+        let badAdd : int array = [ 256 ]
+        let rRes = LinuxAdapter.reseedLinuxDrbg badReseedDrbg (toRo badAdd)
+        let pidAfter = LinuxAdapter.linuxDrbgAttestedPid badReseedDrbg
+        let faultedAfter = LinuxAdapter.linuxDrbgIsFaulted badReseedDrbg
+        let outP : int array = Array.zeroCreate 32
+        fillPoison outP
+        let gAfter = LinuxAdapter.generateLinuxDrbgInto badReseedDrbg (toRo emptyPers) (View.ofArray outP)
+        let wipedAfter = isAllZero outP
+        LinuxAdapter.zeroizeLinuxDrbg badReseedDrbg
+        expect "drbg.linuxReseedInvalidAddInLatchesFault" (
+            pidInit > 0
+            && (match rRes with | Error PlatDrbgInvalidRequest -> true | _ -> false)
+            && pidAfter = pidInit
+            && faultedAfter
+            && (match gAfter with | Error PlatEntropyHealthFailed -> true | _ -> false)
+            && wipedAfter)
+
 let runSocketTests () : unit =
     // Invalid arguments fail closed with exact PlatSocketInvalidArg
     expectPlatErr "socket.invalidIpListen" 507 isSocketInvalidArg (LinuxAdapter.tcpListenIpv4 "999.0.0.1" 0 4)
@@ -795,6 +849,32 @@ let runSocketTests () : unit =
                         | _ -> expect "socket.loopbackRoundTrip" false
                     | Error _ -> expect "socket.loopbackRoundTrip" false
                 | _ -> expect "socket.loopbackRoundTrip" false
+
+                // Distinct-payload multi-send regression on the same socket (verifies zero-assign word packing, zero stale bleed)
+                let msgA = String.toBytes "AAAABBBBCCCCDDDD1234"
+                let msgB = String.toBytes "XY"
+                let msgC = String.toBytes "zzzzzzzz99"
+                let rxM : int array = Array.zeroCreate 64
+                let multiSendOk =
+                    match LinuxAdapter.tcpSendInto client (toRo msgA), LinuxAdapter.tcpPollReadable server 1000 with
+                    | Ok wa, Ok true ->
+                        match LinuxAdapter.tcpRecvInto server (View.ofArray rxM) with
+                        | Ok ra when wa = msgA.Length && ra = msgA.Length && Octets.constantTimeEqual (View.slice 0 (ra - 1) (toRo rxM)) (toRo msgA) ->
+                            match LinuxAdapter.tcpSendInto client (toRo msgB), LinuxAdapter.tcpPollReadable server 1000 with
+                            | Ok wb, Ok true ->
+                                match LinuxAdapter.tcpRecvInto server (View.ofArray rxM) with
+                                | Ok rb when wb = msgB.Length && rb = msgB.Length && Octets.constantTimeEqual (View.slice 0 (rb - 1) (toRo rxM)) (toRo msgB) ->
+                                    match LinuxAdapter.tcpSendInto client (toRo msgC), LinuxAdapter.tcpPollReadable server 1000 with
+                                    | Ok wc, Ok true ->
+                                        match LinuxAdapter.tcpRecvInto server (View.ofArray rxM) with
+                                        | Ok rc when wc = msgC.Length && rc = msgC.Length && Octets.constantTimeEqual (View.slice 0 (rc - 1) (toRo rxM)) (toRo msgC) -> true
+                                        | _ -> false
+                                    | _ -> false
+                                | _ -> false
+                            | _ -> false
+                        | _ -> false
+                    | _ -> false
+                expect "socket.distinctMultiSendNoStaleBleed" multiSendOk
 
                 // Close client, confirm server sees EOF (510), confirm idempotent double-close & post-close rejection
                 LinuxAdapter.tcpCloseSocket client
@@ -887,7 +967,42 @@ let runTrustStoreUnitTests () : unit =
             match TrustStore.mergeTrustAnchorBundles b1 b2 with
             | Ok bm -> expect "trust.mergeBundles" (TrustStore.trustAnchorCount bm = 2)
             | Error _ -> expect "trust.mergeBundles" false
-        | _ -> expect "trust.mergeBundles" false
+            match TrustStore.mergeTrustAnchorBundles b1 b1 with
+            | Ok bd -> expect "trust.mergeDeduplicatesIdenticalDer" (TrustStore.trustAnchorCount bd = 1)
+            | Error _ -> expect "trust.mergeDeduplicatesIdenticalDer" false
+        | _ ->
+            expect "trust.mergeBundles" false
+            expect "trust.mergeDeduplicatesIdenticalDer" false
+
+        let dupPem = concatTwo root87Pem (concatTwo (String.toBytes "\n") root87Pem)
+        match TrustStore.parseTrustAnchorPemBundle defOpts (toRo dupPem) with
+        | Ok bDup -> expect "trust.pemBundleDeduplicatesIdenticalDer" (TrustStore.trustAnchorCount bDup = 1)
+        | Error _ -> expect "trust.pemBundleDeduplicatesIdenticalDer" false
+
+        // Zone-A lifted Platform helper controls (ASCII sort, zero-assign word packing, colon path splitting)
+        let sArr : string array = Array.create 4 ""
+        sArr.[0] <- "02-z.pem"; sArr.[1] <- "01-a.pem"; sArr.[2] <- "01-A.pem"; sArr.[3] <- "00.pem"
+        Platform.sortStringsInPlace sArr 4
+        expect "platform.liftedAsciiSort" (sArr.[0] = "00.pem" && sArr.[1] = "01-A.pem" && sArr.[2] = "01-a.pem" && sArr.[3] = "02-z.pem")
+
+        let dirtyWords : int array = Array.zeroCreate 3
+        dirtyWords.[0] <- -1; dirtyWords.[1] <- -1; dirtyWords.[2] <- -1
+        let pay = String.toBytes "HiSafeSSL!"
+        let wWritten = Platform.packOctetsIntoWordsZeroed (toRo pay) dirtyWords
+        let unpacked : int array = Array.zeroCreate pay.Length
+        Platform.unpackWordsToOctets dirtyWords pay.Length unpacked 0
+        expect "platform.liftedPackZeroAssignOverwritesStale" (wWritten = 2 && arraysEqual pay unpacked && ((dirtyWords.[1] >>> 16) = 0))
+
+        let dirOut : string array = Array.create 2 ""
+        let spOk =
+            match Platform.splitColonPaths "/a/b:/c/d" dirOut with
+            | Ok 2 -> dirOut.[0] = "/a/b" && dirOut.[1] = "/c/d"
+            | _ -> false
+        expect "platform.splitColonPathsValid" spOk
+        expectPlatErr "platform.splitColonPathsLeadingEmpty" 512 isTrustEmpty (Platform.splitColonPaths ":/a" dirOut)
+        expectPlatErr "platform.splitColonPathsTrailingEmpty" 512 isTrustEmpty (Platform.splitColonPaths "/a:" dirOut)
+        expectPlatErr "platform.splitColonPathsDoubleColon" 512 isTrustEmpty (Platform.splitColonPaths "/a::/b" dirOut)
+        expectPlatErr "platform.splitColonPathsOverflow" 514 (fun e -> match e with | PlatTrustStoreCapacityExceeded -> true | _ -> false) (Platform.splitColonPaths "/a:/b:/c" dirOut)
 
         // Exact constructor negative controls
         let emptyArr : int array = Array.zeroCreate 0
@@ -988,12 +1103,12 @@ let runCliMode (args: string array) : int =
                 && not (arraysEqual a1 a2)
                 && not (arraysEqual b1 b2)
                 && not (arraysEqual a1 b1)
-            let ctrReseeds = DrbgAdapter.drbgReseedCount ctr
-            let hmacReseeds = DrbgAdapter.drbgReseedCount hmac
-            let ctrCounter = DrbgAdapter.drbgReseedCounter ctr
-            let hmacCounter = DrbgAdapter.drbgReseedCounter hmac
-            DrbgAdapter.zeroizeDrbg ctr
-            DrbgAdapter.zeroizeDrbg hmac
+            let ctrReseeds = LinuxAdapter.linuxDrbgReseedCount ctr
+            let hmacReseeds = LinuxAdapter.linuxDrbgReseedCount hmac
+            let ctrCounter = LinuxAdapter.linuxDrbgReseedCounter ctr
+            let hmacCounter = LinuxAdapter.linuxDrbgReseedCounter hmac
+            LinuxAdapter.zeroizeLinuxDrbg ctr
+            LinuxAdapter.zeroizeLinuxDrbg hmac
             LinuxAdapter.zeroizeArrayVolatile a1
             LinuxAdapter.zeroizeArrayVolatile a2
             LinuxAdapter.zeroizeArrayVolatile b1
@@ -1014,7 +1129,7 @@ let runCliMode (args: string array) : int =
         let emptyPers : int array = Array.zeroCreate 0
         match LinuxAdapter.instantiateLinuxDrbg Policy.cnsa20Options DrbgCtrAes256Df (toRo emptyPers) 4 256 with
         | Ok drbg ->
-            DrbgAdapter.zeroizeDrbg drbg
+            LinuxAdapter.zeroizeLinuxDrbg drbg
             Console.writeln "DRBG_START_OK"
             0
         | Error pe ->
@@ -1029,13 +1144,13 @@ let runCliMode (args: string array) : int =
         | Ok drbg ->
             match LinuxAdapter.reseedLinuxDrbg drbg (toRo emptyPers) with
             | Ok () ->
-                DrbgAdapter.zeroizeDrbg drbg
+                LinuxAdapter.zeroizeLinuxDrbg drbg
                 Console.writeln "UNEXPECTED_RESEED_OK"
                 1
             | Error rErr ->
                 let rCode = Platform.platformErrCode rErr
                 let rTag = Platform.platformErrTag rErr
-                let faulted = DrbgAdapter.drbgIsFaulted drbg
+                let faulted = LinuxAdapter.linuxDrbgIsFaulted drbg
                 let poisoned : int array = Array.zeroCreate 32
                 fillPoison poisoned
                 let gRes = LinuxAdapter.generateLinuxDrbgInto drbg (toRo emptyPers) (View.ofArray poisoned)
@@ -1058,6 +1173,181 @@ let runCliMode (args: string array) : int =
         | _, Error pe ->
             Console.writeln $"PLAT_ERR {Platform.platformErrCode pe} {Platform.platformErrTag pe}"
             1
+    elif cmd = "--linux-listen-smoke" && args.Length = 1 then
+        match LinuxAdapter.tcpListenIpv4 "127.0.0.1" 0 4 with
+        | Ok listener ->
+            LinuxAdapter.tcpCloseListener listener
+            Console.writeln "LISTEN_OK"
+            0
+        | Error pe ->
+            Console.writeln $"PLAT_ERR {Platform.platformErrCode pe} {Platform.platformErrTag pe}"
+            1
+    elif cmd = "--linux-connect-poll-smoke" && args.Length = 1 then
+        match LinuxAdapter.tcpListenIpv4 "127.0.0.1" 0 4 with
+        | Error pe ->
+            Console.writeln $"LISTEN_ERR {Platform.platformErrCode pe} {Platform.platformErrTag pe}"
+            1
+        | Ok listener ->
+            let port = LinuxAdapter.tcpListenerPort listener
+            let res = LinuxAdapter.tcpConnectIpv4 "127.0.0.1" port 100
+            LinuxAdapter.tcpCloseListener listener
+            match res with
+            | Ok sock ->
+                LinuxAdapter.tcpCloseSocket sock
+                Console.writeln "CONNECT_OK"
+                0
+            | Error pe ->
+                Console.writeln $"PLAT_ERR {Platform.platformErrCode pe} {Platform.platformErrTag pe}"
+                1
+    elif cmd = "--linux-readable-poll-smoke" && args.Length = 1 then
+        match LinuxAdapter.tcpListenIpv4 "127.0.0.1" 0 4 with
+        | Error pe ->
+            Console.writeln $"LISTEN_ERR {Platform.platformErrCode pe} {Platform.platformErrTag pe}"
+            1
+        | Ok listener ->
+            let port = LinuxAdapter.tcpListenerPort listener
+            match LinuxAdapter.tcpConnectIpv4 "127.0.0.1" port 500 with
+            | Error pe ->
+                LinuxAdapter.tcpCloseListener listener
+                Console.writeln $"CONNECT_ERR {Platform.platformErrCode pe} {Platform.platformErrTag pe}"
+                1
+            | Ok client ->
+                let mutable srvOpt : option<LinuxTcpSocket> = None
+                let mutable tries = 0
+                while (match srvOpt with | None -> true | Some _ -> false) && tries < 50 do
+                    match LinuxAdapter.tcpAccept listener with
+                    | Ok s -> srvOpt <- Some s
+                    | Error PlatSocketWouldBlock -> tries <- tries + 1
+                    | Error _ -> tries <- 50
+                match srvOpt with
+                | None ->
+                    LinuxAdapter.tcpCloseSocket client
+                    LinuxAdapter.tcpCloseListener listener
+                    Console.writeln "ACCEPT_ERR"
+                    1
+                | Some server ->
+                    let pres = LinuxAdapter.tcpPollReadable server 100
+                    LinuxAdapter.tcpCloseSocket server
+                    LinuxAdapter.tcpCloseSocket client
+                    LinuxAdapter.tcpCloseListener listener
+                    match pres with
+                    | Ok ready ->
+                        let tag = if ready then "true" else "false"
+                        Console.writeln $"POLL_OK {tag}"
+                        0
+                    | Error pe ->
+                        Console.writeln $"PLAT_ERR {Platform.platformErrCode pe} {Platform.platformErrTag pe}"
+                        1
+    elif cmd = "--linux-errno-clobber-check" && args.Length = 1 then
+        match LinuxAdapter.tcpListenIpv4 "127.0.0.1" 0 4 with
+        | Error pe ->
+            Console.writeln $"LISTEN_ERR {Platform.platformErrCode pe} {Platform.platformErrTag pe}"
+            1
+        | Ok listener ->
+            let port = LinuxAdapter.tcpListenerPort listener
+            match LinuxAdapter.tcpConnectIpv4 "127.0.0.1" port 500 with
+            | Error pe ->
+                LinuxAdapter.tcpCloseListener listener
+                Console.writeln $"CONNECT_ERR {Platform.platformErrCode pe} {Platform.platformErrTag pe}"
+                1
+            | Ok client ->
+                let mutable srvOpt : option<LinuxTcpSocket> = None
+                let mutable tries = 0
+                while (match srvOpt with | None -> true | Some _ -> false) && tries < 50 do
+                    match LinuxAdapter.tcpAccept listener with
+                    | Ok s -> srvOpt <- Some s
+                    | Error PlatSocketWouldBlock -> tries <- tries + 1
+                    | Error _ -> tries <- 50
+                match srvOpt with
+                | None ->
+                    LinuxAdapter.tcpCloseSocket client
+                    LinuxAdapter.tcpCloseListener listener
+                    Console.writeln "ACCEPT_ERR"
+                    1
+                | Some server ->
+                    let rxBuf : int array = Array.zeroCreate 16
+                    let rCode =
+                        match LinuxAdapter.tcpRecvInto server (View.ofArray rxBuf) with
+                        | Error pe -> Platform.platformErrCode pe
+                        | Ok _ -> 0
+                    LinuxAdapter.tcpCloseSocket client
+                    let _ = LinuxAdapter.tcpPollReadable server 500
+                    let _ = LinuxAdapter.tcpRecvInto server (View.ofArray rxBuf)
+                    let payload = String.toBytes "CLOBBER-TEST"
+                    let mutable sCode = 0
+                    let mutable attempt = 0
+                    while sCode <> 510 && attempt < 16 do
+                        match LinuxAdapter.tcpSendInto server (toRo payload) with
+                        | Error pe -> sCode <- Platform.platformErrCode pe
+                        | Ok _ -> ()
+                        attempt <- attempt + 1
+                    LinuxAdapter.tcpCloseSocket server
+                    LinuxAdapter.tcpCloseListener listener
+                    if rCode = 509 && sCode = 510 then
+                        Console.writeln $"ERRNO_CLOBBER_OK {rCode} {sCode}"
+                        0
+                    else
+                        Console.writeln $"ERRNO_CLOBBER_FAIL {rCode} {sCode}"
+                        1
+    elif cmd = "--linux-drbg-fork-pid-check" && args.Length = 1 then
+        let emptyPers : int array = Array.zeroCreate 0
+        match LinuxAdapter.instantiateLinuxDrbg Policy.cnsa20Options DrbgCtrAes256Df (toRo emptyPers) 8 256 with
+        | Error pe ->
+            Console.writeln $"START_ERR {Platform.platformErrCode pe} {Platform.platformErrTag pe}"
+            1
+        | Ok drbg ->
+            let b1 : int array = Array.zeroCreate 32
+            let b2 : int array = Array.zeroCreate 32
+            let b3 : int array = Array.zeroCreate 32
+            let firstOk = match LinuxAdapter.generateLinuxDrbgInto drbg (toRo emptyPers) (View.ofArray b1) with | Ok () -> true | Error _ -> false
+            fillPoison b2
+            let forkRes = LinuxAdapter.generateLinuxDrbgInto drbg (toRo emptyPers) (View.ofArray b2)
+            let wipedAfterFork = isAllZero b2
+            let reseedOk = match LinuxAdapter.reseedLinuxDrbg drbg (toRo emptyPers) with | Ok () -> true | Error _ -> false
+            let postReseedOk = match LinuxAdapter.generateLinuxDrbgInto drbg (toRo emptyPers) (View.ofArray b3) with | Ok () -> not (arraysEqual b1 b3) | Error _ -> false
+            LinuxAdapter.zeroizeLinuxDrbg drbg
+            LinuxAdapter.zeroizeArrayVolatile b1
+            LinuxAdapter.zeroizeArrayVolatile b3
+            match forkRes with
+            | Error fe when firstOk && wipedAfterFork && reseedOk && postReseedOk ->
+                Console.writeln $"FORK_PID_CHECK_OK {Platform.platformErrCode fe} {Platform.platformErrTag fe}"
+                0
+            | Error fe ->
+                Console.writeln $"FORK_PID_CHECK_FAIL first={firstOk} wiped={wipedAfterFork} reseed={reseedOk} post={postReseedOk} code={Platform.platformErrCode fe}"
+                1
+            | Ok () ->
+                Console.writeln "FORK_PID_CHECK_FAIL unexpected_ok_after_fork"
+                1
+    elif cmd = "--linux-drbg-fork-reseed-fail-check" && args.Length = 1 then
+        let emptyPers : int array = Array.zeroCreate 0
+        match LinuxAdapter.instantiateLinuxDrbg Policy.cnsa20Options DrbgCtrAes256Df (toRo emptyPers) 8 256 with
+        | Error pe ->
+            Console.writeln $"FORK_RF_ERR {Platform.platformErrCode pe}"
+            1
+        | Ok drbg ->
+            let pidBefore = LinuxAdapter.linuxDrbgAttestedPid drbg
+            let b1 : int array = Array.zeroCreate 32
+            let b2 : int array = Array.zeroCreate 32
+            let firstOk = match LinuxAdapter.generateLinuxDrbgInto drbg (toRo emptyPers) (View.ofArray b1) with | Ok () -> true | Error _ -> false
+            fillPoison b2
+            let forkRes = LinuxAdapter.generateLinuxDrbgInto drbg (toRo emptyPers) (View.ofArray b2)
+            let forkCode = match forkRes with | Error fe -> Platform.platformErrCode fe | Ok () -> 0
+            let reseedRes = LinuxAdapter.reseedLinuxDrbg drbg (toRo emptyPers)
+            let reseedCode = match reseedRes with | Error re -> Platform.platformErrCode re | Ok () -> 0
+            let pidAfterFail = LinuxAdapter.linuxDrbgAttestedPid drbg
+            let faulted = LinuxAdapter.linuxDrbgIsFaulted drbg
+            fillPoison b2
+            let postRes = LinuxAdapter.generateLinuxDrbgInto drbg (toRo emptyPers) (View.ofArray b2)
+            let postCode = match postRes with | Error pe -> Platform.platformErrCode pe | Ok () -> 0
+            let wipedPost = isAllZero b2
+            LinuxAdapter.zeroizeLinuxDrbg drbg
+            LinuxAdapter.zeroizeArrayVolatile b1
+            if firstOk && forkCode = 503 && reseedCode = 501 && pidAfterFail = pidBefore && faulted && postCode = 502 && wipedPost then
+                Console.writeln $"FORK_RESEED_FAIL_OK {forkCode} {reseedCode} {postCode}"
+                0
+            else
+                Console.writeln $"FORK_RESEED_FAIL_BAD first={firstOk} fork={forkCode} reseed={reseedCode} pidSame={pidAfterFail = pidBefore} faulted={faulted} post={postCode} wiped={wipedPost}"
+                1
     else
         Console.writeln "CLI_USAGE_ERR"
         1
@@ -1072,7 +1362,7 @@ let main (args: string array) : int =
         runDrbgAndHealthTests ()
         runSocketTests ()
         runTrustStoreUnitTests ()
-        let expected = 93
+        let expected = 111
         let p = counts.[0]
         let f = counts.[1]
         Console.writeln $"PlatformTests: {p} passed, {f} failed, expected={expected}"

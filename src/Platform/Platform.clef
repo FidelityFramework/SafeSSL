@@ -6,6 +6,7 @@
 }///
 module SafeSSL.Platform.Platform
 
+open Fidelity.Cryptography.Core.Octets
 open SafeSSL.Policy.Policy
 open SafeSSL.Asn1.DerCodec
 open SafeSSL.Pkix.Pkix
@@ -45,6 +46,14 @@ signature
     val platformErrTag (e: PlatformError) : string
     val unixSecondsToDerTime (unixSec: int) : Result<DerTime, PlatformError>
     val wallClockToDerTime (wt: WallClockTime) : Result<DerTime, PlatformError>
+    val compareAsciiStrings (a: string) (b: string) : int
+    val sortStringsInPlace (arr: string array) (count: int) : unit
+    val readLe32 (buf: int array) (off: int) : int
+    val readLe64 (buf: int array) (off: int) : int
+    val packOctetsIntoWordsZeroed (data: ReadOnlyView<int>) (outWords: int array) : int
+    val unpackWordsToOctets (words: int array) (nbytes: int) (outOctets: int array) (dstOff: int) : unit
+    val unpackWordsToView (words: int array) (nbytes: int) (outView: View<int>) (dstOff: int) : unit
+    val splitColonPaths (raw: string) (outDirs: string array) : Result<int, PlatformError>
 end
 module Platform : gradeZero =
     // 9999-12-31T23:59:59Z in Unix epoch seconds.
@@ -187,3 +196,135 @@ module Platform : gradeZero =
             Error PlatClockUnavailable
         else
             unixSecondsToDerTime wt.UnixSeconds
+
+    // =========================================================================
+    // Shared Zone A ASCII Sorting, Little-Endian / 64-Bit Word Packing, and
+    // Colon-Separated Path Splitting (shared across Linux, macOS, and Windows)
+    // =========================================================================
+
+    let compareAsciiStrings (a: string) (b: string) : int =
+        let ab = String.toBytes a
+        let bb = String.toBytes b
+        let na = ab.Length
+        let nb = bb.Length
+        let minLen = if na < nb then na else nb
+        let mutable cmp = 0
+        let mutable i = 0
+        while i < minLen && cmp = 0 do
+            if ab.[i] < bb.[i] then cmp <- -1
+            elif ab.[i] > bb.[i] then cmp <- 1
+            i <- i + 1
+        if cmp <> 0 then cmp
+        elif na < nb then -1
+        elif na > nb then 1
+        else 0
+
+    let sortStringsInPlace (arr: string array) (count: int) : unit =
+        let lim = if count > arr.Length then arr.Length else count
+        let mutable i = 1
+        while i < lim do
+            let key = arr.[i]
+            let mutable j = i - 1
+            while j >= 0 && compareAsciiStrings arr.[j] key > 0 do
+                arr.[j + 1] <- arr.[j]
+                j <- j - 1
+            arr.[j + 1] <- key
+            i <- i + 1
+
+    let readLe32 (buf: int array) (off: int) : int =
+        if off < 0 || off + 3 >= buf.Length then 0
+        else
+            (buf.[off] &&& 255)
+            ||| ((buf.[off + 1] &&& 255) <<< 8)
+            ||| ((buf.[off + 2] &&& 255) <<< 16)
+            ||| ((buf.[off + 3] &&& 255) <<< 24)
+
+    let readLe64 (buf: int array) (off: int) : int =
+        if off < 0 || off + 7 >= buf.Length then 0
+        else
+            (buf.[off] &&& 255)
+            ||| ((buf.[off + 1] &&& 255) <<< 8)
+            ||| ((buf.[off + 2] &&& 255) <<< 16)
+            ||| ((buf.[off + 3] &&& 255) <<< 24)
+            ||| ((buf.[off + 4] &&& 255) <<< 32)
+            ||| ((buf.[off + 5] &&& 255) <<< 40)
+            ||| ((buf.[off + 6] &&& 255) <<< 48)
+            ||| ((buf.[off + 7] &&& 255) <<< 56)
+
+    // Packs octets into 64-bit little-endian words by explicitly zero-assigning every touched word
+    // from 0 so stale workspace bytes can never bleed into subsequent sends.
+    // Returns the number of words written (0 if input length exceeds outWords capacity or <= 0).
+    let packOctetsIntoWordsZeroed (data: ReadOnlyView<int>) (outWords: int array) : int =
+        let n = View.length data
+        if n <= 0 || outWords.Length <= 0 || n > outWords.Length * 8 then 0
+        else
+            let wordCount = (n + 7) >>> 3
+            let mutable w = 0
+            while w < wordCount do
+                let baseIdx = w <<< 3
+                let mutable acc = 0
+                let mutable b = 0
+                while b < 8 && baseIdx + b < n do
+                    acc <- acc ||| ((data.[baseIdx + b] &&& 255) <<< (b * 8))
+                    b <- b + 1
+                outWords.[w] <- acc
+                w <- w + 1
+            wordCount
+
+    let unpackWordsToOctets (words: int array) (nbytes: int) (outOctets: int array) (dstOff: int) : unit =
+        if nbytes > 0 && dstOff >= 0 && dstOff + nbytes <= outOctets.Length && nbytes <= words.Length * 8 then
+            let mutable i = 0
+            while i < nbytes do
+                let wIdx = i >>> 3
+                let shift = (i &&& 7) * 8
+                outOctets.[dstOff + i] <- (words.[wIdx] >>> shift) &&& 255
+                i <- i + 1
+
+    let unpackWordsToView (words: int array) (nbytes: int) (outView: View<int>) (dstOff: int) : unit =
+        if nbytes > 0 && dstOff >= 0 && dstOff + nbytes <= View.length outView && nbytes <= words.Length * 8 then
+            let mutable i = 0
+            while i < nbytes do
+                let wIdx = i >>> 3
+                let shift = (i &&& 7) * 8
+                outView.[dstOff + i] <- (words.[wIdx] >>> shift) &&& 255
+                i <- i + 1
+
+    // Splits a colon-separated directory list (e.g. SSL_CERT_DIR="dir1:dir2") into outDirs.
+    // Fails closed with PlatTrustStoreEmpty on empty string or any empty segment (":a", "a:", "a::b"),
+    // and with PlatTrustStoreCapacityExceeded if more than outDirs.Length segments are present.
+    let splitColonPaths (raw: string) (outDirs: string array) : Result<int, PlatformError> =
+        let rawBytes = String.toBytes raw
+        let n = rawBytes.Length
+        if n = 0 then
+            Error PlatTrustStoreEmpty
+        elif outDirs.Length <= 0 then
+            Error PlatTrustStoreCapacityExceeded
+        else
+            let mutable count = 0
+            let mutable segStart = 0
+            let mutable i = 0
+            let mutable hasErr = false
+            let mutable errVal = PlatTrustStoreEmpty
+            while i <= n && not hasErr do
+                let atSep = if i = n then true else rawBytes.[i] = 58 // ':'
+                if atSep then
+                    let segLen = i - segStart
+                    if segLen <= 0 then
+                        hasErr <- true
+                        errVal <- PlatTrustStoreEmpty
+                    elif count >= outDirs.Length then
+                        hasErr <- true
+                        errVal <- PlatTrustStoreCapacityExceeded
+                    else
+                        let segBytes : int array = Array.zeroCreate segLen
+                        let mutable k = 0
+                        while k < segLen do
+                            segBytes.[k] <- rawBytes.[segStart + k] &&& 255
+                            k <- k + 1
+                        outDirs.[count] <- String.fromBytes segBytes
+                        count <- count + 1
+                        segStart <- i + 1
+                i <- i + 1
+            if hasErr then Error errVal
+            elif count = 0 then Error PlatTrustStoreEmpty
+            else Ok count

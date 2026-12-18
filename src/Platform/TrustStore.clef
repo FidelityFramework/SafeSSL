@@ -60,7 +60,25 @@ module TrustStore : gradeZero =
 
     type TrustAnchorBundle = {
         Anchors: ParsedCertificate array
+        AnchorDers: int array array
     }
+
+    type DecodedAnchor = {
+        Cert: ParsedCertificate
+        DerBytes: int array
+    }
+
+    let derOptNone : option<int array array> = None
+
+    let hasDuplicateDer (ders: int array array) (count: int) (cand: int array) : bool =
+        let candRo = View.asReadOnly (View.ofArray cand)
+        let mutable i = 0
+        let mutable found = false
+        while i < count && not found do
+            if ders.[i].Length = cand.Length && Octets.constantTimeEqual (View.asReadOnly (View.ofArray ders.[i])) candRo then
+                found <- true
+            i <- i + 1
+        found
 
     let lineEqualsArr (buf: ReadOnlyView<int>) (startPos: int) (lineLen: int) (pat: int array) : bool =
         if lineLen <> pat.Length || startPos < 0 || startPos + lineLen > View.length buf then false
@@ -82,14 +100,14 @@ module TrustStore : gradeZero =
             elif buf.[startPos + i] = 35 then true // '#' comment line (standard in /etc/ssl/certs/ca-certificates.crt)
             else false
 
-    let decodeAndVerifyAnchorBlock (opts: PolicyOptions) (pemBundle: ReadOnlyView<int>) (blockStart: int) (blockEnd: int) : Result<ParsedCertificate, PlatformError> =
+    let decodeAndVerifyAnchorBlock (opts: PolicyOptions) (pemBundle: ReadOnlyView<int>) (blockStart: int) (blockEnd: int) : Result<DecodedAnchor, PlatformError> =
         let blockLen = blockEnd - blockStart
         if blockLen <= 0 || blockLen > maxSingleCertPemBytes then
             Error PlatTrustStoreCorrupt
         else
             let blockSlice = View.slice blockStart (blockEnd - 1) pemBundle
             let derBuf : int array = Array.zeroCreate X509Parser.maxCertificateBytes
-            let res : Result<ParsedCertificate, PlatformError> =
+            let res : Result<DecodedAnchor, PlatformError> =
                 match PemCodec.pemDecodeInto blockSlice (View.asReadOnly (View.ofArray certLabelBytes)) (View.ofArray derBuf) with
                 | Error _ -> Error PlatTrustStoreCorrupt
                 | Ok derLen ->
@@ -103,7 +121,12 @@ module TrustStore : gradeZero =
                             if not (ChainValidator.isValidCaIssuer cert) then
                                 Error PlatTrustStoreCorrupt
                             else
-                                Ok cert
+                                let exactDer : int array = Array.zeroCreate derLen
+                                let mutable k = 0
+                                while k < derLen do
+                                    exactDer.[k] <- derBuf.[k] &&& 255
+                                    k <- k + 1
+                                Ok { Cert = cert; DerBytes = exactDer }
             Octets.zeroize (View.ofArray derBuf)
             res
 
@@ -122,6 +145,7 @@ module TrustStore : gradeZero =
             let mutable count = 0
             let mutable firstCertOpt : option<ParsedCertificate> = certOptNone
             let mutable anchorsOpt : option<ParsedCertificate array> = certArrOptNone
+            let mutable dersOpt : option<int array array> = derOptNone
             let mutable hasErr = false
             let mutable errVal : PlatformError = platErrDefault
             while pos < totalLen && not hasErr do
@@ -164,26 +188,31 @@ module TrustStore : gradeZero =
                             hasErr <- true
                             errVal <- PlatTrustStoreCorrupt
                         elif lineEqualsArr pemBundle lineStart lineLen endCertLine then
-                            if count >= maxTrustAnchors then
+                            match decodeAndVerifyAnchorBlock opts pemBundle blockStart nextPos with
+                            | Error pe ->
                                 hasErr <- true
-                                errVal <- PlatTrustStoreCapacityExceeded
-                            else
-                                match decodeAndVerifyAnchorBlock opts pemBundle blockStart nextPos with
-                                | Error pe ->
-                                    hasErr <- true
-                                    errVal <- pe
-                                | Ok cert ->
-                                    match anchorsOpt with
-                                    | None ->
-                                        let arr : ParsedCertificate array = Array.create maxTrustAnchors cert
-                                        firstCertOpt <- Some cert
-                                        anchorsOpt <- Some arr
-                                        count <- 1
-                                    | Some arr ->
-                                        arr.[count] <- cert
-                                        count <- count + 1
-                                    inBlock <- false
-                                    pos <- nextPos
+                                errVal <- pe
+                            | Ok dec ->
+                                match anchorsOpt, dersOpt with
+                                | None, _ ->
+                                    let arr : ParsedCertificate array = Array.create maxTrustAnchors dec.Cert
+                                    let dArr : int array array = Array.create maxTrustAnchors dec.DerBytes
+                                    firstCertOpt <- Some dec.Cert
+                                    anchorsOpt <- Some arr
+                                    dersOpt <- Some dArr
+                                    count <- 1
+                                | Some arr, Some dArr ->
+                                    if not (hasDuplicateDer dArr count dec.DerBytes) then
+                                        if count >= maxTrustAnchors then
+                                            hasErr <- true
+                                            errVal <- PlatTrustStoreCapacityExceeded
+                                        else
+                                            arr.[count] <- dec.Cert
+                                            dArr.[count] <- dec.DerBytes
+                                            count <- count + 1
+                                | _ -> ()
+                                inBlock <- false
+                                pos <- nextPos
                         else
                             pos <- nextPos
             if hasErr then Error errVal
@@ -193,39 +222,63 @@ module TrustStore : gradeZero =
                 elif count = 0 then
                     Error PlatTrustStoreEmpty
                 else
-                    match firstCertOpt, anchorsOpt with
-                    | Some firstCert, Some arr ->
+                    match firstCertOpt, anchorsOpt, dersOpt with
+                    | Some firstCert, Some arr, Some dArr ->
                         let trimmed : ParsedCertificate array = Array.create count firstCert
+                        let trimmedDers : int array array = Array.create count dArr.[0]
                         let mutable i = 0
                         while i < count do
                             trimmed.[i] <- arr.[i]
+                            trimmedDers.[i] <- dArr.[i]
                             i <- i + 1
-                        Ok { Anchors = trimmed }
+                        Ok { Anchors = trimmed; AnchorDers = trimmedDers }
                     | _ -> Error PlatTrustStoreEmpty
 
     let mergeTrustAnchorBundles (first: TrustAnchorBundle) (second: TrustAnchorBundle) : Result<TrustAnchorBundle, PlatformError> =
         let n1 = first.Anchors.Length
         let n2 = second.Anchors.Length
-        let total = n1 + n2
-        if total <= 0 then
+        if n1 + n2 <= 0 then
             Error PlatTrustStoreEmpty
-        elif total > maxTrustAnchors then
-            Error PlatTrustStoreCapacityExceeded
         elif n1 = 0 then
             Ok second
         elif n2 = 0 then
             Ok first
         else
-            let merged : ParsedCertificate array = Array.create total first.Anchors.[0]
+            let tmpCerts : ParsedCertificate array = Array.create maxTrustAnchors first.Anchors.[0]
+            let tmpDers : int array array = Array.create maxTrustAnchors first.AnchorDers.[0]
+            let mutable outCount = 0
+            let mutable overflow = false
             let mutable i = 0
-            while i < n1 do
-                merged.[i] <- first.Anchors.[i]
+            while i < n1 && not overflow do
+                if not (hasDuplicateDer tmpDers outCount first.AnchorDers.[i]) then
+                    if outCount >= maxTrustAnchors then overflow <- true
+                    else
+                        tmpCerts.[outCount] <- first.Anchors.[i]
+                        tmpDers.[outCount] <- first.AnchorDers.[i]
+                        outCount <- outCount + 1
                 i <- i + 1
             let mutable j = 0
-            while j < n2 do
-                merged.[n1 + j] <- second.Anchors.[j]
+            while j < n2 && not overflow do
+                if not (hasDuplicateDer tmpDers outCount second.AnchorDers.[j]) then
+                    if outCount >= maxTrustAnchors then overflow <- true
+                    else
+                        tmpCerts.[outCount] <- second.Anchors.[j]
+                        tmpDers.[outCount] <- second.AnchorDers.[j]
+                        outCount <- outCount + 1
                 j <- j + 1
-            Ok { Anchors = merged }
+            if overflow then
+                Error PlatTrustStoreCapacityExceeded
+            elif outCount <= 0 then
+                Error PlatTrustStoreEmpty
+            else
+                let merged : ParsedCertificate array = Array.create outCount tmpCerts.[0]
+                let mergedDers : int array array = Array.create outCount tmpDers.[0]
+                let mutable k = 0
+                while k < outCount do
+                    merged.[k] <- tmpCerts.[k]
+                    mergedDers.[k] <- tmpDers.[k]
+                    k <- k + 1
+                Ok { Anchors = merged; AnchorDers = mergedDers }
 
     let trustAnchorCount (bundle: TrustAnchorBundle) : int = bundle.Anchors.Length
 
