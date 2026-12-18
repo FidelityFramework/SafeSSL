@@ -53,6 +53,14 @@ let expect (tc: TestCounts) (name: string) (cond: bool) : unit =
 let emptyArr : int array = Array.zeroCreate 0
 let toRo (a: int array) : ReadOnlyView<int> = View.asReadOnly (View.ofArray a)
 
+let rec hsSlicesEqLoop (a: int array) (aOff: int) (b: int array) (bOff: int) (i: int) (len: int) : bool =
+    if i >= len then true
+    elif (a.[aOff + i] &&& 255) <> (b.[bOff + i] &&& 255) then false
+    else hsSlicesEqLoop a aOff b bOff (i + 1) len
+
+let hsSlicesEqual (a: int array) (aOff: int) (b: int array) (bOff: int) (len: int) : bool =
+    len >= 0 && aOff >= 0 && bOff >= 0 && aOff + len <= a.Length && bOff + len <= b.Length && hsSlicesEqLoop a aOff b bOff 0 len
+
 let hexDigit (n: int) : string =
     if n = 0 then "0" elif n = 1 then "1" elif n = 2 then "2" elif n = 3 then "3"
     elif n = 4 then "4" elif n = 5 then "5" elif n = 6 then "6" elif n = 7 then "7"
@@ -725,6 +733,99 @@ let runLoopbackSuite (tc: TestCounts) : unit =
                 r
             | _ -> false
         expect "fault.hrrTamperedCookieAlert47AndRetired" okHrrBadCookie
+
+        // 8c. SafeSSL#37 Item 5: RFC 8446 §4.1.4 cookie-only HelloRetryRequest (without key_share) preserves CH1 key_share verbatim!
+        let okCookieOnlyHrr =
+            match Handshake.createClientConnection defOpts false (toRo [ 0x1302 ]) (toRo [ Tls13.groupX25519MlKem768 ]) (toRo [ 0x0905 ]) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchors, tNow, toRo sniPq)) NoIdentity None,
+                  Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo hrrCookie) None with
+            | Ok c, Ok s ->
+                let r =
+                    match Handshake.clientStartHandshakeInto c (toRo (makePattern 165 32)) (toRo (makePattern 166 32)) (View.ofArray (makePattern 167 96)) (View.ofArray f1) with
+                    | Ok ch1Len when ch1Len > 5 ->
+                        match HandshakeCodec.parseClientHello defOpts (View.slice 5 (ch1Len - 1) (toRo f1)) with
+                        | Ok pch1 ->
+                            // Server matches X25519MLKEM768 key_share, has hrrCookie configured -> emits cookie-only HRR (no key_share!)
+                            match feedAllRecords s f1 ch1Len (makePattern 168 32) (makePattern 169 32) f2 app1 with
+                            | Ok (hrrRecLen, _, _, _, _) when Handshake.connHrrCount s = 1 && hrrRecLen > 5 ->
+                                match HandshakeCodec.parseServerHello defOpts (View.slice 5 (hrrRecLen - 1) (toRo f2)) with
+                                | Ok phrr when phrr.IsHelloRetryRequest && not phrr.HasKeyShare && phrr.SelectedGroup = 0 && phrr.HasCookie ->
+                                    // Client echoes cookie AND reuses CH1 key_share verbatim in CH2
+                                    match feedAllRecords c f2 hrrRecLen (makePattern 168 32) (makePattern 170 96) f3 app1 with
+                                    | Ok (ch2Len, _, _, _, _) when Handshake.connHrrCount c = 1 && ch2Len > 5 ->
+                                        match HandshakeCodec.parseClientHello defOpts (View.slice 5 (ch2Len - 1) (toRo f3)) with
+                                        | Ok pch2 when pch2.HasCookie
+                                                       && pch2.HasMatchingKeyShare
+                                                       && pch2.KeyShareLength = pch1.KeyShareLength
+                                                       && hsSlicesEqual f1 (5 + pch1.KeyShareOffset) f3 (5 + pch2.KeyShareOffset) pch1.KeyShareLength
+                                                       && hsSlicesEqual f3 (5 + pch2.CookieOffset) hrrCookie 0 hrrCookie.Length ->
+                                            match feedAllRecords s f3 ch2Len (makePattern 168 32) (makePattern 171 64) f2 app1 with
+                                            | Ok (shFlightLen, _, _, _, _) ->
+                                                match feedAllRecords c f2 shFlightLen (makePattern 168 32) (Array.zeroCreate 0) f3 app1 with
+                                                | Ok (cfLen, _, cd, _, _) when cd ->
+                                                    match feedAllRecords s f3 cfLen (makePattern 168 32) (Array.zeroCreate 0) f1 app1 with
+                                                    | Ok (_, _, sd, _, _) ->
+                                                        sd && Handshake.connSelectedGroup c = Tls13.groupX25519MlKem768 && Handshake.connHrrCount c = 1 && Handshake.connHrrCount s = 1
+                                                    | Error _ -> false
+                                                | _ -> false
+                                            | Error _ -> false
+                                        | _ -> false
+                                    | _ -> false
+                                | _ -> false
+                            | _ -> false
+                        | Error _ -> false
+                    | _ -> false
+                Handshake.retireConnection c
+                Handshake.retireConnection s
+                r
+            | _ -> false
+        expect "loopback.cookieOnlyHrrPreservesKeyShareAndCompletes" okCookieOnlyHrr
+
+        // 8d. SafeSSL#37: Cookie-only HRR when client offers [X25519MLKEM768; ML-KEM-1024] with non-preferred initial key_share = ML-KEM-1024
+        let okCookieOnlyNonPref =
+            match Handshake.createClientConnection defOpts false (toRo [ 0x1302 ]) (toRo hrrCliGroups) (toRo [ 0x0906 ]) Tls13.groupMlKem1024 (toRo sniCnsa) (toRo emptyArr) (AuthX509 (anchors, tNow, toRo sniCnsa)) NoIdentity None,
+                  Handshake.createServerConnection cnsaOpts false (toRo emptyArr) false srv87Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo hrrCookie) None with
+            | Ok c, Ok s ->
+                let r =
+                    match Handshake.clientStartHandshakeInto c (toRo (makePattern 175 32)) (toRo (makePattern 176 32)) (View.ofArray (makePattern 177 64)) (View.ofArray f1) with
+                    | Ok ch1Len when ch1Len > 5 ->
+                        match HandshakeCodec.parseClientHelloWithFilter defOpts (toRo emptyArr) (toRo [ Tls13.groupMlKem1024 ]) (View.slice 5 (ch1Len - 1) (toRo f1)) with
+                        | Ok pch1 ->
+                            // CNSA-2.0 server picks ML-KEM-1024 (matches CH1!) and sends cookie-only HRR (no key_share!)
+                            match feedAllRecords s f1 ch1Len (makePattern 178 32) (makePattern 179 32) f2 app1 with
+                            | Ok (hrrRecLen, _, _, _, _) when Handshake.connHrrCount s = 1 && hrrRecLen > 5 ->
+                                match HandshakeCodec.parseServerHello cnsaOpts (View.slice 5 (hrrRecLen - 1) (toRo f2)) with
+                                | Ok phrr when phrr.IsHelloRetryRequest && not phrr.HasKeyShare && phrr.SelectedGroup = 0 && phrr.HasCookie ->
+                                    match feedAllRecords c f2 hrrRecLen (makePattern 178 32) (makePattern 180 64) f3 app1 with
+                                    | Ok (ch2Len, _, _, _, _) when Handshake.connHrrCount c = 1 && ch2Len > 5 ->
+                                        match HandshakeCodec.parseClientHelloWithFilter defOpts (toRo emptyArr) (toRo [ Tls13.groupMlKem1024 ]) (View.slice 5 (ch2Len - 1) (toRo f3)) with
+                                        | Ok pch2 when pch2.HasCookie
+                                                       && pch2.HasMatchingKeyShare
+                                                       && pch2.SelectedGroup = Tls13.groupMlKem1024
+                                                       && pch2.KeyShareLength = 1568
+                                                       && pch2.KeyShareLength = pch1.KeyShareLength
+                                                       && hsSlicesEqual f1 (5 + pch1.KeyShareOffset) f3 (5 + pch2.KeyShareOffset) pch1.KeyShareLength
+                                                       && hsSlicesEqual f3 (5 + pch2.CookieOffset) hrrCookie 0 hrrCookie.Length ->
+                                            match feedAllRecords s f3 ch2Len (makePattern 178 32) (makePattern 181 32) f2 app1 with
+                                            | Ok (shFlightLen, _, _, _, _) ->
+                                                match feedAllRecords c f2 shFlightLen (makePattern 178 32) (Array.zeroCreate 0) f3 app1 with
+                                                | Ok (cfLen, _, cd, _, _) when cd ->
+                                                    match feedAllRecords s f3 cfLen (makePattern 178 32) (Array.zeroCreate 0) f1 app1 with
+                                                    | Ok (_, _, sd, _, _) ->
+                                                        sd && Handshake.connSelectedGroup c = Tls13.groupMlKem1024 && Handshake.connHrrCount c = 1 && Handshake.connHrrCount s = 1
+                                                    | Error _ -> false
+                                                | _ -> false
+                                            | Error _ -> false
+                                        | _ -> false
+                                    | _ -> false
+                                | _ -> false
+                            | _ -> false
+                        | Error _ -> false
+                    | _ -> false
+                Handshake.retireConnection c
+                Handshake.retireConnection s
+                r
+            | _ -> false
+        expect "loopback.cookieOnlyHrrNonPreferredInitialGroupCompletes" okCookieOnlyNonPref
 
         // 9. Mutual TLS (mTLS): RFC 8446 §4.3.2 requires empty certificate_request_context on initial handshake
         let okMtlsValid =
@@ -2443,7 +2544,7 @@ let main (args: string array) : int =
     else
         let tc = { Passed = 0; Failed = 0 }
         runLoopbackSuite tc
-        let expected = 46
+        let expected = 48
         let p = tc.Passed
         let f = tc.Failed
         Console.writeln $"Tls13HandshakeTests: {p} passed, {f} failed, expected={expected}"

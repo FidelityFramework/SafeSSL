@@ -18,7 +18,7 @@ if [[ ! -x "$BIN" ]]; then
 fi
 
 PASS=0
-EXPECTED=41
+EXPECTED=42
 
 sym_of_suffix() {
     local suf="$1"
@@ -69,13 +69,22 @@ echo "PASS [elf_octets_zeroize_indexed_store]"
 
 RET_KS_FN="$(sym_of_suffix retireKeyShareSecret)"
 MOD_PFX="${RET_KS_FN%_retireKeyShareSecret}"
-GEN_KS_FN="${MOD_PFX}_generateClientKeyShare"
+DEFWIPE_KS_FN="${MOD_PFX}_defaultKsSecWipe"
+GEN_KS_FN="${MOD_PFX}_generateClientKeyShareWithWipe"
 ENC_KS_FN="${MOD_PFX}_encapsulateServerKeyShare"
 DECAP_FN="${MOD_PFX}_decapsulateClientKeyShare"
 SIGN_CV_FN="${MOD_PFX}_signCertificateVerifyPqInto"
 SIGN_FNDSA_FN="${MOD_PFX}_signCertificateVerifyFnDsaInto"
 VER_CV_FN="${MOD_PFX}_verifyCertificateVerifyPq"
 EMPTY_BUF_FN="${MOD_PFX}_emptyOctetBuf"
+
+llvm-objdump -d --disassemble-symbols="$DEFWIPE_KS_FN" "$BIN" > "$WORKDIR/defwipe_ks.txt"
+if ! grep -Eq "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/defwipe_ks.txt"; then
+    echo "FAIL [elf_defaultKsSecWipe_calls_zeroize]: missing <${ZERO_FN}> in $DEFWIPE_KS_FN" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+echo "PASS [elf_defaultKsSecWipe_calls_zeroize]"
 
 EXACT_GEN_KS=1
 llvm-objdump -d --disassemble-symbols="$GEN_KS_FN" "$BIN" > "$WORKDIR/gen_ks.txt"
@@ -99,9 +108,9 @@ echo "PASS [elf_encapsulateServerKeyShare_erases_entropy]"
 
 EXACT_RET_KS=2
 llvm-objdump -d --disassemble-symbols="$RET_KS_FN" "$BIN" > "$WORKDIR/ret_ks.txt"
-RET_KS_CALLS="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/ret_ks.txt" || true)"
+RET_KS_CALLS="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/ret_ks.txt" || true)"
 if [[ "$RET_KS_CALLS" -ne "$EXACT_RET_KS" ]]; then
-    echo "FAIL [elf_retireKeyShareSecret_2_calls]: expected ==$EXACT_RET_KS <${ZERO_FN}> in $RET_KS_FN, got $RET_KS_CALLS" >&2
+    echo "FAIL [elf_retireKeyShareSecret_2_calls]: expected ==$EXACT_RET_KS WipeBuf/zeroize in $RET_KS_FN, got $RET_KS_CALLS" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -470,6 +479,7 @@ int main(int argc, char **argv) {
 }
 EOF
 "$CC_BIN" -O2 "$WORKDIR/ossl_hscodec_oracle.c" -o "$WORKDIR/ossl_hscodec_oracle" -lssl -lcrypto
+echo "OSSL_HELPER_BIN_SHA256=$(sha256sum "$WORKDIR/ossl_hscodec_oracle" | awk '{print $1}')"
 echo "HELPER_OPENSSL_VERSION=$("$WORKDIR/ossl_hscodec_oracle" version)"
 
 # 4. Bidirectional live OpenSSL 4.1.1 NATIVE X25519MLKEM768 + ML-KEM-1024 + ML-KEM-768 cross-interop (6 checks)

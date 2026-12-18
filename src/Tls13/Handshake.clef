@@ -1578,28 +1578,46 @@ module Handshake : gradeZero =
         (conn: TlsConnection)
         (kexEntropy: View<int>)
         (isCh2: bool)
+        (reuseKsPayload: ReadOnlyView<int>)
         (outWire: View<int>) : Result<int, HandshakeError> =
-        // Retire any previous unconsumed client key-share secret before generating a new one
-        match conn.ActiveClientKsSecOpt with
-        | Some oldSec -> HandshakeCodec.retireKeyShareSecret oldSec
-        | None -> ()
-        conn.ActiveClientKsSecOpt <- None
+        let reuseKs = View.length reuseKsPayload > 0
+        if not reuseKs then
+            // Retire any previous unconsumed client key-share secret before generating a new one
+            match conn.ActiveClientKsSecOpt with
+            | Some oldSec -> HandshakeCodec.retireKeyShareSecret oldSec
+            | None -> ()
+            conn.ActiveClientKsSecOpt <- None
 
         match HandshakeCodec.keyShareClientLength conn.ActiveKsGroup with
         | Error ce -> Error (HsCodecErr ce)
         | Ok ksShareLen ->
             let needEnt = if conn.ActiveKsGroup = Tls13.groupX25519MlKem768 then 96 else 64
             let ksShareBuf : int array = Array.zeroCreate ksShareLen
-            let ksRes : Result<PqKeyShareSecret, HandshakeCodecError> =
-                if View.length kexEntropy < needEnt then Error HsBufferTooSmall
-                elif isAllZeroMutView kexEntropy needEnt then Error HsInvalidKeyShare
-                else HandshakeCodec.generateClientKeyShareWithWipe conn.WipeBuf conn.Opts conn.ActiveKsGroup (View.slice 0 (needEnt - 1) kexEntropy) (View.ofArray ksShareBuf)
-            match ksRes with
-            | Error ce ->
-                conn.WipeBuf ksShareBuf
-                Error (HsCodecErr ce)
-            | Ok ksSec ->
-                conn.ActiveClientKsSecOpt <- Some ksSec
+            let ksReadyRes : Result<unit, HandshakeError> =
+                if reuseKs then
+                    if View.length reuseKsPayload <> ksShareLen then
+                        Error (HsCodecErr HsInvalidKeyShare)
+                    else
+                        match conn.ActiveClientKsSecOpt with
+                        | Some _ ->
+                            copyRoRangeToArr reuseKsPayload 0 ksShareBuf 0 ksShareLen
+                            Ok ()
+                        | None -> Error HsUnexpectedMessage
+                else
+                    let ksRes : Result<PqKeyShareSecret, HandshakeCodecError> =
+                        if View.length kexEntropy < needEnt then Error HsBufferTooSmall
+                        elif isAllZeroMutView kexEntropy needEnt then Error HsInvalidKeyShare
+                        else HandshakeCodec.generateClientKeyShareWithWipe conn.WipeBuf conn.Opts conn.ActiveKsGroup (View.slice 0 (needEnt - 1) kexEntropy) (View.ofArray ksShareBuf)
+                    match ksRes with
+                    | Error ce ->
+                        conn.WipeBuf ksShareBuf
+                        Error (HsCodecErr ce)
+                    | Ok ksSec ->
+                        conn.ActiveClientKsSecOpt <- Some ksSec
+                        Ok ()
+            match ksReadyRes with
+            | Error e -> Error e
+            | Ok () ->
                 let suitesRo = View.slice 0 (conn.OfferSuitesLen - 1) (View.asReadOnly (View.ofArray conn.OfferSuites))
                 let groupsRo = View.slice 0 (conn.OfferGroupsLen - 1) (View.asReadOnly (View.ofArray conn.OfferGroups))
                 let sigsRo = View.slice 0 (conn.OfferSigsLen - 1) (View.asReadOnly (View.ofArray conn.OfferSigs))
@@ -1811,7 +1829,7 @@ module Handshake : gradeZero =
                 let sidLen = View.length sessionId
                 conn.SessionIdLen <- sidLen
                 copyRoToArr sessionId conn.SessionIdBuf sidLen
-                match buildAndEmitClientHelloCore conn kexEntropy false outWire with
+                match buildAndEmitClientHelloCore conn kexEntropy false (emptyOctets ()) outWire with
                 | Ok n -> Ok n
                 | Error e -> failWithAlert conn e
         Octets.zeroize kexEntropy
@@ -1844,8 +1862,9 @@ module Handshake : gradeZero =
                 while si < conn.OfferSuitesLen do
                     if conn.OfferSuites.[si] = shSuiteCode then suiteOffered <- true
                     si <- si + 1
-                // Verify ServerHello group was actually offered in ClientHello
-                let mutable groupOffered = false
+                // Verify ServerHello group was actually offered in ClientHello (cookie-only HRR omits key_share)
+                let isCookieOnlyHrr = psh.IsHelloRetryRequest && not psh.HasKeyShare && psh.HasCookie
+                let mutable groupOffered = isCookieOnlyHrr
                 let mutable gi = 0
                 while gi < conn.OfferGroupsLen do
                     if conn.OfferGroups.[gi] = psh.SelectedGroup then groupOffered <- true
@@ -1856,13 +1875,16 @@ module Handshake : gradeZero =
                     // RFC 8446 §4.1.4: at most ONE HelloRetryRequest per handshake!
                     if conn.HrrCount > 0 || (match conn.Phase with | PhaseWaitServerHelloAfterHrr -> true | _ -> false) then
                         Error HsDuplicateHrr
-                    elif psh.SelectedGroup = conn.ActiveKsGroup then
+                    elif psh.HasKeyShare && psh.SelectedGroup = conn.ActiveKsGroup then
                         // RFC 8446 §4.2.8: HRR selecting an already-offered key_share group MUST abort with illegal_parameter (47)
                         Error HsHrrSuiteOrGroupMismatch
+                    elif not psh.HasKeyShare && not psh.HasCookie then
+                        Error HsHrrSuiteOrGroupMismatch
                     else
+                        let nextGroup = if psh.HasKeyShare then psh.SelectedGroup else conn.ActiveKsGroup
                         conn.HrrCount <- 1
                         conn.SelectedSuite <- psh.SelectedSuite
-                        conn.SelectedGroup <- psh.SelectedGroup
+                        conn.SelectedGroup <- nextGroup
                         conn.SuiteNegotiated <- true
                         if psh.SuiteWarningTag <> "" then conn.WarningTag <- psh.SuiteWarningTag
                         if psh.HasCookie then
@@ -1885,19 +1907,35 @@ module Handshake : gradeZero =
                                                 match KeySchedule.transcriptUpdate ts msgRo with
                                                 | Error ke -> Error (HsKeyScheduleErr ke)
                                                 | Ok () -> Ok ()
+                                    let ch2Res : Result<int, HandshakeError> =
+                                        match tsResCookie with
+                                        | Error e ->
+                                            KeySchedule.retireTranscript ts
+                                            Error e
+                                        | Ok () ->
+                                            conn.TranscriptOpt <- Some ts
+                                            conn.ActiveKsGroup <- nextGroup
+                                            let ch2Dst = View.slice outOff (View.length outFlight - 1) outFlight
+                                            if isCookieOnlyHrr then
+                                                // RFC 8446 §4.1.2 / §4.1.4: cookie-only HRR preserves CH1 key_share verbatim for conn.ActiveKsGroup
+                                                let activeGrpArr : int array = [ conn.ActiveKsGroup ]
+                                                match HandshakeCodec.parseClientHelloWithFilter conn.Opts (emptyOctets ()) (View.asReadOnly (View.ofArray activeGrpArr)) ch1Ro with
+                                                | Error ce -> Error (HsCodecErr ce)
+                                                | Ok pch1 ->
+                                                    if not pch1.HasMatchingKeyShare || pch1.SelectedGroup <> conn.ActiveKsGroup || pch1.KeyShareLength <= 0 then
+                                                        Error HsHrrSuiteOrGroupMismatch
+                                                    else
+                                                        let reuseKsRo = View.slice pch1.KeyShareOffset (pch1.KeyShareOffset + pch1.KeyShareLength - 1) ch1Ro
+                                                        match buildAndEmitClientHelloCore conn kexEntropy true reuseKsRo ch2Dst with
+                                                        | Error e -> Error e
+                                                        | Ok ch2Written -> Ok (outOff + ch2Written)
+                                            else
+                                                match buildAndEmitClientHelloCore conn kexEntropy true (emptyOctets ()) ch2Dst with
+                                                | Error e -> Error e
+                                                | Ok ch2Written -> Ok (outOff + ch2Written)
                                     conn.Ch1Len <- 0
                                     Octets.zeroize (View.ofArray conn.Ch1Buf)
-                                    match tsResCookie with
-                                    | Error e ->
-                                        KeySchedule.retireTranscript ts
-                                        Error e
-                                    | Ok () ->
-                                        conn.TranscriptOpt <- Some ts
-                                        conn.ActiveKsGroup <- psh.SelectedGroup
-                                        let ch2Dst = View.slice outOff (View.length outFlight - 1) outFlight
-                                        match buildAndEmitClientHelloCore conn kexEntropy true ch2Dst with
-                                        | Error e -> Error e
-                                        | Ok ch2Written -> Ok (outOff + ch2Written)
+                                    ch2Res
                         else
                             conn.HrrCookieEchoLen <- 0
                             match KeySchedule.createTranscript conn.Opts psh.SelectedSuite with
@@ -1922,9 +1960,9 @@ module Handshake : gradeZero =
                                     Error e
                                 | Ok () ->
                                     conn.TranscriptOpt <- Some ts
-                                    conn.ActiveKsGroup <- psh.SelectedGroup
+                                    conn.ActiveKsGroup <- nextGroup
                                     let ch2Dst = View.slice outOff (View.length outFlight - 1) outFlight
-                                    match buildAndEmitClientHelloCore conn kexEntropy true ch2Dst with
+                                    match buildAndEmitClientHelloCore conn kexEntropy true (emptyOctets ()) ch2Dst with
                                     | Error e -> Error e
                                     | Ok ch2Written -> Ok (outOff + ch2Written)
                 else
@@ -2423,13 +2461,14 @@ module Handshake : gradeZero =
                 elif conn.IsQuic && not alpnSelected then
                     // RFC 9001 §8.1: QUIC requires ALPN match -> no_application_protocol (alert 120)
                     Error HsNoApplicationProtocol
-                elif not pch.HasMatchingKeyShare then
+                elif not pch.HasMatchingKeyShare || (not isCh2 && conn.ServerHrrCookieLen > 0) then
                     if conn.HrrCount > 0 then Error HsDuplicateHrr
                     else
                         let ckRo =
                             if conn.ServerHrrCookieLen > 0 then View.slice 0 (conn.ServerHrrCookieLen - 1) (View.asReadOnly (View.ofArray conn.ServerHrrCookieBuf))
                             else emptyOctets ()
-                        match HandshakeCodec.encodeHelloRetryRequestInto conn.Opts sidRo pch.SelectedSuite pch.SelectedGroup ckRo (View.ofArray conn.WorkBuf) with
+                        let hrrGroup = if pch.HasMatchingKeyShare then 0 else pch.SelectedGroup
+                        match HandshakeCodec.encodeHelloRetryRequestInto conn.Opts sidRo pch.SelectedSuite hrrGroup ckRo (View.ofArray conn.WorkBuf) with
                         | Error ce -> Error (HsCodecErr ce)
                         | Ok hrrEnc ->
                             if hrrEnc.WarningTag <> "" then conn.WarningTag <- hrrEnc.WarningTag

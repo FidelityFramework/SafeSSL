@@ -120,6 +120,7 @@ type ParsedServerHello = {
     SelectedSuite: TlsCipherSuite
     SuiteAdmission: AdmissionOutcome
     SuiteWarningTag: string
+    HasKeyShare: bool
     SelectedGroup: int
     GroupAdmission: AdmissionOutcome
     KeyShareOffset: int
@@ -671,6 +672,7 @@ module HandshakeCodec : gradeZero =
         || code = 0x0804 || code = 0x0805 || code = 0x0806
         || code = 0x0807 || code = 0x0808
         || code = 0x0809 || code = 0x080A || code = 0x080B
+        || code = 0x081A || code = 0x081B || code = 0x081C
         || code = 0x0201 || code = 0x0203
 
     let signatureSchemeToWireCode (alg: PqSignatureAlg) : int =
@@ -2383,7 +2385,7 @@ module HandshakeCodec : gradeZero =
         (outMsg: View<int>) : Result<EncodedHelloResult, HandshakeCodecError> =
         let sidLen = View.length sessionIdEcho
         let ckLen = View.length cookieOpt
-        if sidLen > 32 then
+        if sidLen > 32 || (selectedGroup = 0 && ckLen = 0) then
             Octets.zeroize outMsg
             Error HsIllegalParameter
         elif not (Octets.allOctetsValid sessionIdEcho) || not (Octets.allOctetsValid cookieOpt) then
@@ -2391,62 +2393,69 @@ module HandshakeCodec : gradeZero =
             Error HsInvalidOctet
         else
             let suiteCode = RecordLayer.cipherSuiteWireCode suite
-            match admitSuiteCode opts suiteCode, admitNamedGroup opts selectedGroup with
-            | Error e, _ ->
+            match admitSuiteCode opts suiteCode with
+            | Error e ->
                 Octets.zeroize outMsg
                 Error e
-            | _, Error e ->
-                Octets.zeroize outMsg
-                Error e
-            | Ok (_, suiteAdm), Ok _ ->
-                let cookieExtSize = if ckLen > 0 then 4 + 2 + ckLen else 0
-                let extTotalLen = (4 + 2) + (4 + 2) + cookieExtSize
-                let bodyLen = 2 + 32 + 1 + sidLen + 2 + 1 + 2 + extTotalLen
-                let totalLen = 4 + bodyLen
-                if extTotalLen > 65535 || bodyLen > 16777215 then
+            | Ok (_, suiteAdm) ->
+                let grpCheck : Result<AdmissionOutcome, HandshakeCodecError> =
+                    if selectedGroup = 0 then Ok suiteAdm
+                    else admitNamedGroup opts selectedGroup
+                match grpCheck with
+                | Error e ->
                     Octets.zeroize outMsg
-                    Error HsIllegalParameter
-                elif View.length outMsg < totalLen then
-                    Octets.zeroize outMsg
-                    Error HsBufferTooSmall
-                else
-                    outMsg.[0] <- HS_SERVER_HELLO
-                    writeU24BE outMsg 1 bodyLen
-                    let mutable pos = 4
-                    writeU16BE outMsg pos TLS_LEGACY_VERSION
-                    pos <- pos + 2
-                    copyArrIntoView hrrMagicRandom outMsg pos 32
-                    pos <- pos + 32
-                    outMsg.[pos] <- sidLen
-                    pos <- pos + 1
-                    copyViewInto sessionIdEcho outMsg pos
-                    pos <- pos + sidLen
-                    writeU16BE outMsg pos suiteCode
-                    pos <- pos + 2
-                    outMsg.[pos] <- 0
-                    pos <- pos + 1
-                    writeU16BE outMsg pos extTotalLen
-                    pos <- pos + 2
-                    writeU16BE outMsg pos EXT_SUPPORTED_VERSIONS
-                    writeU16BE outMsg (pos + 2) 2
-                    writeU16BE outMsg (pos + 4) TLS_VERSION_13
-                    pos <- pos + 6
-                    writeU16BE outMsg pos EXT_KEY_SHARE
-                    writeU16BE outMsg (pos + 2) 2
-                    writeU16BE outMsg (pos + 4) selectedGroup
-                    pos <- pos + 6
-                    if ckLen > 0 then
-                        writeU16BE outMsg pos EXT_COOKIE
-                        writeU16BE outMsg (pos + 2) (2 + ckLen)
-                        writeU16BE outMsg (pos + 4) ckLen
+                    Error e
+                | Ok _ ->
+                    let ksExtSize = if selectedGroup <> 0 then 4 + 2 else 0
+                    let cookieExtSize = if ckLen > 0 then 4 + 2 + ckLen else 0
+                    let extTotalLen = (4 + 2) + ksExtSize + cookieExtSize
+                    let bodyLen = 2 + 32 + 1 + sidLen + 2 + 1 + 2 + extTotalLen
+                    let totalLen = 4 + bodyLen
+                    if extTotalLen > 65535 || bodyLen > 16777215 then
+                        Octets.zeroize outMsg
+                        Error HsIllegalParameter
+                    elif View.length outMsg < totalLen then
+                        Octets.zeroize outMsg
+                        Error HsBufferTooSmall
+                    else
+                        outMsg.[0] <- HS_SERVER_HELLO
+                        writeU24BE outMsg 1 bodyLen
+                        let mutable pos = 4
+                        writeU16BE outMsg pos TLS_LEGACY_VERSION
+                        pos <- pos + 2
+                        copyArrIntoView hrrMagicRandom outMsg pos 32
+                        pos <- pos + 32
+                        outMsg.[pos] <- sidLen
+                        pos <- pos + 1
+                        copyViewInto sessionIdEcho outMsg pos
+                        pos <- pos + sidLen
+                        writeU16BE outMsg pos suiteCode
+                        pos <- pos + 2
+                        outMsg.[pos] <- 0
+                        pos <- pos + 1
+                        writeU16BE outMsg pos extTotalLen
+                        pos <- pos + 2
+                        writeU16BE outMsg pos EXT_SUPPORTED_VERSIONS
+                        writeU16BE outMsg (pos + 2) 2
+                        writeU16BE outMsg (pos + 4) TLS_VERSION_13
                         pos <- pos + 6
-                        copyViewInto cookieOpt outMsg pos
-                        pos <- pos + ckLen
-                    Ok {
-                        BytesWritten = pos
-                        Admission = suiteAdm
-                        WarningTag = Symmetric.warningCodeString suiteAdm.Warning
-                    }
+                        if selectedGroup <> 0 then
+                            writeU16BE outMsg pos EXT_KEY_SHARE
+                            writeU16BE outMsg (pos + 2) 2
+                            writeU16BE outMsg (pos + 4) selectedGroup
+                            pos <- pos + 6
+                        if ckLen > 0 then
+                            writeU16BE outMsg pos EXT_COOKIE
+                            writeU16BE outMsg (pos + 2) (2 + ckLen)
+                            writeU16BE outMsg (pos + 4) ckLen
+                            pos <- pos + 6
+                            copyViewInto cookieOpt outMsg pos
+                            pos <- pos + ckLen
+                        Ok {
+                            BytesWritten = pos
+                            Admission = suiteAdm
+                            WarningTag = Symmetric.warningCodeString suiteAdm.Warning
+                        }
 
     let parseServerHello (opts: PolicyOptions) (msg: ReadOnlyView<int>) : Result<ParsedServerHello, HandshakeCodecError> =
         match parseHandshakeHeader msg with
@@ -2564,8 +2573,29 @@ module HandshakeCodec : gradeZero =
                                         | None ->
                                             if not hasSv13 then
                                                 Error HsProtocolVersionRejected
-                                            elif not hasKs then
+                                            elif not hasKs && (not isHrr || not hasCookie) then
                                                 Error HsMissingExtension
+                                            elif not hasKs then
+                                                // RFC 8446 §4.1.4: cookie-only HelloRetryRequest (no key_share extension)
+                                                Ok {
+                                                    IsHelloRetryRequest = true
+                                                    RandomOffset = randOff
+                                                    SessionIdOffset = sidOff
+                                                    SessionIdLength = sidLen
+                                                    SelectedSuite = selSuite
+                                                    SuiteAdmission = suiteAdm
+                                                    SuiteWarningTag = Symmetric.warningCodeString suiteAdm.Warning
+                                                    HasKeyShare = false
+                                                    SelectedGroup = 0
+                                                    GroupAdmission = suiteAdm
+                                                    KeyShareOffset = 0
+                                                    KeyShareLength = 0
+                                                    HasCookie = true
+                                                    CookieOffset = ckOff
+                                                    CookieLength = ckLen
+                                                    HasPreSharedKey = false
+                                                    SelectedPskIdentity = 0
+                                                }
                                             else
                                                 match admitNamedGroup opts selGroup, keyShareServerLength selGroup with
                                                 | Error e, _ -> Error e
@@ -2582,6 +2612,7 @@ module HandshakeCodec : gradeZero =
                                                             SelectedSuite = selSuite
                                                             SuiteAdmission = suiteAdm
                                                             SuiteWarningTag = Symmetric.warningCodeString suiteAdm.Warning
+                                                            HasKeyShare = true
                                                             SelectedGroup = selGroup
                                                             GroupAdmission = grpAdm
                                                             KeyShareOffset = ksOff
