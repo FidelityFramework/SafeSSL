@@ -18,7 +18,7 @@ if [[ ! -x "$BIN" ]]; then
 fi
 
 PASS=0
-EXPECTED=29
+EXPECTED=31
 
 sym_of_suffix() {
     local suf="$1"
@@ -37,8 +37,9 @@ assert_exact() {
     echo "PASS [$name]"
 }
 
+OSSL_CLI_VER="$("$OPENSSL_BIN" version)"
 echo "OPENSSL_BIN=$OPENSSL_BIN"
-"$OPENSSL_BIN" version
+echo "$OSSL_CLI_VER"
 
 # 1. Strict Zone A / libc-only linkage check on SafeSSL.Tls13KeyScheduleTests (zero libcrypto/libssl!)
 readelf -d "$BIN" | grep "(NEEDED)" > "$WORKDIR/needed.txt"
@@ -65,15 +66,16 @@ echo "PASS [elf_octets_zeroize_indexed_store]"
 
 ZEARLY_FN="$(sym_of_suffix zeroizeEarlySecrets)"
 MOD_PFX="${ZEARLY_FN%_zeroizeEarlySecrets}"
+DEFWIPE_FN="${MOD_PFX}_defaultKsWipe"
 ZHS_FN="${MOD_PFX}_zeroizeHandshakeSecrets"
 ZMS_FN="${MOD_PFX}_zeroizeMasterAndAppSecrets"
 ZSCR_FN="${MOD_PFX}_zeroizeScratch"
 ADV_HS_FN="${MOD_PFX}_advanceToHandshakeSecret"
 ADV_MS_FN="${MOD_PFX}_advanceToMasterSecret"
 ADV_RES_FN="${MOD_PFX}_deriveResumptionMasterSecret"
-RATCHET_FN="${MOD_PFX}_ratchetApplicationTrafficSecret"
-FIN_FN="${MOD_PFX}_computeFinishedVerifyDataInternal"
-VFIN_FN="${MOD_PFX}_verifyFinishedVerifyDataInternal"
+RATCHET_FN="${MOD_PFX}_ratchetAppSecretWithLabel"
+FIN_FN="${MOD_PFX}_computeFinishedVerifyDataWithWipe"
+VFIN_FN="${MOD_PFX}_verifyFinishedVerifyDataWithWipe"
 RET_TS_FN="${MOD_PFX}_retireTranscript"
 EMPTY_FN="${MOD_PFX}_emptyOctets"
 SHA384_INTO_FN="$(sym_of_suffix sha384Into)"
@@ -81,11 +83,19 @@ SHA384_Z_FN="${SHA384_INTO_FN%_sha384Into}_zeroizeState"
 SHA256_INTO_FN="$(sym_of_suffix hashViewInto)"
 SHA256_Z_FN="${SHA256_INTO_FN%_hashViewInto}_zeroizeState"
 
+llvm-objdump -d --disassemble-symbols="$DEFWIPE_FN" "$BIN" > "$WORKDIR/defwipe_fn.txt"
+if ! grep -Eq "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/defwipe_fn.txt"; then
+    echo "FAIL [elf_defaultKsWipe_calls_zeroize]: missing <${ZERO_FN}> in $DEFWIPE_FN" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+echo "PASS [elf_defaultKsWipe_calls_zeroize]"
+
 EXACT_ZHS=3
 llvm-objdump -d --disassemble-symbols="$ZHS_FN" "$BIN" > "$WORKDIR/zhs_fn.txt"
-ZHS_CALLS="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/zhs_fn.txt" || true)"
+ZHS_CALLS="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/zhs_fn.txt" || true)"
 if [[ "$ZHS_CALLS" -ne "$EXACT_ZHS" ]]; then
-    echo "FAIL [elf_zeroizeHandshakeSecrets_3_calls]: expected ==$EXACT_ZHS <${ZERO_FN}> in $ZHS_FN, got $ZHS_CALLS" >&2
+    echo "FAIL [elf_zeroizeHandshakeSecrets_3_calls]: expected ==$EXACT_ZHS WipeBuf in $ZHS_FN, got $ZHS_CALLS" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -93,9 +103,9 @@ echo "PASS [elf_zeroizeHandshakeSecrets_3_calls]"
 
 EXACT_ZMS=7
 llvm-objdump -d --disassemble-symbols="$ZMS_FN" "$BIN" > "$WORKDIR/zms_fn.txt"
-ZMS_CALLS="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/zms_fn.txt" || true)"
+ZMS_CALLS="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/zms_fn.txt" || true)"
 if [[ "$ZMS_CALLS" -ne "$EXACT_ZMS" ]]; then
-    echo "FAIL [elf_zeroizeMasterAndAppSecrets_7_calls]: expected ==$EXACT_ZMS <${ZERO_FN}> in $ZMS_FN, got $ZMS_CALLS" >&2
+    echo "FAIL [elf_zeroizeMasterAndAppSecrets_7_calls]: expected ==$EXACT_ZMS WipeBuf in $ZMS_FN, got $ZMS_CALLS" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -103,9 +113,9 @@ echo "PASS [elf_zeroizeMasterAndAppSecrets_7_calls]"
 
 EXACT_ADV_HS=1
 llvm-objdump -d --disassemble-symbols="$ADV_HS_FN" "$BIN" > "$WORKDIR/adv_hs_fn.txt"
-ADV_HS_CALLS="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/adv_hs_fn.txt" || true)"
+ADV_HS_CALLS="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/adv_hs_fn.txt" || true)"
 if [[ "$ADV_HS_CALLS" -ne "$EXACT_ADV_HS" ]] || ! grep -Eq "callq?[[:space:]].*<${ZSCR_FN}>" "$WORKDIR/adv_hs_fn.txt"; then
-    echo "FAIL [elf_advanceToHandshake_erases_early]: expected ==$EXACT_ADV_HS <${ZERO_FN}> and <${ZSCR_FN}> in $ADV_HS_FN, got $ADV_HS_CALLS" >&2
+    echo "FAIL [elf_advanceToHandshake_erases_early]: expected ==$EXACT_ADV_HS WipeBuf and <${ZSCR_FN}> in $ADV_HS_FN, got $ADV_HS_CALLS" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -113,9 +123,9 @@ echo "PASS [elf_advanceToHandshake_erases_early]"
 
 EXACT_ADV_MS=3
 llvm-objdump -d --disassemble-symbols="$ADV_MS_FN" "$BIN" > "$WORKDIR/adv_ms_fn.txt"
-ADV_MS_CALLS="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/adv_ms_fn.txt" || true)"
+ADV_MS_CALLS="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/adv_ms_fn.txt" || true)"
 if [[ "$ADV_MS_CALLS" -ne "$EXACT_ADV_MS" ]] || ! grep -Eq "callq?[[:space:]].*<${ZSCR_FN}>" "$WORKDIR/adv_ms_fn.txt"; then
-    echo "FAIL [elf_advanceToMaster_erases_3_hs_secrets]: expected ==$EXACT_ADV_MS <${ZERO_FN}> and <${ZSCR_FN}> in $ADV_MS_FN, got $ADV_MS_CALLS" >&2
+    echo "FAIL [elf_advanceToMaster_erases_3_hs_secrets]: expected ==$EXACT_ADV_MS WipeBuf and <${ZSCR_FN}> in $ADV_MS_FN, got $ADV_MS_CALLS" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -123,9 +133,9 @@ echo "PASS [elf_advanceToMaster_erases_3_hs_secrets]"
 
 EXACT_ADV_RES=1
 llvm-objdump -d --disassemble-symbols="$ADV_RES_FN" "$BIN" > "$WORKDIR/adv_res_fn.txt"
-ADV_RES_CALLS="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/adv_res_fn.txt" || true)"
+ADV_RES_CALLS="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/adv_res_fn.txt" || true)"
 if [[ "$ADV_RES_CALLS" -ne "$EXACT_ADV_RES" ]] || ! grep -Eq "callq?[[:space:]].*<${ZSCR_FN}>" "$WORKDIR/adv_res_fn.txt"; then
-    echo "FAIL [elf_deriveResumption_erases_master]: expected ==$EXACT_ADV_RES <${ZERO_FN}> and <${ZSCR_FN}> in $ADV_RES_FN, got $ADV_RES_CALLS" >&2
+    echo "FAIL [elf_deriveResumption_erases_master]: expected ==$EXACT_ADV_RES WipeBuf and <${ZSCR_FN}> in $ADV_RES_FN, got $ADV_RES_CALLS" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -133,11 +143,11 @@ echo "PASS [elf_deriveResumption_erases_master]"
 
 EXACT_RATCHET=1
 llvm-objdump -d --disassemble-symbols="$RATCHET_FN" "$BIN" > "$WORKDIR/ratchet_fn.txt"
-RATCHET_CALLS="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/ratchet_fn.txt" || true)"
-RATCHET_ZERO_LINE="$(grep -En "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/ratchet_fn.txt" | head -n 1 | cut -d: -f1 || true)"
+RATCHET_CALLS="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/ratchet_fn.txt" || true)"
+RATCHET_ZERO_LINE="$(grep -En "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/ratchet_fn.txt" | head -n 1 | cut -d: -f1 || true)"
 RATCHET_SCR_LINE="$(grep -En "callq?[[:space:]].*<${ZSCR_FN}>" "$WORKDIR/ratchet_fn.txt" | head -n 1 | cut -d: -f1 || true)"
 if [[ "$RATCHET_CALLS" -ne "$EXACT_RATCHET" ]] || [[ -z "$RATCHET_ZERO_LINE" ]] || [[ -z "$RATCHET_SCR_LINE" ]] || [[ "$RATCHET_ZERO_LINE" -ge "$RATCHET_SCR_LINE" ]]; then
-    echo "FAIL [elf_ratchet_erases_superseded_secret]: expected ==$EXACT_RATCHET <${ZERO_FN}> preceding <${ZSCR_FN}> in $RATCHET_FN, got calls=$RATCHET_CALLS zline=$RATCHET_ZERO_LINE sline=$RATCHET_SCR_LINE" >&2
+    echo "FAIL [elf_ratchet_erases_superseded_secret]: expected ==$EXACT_RATCHET WipeBuf preceding <${ZSCR_FN}> in $RATCHET_FN, got calls=$RATCHET_CALLS zline=$RATCHET_ZERO_LINE sline=$RATCHET_SCR_LINE" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -145,9 +155,9 @@ echo "PASS [elf_ratchet_erases_superseded_secret]"
 
 EXACT_FIN=8
 llvm-objdump -d --disassemble-symbols="$FIN_FN" "$BIN" > "$WORKDIR/fin_fn.txt"
-FIN_CALLS="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/fin_fn.txt" || true)"
+FIN_CALLS="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/fin_fn.txt" || true)"
 if [[ "$FIN_CALLS" -ne "$EXACT_FIN" ]]; then
-    echo "FAIL [elf_computeFinished_erases_finkey]: expected ==$EXACT_FIN <${ZERO_FN}> in $FIN_FN, got $FIN_CALLS" >&2
+    echo "FAIL [elf_computeFinished_erases_finkey]: expected ==$EXACT_FIN WipeBuf/zeroize in $FIN_FN, got $FIN_CALLS" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -155,9 +165,9 @@ echo "PASS [elf_computeFinished_erases_finkey]"
 
 EXACT_VFIN=2
 llvm-objdump -d --disassemble-symbols="$VFIN_FN" "$BIN" > "$WORKDIR/vfin_fn.txt"
-VFIN_CALLS="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/vfin_fn.txt" || true)"
+VFIN_CALLS="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/vfin_fn.txt" || true)"
 if [[ "$VFIN_CALLS" -ne "$EXACT_VFIN" ]]; then
-    echo "FAIL [elf_verifyFinished_erases_expected]: expected ==$EXACT_VFIN <${ZERO_FN}> in $VFIN_FN, got $VFIN_CALLS" >&2
+    echo "FAIL [elf_verifyFinished_erases_expected]: expected ==$EXACT_VFIN WipeBuf in $VFIN_FN, got $VFIN_CALLS" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -214,7 +224,7 @@ echo "PASS [elf_malloc0_detector_positive_control]"
 
 EXACT_HOT_MZ=0
 EXACT_EMPTY_CALLS=1
-for hot_suf in deriveTrafficKeyIvInternal deriveFinishedKeyInternal deriveEmptyDerivedSecret ratchetApplicationTrafficSecret deriveExporterInto; do
+for hot_suf in deriveTrafficKeyIvInternal deriveFinishedKeyInternal deriveEmptyDerivedSecret ratchetAppSecretWithLabel deriveExporterInto; do
     hot_fn="${MOD_PFX}_${hot_suf}"
     llvm-objdump -d --disassemble-symbols="$hot_fn" "$BIN" > "$WORKDIR/hot_${hot_suf}.txt"
     mz_calls="$(count_malloc_zero "$WORKDIR/hot_${hot_suf}.txt")"
@@ -230,6 +240,7 @@ echo "PASS [elf_no_zero_alloc_hot_paths]"
 # 3. Build test-only live OpenSSL 4.1.1 EVP_KDF(TLS13-KDF) + EVP_Digest + HMAC oracle helper
 cat > "$WORKDIR/ossl_tls13_ks_oracle.c" <<'EOF'
 #include <openssl/core_names.h>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/kdf.h>
@@ -331,6 +342,10 @@ static int compute_finished(const char *md_name, const EVP_MD *md,
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--version") == 0) {
+        printf("OPENSSL_LINKED_VERSION=%s\n", OpenSSL_version(OPENSSL_VERSION));
+        return 0;
+    }
     if (argc != 12) return 2;
     /* <suite> <psk|EMPTY> <ss> <ch1> <hrr|NONE> <ch2|NONE> <sh> <eeToCv> <expLblHex> <expCtx|EMPTY> <ticketNonce> */
     const char *suite = argv[1];
@@ -379,7 +394,8 @@ int main(int argc, char **argv) {
 
     uint8_t early[48], hs[48], c_hs[48], s_hs[48], c_hs_k[32], c_hs_iv[12], s_hs_k[32], s_hs_iv[12];
     uint8_t s_fin[48], c_fin[48], master[48], c_ap0[48], s_ap0[48], c_ap0_k[32], c_ap0_iv[12], s_ap0_k[32], s_ap0_iv[12];
-    uint8_t c_ap1[48], c_ap1_k[32], c_ap1_iv[12], exp_m[48], res_m[48], exp_der[48], ctx_h[48], exp_out[32], res_psk[48];
+    uint8_t c_ap1[48], c_ap1_k[32], c_ap1_iv[12], c_ap2[48], c_ap2_k[32], c_ap2_iv[12], s_ap1[48], s_ap1_k[32], s_ap1_iv[12];
+    uint8_t exp_m[48], res_m[48], exp_der[48], ctx_h[48], exp_out[32], res_psk[48];
 
     if (!tls13_extract(md_name, NULL, 0, psk_l ? psk : NULL, psk_l, 0, early, hlen)) return 10;
     if (!tls13_extract(md_name, early, hlen, ss, ss_l, 1, hs, hlen)) return 11;
@@ -420,6 +436,12 @@ int main(int argc, char **argv) {
     if (!tls13_expand(md_name, c_ap0, hlen, (const uint8_t *)"traffic upd", 11, NULL, 0, c_ap1, hlen)) return 40;
     if (!tls13_expand(md_name, c_ap1, hlen, (const uint8_t *)"key", 3, NULL, 0, c_ap1_k, klen)) return 41;
     if (!tls13_expand(md_name, c_ap1, hlen, (const uint8_t *)"iv", 2, NULL, 0, c_ap1_iv, 12)) return 42;
+    if (!tls13_expand(md_name, c_ap1, hlen, (const uint8_t *)"traffic upd", 11, NULL, 0, c_ap2, hlen)) return 48;
+    if (!tls13_expand(md_name, c_ap2, hlen, (const uint8_t *)"key", 3, NULL, 0, c_ap2_k, klen)) return 49;
+    if (!tls13_expand(md_name, c_ap2, hlen, (const uint8_t *)"iv", 2, NULL, 0, c_ap2_iv, 12)) return 50;
+    if (!tls13_expand(md_name, s_ap0, hlen, (const uint8_t *)"traffic upd", 11, NULL, 0, s_ap1, hlen)) return 51;
+    if (!tls13_expand(md_name, s_ap1, hlen, (const uint8_t *)"key", 3, NULL, 0, s_ap1_k, klen)) return 52;
+    if (!tls13_expand(md_name, s_ap1, hlen, (const uint8_t *)"iv", 2, NULL, 0, s_ap1_iv, 12)) return 53;
 
     if (!hash_buf(md, (const uint8_t *)"", 0, empty_h)) return 43;
     if (!tls13_expand(md_name, exp_m, hlen, explbl, explbl_l, empty_h, hlen, exp_der, hlen)) return 44;
@@ -446,6 +468,10 @@ int main(int argc, char **argv) {
     printf("S_AP0_KEY="); print_hex(s_ap0_k, klen); printf(" S_AP0_IV="); print_hex(s_ap0_iv, 12); printf("\n");
     printf("C_AP1="); print_hex(c_ap1, hlen); printf("\n");
     printf("C_AP1_KEY="); print_hex(c_ap1_k, klen); printf(" C_AP1_IV="); print_hex(c_ap1_iv, 12); printf("\n");
+    printf("C_AP2="); print_hex(c_ap2, hlen); printf("\n");
+    printf("C_AP2_KEY="); print_hex(c_ap2_k, klen); printf(" C_AP2_IV="); print_hex(c_ap2_iv, 12); printf("\n");
+    printf("S_AP1="); print_hex(s_ap1, hlen); printf("\n");
+    printf("S_AP1_KEY="); print_hex(s_ap1_k, klen); printf(" S_AP1_IV="); print_hex(s_ap1_iv, 12); printf("\n");
     printf("EXP_MASTER="); print_hex(exp_m, hlen); printf("\n");
     printf("RES_MASTER="); print_hex(res_m, hlen); printf("\n");
     printf("EXPORTER="); print_hex(exp_out, 32); printf("\n");
@@ -454,6 +480,16 @@ int main(int argc, char **argv) {
 }
 EOF
 "$CC_BIN" -O2 "$WORKDIR/ossl_tls13_ks_oracle.c" -o "$WORKDIR/ossl_tls13_ks_oracle" -lcrypto
+echo "OSSL_HELPER_BIN_SHA256=$(sha256sum "$WORKDIR/ossl_tls13_ks_oracle" | awk '{print $1}')"
+OSSL_HELPER_VER="$("$WORKDIR/ossl_tls13_ks_oracle" --version)"
+echo "$OSSL_HELPER_VER"
+OSSL_HELPER_STR="${OSSL_HELPER_VER#OPENSSL_LINKED_VERSION=}"
+if [[ "$OSSL_HELPER_VER" != OPENSSL_LINKED_VERSION=OpenSSL* ]] || [[ "$OSSL_CLI_VER" != *"$OSSL_HELPER_STR"* ]]; then
+    echo "FAIL [ossl_linked_version_printed]: unexpected helper version '$OSSL_HELPER_VER' vs cli '$OSSL_CLI_VER'" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+echo "PASS [ossl_linked_version_printed]"
 
 compare_session() {
     local name="$1"
@@ -471,9 +507,22 @@ compare_session() {
     local expctx="${13}"
     local tnonce="${14}"
 
-    local safe_out ossl_out safe_hdr safe_body
+    local safe_out ossl_out safe_hdr safe_body safe_rc ossl_rc
+    set +e
     safe_out="$("$BIN" --session "$prof" "$suite" "$psk" "$ss" "$ch1" "$hrr" "$ch2" "$sh" "$ee" "$explbl" "$expctx" "$tnonce")"
+    safe_rc=$?
     ossl_out="$("$WORKDIR/ossl_tls13_ks_oracle" "$suite" "$psk" "$ss" "$ch1" "$hrr" "$ch2" "$sh" "$ee" "$explbl" "$expctx" "$tnonce")"
+    ossl_rc=$?
+    set -e
+    if [[ "$safe_rc" -ne 0 ]]; then
+        echo "$safe_out" | grep -E '^KU_ERR=' >&2 || true
+        echo "FAIL [${name}_session_exec]: $BIN --session exited rc=$safe_rc" >&2
+        exit 1
+    fi
+    if [[ "$ossl_rc" -ne 0 ]]; then
+        echo "FAIL [${name}_ossl_exec]: ossl_tls13_ks_oracle exited rc=$ossl_rc" >&2
+        exit 1
+    fi
     safe_hdr="$(tail -n 1 <<< "$safe_out")"
     safe_body="$(head -n -1 <<< "$safe_out")"
     assert_exact "${name}_meta" "$safe_hdr" "WARN=${want_warn} ZERO=1,1,1 FIN_VER=1,1"

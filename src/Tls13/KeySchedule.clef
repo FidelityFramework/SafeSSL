@@ -400,7 +400,7 @@ module KeySchedule : gradeZero =
         if View.length outPrk < hlen then
             Octets.zeroize outPrk
             Error KsBufferTooSmall
-        elif (saltLen <> 0 && saltLen <> hlen) || (ikmLen <> 0 && ikmLen < MIN_TLS13_IKM_LEN) then
+        elif (saltLen <> 0 && saltLen <> hlen) || ikmLen < MIN_TLS13_IKM_LEN then
             Octets.zeroize outPrk
             Error KsInvalidSecretLength
         elif not (Octets.allOctetsValid salt) || not (Octets.allOctetsValid ikm) then
@@ -610,6 +610,9 @@ module KeySchedule : gradeZero =
         | Error e -> Error e
         | Ok n -> Ok { BytesWritten = n; Admission = adm; WarningTag = Symmetric.warningCodeString adm.Warning }
 
+    // Stateless TLS 1.3 HKDF-Extract: accepts saltLen = 0 (RFC 5869 zero-salt) or saltLen = Hash.length,
+    // and requires ikmLen >= MIN_TLS13_IKM_LEN (32); empty or undersized IKM is rejected fail-closed with
+    // KsInvalidSecretLength (702) and outPrk zeroized (no silent zero-IKM substitution).
     let hkdfExtractForSuiteInto
         (opts: PolicyOptions)
         (suite: TlsCipherSuite)
@@ -1144,28 +1147,32 @@ module KeySchedule : gradeZero =
         match ks.Epoch with
         | EpochRetired -> Error KsScheduleRetired
         | EpochHandshake ->
-            match deriveEmptyDerivedSecret ks ks.HandshakeSecret with
-            | Error e ->
-                retireWithError ks e
-                Error e
-            | Ok () ->
-                let derivedRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchA))
-                let zeroIkm = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ZeroHashBuf))
-                let outMaster = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.MasterSecret)
-                let res = hkdfExtractInternal ks.Suite derivedRo zeroIkm outMaster
-                // Immediately erase HandshakeSecret and handshake traffic secrets via registered volatile wipe (SAFESSL-ADL-08).
-                ks.WipeBuf ks.HandshakeSecret
-                ks.WipeBuf ks.ClientHsTrafficSecret
-                ks.WipeBuf ks.ServerHsTrafficSecret
-                zeroizeScratch ks
-                ks.HsTrafficDerived <- false
-                match res with
+            if not ks.HsTrafficDerived then
+                retireWithError ks KsInvalidStateTransition
+                Error KsInvalidStateTransition
+            else
+                match deriveEmptyDerivedSecret ks ks.HandshakeSecret with
                 | Error e ->
                     retireWithError ks e
                     Error e
-                | Ok _ ->
-                    ks.Epoch <- EpochMaster
-                    Ok ()
+                | Ok () ->
+                    let derivedRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchA))
+                    let zeroIkm = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ZeroHashBuf))
+                    let outMaster = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.MasterSecret)
+                    let res = hkdfExtractInternal ks.Suite derivedRo zeroIkm outMaster
+                    // Immediately erase HandshakeSecret and handshake traffic secrets via registered volatile wipe (SAFESSL-ADL-08).
+                    ks.WipeBuf ks.HandshakeSecret
+                    ks.WipeBuf ks.ClientHsTrafficSecret
+                    ks.WipeBuf ks.ServerHsTrafficSecret
+                    zeroizeScratch ks
+                    ks.HsTrafficDerived <- false
+                    match res with
+                    | Error e ->
+                        retireWithError ks e
+                        Error e
+                    | Ok _ ->
+                        ks.Epoch <- EpochMaster
+                        Ok ()
         | _ ->
             retireWithError ks KsInvalidStateTransition
             Error KsInvalidStateTransition
