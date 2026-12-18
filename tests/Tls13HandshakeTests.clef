@@ -2561,6 +2561,196 @@ let runHardeningControls39B
 // Test Suite 1: Full Loopback Handshakes, HRR, KeyUpdate, mTLS, PSK, MTC, QUIC
 // =========================================================================
 
+let s38RandC : int array = Array.zeroCreate 32
+let s38RandS : int array = Array.zeroCreate 32
+let s38Small16 : int array = Array.zeroCreate 16
+let s38SecC : int array = Array.zeroCreate 48
+let s38SecS : int array = Array.zeroCreate 48
+let s38SecC2 : int array = Array.zeroCreate 48
+let s38SecS2 : int array = Array.zeroCreate 48
+let s38Flight1 : int array = Array.zeroCreate 32768
+let s38Flight2 : int array = Array.zeroCreate 32768
+let s38Flight3 : int array = Array.zeroCreate 32768
+let s38App : int array = Array.zeroCreate 4096
+let s38Ent96 : int array = Array.zeroCreate 96
+let s38Sess32 : int array = Array.zeroCreate 32
+let s38SrvRand32 : int array = Array.zeroCreate 32
+let s38CliRand32 : int array = Array.zeroCreate 32
+
+let runKeyLogExportControls38
+    (tc: TestCounts)
+    (anchors: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (sniPq: int array) : unit =
+    let defOpts = Policy.defaultOptions
+    let s38Suites : int array = [ 0x1302 ]
+    let s38Groups : int array = [ Tls13.groupX25519MlKem768 ]
+    let s38Sigs : int array = [ 0x0905 ]
+    match Handshake.createClientConnection defOpts false (toRo s38Suites) (toRo s38Groups) (toRo s38Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchors, tNow, toRo sniPq)) NoIdentity None,
+          Handshake.createServerConnection defOpts false (toRo emptyArr) true srv65Id ClientAuthNone (toRo emptyArr) (toRo s38Sigs) None (toRo emptyArr) None with
+    | Ok c, Ok s ->
+        Handshake.setConnectionNowMs c 1000
+        Handshake.setConnectionNowMs s 1000
+        fillPatternInto 11 s38RandC 32
+        fillPatternInto 12 s38SecC 48
+        let preStartRejectOk =
+            match Handshake.connCopyClientRandomInto s (View.ofArray s38RandC),
+                  Handshake.exportTrafficSecretInto c false RoleClient (View.ofArray s38SecC) with
+            | Error (HsKeyScheduleErr KsInvalidStateTransition), Error (HsKeyScheduleErr KsInvalidStateTransition) ->
+                isAllZero s38RandC && isAllZero s38SecC
+            | _ -> false
+        fillPatternInto 13 s38CliRand32 32
+        fillPatternInto 14 s38Sess32 32
+        fillPatternInto 15 s38Ent96 96
+        fillPatternInto 16 s38SrvRand32 32
+        let matchOk =
+            if not preStartRejectOk then false
+            else
+                match Handshake.clientStartHandshakeInto c (toRo s38CliRand32) (toRo s38Sess32) (View.ofArray s38Ent96) (View.ofArray s38Flight1) with
+                | Error _ -> false
+                | Ok l1 ->
+                    fillPatternInto 17 s38Small16 16
+                    let smallBufOk =
+                        match Handshake.connCopyClientRandomInto c (View.ofArray s38Small16) with
+                        | Error HsOutputBufferTooSmall -> isAllZero s38Small16
+                        | _ -> false
+                    let cliRandOk =
+                        match Handshake.connCopyClientRandomInto c (View.ofArray s38RandC) with
+                        | Ok 32 -> arraysEqual s38RandC s38CliRand32 32
+                        | _ -> false
+                    if not (smallBufOk && cliRandOk) then false
+                    else
+                        fillPatternInto 18 s38Ent96 64
+                        match feedAllRecords s s38Flight1 l1 s38SrvRand32 s38Ent96 s38Flight2 s38App with
+                        | Error _ -> false
+                        | Ok (l2, _, _, _, _) ->
+                            let srvRandOk =
+                                match Handshake.connCopyClientRandomInto s (View.ofArray s38RandS) with
+                                | Ok 32 -> arraysEqual s38RandS s38CliRand32 32
+                                | _ -> false
+                            fillPatternInto 19 s38SecC 48
+                            let srvWrongAppEpochOk =
+                                match Handshake.exportTrafficSecretInto s true RoleServer (View.ofArray s38SecC) with
+                                | Error (HsKeyScheduleErr KsInvalidStateTransition) -> isAllZero s38SecC
+                                | _ -> false
+                            let srvHsSecOk =
+                                match Handshake.exportTrafficSecretInto s false RoleClient (View.ofArray s38SecS),
+                                      Handshake.exportTrafficSecretInto s false RoleServer (View.ofArray s38SecS2) with
+                                | Ok 48, Ok 48 -> not (isAllZero s38SecS) && not (isAllZero s38SecS2)
+                                | _ -> false
+                            if not (srvRandOk && srvWrongAppEpochOk && srvHsSecOk) then false
+                            else
+                                // Feed ONLY the first record of s38Flight2 (ServerHello) to verify client EpochHandshake match before EpochMaster transition
+                                let shRecLen = 5 + (((s38Flight2.[3] &&& 255) <<< 8) ||| (s38Flight2.[4] &&& 255))
+                                match Handshake.processIncomingRecordInto c (View.slice 0 (shRecLen - 1) (toRo s38Flight2)) (toRo s38SrvRand32) (emptyMutView ()) (View.ofArray s38Flight3) (View.ofArray s38App) with
+                                | Error _ -> false
+                                | Ok _ ->
+                                    let cliHsMatchOk =
+                                        match Handshake.exportTrafficSecretInto c false RoleClient (View.ofArray s38SecC),
+                                              Handshake.exportTrafficSecretInto c false RoleServer (View.ofArray s38SecC2) with
+                                        | Ok 48, Ok 48 -> arraysEqual s38SecC s38SecS 48 && arraysEqual s38SecC2 s38SecS2 48
+                                        | _ -> false
+                                    if not cliHsMatchOk then false
+                                    else
+                                        // Feed remainder of s38Flight2 (skipping CCS + encrypted handshake flight) to reach PhaseConnected
+                                        let remLen = l2 - shRecLen
+                                        let remFlight = sliceArr s38Flight2 shRecLen remLen
+                                        match feedAllRecords c remFlight remLen s38SrvRand32 emptyMutArr s38Flight3 s38App with
+                                        | Error _ -> false
+                                        | Ok (l3, _, doneC, _, _) when doneC ->
+                                            match feedAllRecords s s38Flight3 l3 s38SrvRand32 emptyMutArr s38Flight1 s38App with
+                                            | Error _ -> false
+                                            | Ok (_, _, doneS, _, _) when doneS ->
+                                                fillPatternInto 20 s38SecC 48
+                                                let oldHsRejectedOk =
+                                                    match Handshake.exportTrafficSecretInto c false RoleServer (View.ofArray s38SecC) with
+                                                    | Error (HsKeyScheduleErr KsInvalidStateTransition) -> isAllZero s38SecC
+                                                    | _ -> false
+                                                let appMatchOk =
+                                                    match Handshake.exportTrafficSecretInto c true RoleClient (View.ofArray s38SecC),
+                                                          Handshake.exportTrafficSecretInto s true RoleClient (View.ofArray s38SecS),
+                                                          Handshake.exportTrafficSecretInto c true RoleServer (View.ofArray s38SecC2),
+                                                          Handshake.exportTrafficSecretInto s true RoleServer (View.ofArray s38SecS2) with
+                                                    | Ok 48, Ok 48, Ok 48, Ok 48 ->
+                                                        not (isAllZero s38SecC) && not (isAllZero s38SecC2)
+                                                        && arraysEqual s38SecC s38SecS 48
+                                                        && arraysEqual s38SecC2 s38SecS2 48
+                                                    | _ -> false
+                                                oldHsRejectedOk && appMatchOk
+                                            | _ -> false
+                                        | _ -> false
+        expect tc "keylog.exportTrafficSecretAndClientRandomMatch" matchOk
+        Handshake.retireConnection c
+        Handshake.retireConnection s
+        fillPatternInto 21 s38RandC 32
+        fillPatternInto 22 s38SecC 48
+        fillPatternInto 23 s38SecS 48
+        let retiredRejectOk =
+            match Handshake.connCopyClientRandomInto c (View.ofArray s38RandC),
+                  Handshake.exportTrafficSecretInto c false RoleClient (View.ofArray s38SecC),
+                  Handshake.exportTrafficSecretInto s true RoleServer (View.ofArray s38SecS) with
+            | Error HsConnectionRetired, Error HsConnectionRetired, Error HsConnectionRetired ->
+                isAllZero s38RandC && isAllZero s38SecC && isAllZero s38SecS
+            | _ -> false
+        expect tc "keylog.exportAfterRetireFailsClosedAndZeroizes" retiredRejectOk
+        // Separate live connections verifying exact nested Error (HsKeyScheduleErr KsBufferTooSmall) + outSecret zeroization
+        // in BOTH EpochHandshake and EpochMaster (without retiring the primary match pair mid-handshake).
+        let undersizedOk =
+            match Handshake.createClientConnection defOpts false (toRo s38Suites) (toRo s38Groups) (toRo s38Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchors, tNow, toRo sniPq)) NoIdentity None,
+                  Handshake.createServerConnection defOpts false (toRo emptyArr) true srv65Id ClientAuthNone (toRo emptyArr) (toRo s38Sigs) None (toRo emptyArr) None with
+            | Ok c2, Ok s2 ->
+                Handshake.setConnectionNowMs c2 1000
+                Handshake.setConnectionNowMs s2 1000
+                fillPatternInto 24 s38CliRand32 32
+                fillPatternInto 25 s38Sess32 32
+                fillPatternInto 26 s38Ent96 96
+                fillPatternInto 27 s38SrvRand32 32
+                let res2 =
+                    match Handshake.clientStartHandshakeInto c2 (toRo s38CliRand32) (toRo s38Sess32) (View.ofArray s38Ent96) (View.ofArray s38Flight1) with
+                    | Error _ -> false
+                    | Ok u1 ->
+                        fillPatternInto 28 s38Ent96 64
+                        match feedAllRecords s2 s38Flight1 u1 s38SrvRand32 s38Ent96 s38Flight2 s38App with
+                        | Error _ -> false
+                        | Ok (u2, _, _, _, _) ->
+                            // 1) EpochHandshake undersized outSecret (16B < 48B) -> exact Error (HsKeyScheduleErr KsBufferTooSmall) + zeroize
+                            fillPatternInto 29 s38Small16 16
+                            let hsSmallOk =
+                                match Handshake.exportTrafficSecretInto s2 false RoleClient (View.ofArray s38Small16) with
+                                | Error (HsKeyScheduleErr KsBufferTooSmall) -> isAllZero s38Small16
+                                | _ -> false
+                            // 2) Advance c2 through server's flight 1 to EpochMaster (PhaseConnected) and test undersized app-epoch export
+                            match feedAllRecords c2 s38Flight2 u2 s38SrvRand32 emptyMutArr s38Flight3 s38App with
+                            | Error _ -> false
+                            | Ok (_, _, doneC2, _, _) when doneC2 ->
+                                fillPatternInto 30 s38Small16 16
+                                let appSmallOk =
+                                    match Handshake.exportTrafficSecretInto c2 true RoleServer (View.ofArray s38Small16) with
+                                    | Error (HsKeyScheduleErr KsBufferTooSmall) -> isAllZero s38Small16
+                                    | _ -> false
+                                hsSmallOk && appSmallOk
+                            | _ -> false
+                Handshake.retireConnection c2
+                Handshake.retireConnection s2
+                res2
+            | _ -> false
+        expect tc "keylog.exportUndersizedBufferPreservesExactNestedErrorAndZeroizes" undersizedOk
+        Octets.zeroize (View.ofArray s38RandC)
+        Octets.zeroize (View.ofArray s38RandS)
+        Octets.zeroize (View.ofArray s38Small16)
+        Octets.zeroize (View.ofArray s38SecC)
+        Octets.zeroize (View.ofArray s38SecS)
+        Octets.zeroize (View.ofArray s38SecC2)
+        Octets.zeroize (View.ofArray s38SecS2)
+        Octets.zeroize (View.ofArray s38CliRand32)
+        Octets.zeroize (View.ofArray s38SrvRand32)
+        Octets.zeroize (View.ofArray s38Sess32)
+        Octets.zeroize (View.ofArray s38Ent96)
+    | _ ->
+        expect tc "keylog.exportTrafficSecretAndClientRandomMatch" false
+        expect tc "keylog.exportAfterRetireFailsClosedAndZeroizes" false
+        expect tc "keylog.exportUndersizedBufferPreservesExactNestedErrorAndZeroizes" false
+
 let runLoopbackSuite (tc: TestCounts) : unit =
     let defOpts = Policy.defaultOptions
     let cnsaOpts = Policy.cnsa20Options
@@ -4071,6 +4261,7 @@ let runLoopbackSuite (tc: TestCounts) : unit =
         expect tc "alert.plaintextPreEncryptedAndRetiredNoReemit" okPlaintextPreEncAndRetiredNoReemit
         runHardeningControls39A tc anchors srv65Id sniPq
         runHardeningControls39B tc anchors srv65Id cli65Id sniPq srv65Der
+        runKeyLogExportControls38 tc anchors srv65Id sniPq
 
 // =========================================================================
 // Deterministic CLI Bridge for Live OpenSSL 4.1.1 Bidirectional Cross-Interop
@@ -4835,7 +5026,7 @@ let main (args: string array) : int =
         let tc = { Passed = 0; Failed = 0 }
         runLoopbackSuite tc
         expect tc "capacity.fragKeyUpdateRequestedPreDecryptRetryOk" (runSslRecordsEncryptedFaultMode "test15_cap" = 0 && runSslRecordsEncryptedFaultMode "test15_short_nst" = 0 && runSslRecordsEncryptedFaultMode "test15_short_nst_hc" = 0 && runSslRecordsEncryptedFaultMode "test15_short_nst_flat" = 0)
-        let expected = 74
+        let expected = 77
         let p = tc.Passed
         let f = tc.Failed
         Console.writeln $"Tls13HandshakeTests: {p} passed, {f} failed, expected={expected}"

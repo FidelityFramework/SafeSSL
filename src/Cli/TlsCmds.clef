@@ -83,6 +83,89 @@ module TlsCmds : gradeZero =
         | SuiteChaCha20Poly1305Sha256 -> "TLS_CHACHA20_POLY1305_SHA256"
         | SuiteAes128GcmSha256 -> "TLS_AES_128_GCM_SHA256"
 
+    let literal MAX_KEYLOG_BUF = 1024
+
+    let keyLogHexNibble (v: int) : int =
+        let n = v &&& 15
+        if n < 10 then 48 + n else 87 + n
+
+    let appendKeyLogLineInto
+        (labelAscii: string)
+        (rand32: int array)
+        (secBuf: int array)
+        (secLen: int)
+        (dstBuf: int array)
+        (curLen: int) : Result<int, string> =
+        let lblBytes = CliCommon.strToBytes labelAscii
+        let need = curLen + lblBytes.Length + 1 + 64 + 1 + secLen * 2 + 1
+        if curLen < 0 || secLen <= 0 || secLen > secBuf.Length || need > dstBuf.Length then
+            Error "keylog buffer overflow"
+        else
+            let mutable pos = curLen
+            let mutable i = 0
+            while i < lblBytes.Length do
+                dstBuf.[pos] <- lblBytes.[i]
+                pos <- pos + 1
+                i <- i + 1
+            dstBuf.[pos] <- 32
+            pos <- pos + 1
+            let mutable r = 0
+            while r < 32 do
+                let b = rand32.[r] &&& 255
+                dstBuf.[pos] <- keyLogHexNibble (b >>> 4)
+                dstBuf.[pos + 1] <- keyLogHexNibble (b &&& 15)
+                pos <- pos + 2
+                r <- r + 1
+            dstBuf.[pos] <- 32
+            pos <- pos + 1
+            let mutable s = 0
+            while s < secLen do
+                let b = secBuf.[s] &&& 255
+                dstBuf.[pos] <- keyLogHexNibble (b >>> 4)
+                dstBuf.[pos + 1] <- keyLogHexNibble (b &&& 15)
+                pos <- pos + 2
+                s <- s + 1
+            dstBuf.[pos] <- 10
+            Ok (pos + 1)
+
+    // Standard NSS SSLKEYLOGFILE byte-buffer formatter for explicit operator -keylogfile <path>
+    // (zero immutable secret strings; exports only currently live epoch secrets and immediately
+    // volatile-zeroizes temporary buffers on every exit path).
+    let appendKeyLogEpochInto
+        (conn: TlsConnection)
+        (isApp: bool)
+        (dstBuf: int array)
+        (curLen: int) : Result<int, string> =
+        let rand32 : int array = Array.zeroCreate 32
+        let secBuf : int array = Array.zeroCreate 48
+        let res : Result<int, string> =
+            match Handshake.connCopyClientRandomInto conn (View.ofArray rand32) with
+            | Error he -> Error $"keylog ClientRandom export failed ({Handshake.hsAutomatonErrTag he})"
+            | Ok _ ->
+                let cLbl = if isApp then "CLIENT_TRAFFIC_SECRET_0" else "CLIENT_HANDSHAKE_TRAFFIC_SECRET"
+                let sLbl = if isApp then "SERVER_TRAFFIC_SECRET_0" else "SERVER_HANDSHAKE_TRAFFIC_SECRET"
+                match Handshake.exportTrafficSecretInto conn isApp RoleClient (View.ofArray secBuf) with
+                | Error he -> Error $"keylog client secret export failed ({Handshake.hsAutomatonErrTag he})"
+                | Ok cLen when cLen > 0 ->
+                    let r1 = appendKeyLogLineInto cLbl rand32 secBuf cLen dstBuf curLen
+                    CliCommon.zeroizeBytes secBuf
+                    match r1 with
+                    | Error e -> Error e
+                    | Ok nextLen ->
+                        match Handshake.exportTrafficSecretInto conn isApp RoleServer (View.ofArray secBuf) with
+                        | Error he -> Error $"keylog server secret export failed ({Handshake.hsAutomatonErrTag he})"
+                        | Ok sLen when sLen > 0 ->
+                            appendKeyLogLineInto sLbl rand32 secBuf sLen dstBuf nextLen
+                        | Ok _ -> Error "keylog server secret length zero"
+                | Ok _ -> Error "keylog client secret length zero"
+        CliCommon.zeroizeBytes secBuf
+        CliCommon.zeroizeBytes rand32
+        res
+
+    let flushKeyLogBuf (path: string) (buf: int array) (len: int) : Result<unit, string> =
+        if len <= 0 || len > buf.Length then Error "keylog buffer empty"
+        else CliCommon.writeOutputBytes path (View.asReadOnly (View.slice 0 (len - 1) (View.ofArray buf))) true
+
     let parseGroupList (opts: PolicyOptions) (spec: string) : Result<int array, int> =
         if spec.Length = 0 then
             if opts.Profile = ProfileCnsa20 then
@@ -396,6 +479,7 @@ module TlsCmds : gradeZero =
         let mutable groupsSpec = ""
         let mutable suitesSpec = ""
         let mutable sendText = ""
+        let mutable keyLogPath = ""
         let mutable briefMode = false
         let mutable timeoutMs = 5000
         let mutable i = 1
@@ -422,6 +506,18 @@ module TlsCmds : gradeZero =
                     elif low = "-groups" && i + 1 < args.Length then groupsSpec <- args.[i + 1]; i <- i + 2
                     elif low = "-ciphersuites" && i + 1 < args.Length then suitesSpec <- args.[i + 1]; i <- i + 2
                     elif low = "-send" && i + 1 < args.Length then sendText <- args.[i + 1]; i <- i + 2
+                    elif low = "-keylogfile" then
+                        if i + 1 >= args.Length then
+                            Console.ewriteln "safessl s_client: -keylogfile requires a file path"
+                            errCode <- CliCommon.cliExitError
+                        else
+                            let kp = args.[i + 1]
+                            if kp.Length = 0 || kp = "-" then
+                                Console.ewriteln "safessl s_client: -keylogfile requires a non-empty file path (not '-')"
+                                errCode <- CliCommon.cliExitError
+                            else
+                                keyLogPath <- kp
+                                i <- i + 2
                     elif low = "-brief" then briefMode <- true; i <- i + 1
                     elif low = "-tls1_3" || low = "-ign_eof" || low = "-quiet" then i <- i + 1
                     elif low = "-timeout" && i + 1 < args.Length then
@@ -529,8 +625,11 @@ module TlsCmds : gradeZero =
                                                     match sendAllTcp sock (View.asReadOnly (View.slice 0 (chLen - 1) (View.ofArray outFlight))) with
                                                     | Error e -> Console.ewriteln $"safessl s_client: {e}"; rc <- CliCommon.cliExitError
                                                     | Ok () ->
+                                                        let keyLogBuf : int array = Array.zeroCreate MAX_KEYLOG_BUF
                                                         let mutable hsLoop = true
                                                         let mutable steps = 0
+                                                        let mutable keyLogLen = 0
+                                                        let mutable loggedHsKeys = false
                                                         while hsLoop && rc = CliCommon.cliExitOk && steps < 64 do
                                                             steps <- steps + 1
                                                             match recvOneTlsRecord sock rxBuf rxState recBuf timeoutMs with
@@ -551,12 +650,30 @@ module TlsCmds : gradeZero =
                                                                     Console.ewriteln $"safessl s_client: handshake failed ({Handshake.hsAutomatonErrTag he}, alert={Handshake.hsAutomatonAlertCode he})"
                                                                     rc <- CliCommon.cliExitError
                                                                 | Ok step ->
-                                                                    if step.OutFlightLength > 0 then
+                                                                    if keyLogPath.Length > 0 && not loggedHsKeys && (match step.Phase with | PhaseWaitEncryptedExtensions | PhaseWaitCertOrCr | PhaseWaitCertificate | PhaseWaitCertVerify | PhaseWaitFinished -> true | _ -> false) then
+                                                                        match appendKeyLogEpochInto conn false keyLogBuf keyLogLen with
+                                                                        | Ok nLen ->
+                                                                            keyLogLen <- nLen
+                                                                            loggedHsKeys <- true
+                                                                            match flushKeyLogBuf keyLogPath keyLogBuf keyLogLen with
+                                                                            | Ok () -> ()
+                                                                            | Error ke -> Console.ewriteln $"safessl s_client: {ke}"; rc <- CliCommon.cliExitError
+                                                                        | Error ke -> Console.ewriteln $"safessl s_client: {ke}"; rc <- CliCommon.cliExitError
+                                                                    if keyLogPath.Length > 0 && step.Phase = PhaseConnected && rc = CliCommon.cliExitOk then
+                                                                        match appendKeyLogEpochInto conn true keyLogBuf keyLogLen with
+                                                                        | Ok nLen ->
+                                                                            keyLogLen <- nLen
+                                                                            match flushKeyLogBuf keyLogPath keyLogBuf keyLogLen with
+                                                                            | Ok () -> ()
+                                                                            | Error ke -> Console.ewriteln $"safessl s_client: {ke}"; rc <- CliCommon.cliExitError
+                                                                        | Error ke -> Console.ewriteln $"safessl s_client: {ke}"; rc <- CliCommon.cliExitError
+                                                                    if rc = CliCommon.cliExitOk && step.OutFlightLength > 0 then
                                                                         match sendAllTcp sock (View.asReadOnly (View.slice 0 (step.OutFlightLength - 1) (View.ofArray outFlight))) with
                                                                         | Error e -> Console.ewriteln $"safessl s_client: {e}"; rc <- CliCommon.cliExitError
                                                                         | Ok () -> ()
                                                                     if step.Phase = PhaseConnected then
                                                                         hsLoop <- false
+                                                        CliCommon.zeroizeBytes keyLogBuf
                                                         if rc = CliCommon.cliExitOk && Handshake.connPhase conn = PhaseConnected then
                                                             let warnTag = Handshake.connWarningTag conn
                                                             if warnTag.Length > 0 then
@@ -596,17 +713,26 @@ module TlsCmds : gradeZero =
                                                                                 let emptyEnt : int array = Array.zeroCreate 0
                                                                                 match Handshake.processIncomingRecordInto conn (View.asReadOnly (View.slice 0 (rLen - 1) (View.ofArray recBuf))) (View.asReadOnly (View.ofArray dummyRand)) (View.ofArray emptyEnt) (View.ofArray outFlight) (View.ofArray outApp) with
                                                                                 | Error HsPeerCloseNotify -> gotReply <- true
-                                                                                | Error _ -> gotReply <- true
+                                                                                | Error he ->
+                                                                                    flushPendingAlert sock conn
+                                                                                    Console.ewriteln $"safessl s_client: post-handshake error ({Handshake.hsAutomatonErrTag he}, alert={Handshake.hsAutomatonAlertCode he})"
+                                                                                    rc <- CliCommon.cliExitError
+                                                                                    gotReply <- true
                                                                                 | Ok st ->
-                                                                                    if st.OutAppDataLength > 0 then
+                                                                                    if st.OutFlightLength > 0 then
+                                                                                        match sendAllTcp sock (View.asReadOnly (View.slice 0 (st.OutFlightLength - 1) (View.ofArray outFlight))) with
+                                                                                        | Error e -> Console.ewriteln $"safessl s_client: {e}"; rc <- CliCommon.cliExitError; gotReply <- true
+                                                                                        | Ok () -> ()
+                                                                                    if rc = CliCommon.cliExitOk && st.OutAppDataLength > 0 then
                                                                                         let _ = CliCommon.writeOutputBytes "" (View.asReadOnly (View.slice 0 (st.OutAppDataLength - 1) (View.ofArray outApp))) false
                                                                                         gotReply <- true
-                                                            // Clean close_notify
-                                                            match Handshake.sendCloseNotifyInto conn (View.ofArray outFlight) with
-                                                            | Ok cnLen when cnLen > 0 ->
-                                                                let _ = sendAllTcp sock (View.asReadOnly (View.slice 0 (cnLen - 1) (View.ofArray outFlight)))
-                                                                ()
-                                                            | _ -> ()
+                                                            // Clean close_notify only when connection did not fail closed
+                                                            if rc = CliCommon.cliExitOk then
+                                                                match Handshake.sendCloseNotifyInto conn (View.ofArray outFlight) with
+                                                                | Ok cnLen when cnLen > 0 ->
+                                                                    let _ = sendAllTcp sock (View.asReadOnly (View.slice 0 (cnLen - 1) (View.ofArray outFlight)))
+                                                                    ()
+                                                                | _ -> ()
                                                         elif rc = CliCommon.cliExitOk then
                                                             Console.ewriteln "safessl s_client: handshake did not reach connected phase"
                                                             rc <- CliCommon.cliExitError
@@ -636,6 +762,7 @@ module TlsCmds : gradeZero =
         let mutable suitesSpec = ""
         let mutable nAccept = 1
         let mutable replyText = ""
+        let mutable keyLogPath = ""
         let mutable wwwMode = false
         let mutable briefMode = false
         let mutable timeoutMs = 10000
@@ -670,6 +797,18 @@ module TlsCmds : gradeZero =
                         | Ok n -> nAccept <- n; i <- i + 2
                         | Error e -> Console.ewriteln $"safessl s_server: {e}"; errCode <- CliCommon.cliExitError
                     elif low = "-reply" && i + 1 < args.Length then replyText <- args.[i + 1]; i <- i + 2
+                    elif low = "-keylogfile" then
+                        if i + 1 >= args.Length then
+                            Console.ewriteln "safessl s_server: -keylogfile requires a file path"
+                            errCode <- CliCommon.cliExitError
+                        else
+                            let kp = args.[i + 1]
+                            if kp.Length = 0 || kp = "-" then
+                                Console.ewriteln "safessl s_server: -keylogfile requires a non-empty file path (not '-')"
+                                errCode <- CliCommon.cliExitError
+                            else
+                                keyLogPath <- kp
+                                i <- i + 2
                     elif low = "-www" then wwwMode <- true; i <- i + 1
                     elif low = "-brief" then briefMode <- true; i <- i + 1
                     elif low = "-tls1_3" || low = "-quiet" then i <- i + 1
@@ -683,7 +822,7 @@ module TlsCmds : gradeZero =
                         errCode <- CliCommon.cliExitError
         if errCode <> 0 then errCode
         elif certPath.Length = 0 || keyPath.Length = 0 then
-            Console.ewriteln "Usage: safessl s_server -accept [host:]port -cert <cert.pem> -key <key.pem> [-CAfile <ca.pem> -Verify 1] [-alpn <proto>] [-naccept <n>] [-reply <text>|-www] [-brief]"
+            Console.ewriteln "Usage: safessl s_server -accept [host:]port -cert <cert.pem> -key <key.pem> [-CAfile <ca.pem> -Verify 1] [-alpn <proto>] [-groups <groups>] [-ciphersuites <suites>] [-keylogfile <path>] [-naccept <n>] [-reply <text>|-www] [-brief]"
             CliCommon.cliExitError
         else
             let mutable allowedGroups : int array = Array.zeroCreate 0
@@ -798,9 +937,21 @@ module TlsCmds : gradeZero =
                                     | Ok conn ->
                                         let sRand32 : int array = Array.zeroCreate 32
                                         let kexEnt : int array = Array.zeroCreate 64
+                                        let srvKeyLogBuf : int array = Array.zeroCreate MAX_KEYLOG_BUF
                                         let mutable hsLoop = true
                                         let mutable connRc = CliCommon.cliExitOk
-                                        if not (readFreshEntropyChecked sRand32) then
+                                        let mutable srvKeyLogLen = 0
+                                        let mutable srvLoggedHs = false
+                                        if groupsSpec.Length > 0 || suitesSpec.Length > 0 then
+                                            let suitesRo = if suitesSpec.Length > 0 then View.asReadOnly (View.ofArray allowedSuites) else View.asReadOnly (View.ofArray emptyCtx)
+                                            let groupsRo = if groupsSpec.Length > 0 then View.asReadOnly (View.ofArray allowedGroups) else View.asReadOnly (View.ofArray emptyCtx)
+                                            match Handshake.setServerAllowedConfig conn suitesRo groupsRo with
+                                            | Ok () -> ()
+                                            | Error he ->
+                                                Console.ewriteln $"safessl s_server: failed to set server allowed config ({Handshake.hsAutomatonErrTag he})"
+                                                connRc <- CliCommon.cliExitError
+                                                hsLoop <- false
+                                        if connRc = CliCommon.cliExitOk && not (readFreshEntropyChecked sRand32) then
                                             Console.ewriteln "safessl s_server: OS CSPRNG failed for ServerRandom"
                                             connRc <- CliCommon.cliExitError
                                             hsLoop <- false
@@ -837,7 +988,24 @@ module TlsCmds : gradeZero =
                                                         Console.ewriteln $"safessl s_server: negotiated ciphersuite {suiteNameOf (Handshake.connSelectedSuite conn)} disallowed by operator -ciphersuites"
                                                         connRc <- CliCommon.cliExitPolicyRefused
                                                     else
-                                                        if step.OutFlightLength > 0 then
+                                                        if keyLogPath.Length > 0 && not srvLoggedHs && (match step.Phase with | PhaseWaitClientCert | PhaseWaitClientCertVerify | PhaseWaitClientFinished -> true | _ -> false) then
+                                                            match appendKeyLogEpochInto conn false srvKeyLogBuf srvKeyLogLen with
+                                                            | Ok nLen ->
+                                                                srvKeyLogLen <- nLen
+                                                                srvLoggedHs <- true
+                                                                match flushKeyLogBuf keyLogPath srvKeyLogBuf srvKeyLogLen with
+                                                                | Ok () -> ()
+                                                                | Error ke -> Console.ewriteln $"safessl s_server: {ke}"; connRc <- CliCommon.cliExitError; finalRc <- CliCommon.cliExitError
+                                                            | Error ke -> Console.ewriteln $"safessl s_server: {ke}"; connRc <- CliCommon.cliExitError; finalRc <- CliCommon.cliExitError
+                                                        if keyLogPath.Length > 0 && step.Phase = PhaseConnected && connRc = CliCommon.cliExitOk then
+                                                            match appendKeyLogEpochInto conn true srvKeyLogBuf srvKeyLogLen with
+                                                            | Ok nLen ->
+                                                                srvKeyLogLen <- nLen
+                                                                match flushKeyLogBuf keyLogPath srvKeyLogBuf srvKeyLogLen with
+                                                                | Ok () -> ()
+                                                                | Error ke -> Console.ewriteln $"safessl s_server: {ke}"; connRc <- CliCommon.cliExitError; finalRc <- CliCommon.cliExitError
+                                                            | Error ke -> Console.ewriteln $"safessl s_server: {ke}"; connRc <- CliCommon.cliExitError; finalRc <- CliCommon.cliExitError
+                                                        if connRc = CliCommon.cliExitOk && step.OutFlightLength > 0 then
                                                             match sendAllTcp sock (View.asReadOnly (View.slice 0 (step.OutFlightLength - 1) (View.ofArray outFlight))) with
                                                             | Error e -> Console.ewriteln $"safessl s_server: {e}"; connRc <- CliCommon.cliExitError
                                                             | Ok () -> ()
@@ -879,6 +1047,7 @@ module TlsCmds : gradeZero =
                                             | _ -> ()
                                         Handshake.retireConnection conn
                                         LinuxAdapter.tcpCloseSocket sock
+                                        CliCommon.zeroizeBytes srvKeyLogBuf
                                         CliCommon.zeroizeBytes sRand32
                                         CliCommon.zeroizeBytes kexEnt
                                         if connRc <> CliCommon.cliExitOk && nAccept = 1 then

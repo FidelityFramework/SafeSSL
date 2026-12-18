@@ -275,6 +275,17 @@ signature
         (role: TrafficRole)
         (outSecret: View<int>) : Result<int, HandshakeError>
 
+    // Standard RFC 8446 / NSS SSLKEYLOGFILE traffic-secret export (current live epoch only; zero change to erasure)
+    val exportTrafficSecretInto
+        (conn: TlsConnection)
+        (isApplication: bool)
+        (role: TrafficRole)
+        (outSecret: View<int>) : Result<int, HandshakeError>
+
+    val connCopyClientRandomInto
+        (conn: TlsConnection)
+        (outBuf: View<int>) : Result<int, HandshakeError>
+
     // RFC 9001 §6 QUIC application traffic secret key update (zeroizes prior secret)
     val quicKeyUpdate
         (conn: TlsConnection)
@@ -2646,6 +2657,7 @@ module Handshake : gradeZero =
                     if pch.SessionIdLength > 0 then View.slice pch.SessionIdOffset (pch.SessionIdOffset + pch.SessionIdLength - 1) msgRo
                     else emptyOctets ()
                 if not isCh2 then
+                    copyRoRangeToArr msgRo 6 conn.ClientRandBuf 0 32
                     conn.SessionIdLen <- pch.SessionIdLength
                     copyRoRangeToArr msgRo pch.SessionIdOffset conn.SessionIdBuf 0 pch.SessionIdLength
                     conn.SelectedSuite <- pch.SelectedSuite
@@ -4198,6 +4210,59 @@ module Handshake : gradeZero =
             | _ ->
                 Octets.zeroize outSecret
                 Error HsQuicLevelMismatch
+
+    let exportTrafficSecretInto
+        (conn: TlsConnection)
+        (isApplication: bool)
+        (role: TrafficRole)
+        (outSecret: View<int>) : Result<int, HandshakeError> =
+        if connIsRetired conn then
+            Octets.zeroize outSecret
+            Error HsConnectionRetired
+        else
+            match conn.KeyScheduleOpt with
+            | None ->
+                Octets.zeroize outSecret
+                Error (HsKeyScheduleErr KsInvalidStateTransition)
+            | Some ks ->
+                if not isApplication then
+                    match KeySchedule.ksEpoch ks with
+                    | EpochHandshake ->
+                        match KeySchedule.copyHandshakeTrafficSecretInto ks role outSecret with
+                        | Ok n -> Ok n
+                        | Error ke ->
+                            Octets.zeroize outSecret
+                            Error (HsKeyScheduleErr ke)
+                    | _ ->
+                        Octets.zeroize outSecret
+                        Error (HsKeyScheduleErr KsInvalidStateTransition)
+                else
+                    match KeySchedule.ksEpoch ks with
+                    | EpochMaster ->
+                        match KeySchedule.copyApplicationTrafficSecretInto ks role outSecret with
+                        | Ok n -> Ok n
+                        | Error ke ->
+                            Octets.zeroize outSecret
+                            Error (HsKeyScheduleErr ke)
+                    | _ ->
+                        Octets.zeroize outSecret
+                        Error (HsKeyScheduleErr KsInvalidStateTransition)
+
+    let connCopyClientRandomInto
+        (conn: TlsConnection)
+        (outBuf: View<int>) : Result<int, HandshakeError> =
+        if connIsRetired conn then
+            Octets.zeroize outBuf
+            Error HsConnectionRetired
+        elif (match conn.Phase with | PhaseStart -> true | _ -> false) then
+            Octets.zeroize outBuf
+            Error (HsKeyScheduleErr KsInvalidStateTransition)
+        elif View.length outBuf < 32 then
+            Octets.zeroize outBuf
+            Error HsOutputBufferTooSmall
+        else
+            copyArrRangeToView conn.ClientRandBuf 0 outBuf 0 32
+            Ok 32
 
     let quicKeyUpdate
         (conn: TlsConnection)
