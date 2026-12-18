@@ -864,6 +864,103 @@ let runCorruptionAndMaliciousInnerTests () : unit =
     let badLvlInner : int array = [ 3; 0; 21 ]
     testMaliciousInner defOpts k32 iv12 "alert.invalidLevelRefused" badLvlInner 607 50 isDecodeErr
 
+    // 4b. Second-order alert hardening (SafeSSL#34):
+    //     - fatal user_canceled ([2; 90]) permanently retires BOTH enc and dec
+    //     - non-user_canceled warning alert ([1; 40]) permanently retires BOTH enc and dec
+    //     - encrypt-side invalid alert level ([3; 40] and [0; 40]) fails with RecDecodeError (607/50), wipes output, retires, and records TerminalError
+    //     - explicit plaintext alert terminal-state handoff
+    match RecordLayer.createRecordState defOpts SuiteAes256GcmSha384 (toRo k32) (toRo iv12),
+          RecordLayer.createRecordState defOpts SuiteAes256GcmSha384 (toRo k32) (toRo iv12) with
+    | Ok encFuc, Ok decFuc ->
+        let fatalUc : int array = [ 2; 90 ]
+        let outP : int array = Array.zeroCreate 64
+        match RecordLayer.encryptRecordInto encFuc defOpts ContentAlert (toRo fatalUc) 0 (View.ofArray wireBuf) with
+        | Ok er ->
+            let savedW = cloneArray wireBuf er.BytesWritten
+            match RecordLayer.decryptRecordInto decFuc defOpts (toRo savedW) (View.ofArray outP) with
+            | Ok dr ->
+                let gotLvl = outP.[0]
+                let gotDesc = outP.[1]
+                let postEnc = RecordLayer.encryptRecordInto encFuc defOpts ContentApplicationData (toRo msg) 0 (View.ofArray wireBuf)
+                let postDec = RecordLayer.decryptRecordInto decFuc defOpts (toRo savedW) (View.ofArray outP)
+                expect "alert.fatalUserCanceledRetiresBoth" (
+                    dr.ContentType = ContentAlert && gotLvl = 2 && gotDesc = 90
+                    && RecordLayer.recordStateIsRetired encFuc
+                    && RecordLayer.recordStateSecretsZeroed encFuc
+                    && RecordLayer.recordStateIsRetired decFuc
+                    && RecordLayer.recordStateSecretsZeroed decFuc
+                    && (match postEnc with | Error RecConnectionRetired -> true | _ -> false)
+                    && (match postDec with | Error RecConnectionRetired -> true | _ -> false))
+            | Error _ -> expect "alert.fatalUserCanceledRetiresBoth" false
+        | Error _ -> expect "alert.fatalUserCanceledRetiresBoth" false
+    | _ -> expect "alert.fatalUserCanceledRetiresBoth" false
+
+    match RecordLayer.createRecordState defOpts SuiteAes256GcmSha384 (toRo k32) (toRo iv12),
+          RecordLayer.createRecordState defOpts SuiteAes256GcmSha384 (toRo k32) (toRo iv12) with
+    | Ok encWarn, Ok decWarn ->
+        let nonUcWarn : int array = [ 1; 40 ]
+        let outP : int array = Array.zeroCreate 64
+        match RecordLayer.encryptRecordInto encWarn defOpts ContentAlert (toRo nonUcWarn) 0 (View.ofArray wireBuf) with
+        | Ok er ->
+            let savedW = cloneArray wireBuf er.BytesWritten
+            match RecordLayer.decryptRecordInto decWarn defOpts (toRo savedW) (View.ofArray outP) with
+            | Ok dr ->
+                let gotLvl = outP.[0]
+                let gotDesc = outP.[1]
+                let postEnc = RecordLayer.encryptRecordInto encWarn defOpts ContentApplicationData (toRo msg) 0 (View.ofArray wireBuf)
+                let postDec = RecordLayer.decryptRecordInto decWarn defOpts (toRo savedW) (View.ofArray outP)
+                expect "alert.nonUserCanceledWarningRetiresBoth" (
+                    dr.ContentType = ContentAlert && gotLvl = 1 && gotDesc = 40
+                    && RecordLayer.recordStateIsRetired encWarn
+                    && RecordLayer.recordStateSecretsZeroed encWarn
+                    && RecordLayer.recordStateIsRetired decWarn
+                    && RecordLayer.recordStateSecretsZeroed decWarn
+                    && (match postEnc with | Error RecConnectionRetired -> true | _ -> false)
+                    && (match postDec with | Error RecConnectionRetired -> true | _ -> false))
+            | Error _ -> expect "alert.nonUserCanceledWarningRetiresBoth" false
+        | Error _ -> expect "alert.nonUserCanceledWarningRetiresBoth" false
+    | _ -> expect "alert.nonUserCanceledWarningRetiresBoth" false
+
+    let badEncLvl3 : int array = [ 3; 40 ]
+    let badEncLvl0 : int array = [ 0; 40 ]
+    let outBadLvl : int array = Array.zeroCreate 128
+    expectEncryptErrRetires defOpts k32 iv12 "alert.encryptInvalidLevel3Refused" ContentAlert badEncLvl3 0 outBadLvl 607 50 isDecodeErr
+    expectEncryptErrRetires defOpts k32 iv12 "alert.encryptInvalidLevel0Refused" ContentAlert badEncLvl0 0 outBadLvl 607 50 isDecodeErr
+    match RecordLayer.createRecordState defOpts SuiteAes256GcmSha384 (toRo k32) (toRo iv12) with
+    | Ok stBadLvl ->
+        fillPoison outBadLvl
+        let rBadLvl = RecordLayer.encryptRecordInto stBadLvl defOpts ContentAlert (toRo badEncLvl3) 0 (View.ofArray outBadLvl)
+        let termOk = match RecordLayer.recordStateTerminalError stBadLvl with | Some RecDecodeError -> true | _ -> false
+        let postCall = RecordLayer.encryptRecordInto stBadLvl defOpts ContentApplicationData (toRo msg) 0 (View.ofArray outBadLvl)
+        let termStillOk = match RecordLayer.recordStateTerminalError stBadLvl with | Some RecDecodeError -> true | _ -> false
+        expect "alert.encryptInvalidLevelPreservesTerminalError" (
+            (match rBadLvl with | Error RecDecodeError -> true | _ -> false)
+            && isAllZero outBadLvl
+            && termOk
+            && (match postCall with | Error RecConnectionRetired -> true | _ -> false)
+            && termStillOk)
+    | Error _ -> expect "alert.encryptInvalidLevelPreservesTerminalError" false
+
+    // Plaintext alert terminal-state handoff: decode plaintext fatal alert [2; 40] and retire active record state explicitly
+    let plainAlertWire : int array = Array.zeroCreate 32
+    let plainAlertFrag : int array = Array.zeroCreate 16
+    let plainFatal : int array = [ 2; 40 ]
+    match RecordLayer.encodePlaintextRecordInto ContentAlert 0x0303 (toRo plainFatal) (View.ofArray plainAlertWire),
+          RecordLayer.createRecordState defOpts SuiteAes256GcmSha384 (toRo k32) (toRo iv12) with
+    | Ok wlen, Ok handoffSt ->
+        match RecordLayer.decodePlaintextRecordInto (View.slice 0 (wlen - 1) (toRo plainAlertWire)) (View.ofArray plainAlertFrag) with
+        | Ok pr ->
+            let isFatal = pr.ContentType = ContentAlert && pr.BytesWritten = 2 && plainAlertFrag.[0] = 2 && plainAlertFrag.[1] = 40
+            if isFatal then RecordLayer.retireRecordState handoffSt
+            let postHandoff = RecordLayer.encryptRecordInto handoffSt defOpts ContentApplicationData (toRo msg) 0 (View.ofArray wireBuf)
+            expect "alert.plaintextTerminalStateHandoff" (
+                isFatal
+                && RecordLayer.recordStateIsRetired handoffSt
+                && RecordLayer.recordStateSecretsZeroed handoffSt
+                && (match postHandoff with | Error RecConnectionRetired -> true | _ -> false))
+        | Error _ -> expect "alert.plaintextTerminalStateHandoff" false
+    | _ -> expect "alert.plaintextTerminalStateHandoff" false
+
 let runSequenceWrapAndRekeyTests () : unit =
     let defOpts = Policy.defaultOptions
     let k1 = makePattern 41 32
@@ -971,22 +1068,132 @@ let runSequenceWrapAndRekeyTests () : unit =
     expectRecErr "seq.negativeSeqHiRejected" 609 80 isSeqExhausted (RecordLayer.createRecordStateAtSeq defOpts SuiteAes256GcmSha384 (toRo k1) (toRo iv1) (-1) 0)
     expectRecErr "seq.overflowSeqLoRejected" 609 80 isSeqExhausted (RecordLayer.createRecordStateAtSeq defOpts SuiteAes256GcmSha384 (toRo k1) (toRo iv1) 0 (RecordLayer.maxSeqWord + 1))
 
-    // Cross-policy downgrade during encrypt/rekey permanently retires state
+    // RFC 8446 §§5.3/6 terminating-alert policy at seq = 2^64 - 1 (SafeSSL#34):
+    // Retiring alerts (fatal [2; 40], close_notify [1; 0]) MUST fail with RecSequenceExhausted AND permanently retire state;
+    // warning user_canceled ([1; 90]) fails with RecSequenceExhausted WITHOUT retiring so KeyUpdate can still proceed.
+    match RecordLayer.createRecordStateAtSeq defOpts SuiteAes256GcmSha384 (toRo k1) (toRo iv1) RecordLayer.maxSeqWord RecordLayer.maxSeqWord with
+    | Ok stFatalMax ->
+        let fAlert : int array = [ 2; 40 ]
+        fillPoison wireBuf
+        let rMax = RecordLayer.encryptRecordInto stFatalMax defOpts ContentAlert (toRo fAlert) 0 (View.ofArray wireBuf)
+        let rRekey = RecordLayer.rekeyRecordState stFatalMax defOpts (toRo k2) (toRo iv2)
+        expect "seq.retiringFatalAlertAtMaxRetires" (
+            (match rMax with | Error RecSequenceExhausted -> true | _ -> false)
+            && isAllZero wireBuf
+            && RecordLayer.recordStateIsRetired stFatalMax
+            && RecordLayer.recordStateSecretsZeroed stFatalMax
+            && (match RecordLayer.recordStateTerminalError stFatalMax with | Some RecSequenceExhausted -> true | _ -> false)
+            && (match rRekey with | Error RecConnectionRetired -> true | _ -> false))
+    | Error _ -> expect "seq.retiringFatalAlertAtMaxRetires" false
+
+    match RecordLayer.createRecordStateAtSeq defOpts SuiteAes256GcmSha384 (toRo k1) (toRo iv1) RecordLayer.maxSeqWord RecordLayer.maxSeqWord with
+    | Ok stCnMax ->
+        let cnAlert : int array = [ 1; 0 ]
+        fillPoison wireBuf
+        let rMax = RecordLayer.encryptRecordInto stCnMax defOpts ContentAlert (toRo cnAlert) 0 (View.ofArray wireBuf)
+        expect "seq.retiringCloseNotifyAtMaxRetires" (
+            (match rMax with | Error RecSequenceExhausted -> true | _ -> false)
+            && isAllZero wireBuf
+            && RecordLayer.recordStateIsRetired stCnMax
+            && RecordLayer.recordStateSecretsZeroed stCnMax
+            && (match RecordLayer.recordStateTerminalError stCnMax with | Some RecSequenceExhausted -> true | _ -> false))
+    | Error _ -> expect "seq.retiringCloseNotifyAtMaxRetires" false
+
+    match RecordLayer.createRecordStateAtSeq defOpts SuiteAes256GcmSha384 (toRo k1) (toRo iv1) RecordLayer.maxSeqWord RecordLayer.maxSeqWord with
+    | Ok stUcMax ->
+        let ucAlert : int array = [ 1; 90 ]
+        fillPoison wireBuf
+        let rMax = RecordLayer.encryptRecordInto stUcMax defOpts ContentAlert (toRo ucAlert) 0 (View.ofArray wireBuf)
+        let rRekey = RecordLayer.rekeyRecordState stUcMax defOpts (toRo k2) (toRo iv2)
+        expect "seq.warningUserCanceledAtMaxStaysOpenForRekey" (
+            (match rMax with | Error RecSequenceExhausted -> true | _ -> false)
+            && isAllZero wireBuf
+            && (match rRekey with | Ok _ -> true | Error _ -> false)
+            && RecordLayer.recordStateEpoch stUcMax = 1)
+        RecordLayer.retireRecordState stUcMax
+    | Error _ -> expect "seq.warningUserCanceledAtMaxStaysOpenForRekey" false
+
+    // Cross-policy downgrade and per-path invalid rekey inputs permanently retire state and preserve TerminalError identity
     match RecordLayer.createRecordState amberAes128Opts SuiteAes128GcmSha256 (toRo (makePattern 46 16)) (toRo iv1) with
     | Ok aSt ->
         let rPol = RecordLayer.rekeyRecordState aSt cnsaWithAes128Opts (toRo (makePattern 47 16)) (toRo iv2)
-        expect "rekey.policyDowngradeRetires" ((match rPol with | Error (RecPolicyRejected ErrBlockedByProfile) -> true | _ -> false) && RecordLayer.recordStateIsRetired aSt)
+        let postPol = RecordLayer.rekeyRecordState aSt amberAes128Opts (toRo (makePattern 47 16)) (toRo iv2)
+        expect "rekey.policyDowngradeRetires" (
+            (match rPol with | Error (RecPolicyRejected ErrBlockedByProfile) -> true | _ -> false)
+            && RecordLayer.recordStateIsRetired aSt
+            && RecordLayer.recordStateSecretsZeroed aSt
+            && (match RecordLayer.recordStateTerminalError aSt with | Some (RecPolicyRejected ErrBlockedByProfile) -> true | _ -> false)
+            && (match postPol with | Error RecConnectionRetired -> true | _ -> false)
+            && (match RecordLayer.recordStateTerminalError aSt with | Some (RecPolicyRejected ErrBlockedByProfile) -> true | _ -> false))
     | Error _ -> expect "rekey.policyDowngradeRetires" false
 
     match RecordLayer.createRecordState defOpts SuiteAes256GcmSha384 (toRo k1) (toRo iv1) with
     | Ok rSt ->
         let rBad = RecordLayer.rekeyRecordState rSt defOpts (toRo (makePattern 48 16)) (toRo iv2)
+        let postBad = RecordLayer.encryptRecordInto rSt defOpts ContentApplicationData (toRo msg) 0 (View.ofArray wireBuf)
         expect "rekey.wrongKeyLenRefused" (
             (match rBad with | Error RecInvalidKeyOrIvLength -> RecordLayer.recordErrCode RecInvalidKeyOrIvLength = 602 && RecordLayer.recordAlertCode RecInvalidKeyOrIvLength = 80 | _ -> false)
             && RecordLayer.recordStateIsRetired rSt
             && RecordLayer.recordStateSecretsZeroed rSt
-            && RecordLayer.recordStateScratchZeroed rSt)
+            && RecordLayer.recordStateScratchZeroed rSt
+            && (match RecordLayer.recordStateTerminalError rSt with | Some RecInvalidKeyOrIvLength -> true | _ -> false)
+            && (match postBad with | Error RecConnectionRetired -> true | _ -> false)
+            && (match RecordLayer.recordStateTerminalError rSt with | Some RecInvalidKeyOrIvLength -> true | _ -> false))
     | Error _ -> expect "rekey.wrongKeyLenRefused" false
+
+    match RecordLayer.createRecordState defOpts SuiteAes256GcmSha384 (toRo k1) (toRo iv1) with
+    | Ok rStIv ->
+        let rBadIv = RecordLayer.rekeyRecordState rStIv defOpts (toRo k2) (toRo (makePattern 49 11))
+        expect "rekey.wrongIvLenRefused" (
+            (match rBadIv with | Error RecInvalidKeyOrIvLength -> true | _ -> false)
+            && RecordLayer.recordStateIsRetired rStIv
+            && RecordLayer.recordStateSecretsZeroed rStIv
+            && (match RecordLayer.recordStateTerminalError rStIv with | Some RecInvalidKeyOrIvLength -> true | _ -> false))
+    | Error _ -> expect "rekey.wrongIvLenRefused" false
+
+    match RecordLayer.createRecordState defOpts SuiteAes256GcmSha384 (toRo k1) (toRo iv1) with
+    | Ok rStKeyOct ->
+        let badK = makePattern 50 32
+        badK.[5] <- 256
+        let rBadK = RecordLayer.rekeyRecordState rStKeyOct defOpts (toRo badK) (toRo iv2)
+        expect "rekey.invalidKeyOctetRefused" (
+            (match rBadK with | Error RecInvalidKeyOrIvLength -> true | _ -> false)
+            && RecordLayer.recordStateIsRetired rStKeyOct
+            && RecordLayer.recordStateSecretsZeroed rStKeyOct
+            && (match RecordLayer.recordStateTerminalError rStKeyOct with | Some RecInvalidKeyOrIvLength -> true | _ -> false))
+    | Error _ -> expect "rekey.invalidKeyOctetRefused" false
+
+    match RecordLayer.createRecordState defOpts SuiteAes256GcmSha384 (toRo k1) (toRo iv1) with
+    | Ok rStIvOct ->
+        let badIv = makePattern 51 12
+        badIv.[2] <- -1
+        let rBadIvOct = RecordLayer.rekeyRecordState rStIvOct defOpts (toRo k2) (toRo badIv)
+        expect "rekey.invalidIvOctetRefused" (
+            (match rBadIvOct with | Error RecInvalidKeyOrIvLength -> true | _ -> false)
+            && RecordLayer.recordStateIsRetired rStIvOct
+            && RecordLayer.recordStateSecretsZeroed rStIvOct
+            && (match RecordLayer.recordStateTerminalError rStIvOct with | Some RecInvalidKeyOrIvLength -> true | _ -> false))
+    | Error _ -> expect "rekey.invalidIvOctetRefused" false
+
+    // Terminal-error identity preservation across post-retirement decrypt/encrypt/rekey calls (RecBadRecordMac)
+    match RecordLayer.createRecordState defOpts SuiteAes256GcmSha384 (toRo k1) (toRo iv1),
+          RecordLayer.createRecordState defOpts SuiteAes256GcmSha384 (toRo k1) (toRo iv1) with
+    | Ok encT, Ok decT ->
+        match RecordLayer.encryptRecordInto encT defOpts ContentApplicationData (toRo msg) 0 (View.ofArray wireBuf) with
+        | Ok erT ->
+            let badW = cloneArray wireBuf erT.BytesWritten
+            badW.[erT.BytesWritten - 1] <- badW.[erT.BytesWritten - 1] ^^^ 0x01
+            let r1 = RecordLayer.decryptRecordInto decT defOpts (toRo badW) (View.ofArray ptBuf)
+            let r2 = RecordLayer.decryptRecordInto decT defOpts (View.slice 0 (erT.BytesWritten - 1) (toRo wireBuf)) (View.ofArray ptBuf)
+            let r3 = RecordLayer.rekeyRecordState decT defOpts (toRo k2) (toRo iv2)
+            expect "state.terminalErrorBadMacPreserved" (
+                (match r1 with | Error RecBadRecordMac -> true | _ -> false)
+                && (match r2 with | Error RecConnectionRetired -> true | _ -> false)
+                && (match r3 with | Error RecConnectionRetired -> true | _ -> false)
+                && (match RecordLayer.recordStateTerminalError decT with | Some RecBadRecordMac -> true | _ -> false))
+        | Error _ -> expect "state.terminalErrorBadMacPreserved" false
+        RecordLayer.retireRecordState encT
+    | _ -> expect "state.terminalErrorBadMacPreserved" false
 
 let runStreamingDeframerTests () : unit =
     let defOpts = Policy.defaultOptions
@@ -1172,6 +1379,100 @@ let runStreamingDeframerTests () : unit =
         (match RecordLayer.deframerFeed dfCcsBadVer (toRo badCcsVer) (View.ofArray outRec) with | DeframeError RecInvalidRecordVersion -> true | _ -> false)
         && RecordLayer.deframerIsRetired dfCcsBadVer)
 
+    // Second-order deframer negative controls & terminal-error identity preservation (SafeSSL#34):
+    // 1. Plaintext deframer: alert length != 2, alert invalid level, empty handshake, bad CCS payload/len/ver
+    let dfPlainA1 = RecordLayer.createDeframer false
+    let plainAlert1 : int array = [ 21; 3; 3; 0; 1; 2 ]
+    let smallOutP : int array = Array.zeroCreate 32
+    fillPoison smallOutP
+    let stA1 = RecordLayer.deframerFeed dfPlainA1 (toRo plainAlert1) (View.ofArray smallOutP)
+    let dfPlainA3 = RecordLayer.createDeframer false
+    let plainAlert3 : int array = [ 21; 3; 3; 0; 3; 2; 40; 0 ]
+    let stA3 = RecordLayer.deframerFeed dfPlainA3 (toRo plainAlert3) (View.ofArray outRec)
+    expect "deframer.plaintextAlertBadLenRetires" (
+        (match stA1 with | DeframeError RecUnexpectedMessage -> true | _ -> false)
+        && isAllZero smallOutP
+        && RecordLayer.deframerIsRetired dfPlainA1
+        && (match RecordLayer.deframerTerminalError dfPlainA1 with | Some RecUnexpectedMessage -> true | _ -> false)
+        && (match stA3 with | DeframeError RecUnexpectedMessage -> true | _ -> false)
+        && RecordLayer.deframerIsRetired dfPlainA3
+        && (match RecordLayer.deframerTerminalError dfPlainA3 with | Some RecUnexpectedMessage -> true | _ -> false))
+
+    let dfPlainALvl = RecordLayer.createDeframer false
+    let plainAlertLvl3 : int array = [ 21; 3; 3; 0; 2; 3; 40 ]
+    fillPoison smallOutP
+    let stALvl = RecordLayer.deframerFeed dfPlainALvl (toRo plainAlertLvl3) (View.ofArray smallOutP)
+    let stALvlPost = RecordLayer.deframerFeed dfPlainALvl (toRo plainAlertLvl3) (View.ofArray smallOutP)
+    expect "deframer.plaintextAlertBadLevelRetires" (
+        (match stALvl with | DeframeError RecDecodeError -> true | _ -> false)
+        && isAllZero smallOutP
+        && RecordLayer.deframerIsRetired dfPlainALvl
+        && (match stALvlPost with | DeframeError RecConnectionRetired -> true | _ -> false)
+        && (match RecordLayer.deframerTerminalError dfPlainALvl with | Some RecDecodeError -> true | _ -> false))
+
+    let dfPlainEmptyHs = RecordLayer.createDeframer false
+    let plainEmptyHs : int array = [ 22; 3; 3; 0; 0 ]
+    expect "deframer.plaintextEmptyHandshakeRetires" (
+        (match RecordLayer.deframerFeed dfPlainEmptyHs (toRo plainEmptyHs) (View.ofArray outRec) with | DeframeError RecUnexpectedMessage -> true | _ -> false)
+        && RecordLayer.deframerIsRetired dfPlainEmptyHs
+        && (match RecordLayer.deframerTerminalError dfPlainEmptyHs with | Some RecUnexpectedMessage -> true | _ -> false))
+
+    let dfPlainCcsPay = RecordLayer.createDeframer false
+    let stPCcsPay = RecordLayer.deframerFeed dfPlainCcsPay (toRo badCcsPay) (View.ofArray outRec)
+    let dfPlainCcsLen = RecordLayer.createDeframer false
+    let stPCcsLen = RecordLayer.deframerFeed dfPlainCcsLen (toRo badCcsLen) (View.ofArray outRec)
+    let dfPlainCcsVer = RecordLayer.createDeframer false
+    let stPCcsVer = RecordLayer.deframerFeed dfPlainCcsVer (toRo badCcsVer) (View.ofArray outRec)
+    expect "deframer.plaintextCcsBadPayloadLenVerRetires" (
+        (match stPCcsPay with | DeframeError RecUnexpectedMessage -> true | _ -> false)
+        && RecordLayer.deframerIsRetired dfPlainCcsPay
+        && (match RecordLayer.deframerTerminalError dfPlainCcsPay with | Some RecUnexpectedMessage -> true | _ -> false)
+        && (match stPCcsLen with | DeframeError RecUnexpectedMessage -> true | _ -> false)
+        && RecordLayer.deframerIsRetired dfPlainCcsLen
+        && (match stPCcsVer with | DeframeError RecInvalidRecordVersion -> true | _ -> false)
+        && RecordLayer.deframerIsRetired dfPlainCcsVer
+        && (match RecordLayer.deframerTerminalError dfPlainCcsVer with | Some RecInvalidRecordVersion -> true | _ -> false))
+
+    // 2. Encrypted deframer rejects plaintext Alert (21) and plaintext Handshake (22) immediately
+    let dfEncAlert21 = RecordLayer.createDeframer true
+    let plainAlertOk : int array = [ 21; 3; 3; 0; 2; 2; 40 ]
+    expect "deframer.encryptedPlaintextAlert21Retires" (
+        (match RecordLayer.deframerFeed dfEncAlert21 (toRo plainAlertOk) (View.ofArray outRec) with | DeframeError RecUnexpectedMessage -> true | _ -> false)
+        && RecordLayer.deframerIsRetired dfEncAlert21
+        && (match RecordLayer.deframerTerminalError dfEncAlert21 with | Some RecUnexpectedMessage -> true | _ -> false))
+
+    let dfEncHs22 = RecordLayer.createDeframer true
+    let plainHsOk : int array = [ 22; 3; 3; 0; 4; 1; 2; 3; 4 ]
+    expect "deframer.encryptedPlaintextHandshake22Retires" (
+        (match RecordLayer.deframerFeed dfEncHs22 (toRo plainHsOk) (View.ofArray outRec) with | DeframeError RecUnexpectedMessage -> true | _ -> false)
+        && RecordLayer.deframerIsRetired dfEncHs22
+        && (match RecordLayer.deframerTerminalError dfEncHs22 with | Some RecUnexpectedMessage -> true | _ -> false))
+
+    // 3. failDeframer ... RecBufferTooSmall on both plaintext and encrypted deframers (wipes outRecord, retires, preserves TerminalError)
+    let dfPlainSmall = RecordLayer.createDeframer false
+    let tinyBuf5 : int array = Array.zeroCreate 5
+    fillPoison tinyBuf5
+    let stPSmall = RecordLayer.deframerFeed dfPlainSmall (toRo plainHsOk) (View.ofArray tinyBuf5)
+    let stPSmallPost = RecordLayer.deframerFeed dfPlainSmall (toRo plainHsOk) (View.ofArray outRec)
+    let dfEncSmall = RecordLayer.createDeframer true
+    let encRec22 : int array = Array.zeroCreate 22
+    encRec22.[0] <- 23; encRec22.[1] <- 3; encRec22.[2] <- 3; encRec22.[3] <- 0; encRec22.[4] <- 17
+    let tinyBuf10 : int array = Array.zeroCreate 10
+    fillPoison tinyBuf10
+    let stESmall = RecordLayer.deframerFeed dfEncSmall (toRo encRec22) (View.ofArray tinyBuf10)
+    let stESmallPost = RecordLayer.deframerFeed dfEncSmall (toRo encRec22) (View.ofArray outRec)
+    expect "deframer.bufferTooSmallRetiresAndZeroes" (
+        (match stPSmall with | DeframeError RecBufferTooSmall -> true | _ -> false)
+        && isAllZero tinyBuf5
+        && RecordLayer.deframerIsRetired dfPlainSmall
+        && (match stPSmallPost with | DeframeError RecConnectionRetired -> true | _ -> false)
+        && (match RecordLayer.deframerTerminalError dfPlainSmall with | Some RecBufferTooSmall -> true | _ -> false)
+        && (match stESmall with | DeframeError RecBufferTooSmall -> true | _ -> false)
+        && isAllZero tinyBuf10
+        && RecordLayer.deframerIsRetired dfEncSmall
+        && (match stESmallPost with | DeframeError RecConnectionRetired -> true | _ -> false)
+        && (match RecordLayer.deframerTerminalError dfEncSmall with | Some RecBufferTooSmall -> true | _ -> false))
+
 let parseSuiteArg (s: string) : option<TlsCipherSuite> =
     if s = "aes256gcm" then Some SuiteAes256GcmSha384
     elif s = "chacha20" then Some SuiteChaCha20Poly1305Sha256
@@ -1349,7 +1650,7 @@ let main (args: string array) : int =
         runCorruptionAndMaliciousInnerTests ()
         runSequenceWrapAndRekeyTests ()
         runStreamingDeframerTests ()
-        let expected = 109
+        let expected = 129
         let p = counts.[0]
         let f = counts.[1]
         Console.writeln $"Tls13RecordTests: {p} passed, {f} failed, expected={expected}"

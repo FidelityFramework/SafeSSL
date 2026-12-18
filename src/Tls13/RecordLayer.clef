@@ -13,10 +13,17 @@
      - Exact unsigned 64-bit sequence-number state (SeqHi: 32b, SeqLo: 32b) with strict
        seq < 2^64 - 1 pre-operation guard forcing key update or connection close before wrap,
        plus iv XOR seq64_BE per-record nonce construction (RFC 8446 §5.3).
-     - Flat bounded reusable workspaces (zero per-record heap allocation in encrypt/decrypt),
-       immediate zeroization of staging slices and superseded keys on every exit and rekey,
-       and permanent error retirement on AEAD tag failure, oversize record, invalid inner
-       content type, or unexpected plaintext fragment (SAFESSL-ADL-07).
+     - Flat bounded reusable workspaces on RecordLayerState (NonceBuf, AadBuf, InnerBuf,
+       CipherScratch, TagBuf) avoid re-allocating those five per-record scratch arrays;
+       result wrapper records (RecordEncryptResult / RecordDecryptResult) and SafeSSL.Symmetric
+       wrappers retain their own allocations (use encryptRecordBytesInto / decryptRecordFlatInto
+       to avoid result-record allocation). Immediate zeroization of staging slices and superseded
+       keys runs on every exit and rekey, with permanent error retirement on AEAD tag failure,
+       oversize record, invalid inner content type, or unexpected plaintext fragment (SAFESSL-ADL-07).
+     - Sequence-exhaustion alert policy (RFC 8446 §§5.3/6): at seq = 2^64 - 1, non-retiring
+       records fail with RecSequenceExhausted without retiring so KeyUpdate may reset the epoch;
+       attempting to send a retiring alert (close_notify or any fatal/terminating alert) at
+       seq = 2^64 - 1 permanently retires the connection state with RecSequenceExhausted.
 }///
 module SafeSSL.Tls13.RecordLayer
 
@@ -727,6 +734,16 @@ module RecordLayer : gradeZero =
                         Octets.zeroize outRecord
                         Error RecBufferTooSmall
                     elif isSequenceAtWrapLimit st then
+                        // RFC 8446 §§5.3/6: sequence numbers MUST NOT wrap; non-retiring records return
+                        // RecSequenceExhausted without retiring so the caller may perform KeyUpdate, while a
+                        // retiring alert (close_notify or any fatal/terminating alert) cannot be encrypted
+                        // without wrap and therefore permanently retires the connection state immediately.
+                        let retiringAlertAtWrap =
+                            match contentType with
+                            | ContentAlert -> isRetiringAlert plaintext.[0] plaintext.[1]
+                            | _ -> false
+                        if retiringAlertAtWrap then
+                            retireWithTerminalError st RecSequenceExhausted
                         Octets.zeroize outRecord
                         Error RecSequenceExhausted
                     else

@@ -17,7 +17,7 @@ if [[ ! -x "$BIN" ]]; then
 fi
 
 PASS=0
-EXPECTED=40
+EXPECTED=42
 
 sym_of_suffix() {
     local suf="$1"
@@ -50,36 +50,55 @@ fi
 PASS=$((PASS + 1))
 echo "PASS [elf_no_host_tls_link]"
 
-# 1b. Emitted ELF zeroize-retention checks (SAFESSL-ADL-08):
-#     Confirm Octets.zeroize retains its store-zero loop (movq $0x0) and every RecordLayer
-#     key/scratch teardown boundary retains exact minimum calls to Octets.zeroize (<clef_m*_zeroize>)
-#     distinct from zeroizeScratch.
+# 1b. Emitted ELF zeroize-retention checks (SAFESSL-ADL-08, SafeSSL#34):
+#     Confirm Octets.zeroize retains its exact indexed store-zero loop (movq $0x0, (%r*,%r*,8)),
+#     rejecting broad non-indexed movq $0x0 instructions, and confirm defaultRecordWipe calls
+#     Octets.zeroize while every RecordLayer key/scratch teardown boundary retains exact minimum
+#     st.WipeBuf (__clef_apply_0) and scratch/retire calls.
 ZERO_FN="$(sym_of_suffix zeroize)"
+ZERO_LOOP_REGEX='movq[[:space:]]+\$0x0,[[:space:]]*\(%r[a-z0-9]+,%r[a-z0-9]+,8\)'
 llvm-objdump -d --disassemble-symbols="$ZERO_FN" "$BIN" > "$WORKDIR/zero_fn.txt"
-if ! grep -Eq 'movq[[:space:]]+\$0x0' "$WORKDIR/zero_fn.txt"; then
-    echo "FAIL [elf_octets_zeroize_store_loop]: missing movq \$0x0 store loop in $ZERO_FN" >&2
+if ! grep -Eq "$ZERO_LOOP_REGEX" "$WORKDIR/zero_fn.txt"; then
+    echo "FAIL [elf_octets_zeroize_store_loop]: missing indexed movq \$0x0, (%r*,%r*,8) store loop in $ZERO_FN" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 echo "PASS [elf_octets_zeroize_store_loop]"
 
+# Negative self-check: non-indexed movq $0x0, (%rax) MUST NOT satisfy ZERO_LOOP_REGEX
+if printf '  205d3b: 48 c7 00 00 00 00 00  movq $0x0, (%%rax)\n' | grep -Eq "$ZERO_LOOP_REGEX"; then
+    echo "FAIL [elf_zeroize_regex_rejects_non_indexed]: regex falsely matched non-indexed movq \$0x0" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+echo "PASS [elf_zeroize_regex_rejects_non_indexed]"
+
 ZALL_FN="$(sym_of_suffix zeroizeAllState)"
 MOD_PFX="${ZALL_FN%_zeroizeAllState}"
+DEFWIPE_FN="${MOD_PFX}_defaultRecordWipe"
+llvm-objdump -d --disassemble-symbols="$DEFWIPE_FN" "$BIN" > "$WORKDIR/defwipe_fn.txt"
+if ! grep -Eq "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/defwipe_fn.txt"; then
+    echo "FAIL [elf_defaultRecordWipe_calls_zeroize]: missing <${ZERO_FN}> in $DEFWIPE_FN" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+echo "PASS [elf_defaultRecordWipe_calls_zeroize]"
+
 ZSCRATCH_FN="${MOD_PFX}_zeroizeScratch"
 llvm-objdump -d --disassemble-symbols="$ZSCRATCH_FN" "$BIN" > "$WORKDIR/zscratch_fn.txt"
-ZSCRATCH_CALLS="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/zscratch_fn.txt" || true)"
+ZSCRATCH_CALLS="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/zscratch_fn.txt" || true)"
 if [[ "$ZSCRATCH_CALLS" -lt 5 ]]; then
-    echo "FAIL [elf_zeroizeScratch_5_calls]: expected >=5 calls to <${ZERO_FN}> in $ZSCRATCH_FN, got $ZSCRATCH_CALLS" >&2
+    echo "FAIL [elf_zeroizeScratch_5_calls]: expected >=5 WipeBuf calls in $ZSCRATCH_FN, got $ZSCRATCH_CALLS" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 echo "PASS [elf_zeroizeScratch_5_calls]"
 
 llvm-objdump -d --disassemble-symbols="$ZALL_FN" "$BIN" > "$WORKDIR/zall_fn.txt"
-ZALL_KEY_CALLS="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/zall_fn.txt" || true)"
+ZALL_KEY_CALLS="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/zall_fn.txt" || true)"
 ZALL_SCR_CALLS="$(grep -Ec "callq?[[:space:]].*<${ZSCRATCH_FN}>" "$WORKDIR/zall_fn.txt" || true)"
 if [[ "$ZALL_KEY_CALLS" -lt 2 || "$ZALL_SCR_CALLS" -lt 1 ]]; then
-    echo "FAIL [elf_zeroizeAllState_calls]: expected >=2 <${ZERO_FN}> and >=1 <${ZSCRATCH_FN}> in $ZALL_FN, got key=$ZALL_KEY_CALLS scratch=$ZALL_SCR_CALLS" >&2
+    echo "FAIL [elf_zeroizeAllState_calls]: expected >=2 WipeBuf and >=1 <${ZSCRATCH_FN}> in $ZALL_FN, got key=$ZALL_KEY_CALLS scratch=$ZALL_SCR_CALLS" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -87,10 +106,10 @@ echo "PASS [elf_zeroizeAllState_calls]"
 
 REKEY_FN="$(sym_of_suffix rekeyRecordState)"
 llvm-objdump -d --disassemble-symbols="$REKEY_FN" "$BIN" > "$WORKDIR/rekey_fn.txt"
-REKEY_KEY_CALLS="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/rekey_fn.txt" || true)"
+REKEY_KEY_CALLS="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/rekey_fn.txt" || true)"
 REKEY_SCR_CALLS="$(grep -Ec "callq?[[:space:]].*<${ZSCRATCH_FN}>" "$WORKDIR/rekey_fn.txt" || true)"
 if [[ "$REKEY_KEY_CALLS" -lt 2 || "$REKEY_SCR_CALLS" -lt 1 ]]; then
-    echo "FAIL [elf_rekeyRecordState_zeroizes]: expected >=2 <${ZERO_FN}> and >=1 <${ZSCRATCH_FN}> in $REKEY_FN, got key=$REKEY_KEY_CALLS scratch=$REKEY_SCR_CALLS" >&2
+    echo "FAIL [elf_rekeyRecordState_zeroizes]: expected >=2 WipeBuf and >=1 <${ZSCRATCH_FN}> in $REKEY_FN, got key=$REKEY_KEY_CALLS scratch=$REKEY_SCR_CALLS" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -105,7 +124,7 @@ fi
 PASS=$((PASS + 1))
 echo "PASS [elf_retireWithTerminalError_zeroizes]"
 
-ENC_FN="$(sym_of_suffix encryptRecordInto)"
+ENC_FN="${MOD_PFX}_encryptRecordBytesInto"
 llvm-objdump -d --disassemble-symbols="$ENC_FN" "$BIN" > "$WORKDIR/enc_fn.txt"
 if ! grep -Eq "callq?[[:space:]].*<${ZSCRATCH_FN}>" "$WORKDIR/enc_fn.txt" || ! grep -Eq "callq?[[:space:]].*<${RETIRE_FN}>" "$WORKDIR/enc_fn.txt"; then
     echo "FAIL [elf_encryptRecordInto_zeroizes]: missing <${ZSCRATCH_FN}> or <${RETIRE_FN}> in $ENC_FN" >&2
@@ -114,7 +133,7 @@ fi
 PASS=$((PASS + 1))
 echo "PASS [elf_encryptRecordInto_zeroizes]"
 
-DEC_FN="$(sym_of_suffix decryptRecordInto)"
+DEC_FN="${MOD_PFX}_decryptRecordFlatInto"
 llvm-objdump -d --disassemble-symbols="$DEC_FN" "$BIN" > "$WORKDIR/dec_fn.txt"
 if ! grep -Eq "callq?[[:space:]].*<${ZSCRATCH_FN}>" "$WORKDIR/dec_fn.txt" || ! grep -Eq "callq?[[:space:]].*<${RETIRE_FN}>" "$WORKDIR/dec_fn.txt"; then
     echo "FAIL [elf_decryptRecordInto_zeroizes]: missing <${ZSCRATCH_FN}> or <${RETIRE_FN}> in $DEC_FN" >&2
@@ -440,9 +459,12 @@ WP_GCM_COUNT=0
 while IFS=$'\t' read -r ks key iv aad ct tag msg res; do
     suite="aes256gcm"
     if [[ "$ks" == "128" ]]; then suite="aes128gcm"; fi
+    set +e
     out="$("$BIN" --wycheproof-aead "$suite" "$key" "$iv" "${aad:-EMPTY}" "${ct:-EMPTY}" "$tag" "${msg:-EMPTY}" "$res")"
-    if [[ "$out" != "WP_OK" ]]; then
-        echo "FAIL [wycheproof_aes_gcm_133]: suite=$suite res=$res got=$out" >&2
+    wp_rc=$?
+    set -e
+    if [[ "$wp_rc" -ne 0 || "$out" != "WP_OK" ]]; then
+        echo "FAIL [wycheproof_aes_gcm_133]: suite=$suite res=$res rc=$wp_rc got=$out" >&2
         exit 1
     fi
     WP_GCM_COUNT=$((WP_GCM_COUNT + 1))
@@ -451,9 +473,12 @@ assert_exact "wycheproof_aes_gcm_133" "WP_AES_GCM_OK $WP_GCM_COUNT" "WP_AES_GCM_
 
 WP_CC_COUNT=0
 while IFS=$'\t' read -r key iv aad ct tag msg res; do
+    set +e
     out="$("$BIN" --wycheproof-aead chacha20 "$key" "$iv" "${aad:-EMPTY}" "${ct:-EMPTY}" "$tag" "${msg:-EMPTY}" "$res")"
-    if [[ "$out" != "WP_OK" ]]; then
-        echo "FAIL [wycheproof_chacha20_poly1305_316]: res=$res got=$out" >&2
+    wp_rc=$?
+    set -e
+    if [[ "$wp_rc" -ne 0 || "$out" != "WP_OK" ]]; then
+        echo "FAIL [wycheproof_chacha20_poly1305_316]: res=$res rc=$wp_rc got=$out" >&2
         exit 1
     fi
     WP_CC_COUNT=$((WP_CC_COUNT + 1))
