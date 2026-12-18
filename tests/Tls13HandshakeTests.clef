@@ -115,6 +115,10 @@ let makePattern (seed: int) (len: int) : int array =
         i <- i + 1
     out
 
+let fillPatternInto (seed: int) (dst: int array) (len: int) : unit =
+    for i = 0 to len - 1 do
+        dst.[i] <- ((seed * 37) + (i * 19) + 11) &&& 255
+
 let asciiBytes (s: string) : int array = String.toBytes s
 
 let arraysEqual (a: int array) (b: int array) (len: int) : bool =
@@ -311,6 +315,68 @@ let buildLeafExts (dnsName: string) (isClient: bool) : int array =
 // Helper: Split wire stream into individual TLS records & feed them to peer
 // =========================================================================
 
+let feedStepFlight : int array = Array.zeroCreate 262144
+let feedStepApp : int array = Array.zeroCreate 20480
+let feedStepEntScratch : int array = Array.zeroCreate 128
+let feedHsErrDefault : HandshakeError = HsUnexpectedMessage
+// [0]=totalOutFlight, [1]=totalOutApp, [2]=anyDone(0/1), [3]=anyKu(0/1), [4]=anyTicket(0/1), [5]=pos, [6]=errCode(0=Ok)
+let s51FeedMeta : int array = Array.zeroCreate 7
+let feedRecDecodeErrCode : int = 607
+
+let feedAllRecordsIntoMeta
+    (conn: TlsConnection)
+    (wireBuf: int array)
+    (wireLen: int)
+    (srvRand: int array)
+    (kexEnt: int array)
+    (outFlight: int array)
+    (outApp: int array) : int =
+    for k = 0 to 6 do s51FeedMeta.[k] <- 0
+    while s51FeedMeta.[5] < wireLen && s51FeedMeta.[6] = 0 do
+        let pos = s51FeedMeta.[5]
+        if pos + 5 > wireLen then
+            s51FeedMeta.[6] <- feedRecDecodeErrCode
+        else
+            let recPayloadLen = ((wireBuf.[pos + 3] &&& 255) <<< 8) ||| (wireBuf.[pos + 4] &&& 255)
+            let recTotal = 5 + recPayloadLen
+            if pos + recTotal > wireLen then
+                s51FeedMeta.[6] <- feedRecDecodeErrCode
+            else
+                let recView = View.slice pos (pos + recTotal - 1) (toRo wireBuf)
+                let stepEntView =
+                    if (wireBuf.[pos] &&& 255) <> 20 && kexEnt.Length > 0 then
+                        if pos + recTotal < wireLen && kexEnt.Length <= feedStepEntScratch.Length then
+                            for j = 0 to kexEnt.Length - 1 do
+                                feedStepEntScratch.[j] <- kexEnt.[j]
+                            View.slice 0 (kexEnt.Length - 1) (View.ofArray feedStepEntScratch)
+                        else
+                            View.ofArray kexEnt
+                    else
+                        emptyMutView ()
+                match Handshake.processIncomingRecordInto conn recView (toRo srvRand) stepEntView (View.ofArray feedStepFlight) (View.ofArray feedStepApp) with
+                | Error e ->
+                    s51FeedMeta.[6] <- Handshake.hsAutomatonErrCode e
+                | Ok outcome ->
+                    let baseF = s51FeedMeta.[0]
+                    for i = 0 to outcome.OutFlightLength - 1 do
+                        outFlight.[baseF + i] <- feedStepFlight.[i]
+                        feedStepFlight.[i] <- 0
+                    s51FeedMeta.[0] <- baseF + outcome.OutFlightLength
+                    let baseA = s51FeedMeta.[1]
+                    for i = 0 to outcome.OutAppDataLength - 1 do
+                        outApp.[baseA + i] <- feedStepApp.[i]
+                        feedStepApp.[i] <- 0
+                    s51FeedMeta.[1] <- baseA + outcome.OutAppDataLength
+                    if outcome.HandshakeJustCompleted then s51FeedMeta.[2] <- 1
+                    if outcome.KeyUpdateCompleted then s51FeedMeta.[3] <- 1
+                    if outcome.TicketReceived then s51FeedMeta.[4] <- 1
+                    s51FeedMeta.[5] <- pos + recTotal
+    if s51FeedMeta.[6] <> 0 then
+        Octets.zeroize (View.ofArray feedStepFlight)
+        Octets.zeroize (View.ofArray feedStepApp)
+    Octets.zeroize (View.ofArray feedStepEntScratch)
+    s51FeedMeta.[6]
+
 let feedAllRecords
     (conn: TlsConnection)
     (wireBuf: int array)
@@ -325,47 +391,58 @@ let feedAllRecords
     let mutable anyDone = false
     let mutable anyKu = false
     let mutable anyTicket = false
-    let mutable err : option<HandshakeError> = None
-    let mutable usedEnt = false
-    let stepFlight : int array = Array.zeroCreate 262144
-    let stepApp : int array = Array.zeroCreate 20480
-    while pos < wireLen && (match err with | None -> true | Some _ -> false) do
+    let mutable hasErr = false
+    let mutable errVal : HandshakeError = feedHsErrDefault
+    while pos < wireLen && not hasErr do
         if pos + 5 > wireLen then
-            err <- Some (HsRecordErr RecDecodeError)
+            hasErr <- true
+            errVal <- HsRecordErr RecDecodeError
         else
             let recPayloadLen = ((wireBuf.[pos + 3] &&& 255) <<< 8) ||| (wireBuf.[pos + 4] &&& 255)
             let recTotal = 5 + recPayloadLen
             if pos + recTotal > wireLen then
-                err <- Some (HsRecordErr RecDecodeError)
+                hasErr <- true
+                errVal <- HsRecordErr RecDecodeError
             else
                 let recView = View.slice pos (pos + recTotal - 1) (toRo wireBuf)
-                // Pass fresh caller kexEnt copy on non-CCS records so multi-record fragmented CH1/CH2/HRR still have fresh entropy on the completing fragment!
-                let stepEnt =
+                // Pass fresh caller kexEnt copy on non-CCS records using module-scope scratch (zero per-call array malloc!)
+                let stepEntView =
                     if (wireBuf.[pos] &&& 255) <> 20 && kexEnt.Length > 0 then
-                        usedEnt <- true
-                        if pos + recTotal < wireLen then copyPrefix kexEnt kexEnt.Length
-                        else kexEnt
-                    else Array.zeroCreate 0
-                match Handshake.processIncomingRecordInto conn recView (toRo srvRand) (View.ofArray stepEnt) (View.ofArray stepFlight) (View.ofArray stepApp) with
-                | Error e -> err <- Some e
+                        if pos + recTotal < wireLen && kexEnt.Length <= feedStepEntScratch.Length then
+                            for j = 0 to kexEnt.Length - 1 do
+                                feedStepEntScratch.[j] <- kexEnt.[j]
+                            View.slice 0 (kexEnt.Length - 1) (View.ofArray feedStepEntScratch)
+                        else
+                            View.ofArray kexEnt
+                    else
+                        emptyMutView ()
+                match Handshake.processIncomingRecordInto conn recView (toRo srvRand) stepEntView (View.ofArray feedStepFlight) (View.ofArray feedStepApp) with
+                | Error e ->
+                    hasErr <- true
+                    errVal <- e
                 | Ok outcome ->
                     let mutable i = 0
                     while i < outcome.OutFlightLength do
-                        outFlight.[totalOutFlight + i] <- stepFlight.[i]
+                        outFlight.[totalOutFlight + i] <- feedStepFlight.[i]
+                        feedStepFlight.[i] <- 0
                         i <- i + 1
                     totalOutFlight <- totalOutFlight + outcome.OutFlightLength
                     i <- 0
                     while i < outcome.OutAppDataLength do
-                        outApp.[totalOutApp + i] <- stepApp.[i]
+                        outApp.[totalOutApp + i] <- feedStepApp.[i]
+                        feedStepApp.[i] <- 0
                         i <- i + 1
                     totalOutApp <- totalOutApp + outcome.OutAppDataLength
                     if outcome.HandshakeJustCompleted then anyDone <- true
                     if outcome.KeyUpdateCompleted then anyKu <- true
                     if outcome.TicketReceived then anyTicket <- true
                     pos <- pos + recTotal
-    match err with
-    | Some e -> Error e
-    | None -> Ok (totalOutFlight, totalOutApp, anyDone, anyKu, anyTicket)
+    if hasErr then
+        Octets.zeroize (View.ofArray feedStepFlight)
+        Octets.zeroize (View.ofArray feedStepApp)
+    Octets.zeroize (View.ofArray feedStepEntScratch)
+    if hasErr then Error errVal
+    else Ok (totalOutFlight, totalOutApp, anyDone, anyKu, anyTicket)
 
 // Top-level lifted helpers (SafeSSL#39 / clef#234: zero nested helper closures)
 let makeConnectedPairTop
@@ -1501,6 +1578,561 @@ let testClientUnofferedCertVerifySigAlg
         r
     | Error _ -> false
 
+// SafeSSL#51 module-scope constant slices and zero-per-call-alloc reusable buffers (AGENTS.md §9 / clef#234)
+let s51Suites : int array = [ 0x1302 ]
+let s51Groups : int array = [ Tls13.groupX25519MlKem768 ]
+let s51Sigs : int array = [ 0x0905 ]
+let s51QuicTp : int array = [ 0x04; 0x02; 0x40; 0x64 ]
+let s51AlpnH3 : int array = [ int 'h'; int '3' ]
+let s51Tid1 : int array = [ 0xAB ]
+let s51AppPing : int array = [ int 'M'; int 'I'; int 'N'; int '1'; int '4'; int 'O'; int 'K' ]
+let s51ShortHdr4 : int array = [ 23; 3; 3; 0 ]
+let s51Sigs87Only : int array = [ 0x0906 ]
+let s51Rnd32 : int array = Array.zeroCreate 32
+let s51Ent96 : int array = Array.zeroCreate 96
+let s51Ent64 : int array = Array.zeroCreate 64
+let s51Nonce8 : int array = Array.zeroCreate 8
+let s51Tid16 : int array = Array.zeroCreate 16
+let s51TinyOut : int array = Array.zeroCreate 16
+let s51Tid128 : int array = Array.zeroCreate 128
+let s51Tid129 : int array = Array.zeroCreate 129
+let s51OverlapOut : int array = Array.zeroCreate 512
+let s51Cookie32 : int array = Array.zeroCreate 32
+let s51Nonce256 : int array = Array.zeroCreate 256
+
+let zeroizeS51Scratch () : unit =
+    Octets.zeroize (View.ofArray s51Rnd32)
+    Octets.zeroize (View.ofArray s51Ent96)
+    Octets.zeroize (View.ofArray s51Ent64)
+    Octets.zeroize (View.ofArray s51Nonce8)
+    Octets.zeroize (View.ofArray s51Tid16)
+    Octets.zeroize (View.ofArray s51TinyOut)
+    Octets.zeroize (View.ofArray s51Tid128)
+    Octets.zeroize (View.ofArray s51Tid129)
+    Octets.zeroize (View.ofArray s51OverlapOut)
+    Octets.zeroize (View.ofArray s51Cookie32)
+    Octets.zeroize (View.ofArray s51Nonce256)
+
+let completeTcpHandshake51
+    (c: TlsConnection)
+    (s: TlsConnection)
+    (seed: int)
+    (rnd32: int array)
+    (ent96: int array)
+    (ent64: int array)
+    (f1: int array)
+    (f2: int array)
+    (f3: int array)
+    (app1: int array) : bool =
+    fillPatternInto seed rnd32 32
+    fillPatternInto (seed + 1) ent96 96
+    match Handshake.clientStartHandshakeInto c (toRo rnd32) (toRo emptyArr) (View.ofArray ent96) (View.ofArray f1) with
+    | Ok l1 ->
+        fillPatternInto (seed + 2) rnd32 32
+        fillPatternInto (seed + 3) ent64 64
+        if feedAllRecordsIntoMeta s f1 l1 rnd32 ent64 f2 app1 = 0 then
+            let l2 = s51FeedMeta.[0]
+            if feedAllRecordsIntoMeta c f2 l2 rnd32 emptyMutArr f3 app1 = 0 && s51FeedMeta.[2] = 1 then
+                let l3 = s51FeedMeta.[0]
+                feedAllRecordsIntoMeta s f3 l3 rnd32 emptyMutArr f1 app1 = 0 && s51FeedMeta.[2] = 1
+            else false
+        else false
+    | Error _ -> false
+
+let completeQuicHandshake51
+    (qc: TlsConnection)
+    (qs: TlsConnection)
+    (seed: int)
+    (rnd32: int array)
+    (ent96: int array)
+    (ent64: int array)
+    (f1: int array)
+    (f2: int array)
+    (f3: int array) : bool =
+    let _ = Handshake.setQuicLocalTransportParams qc (toRo s51QuicTp)
+    let _ = Handshake.setQuicLocalTransportParams qs (toRo s51QuicTp)
+    fillPatternInto seed rnd32 32
+    fillPatternInto (seed + 1) ent96 96
+    match Handshake.clientStartHandshakeInto qc (toRo rnd32) (toRo emptyArr) (View.ofArray ent96) (View.ofArray f1) with
+    | Ok chLen ->
+        fillPatternInto (seed + 2) rnd32 32
+        fillPatternInto (seed + 3) ent64 64
+        match Handshake.provideQuicFlightInto qs QuicInitial (View.slice 0 (chLen - 1) (toRo f1)) (toRo rnd32) (View.ofArray ent64) (View.ofArray f2) with
+        | Ok so when so.OutFlightLength > 0 && so.SecondFlightLength > 0 ->
+            let shRaw = View.slice 0 (so.OutFlightLength - 1) (toRo f2)
+            let hsRaw = View.slice so.SecondFlightOffset (so.SecondFlightOffset + so.SecondFlightLength - 1) (toRo f2)
+            match Handshake.provideQuicFlightInto qc QuicInitial shRaw (toRo rnd32) (emptyMutView ()) (View.ofArray f3) with
+            | Ok _ ->
+                match Handshake.provideQuicFlightInto qc QuicHandshake hsRaw (toRo rnd32) (emptyMutView ()) (View.ofArray f3) with
+                | Ok co2 when co2.HandshakeJustCompleted && co2.OutFlightLength > 0 ->
+                    match Handshake.provideQuicFlightInto qs QuicHandshake (View.slice 0 (co2.OutFlightLength - 1) (toRo f3)) (toRo rnd32) (emptyMutView ()) (View.ofArray f1) with
+                    | Ok so2 -> so2.HandshakeJustCompleted
+                    | Error _ -> false
+                | _ -> false
+            | Error _ -> false
+        | _ -> false
+    | Error _ -> false
+
+let resumeTcpWithTicket51
+    (anchors: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (sniPq: int array)
+    (store: ServerTicketStore)
+    (ticket: PskResumptionTicket)
+    (seed: int)
+    (rnd32: int array)
+    (ent96: int array)
+    (ent64: int array)
+    (f1: int array)
+    (f2: int array)
+    (f3: int array)
+    (app1: int array) : bool =
+    let defOpts = Policy.defaultOptions
+    match Handshake.createClientConnection defOpts false (toRo s51Suites) (toRo s51Groups) (toRo s51Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchors, tNow, toRo sniPq)) NoIdentity (Some ticket),
+          Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) (Some store) with
+    | Ok c2, Ok s2 ->
+        Handshake.setConnectionNowMs c2 2000
+        Handshake.setConnectionNowMs s2 2000
+        let ok =
+            completeTcpHandshake51 c2 s2 seed rnd32 ent96 ent64 f1 f2 f3 app1
+            && Handshake.connIsPskResumed c2
+            && Handshake.connIsPskResumed s2
+        Handshake.retireConnection c2
+        Handshake.retireConnection s2
+        ok
+    | _ -> false
+
+let testNstFailedIssuanceLeavesStoreClean
+    (anchors: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (sniPq: int array)
+    (f1: int array)
+    (f2: int array)
+    (f3: int array)
+    (app1: int array) : bool =
+    let defOpts = Policy.defaultOptions
+    let stFail = Handshake.createServerTicketStore ()
+    let badLifeOk =
+        match Handshake.createClientConnection defOpts false (toRo s51Suites) (toRo s51Groups) (toRo s51Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchors, tNow, toRo sniPq)) NoIdentity None,
+              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) (Some stFail) with
+        | Ok c, Ok s ->
+            let r =
+                if completeTcpHandshake51 c s 401 s51Rnd32 s51Ent96 s51Ent64 f1 f2 f3 app1 then
+                    Handshake.setConnectionNowMs s 1000
+                    fillPatternInto 405 s51Nonce8 8
+                    fillPatternInto 406 s51Tid16 16
+                    match Handshake.serverIssueNewSessionTicketInto s 604801 123 (toRo s51Nonce8) (toRo s51Tid16) (View.ofArray f1) with
+                    | Error (HsCodecErr HsIllegalParameter) ->
+                        Handshake.serverTicketStoreCount stFail = 0 && Handshake.serverTicketStoreAllZeroed stFail
+                    | _ -> false
+                else false
+            Handshake.retireConnection c; Handshake.retireConnection s
+            r
+        | _ -> false
+    let smallBufOk =
+        match Handshake.createClientConnection defOpts false (toRo s51Suites) (toRo s51Groups) (toRo s51Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchors, tNow, toRo sniPq)) NoIdentity None,
+              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) (Some stFail) with
+        | Ok c, Ok s ->
+            let r =
+                if completeTcpHandshake51 c s 407 s51Rnd32 s51Ent96 s51Ent64 f1 f2 f3 app1 then
+                    Handshake.setConnectionNowMs s 1000
+                    fillPatternInto 411 s51Nonce8 8
+                    fillPatternInto 412 s51Tid16 16
+                    match Handshake.serverIssueNewSessionTicketInto s 3600 123 (toRo s51Nonce8) (toRo s51Tid16) (View.ofArray s51TinyOut) with
+                    | Error (HsRecordErr RecBufferTooSmall) ->
+                        Handshake.serverTicketStoreCount stFail = 0 && Handshake.serverTicketStoreAllZeroed stFail
+                    | _ -> false
+                else false
+            Handshake.retireConnection c; Handshake.retireConnection s
+            r
+        | _ -> false
+    let emptyAndOverTidOk =
+        match Handshake.createClientConnection defOpts false (toRo s51Suites) (toRo s51Groups) (toRo s51Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchors, tNow, toRo sniPq)) NoIdentity None,
+              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) (Some stFail) with
+        | Ok c1, Ok s1 ->
+            let rEmpty =
+                if completeTcpHandshake51 c1 s1 413 s51Rnd32 s51Ent96 s51Ent64 f1 f2 f3 app1 then
+                    Handshake.setConnectionNowMs s1 1000
+                    fillPatternInto 417 s51Nonce8 8
+                    match Handshake.serverIssueNewSessionTicketInto s1 3600 123 (toRo s51Nonce8) (toRo emptyArr) (View.ofArray f1) with
+                    | Error HsInvalidConfig ->
+                        Handshake.serverTicketStoreCount stFail = 0 && Handshake.serverTicketStoreAllZeroed stFail
+                    | _ -> false
+                else false
+            Handshake.retireConnection c1; Handshake.retireConnection s1
+            if not rEmpty then false
+            else
+                match Handshake.createClientConnection defOpts false (toRo s51Suites) (toRo s51Groups) (toRo s51Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchors, tNow, toRo sniPq)) NoIdentity None,
+                      Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) (Some stFail) with
+                | Ok c2, Ok s2 ->
+                    let rOver =
+                        if completeTcpHandshake51 c2 s2 419 s51Rnd32 s51Ent96 s51Ent64 f1 f2 f3 app1 then
+                            Handshake.setConnectionNowMs s2 1000
+                            fillPatternInto 423 s51Nonce8 8
+                            fillPatternInto 424 s51Tid129 129
+                            // Use undersized s51TinyOut (16B) so removing the entrypoint upper-bound guard fails with RecBufferTooSmall instead of HsInvalidConfig!
+                            match Handshake.serverIssueNewSessionTicketInto s2 3600 123 (toRo s51Nonce8) (toRo s51Tid129) (View.ofArray s51TinyOut) with
+                            | Error HsInvalidConfig ->
+                                Handshake.serverTicketStoreCount stFail = 0 && Handshake.serverTicketStoreAllZeroed stFail
+                            | _ -> false
+                        else false
+                    Handshake.retireConnection c2; Handshake.retireConnection s2
+                    rOver
+                | _ -> false
+        | _ -> false
+    let nonce256Ok =
+        match Handshake.createClientConnection defOpts false (toRo s51Suites) (toRo s51Groups) (toRo s51Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchors, tNow, toRo sniPq)) NoIdentity None,
+              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) (Some stFail) with
+        | Ok c, Ok s ->
+            let r =
+                if completeTcpHandshake51 c s 425 s51Rnd32 s51Ent96 s51Ent64 f1 f2 f3 app1 then
+                    Handshake.setConnectionNowMs s 1000
+                    fillPatternInto 426 s51Nonce256 256
+                    fillPatternInto 427 s51Tid16 16
+                    match Handshake.serverIssueNewSessionTicketInto s 3600 123 (toRo s51Nonce256) (toRo s51Tid16) (View.ofArray f1) with
+                    | Error (HsKeyScheduleErr KsInvalidHashLength) ->
+                        Handshake.serverTicketStoreCount stFail = 0 && Handshake.serverTicketStoreAllZeroed stFail
+                    | _ -> false
+                else false
+            Handshake.retireConnection c; Handshake.retireConnection s
+            r
+        | _ -> false
+    Handshake.retireServerTicketStore stFail
+    zeroizeS51Scratch ()
+    badLifeOk && smallBufOk && emptyAndOverTidOk && nonce256Ok
+
+let testNstMaxTicketId128Resumes
+    (anchors: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (sniPq: int array)
+    (f1: int array)
+    (f2: int array)
+    (f3: int array)
+    (app1: int array) : bool =
+    let defOpts = Policy.defaultOptions
+    let st128 = Handshake.createServerTicketStore ()
+    let ok =
+        match Handshake.createClientConnection defOpts false (toRo s51Suites) (toRo s51Groups) (toRo s51Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchors, tNow, toRo sniPq)) NoIdentity None,
+              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) (Some st128) with
+        | Ok c, Ok s ->
+            Handshake.setConnectionNowMs c 1000
+            Handshake.setConnectionNowMs s 1000
+            let r =
+                if completeTcpHandshake51 c s 425 s51Rnd32 s51Ent96 s51Ent64 f1 f2 f3 app1 then
+                    fillPatternInto 429 s51Nonce8 8
+                    fillPatternInto 430 s51Tid128 128
+                    match Handshake.serverIssueNewSessionTicketInto s 3600 77 (toRo s51Nonce8) (toRo s51Tid128) (View.ofArray f1) with
+                    | Ok nstLen when Handshake.serverTicketStoreCount st128 = 1 ->
+                        if feedAllRecordsIntoMeta c f1 nstLen s51Rnd32 emptyMutArr f2 app1 = 0 && s51FeedMeta.[4] = 1 then
+                            match Handshake.connTakeReceivedTicket c with
+                            | Some t ->
+                                let resOk = resumeTcpWithTicket51 anchors srv65Id sniPq st128 t 431 s51Rnd32 s51Ent96 s51Ent64 f1 f2 f3 app1
+                                Handshake.retirePskTicket t
+                                resOk
+                            | None -> false
+                        else false
+                    | _ -> false
+                else false
+            Handshake.retireConnection c; Handshake.retireConnection s
+            r
+        | _ -> false
+    Handshake.retireServerTicketStore st128
+    zeroizeS51Scratch ()
+    ok
+
+let testNstOverlappingAliasingQuicAndTcp
+    (anchors: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (sniPq: int array)
+    (f1: int array)
+    (f2: int array)
+    (f3: int array)
+    (app1: int array) : bool =
+    let defOpts = Policy.defaultOptions
+    let overlapQuicOk =
+        let stQ = Handshake.createServerTicketStore ()
+        let ok =
+            match Handshake.createClientConnection defOpts true (toRo s51Suites) (toRo s51Groups) (toRo s51Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo s51AlpnH3) (AuthX509 (anchors, tNow, toRo sniPq)) NoIdentity None,
+                  Handshake.createServerConnection defOpts true (toRo s51AlpnH3) true srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) (Some stQ) with
+            | Ok qc, Ok qs ->
+                Handshake.setConnectionNowMs qc 1000
+                Handshake.setConnectionNowMs qs 1000
+                let r =
+                    if completeQuicHandshake51 qc qs 436 s51Rnd32 s51Ent96 s51Ent64 f1 f2 f3 then
+                        fillPatternInto 440 s51Nonce8 8
+                        fillPatternInto 441 s51OverlapOut 16
+                        s51OverlapOut.[0] <- 0xA5
+                        let aliasTidRo = View.slice 0 15 (toRo s51OverlapOut)
+                        match Handshake.serverIssueNewSessionTicketInto qs 3600 88 (toRo s51Nonce8) aliasTidRo (View.ofArray s51OverlapOut) with
+                        | Ok nstLen when nstLen > 16 && s51OverlapOut.[0] = 4 && Handshake.serverTicketStoreCount stQ = 1 ->
+                            match Handshake.provideQuicFlightInto qc QuicApplication (View.slice 0 (nstLen - 1) (toRo s51OverlapOut)) (toRo s51Rnd32) (emptyMutView ()) (View.ofArray f2) with
+                            | Ok _ ->
+                                match Handshake.connTakeReceivedTicket qc with
+                                | Some t ->
+                                    let resOk = resumeTcpWithTicket51 anchors srv65Id sniPq stQ t 442 s51Rnd32 s51Ent96 s51Ent64 f1 f2 f3 app1
+                                    Handshake.retirePskTicket t
+                                    resOk
+                                | None -> false
+                            | _ -> false
+                        | _ -> false
+                    else false
+                Handshake.retireConnection qc; Handshake.retireConnection qs
+                r
+            | _ -> false
+        Handshake.retireServerTicketStore stQ
+        ok
+
+    let overlapTcpOk =
+        let stT = Handshake.createServerTicketStore ()
+        let ok =
+            match Handshake.createClientConnection defOpts false (toRo s51Suites) (toRo s51Groups) (toRo s51Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchors, tNow, toRo sniPq)) NoIdentity None,
+                  Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) (Some stT) with
+            | Ok c, Ok s ->
+                Handshake.setConnectionNowMs c 1000
+                Handshake.setConnectionNowMs s 1000
+                let r =
+                    if completeTcpHandshake51 c s 447 s51Rnd32 s51Ent96 s51Ent64 f1 f2 f3 app1 then
+                        fillPatternInto 451 s51Nonce8 8
+                        fillPatternInto 452 s51OverlapOut 16
+                        s51OverlapOut.[0] <- 0xA5
+                        let aliasTidRo = View.slice 0 15 (toRo s51OverlapOut)
+                        match Handshake.serverIssueNewSessionTicketInto s 3600 99 (toRo s51Nonce8) aliasTidRo (View.ofArray s51OverlapOut) with
+                        | Ok nstLen when nstLen > 22 && s51OverlapOut.[0] = 23 && Handshake.serverTicketStoreCount stT = 1 ->
+                            if feedAllRecordsIntoMeta c s51OverlapOut nstLen s51Rnd32 emptyMutArr f2 app1 = 0 && s51FeedMeta.[4] = 1 then
+                                match Handshake.connTakeReceivedTicket c with
+                                | Some t ->
+                                    let resOk = resumeTcpWithTicket51 anchors srv65Id sniPq stT t 453 s51Rnd32 s51Ent96 s51Ent64 f1 f2 f3 app1
+                                    Handshake.retirePskTicket t
+                                    resOk
+                                | None -> false
+                            else false
+                        | _ -> false
+                    else false
+                Handshake.retireConnection c; Handshake.retireConnection s
+                r
+            | _ -> false
+        Handshake.retireServerTicketStore stT
+        ok
+
+    zeroizeS51Scratch ()
+    overlapQuicOk && overlapTcpOk
+
+let runPskBoundaryCase
+    (anchors: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (sniPq: int array)
+    (f1: int array)
+    (f2: int array)
+    (f3: int array)
+    (app1: int array)
+    (useHrr: bool)
+    (cliCh1Ms: int)
+    (cliCh2Ms: int)
+    (srvCh1Ms: int)
+    (srvCh2Ms: int)
+    (seed: int)
+    (wantCh1Psk: bool)
+    (wantCh2Psk: bool)
+    (wantResumed: bool) : bool =
+    let defOpts = Policy.defaultOptions
+    let store = Handshake.createServerTicketStore ()
+    let ok =
+        match Handshake.createClientConnection defOpts false (toRo s51Suites) (toRo s51Groups) (toRo s51Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchors, tNow, toRo sniPq)) NoIdentity None,
+              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) (Some store) with
+        | Ok c1, Ok s1 ->
+            Handshake.setConnectionNowMs c1 1000
+            Handshake.setConnectionNowMs s1 1000
+            let r1 =
+                if completeTcpHandshake51 c1 s1 seed s51Rnd32 s51Ent96 s51Ent64 f1 f2 f3 app1 then
+                    // Issue ticket with lifetime = 10s (10,000 ms) at t=1000 -> exact boundary at t=11000, expired at t=11001!
+                    fillPatternInto (seed + 4) s51Nonce8 8
+                    fillPatternInto (seed + 5) s51Tid16 16
+                    match Handshake.serverIssueNewSessionTicketInto s1 10 55 (toRo s51Nonce8) (toRo s51Tid16) (View.ofArray f1) with
+                    | Ok nstLen ->
+                        if feedAllRecordsIntoMeta c1 f1 nstLen s51Rnd32 emptyMutArr f2 app1 = 0 && s51FeedMeta.[4] = 1 then
+                            match Handshake.connTakeReceivedTicket c1 with
+                            | None -> false
+                            | Some t ->
+                                if useHrr then fillPatternInto (seed + 6) s51Cookie32 32
+                                let ckRo = if useHrr then toRo s51Cookie32 else toRo emptyArr
+                                let r2 =
+                                    match Handshake.createClientConnection defOpts false (toRo s51Suites) (toRo s51Groups) (toRo s51Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchors, tNow, toRo sniPq)) NoIdentity (Some t),
+                                          Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None ckRo (Some store) with
+                                    | Ok c2, Ok s2 ->
+                                        Handshake.setConnectionNowMs c2 cliCh1Ms
+                                        Handshake.setConnectionNowMs s2 srvCh1Ms
+                                        fillPatternInto (seed + 7) s51Rnd32 32
+                                        fillPatternInto (seed + 8) s51Ent96 96
+                                        let rInner =
+                                            match Handshake.clientStartHandshakeInto c2 (toRo s51Rnd32) (toRo emptyArr) (View.ofArray s51Ent96) (View.ofArray f1) with
+                                            | Ok ch1Len when ch1Len > 5 && f1.[0] = 22 ->
+                                                let ch1PskMatches =
+                                                    match HandshakeCodec.parseClientHello defOpts (View.slice 5 (ch1Len - 1) (toRo f1)) with
+                                                    | Ok pch1 -> pch1.HasPreSharedKey = wantCh1Psk
+                                                    | Error _ -> false
+                                                if not ch1PskMatches then false
+                                                elif useHrr then
+                                                    fillPatternInto (seed + 9) s51Rnd32 32
+                                                    fillPatternInto (seed + 10) s51Ent64 64
+                                                    if feedAllRecordsIntoMeta s2 f1 ch1Len s51Rnd32 s51Ent64 f2 app1 = 0 && Handshake.connHrrCount s2 = 1 then
+                                                        let hrrLen = s51FeedMeta.[0]
+                                                        Handshake.setConnectionNowMs c2 cliCh2Ms
+                                                        Handshake.setConnectionNowMs s2 srvCh2Ms
+                                                        fillPatternInto (seed + 11) s51Ent96 96
+                                                        if feedAllRecordsIntoMeta c2 f2 hrrLen s51Rnd32 s51Ent96 f3 app1 = 0 && Handshake.connHrrCount c2 = 1 && s51FeedMeta.[0] > 5 && f3.[0] = 22 then
+                                                            let ch2Len = s51FeedMeta.[0]
+                                                            let ch2PskMatches =
+                                                                match HandshakeCodec.parseClientHello defOpts (View.slice 5 (ch2Len - 1) (toRo f3)) with
+                                                                | Ok pch2 -> pch2.HasPreSharedKey = wantCh2Psk
+                                                                | Error _ -> false
+                                                            if not ch2PskMatches then false
+                                                            else
+                                                                fillPatternInto (seed + 12) s51Ent64 64
+                                                                if feedAllRecordsIntoMeta s2 f3 ch2Len s51Rnd32 s51Ent64 f2 app1 = 0 then
+                                                                    let shLen = s51FeedMeta.[0]
+                                                                    if feedAllRecordsIntoMeta c2 f2 shLen s51Rnd32 emptyMutArr f3 app1 = 0 && s51FeedMeta.[2] = 1 then
+                                                                        let cfLen = s51FeedMeta.[0]
+                                                                        if feedAllRecordsIntoMeta s2 f3 cfLen s51Rnd32 emptyMutArr f1 app1 = 0 && s51FeedMeta.[2] = 1 then
+                                                                            Handshake.connIsPskResumed c2 = wantResumed
+                                                                            && Handshake.connIsPskResumed s2 = wantResumed
+                                                                        else false
+                                                                    else false
+                                                                else false
+                                                        else false
+                                                    else false
+                                                else
+                                                    fillPatternInto (seed + 9) s51Rnd32 32
+                                                    fillPatternInto (seed + 10) s51Ent64 64
+                                                    if feedAllRecordsIntoMeta s2 f1 ch1Len s51Rnd32 s51Ent64 f2 app1 = 0 then
+                                                        let shLen = s51FeedMeta.[0]
+                                                        if feedAllRecordsIntoMeta c2 f2 shLen s51Rnd32 emptyMutArr f3 app1 = 0 && s51FeedMeta.[2] = 1 then
+                                                            let cfLen = s51FeedMeta.[0]
+                                                            if feedAllRecordsIntoMeta s2 f3 cfLen s51Rnd32 emptyMutArr f1 app1 = 0 && s51FeedMeta.[2] = 1 then
+                                                                Handshake.connIsPskResumed c2 = wantResumed
+                                                                && Handshake.connIsPskResumed s2 = wantResumed
+                                                            else false
+                                                        else false
+                                                    else false
+                                            | _ -> false
+                                        Handshake.retireConnection c2; Handshake.retireConnection s2
+                                        rInner
+                                    | _ -> false
+                                Handshake.retirePskTicket t
+                                r2
+                        else false
+                    | Error _ -> false
+                else false
+            Handshake.retireConnection c1; Handshake.retireConnection s1
+            r1
+        | _ -> false
+    Handshake.retireServerTicketStore store
+    zeroizeS51Scratch ()
+    ok
+
+let testNstMin14EncryptedIngressAndResume
+    (anchors: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (sniPq: int array)
+    (f1: int array)
+    (f2: int array)
+    (f3: int array)
+    (app1: int array) : bool =
+    let defOpts = Policy.defaultOptions
+    let stMin = Handshake.createServerTicketStore ()
+    let ok =
+        match Handshake.createClientConnection defOpts false (toRo s51Suites) (toRo s51Groups) (toRo s51Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchors, tNow, toRo sniPq)) NoIdentity None,
+              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) (Some stMin) with
+        | Ok c, Ok s ->
+            Handshake.setConnectionNowMs c 1000
+            Handshake.setConnectionNowMs s 1000
+            let r =
+                if completeTcpHandshake51 c s 580 s51Rnd32 s51Ent96 s51Ent64 f1 f2 f3 app1 then
+                    // Exact minimum valid 14-byte NewSessionTicket body: empty nonce (0B), 1-byte ticket (0xAB), empty extensions -> 18B plaintext hs msg (40B encrypted record)
+                    match Handshake.serverIssueNewSessionTicketInto s 3600 1 (toRo emptyArr) (toRo s51Tid1) (View.ofArray f1) with
+                    | Ok nstLen when nstLen = 40 && Handshake.serverTicketStoreCount stMin = 1 ->
+                        if feedAllRecordsIntoMeta c f1 nstLen s51Rnd32 emptyMutArr f2 app1 = 0 && s51FeedMeta.[4] = 1 && not (Handshake.connIsRetired c) then
+                            // Verify continued connection usability: send & receive encrypted app data after 14-byte NST receipt
+                            let appOk =
+                                match Handshake.sendApplicationDataInto c (toRo s51AppPing) (View.ofArray f1) with
+                                | Ok appRecLen ->
+                                    feedAllRecordsIntoMeta s f1 appRecLen s51Rnd32 emptyMutArr f2 app1 = 0
+                                    && s51FeedMeta.[1] = s51AppPing.Length
+                                    && arraysEqual app1 s51AppPing s51AppPing.Length
+                                | Error _ -> false
+                            if not appOk then false
+                            else
+                                match Handshake.connTakeReceivedTicket c with
+                                | Some t ->
+                                    let resOk = resumeTcpWithTicket51 anchors srv65Id sniPq stMin t 585 s51Rnd32 s51Ent96 s51Ent64 f1 f2 f3 app1
+                                    Handshake.retirePskTicket t
+                                    resOk
+                                | None -> false
+                        else false
+                    | _ -> false
+                else false
+            Handshake.retireConnection c; Handshake.retireConnection s
+            r
+        | _ -> false
+    Handshake.retireServerTicketStore stMin
+    zeroizeS51Scratch ()
+    ok
+
+let testFeedLocalFramingWipesAndCode
+    (anchors: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (sniPq: int array)
+    (f1: int array)
+    (f2: int array)
+    (app1: int array) : bool =
+    let defOpts = Policy.defaultOptions
+    let localOk =
+        match Handshake.createClientConnection defOpts false (toRo s51Suites) (toRo s51Groups) (toRo s51Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchors, tNow, toRo sniPq)) NoIdentity None with
+        | Ok c ->
+            feedStepFlight.[0] <- 0x5A
+            feedStepApp.[0] <- 0x5A
+            let metaRc = feedAllRecordsIntoMeta c s51ShortHdr4 4 s51Rnd32 emptyMutArr f1 app1
+            let metaOk =
+                metaRc = 607
+                && metaRc = Handshake.hsAutomatonErrCode (HsRecordErr RecDecodeError)
+                && isAllZero feedStepFlight
+                && isAllZero feedStepApp
+            feedStepFlight.[0] <- 0x5A
+            feedStepApp.[0] <- 0x5A
+            let fullOk =
+                match feedAllRecords c s51ShortHdr4 4 s51Rnd32 emptyMutArr f1 app1 with
+                | Error (HsRecordErr RecDecodeError) -> isAllZero feedStepFlight && isAllZero feedStepApp
+                | _ -> false
+            Handshake.retireConnection c
+            metaOk && fullOk
+        | Error _ -> false
+    // Downstream error through feedAllRecordsIntoMeta (HsCertVerifyAlgMismatch): both 0x5A-seeded scratch buffers MUST be wiped!
+    let downstreamMetaOk =
+        match Handshake.createClientConnection defOpts false (toRo s51Suites) (toRo s51Groups) (toRo s51Sigs87Only) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchors, tNow, toRo sniPq)) NoIdentity None,
+              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) None with
+        | Ok c, Ok s ->
+            fillPatternInto 590 s51Rnd32 32
+            fillPatternInto 591 s51Ent96 96
+            let r =
+                match Handshake.clientStartHandshakeInto c (toRo s51Rnd32) (toRo emptyArr) (View.ofArray s51Ent96) (View.ofArray f1) with
+                | Ok ch1Len ->
+                    fillPatternInto 592 s51Rnd32 32
+                    fillPatternInto 593 s51Ent64 64
+                    feedStepFlight.[0] <- 0x5A
+                    feedStepApp.[0] <- 0x5A
+                    let rc = feedAllRecordsIntoMeta s f1 ch1Len s51Rnd32 s51Ent64 f2 app1
+                    rc = Handshake.hsAutomatonErrCode HsCertVerifyAlgMismatch
+                    && Handshake.connIsRetired s
+                    && Handshake.connSecretsZeroed s
+                    && isAllZero feedStepFlight
+                    && isAllZero feedStepApp
+                | Error _ -> false
+            Handshake.retireConnection c
+            Handshake.retireConnection s
+            r
+        | _ -> false
+    zeroizeS51Scratch ()
+    localOk && downstreamMetaOk
+
 let runHardeningControls39B
     (tc: TestCounts)
     (anchors: ParsedCertificate array)
@@ -1679,8 +2311,11 @@ let runHardeningControls39B
                 let r =
                     match Handshake.clientStartHandshakeInto c (toRo (makePattern 253 32)) (toRo emptyArr) (View.ofArray (makePattern 254 96)) (View.ofArray f1) with
                     | Ok ch1Len ->
+                        // Non-vacuous sentinel precondition: seed both scratch buffers nonzero before error path
+                        feedStepFlight.[0] <- 0x5A
+                        feedStepApp.[0] <- 0x5A
                         match feedAllRecords s f1 ch1Len (makePattern 255 32) (makePattern 256 64) f2 app1 with
-                        | Error HsCertVerifyAlgMismatch -> Handshake.connIsRetired s && Handshake.connSecretsZeroed s
+                        | Error HsCertVerifyAlgMismatch -> Handshake.connIsRetired s && Handshake.connSecretsZeroed s && isAllZero feedStepFlight && isAllZero feedStepApp
                         | _ -> false
                     | Error _ -> false
                 Handshake.retireConnection c
@@ -1695,8 +2330,10 @@ let runHardeningControls39B
                     | Ok ch1Len ->
                         match feedAllRecords s f1 ch1Len (makePattern 259 32) (makePattern 260 64) f2 app1 with
                         | Ok (shLen, _, _, _, _) ->
+                            feedStepFlight.[0] <- 0x5A
+                            feedStepApp.[0] <- 0x5A
                             match feedAllRecords c f2 shLen (makePattern 259 32) emptyMutArr f3 app1 with
-                            | Error HsCertVerifyAlgMismatch -> Handshake.connIsRetired c && Handshake.connSecretsZeroed c
+                            | Error HsCertVerifyAlgMismatch -> Handshake.connIsRetired c && Handshake.connSecretsZeroed c && isAllZero feedStepFlight && isAllZero feedStepApp
                             | _ -> false
                         | Error _ -> false
                     | Error _ -> false
@@ -1905,6 +2542,20 @@ let runHardeningControls39B
     expect tc "capacity.preDecryptMtlsHrrAndKeyUpdateRetryOk" (testPreDecryptMtlsHrrAndKeyUpdate anchors srv65Id cli65Id sniPq)
     expect tc "capacity.preDecryptHalfCloseFlatAndExactBoundsOk" (testPreDecryptHalfCloseFlatAndExactBounds anchors srv65Id sniPq)
     expect tc "chain.slhDsa256fMultiCertFullHandshakeCompletes" (testSlhDsa256fMultiCertChainHandshake ())
+
+    // SafeSSL#51 (1)-(3): Independent NST controls (failed issuance store cleanliness, tidLen 128 positive control, overlapping QUIC+TCP aliasing)
+    expect tc "nst.failedIssuanceLeavesTicketStoreClean" (testNstFailedIssuanceLeavesStoreClean anchors srv65Id sniPq f1 f2 f3 app1)
+    expect tc "nst.maxTicketId128AndBoundsOk" (testNstMaxTicketId128Resumes anchors srv65Id sniPq f1 f2 f3 app1)
+    expect tc "nst.overlappingTicketIdOutRecordAliasingOk" (testNstOverlappingAliasingQuicAndTcp anchors srv65Id sniPq f1 f2 f3 app1)
+    expect tc "nst.minValid14ByteEncryptedIngressAndResumeOk" (testNstMin14EncryptedIngressAndResume anchors srv65Id sniPq f1 f2 f3 app1)
+    expect tc "feed.localFramingRejectWipesScratchAndPreservesCode607" (testFeedLocalFramingWipesAndCode anchors srv65Id sniPq f1 f2 app1)
+    // SafeSSL#51 (4)-(9): Six independent, non-short-circuiting unmasked exact-equality PSK boundary controls (wire CH1/CH2 PSK + server expiry)
+    expect tc "psk.exactBoundaryEqualityAdmittedCh1" (runPskBoundaryCase anchors srv65Id sniPq f1 f2 f3 app1 false 11000 11000 11000 11000 460 true false true)
+    expect tc "psk.exactBoundaryEqualityAdmittedCh2" (runPskBoundaryCase anchors srv65Id sniPq f1 f2 f3 app1 true 5000 11000 5000 11000 520 true true true)
+    expect tc "psk.expiredPlus1MsClientCh1OmittedOnWire" (runPskBoundaryCase anchors srv65Id sniPq f1 f2 f3 app1 false 11001 11001 11000 11000 480 false false false)
+    expect tc "psk.expiredPlus1MsClientCh2OmittedOnWire" (runPskBoundaryCase anchors srv65Id sniPq f1 f2 f3 app1 true 5000 11001 5000 11000 540 true false false)
+    expect tc "psk.expiredPlus1MsServerRejectedCh1" (runPskBoundaryCase anchors srv65Id sniPq f1 f2 f3 app1 false 11000 11000 11001 11001 500 true false false)
+    expect tc "psk.expiredPlus1MsServerRejectedCh2" (runPskBoundaryCase anchors srv65Id sniPq f1 f2 f3 app1 true 5000 11000 5000 11001 560 true true false)
 
 // =========================================================================
 // Test Suite 1: Full Loopback Handshakes, HRR, KeyUpdate, mTLS, PSK, MTC, QUIC
@@ -4123,16 +4774,16 @@ let runSslRecordsEncryptedFaultMode (mode: string) : int =
                                                             | _ -> false
                                                     if kuCapOk && nstFragZeroFlightOk then 0 else 1
                                                 elif mode = "test15_short_nst" || mode = "test15_short_nst_hc" || mode = "test15_short_nst_flat" then
-                                                    // Complete 4-byte NST header declaring invalid short bodyLen=12 (<14) + 19B fragment (4+19=23 >= 18+5):
-                                                    // MUST NOT reserve 27B outFlight; with 0B outFlight + 0B outAppData it MUST abort with HsDecodeError (alert 50) & retire!
+                                                    // Complete 4-byte NST header declaring invalid short bodyLen=13 (<14) with lifetime=604801 (>7d) + 19B fragment (4+19=23 >= 18+5):
+                                                    // MUST NOT reserve 27B outFlight; with 0B outFlight + 0B outAppData it MUST abort with HsDecodeError (alert 50), NEVER HsIllegalParameter (47)!
                                                     let sk32 : int array = Array.zeroCreate 32
                                                     let siv12 : int array = Array.zeroCreate 12
                                                     let _ = KeySchedule.deriveTrafficKeyIvForSuiteInto defOpts SuiteAes256GcmSha384 (toRo srvApSec) (View.ofArray sk32) (View.ofArray siv12)
                                                     match RecordLayer.createRecordState defOpts SuiteAes256GcmSha384 (toRo sk32) (toRo siv12) with
                                                     | Error _ -> 1
                                                     | Ok srvEncR ->
-                                                        let badHdr4 : int array = [ 4; 0; 0; 12 ]
-                                                        let badCont19 = makePattern 389 19
+                                                        let badHdr4 : int array = [ 4; 0; 0; 13 ]
+                                                        let badCont19 : int array = [ 0x00; 0x09; 0x3A; 0x81; 0; 0; 0; 1; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0 ]
                                                         let meta4 : int array = Array.zeroCreate 4
                                                         let rOk =
                                                             match RecordLayer.encryptRecordInto srvEncR defOpts ContentHandshake (toRo badHdr4) 0 (View.ofArray recA),
@@ -4184,7 +4835,7 @@ let main (args: string array) : int =
         let tc = { Passed = 0; Failed = 0 }
         runLoopbackSuite tc
         expect tc "capacity.fragKeyUpdateRequestedPreDecryptRetryOk" (runSslRecordsEncryptedFaultMode "test15_cap" = 0 && runSslRecordsEncryptedFaultMode "test15_short_nst" = 0 && runSslRecordsEncryptedFaultMode "test15_short_nst_hc" = 0 && runSslRecordsEncryptedFaultMode "test15_short_nst_flat" = 0)
-        let expected = 63
+        let expected = 74
         let p = tc.Passed
         let f = tc.Failed
         Console.writeln $"Tls13HandshakeTests: {p} passed, {f} failed, expected={expected}"

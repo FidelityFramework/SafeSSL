@@ -756,6 +756,11 @@ module Handshake : gradeZero =
             i <- i + 1
         (foundStatus, foundIdx)
 
+    // RFC 8446 §4.6.1: exact boundary elapsedMs == lifetime * 1000 is admitted; > lifetime * 1000 is expired.
+    let isTicketExpiredAt (nowMs: int) (issuedAtMs: int) (lifetimeSeconds: int) : bool =
+        let elapsedMs = nowMs - issuedAtMs
+        nowMs < 0 || issuedAtMs < 0 || lifetimeSeconds <= 0 || elapsedMs < 0 || elapsedMs > lifetimeSeconds * 1000
+
     // =========================================================================
     // Deterministic Connection Retirement & Fatal Alert Emission (SAFESSL-ADL-07/08)
     // =========================================================================
@@ -817,16 +822,10 @@ module Handshake : gradeZero =
         | Some ksSec -> HandshakeCodec.retireKeyShareSecret ksSec
         | None -> ()
         match conn.OfferedTicketOpt with
-        | Some t ->
-            t.Consumed <- true
-            conn.WipeBuf t.ResumptionPsk
-            conn.WipeBuf t.TicketId
+        | Some t -> retirePskTicketWith conn.WipeBuf t
         | None -> ()
         match conn.ReceivedTicketOpt with
-        | Some t ->
-            t.Consumed <- true
-            conn.WipeBuf t.ResumptionPsk
-            conn.WipeBuf t.TicketId
+        | Some t -> retirePskTicketWith conn.WipeBuf t
         | None -> ()
         conn.WipeBuf conn.HsReasmBuf
         conn.WipeBuf conn.WorkBuf
@@ -866,16 +865,10 @@ module Handshake : gradeZero =
         | Some ksSec -> HandshakeCodec.retireKeyShareSecretWith wipe ksSec
         | None -> ()
         match conn.OfferedTicketOpt with
-        | Some t ->
-            t.Consumed <- true
-            wipe t.ResumptionPsk
-            wipe t.TicketId
+        | Some t -> retirePskTicketWith wipe t
         | None -> ()
         match conn.ReceivedTicketOpt with
-        | Some t ->
-            t.Consumed <- true
-            wipe t.ResumptionPsk
-            wipe t.TicketId
+        | Some t -> retirePskTicketWith wipe t
         | None -> ()
         wipe conn.HsReasmBuf
         wipe conn.WorkBuf
@@ -1733,7 +1726,7 @@ module Handshake : gradeZero =
                         pskErrVal <- HsTicketReplayRejected
                     elif not isCh2 then
                         let elapsedMs = conn.CurrentTimeMs - t.IssuedAtMs
-                        if conn.CurrentTimeMs < 0 || t.IssuedAtMs < 0 || t.LifetimeSeconds <= 0 || elapsedMs < 0 || elapsedMs > t.LifetimeSeconds * 1000 then
+                        if isTicketExpiredAt conn.CurrentTimeMs t.IssuedAtMs t.LifetimeSeconds then
                             // RFC 8446 §4.6.1: expired ticket or unset clock MUST NOT be offered; erase and proceed with full 1-RTT handshake
                             t.Consumed <- true
                             conn.WipeBuf t.ResumptionPsk
@@ -1762,7 +1755,7 @@ module Handshake : gradeZero =
                         match conn.OfferedPskKsOpt with
                         | Some pks ->
                             let elapsedMs = conn.CurrentTimeMs - t.IssuedAtMs
-                            if conn.CurrentTimeMs < 0 || t.IssuedAtMs < 0 || t.LifetimeSeconds <= 0 || elapsedMs < 0 || elapsedMs > t.LifetimeSeconds * 1000 then
+                            if isTicketExpiredAt conn.CurrentTimeMs t.IssuedAtMs t.LifetimeSeconds then
                                 // RFC 8446 §4.6.1: ticket expired or clock regressed before CH2; retire PSK schedule and omit PSK
                                 KeySchedule.retireKeySchedule pks
                                 conn.OfferedPskKsOpt <- None
@@ -2550,8 +2543,7 @@ module Handshake : gradeZero =
                     Error HsTicketReplayRejected
                 elif st = 1 then
                     let slot = store.Slots.[slotIdx]
-                    let slotElapsedMs = conn.CurrentTimeMs - slot.IssuedAtMs
-                    let slotExpired = conn.CurrentTimeMs < 0 || slot.IssuedAtMs < 0 || slot.LifetimeSeconds <= 0 || slotElapsedMs < 0 || slotElapsedMs > slot.LifetimeSeconds * 1000
+                    let slotExpired = isTicketExpiredAt conn.CurrentTimeMs slot.IssuedAtMs slot.LifetimeSeconds
                     if slotExpired then
                         slot.Consumed <- true
                         conn.WipeBuf slot.Psk
@@ -3466,8 +3458,7 @@ module Handshake : gradeZero =
                                 if st = 2 then 2
                                 elif st = 1 then
                                     let slot = store.Slots.[slotIdx]
-                                    let slotElapsedMs = conn.CurrentTimeMs - slot.IssuedAtMs
-                                    let slotExpired = conn.CurrentTimeMs < 0 || slot.IssuedAtMs < 0 || slot.LifetimeSeconds <= 0 || slotElapsedMs < 0 || slotElapsedMs > slot.LifetimeSeconds * 1000
+                                    let slotExpired = isTicketExpiredAt conn.CurrentTimeMs slot.IssuedAtMs slot.LifetimeSeconds
                                     if not slotExpired && slot.Suite = pch.SelectedSuite && pch.PskBinderLength = hlen then 1
                                     else 0
                                 else 0
@@ -3543,8 +3534,7 @@ module Handshake : gradeZero =
                         let (pskIdLen, pskBindLen) =
                             match conn.OfferedTicketOpt, conn.OfferedPskKsOpt with
                             | Some t, Some _ ->
-                                let elapsedMs = conn.CurrentTimeMs - t.IssuedAtMs
-                                if conn.CurrentTimeMs < 0 || t.IssuedAtMs < 0 || t.LifetimeSeconds <= 0 || elapsedMs < 0 || elapsedMs > t.LifetimeSeconds * 1000 then
+                                if isTicketExpiredAt conn.CurrentTimeMs t.IssuedAtMs t.LifetimeSeconds then
                                     (0, 0)
                                 else
                                     (t.TicketIdLen, t.PskLen)
@@ -3914,22 +3904,35 @@ module Handshake : gradeZero =
                 Octets.zeroize outRecord
                 Error HsInvalidConfig
             | Some ks, Some store ->
+                let tidLen = View.length ticketId
+                let nonceLen = View.length nonce
                 let hlen = KeySchedule.hashLengthForSuite conn.SelectedSuite
                 let pskView = View.slice 0 (hlen - 1) (View.ofArray conn.SecScratch)
                 let res : Result<int, HandshakeError> =
-                    match KeySchedule.deriveResumptionPskInto ks nonce pskView with
-                    | Error ke -> Error (HsKeyScheduleErr ke)
-                    | Ok _ ->
-                        let pskRo = View.slice 0 (hlen - 1) (View.asReadOnly (View.ofArray conn.SecScratch))
-                        match storeRegisterTicket store conn.SelectedSuite lifetimeSeconds ageAdd conn.CurrentTimeMs ticketId pskRo with
-                        | Error e -> Error e
-                        | Ok () ->
+                    if tidLen <= 0 || tidLen > MAX_TICKET_ID_LEN then
+                        Error HsInvalidConfig
+                    else
+                        // SafeSSL#51: derive PSK, encode & emit NST record BEFORE committing into ServerTicketStore
+                        // so base derivation-error identity is preserved, failed issuance never leaves an occupied
+                        // slot behind, and registration reads the stable encoded ticket slice from WorkBuf so
+                        // caller aliasing between ticketId and outRecord cannot corrupt the stored identity.
+                        match KeySchedule.deriveResumptionPskInto ks nonce pskView with
+                        | Error ke -> Error (HsKeyScheduleErr ke)
+                        | Ok _ ->
                             match HandshakeCodec.encodeNewSessionTicketInto lifetimeSeconds ageAdd nonce ticketId (View.ofArray conn.WorkBuf) with
                             | Error ce -> Error (HsCodecErr ce)
                             | Ok nstLen ->
                                 let nstRo = View.slice 0 (nstLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
-                                emitHandshakeMessageToOut conn true nstRo outRecord 0
+                                match emitHandshakeMessageToOut conn true nstRo outRecord 0 with
+                                | Error e -> Error e
+                                | Ok emittedLen ->
+                                    let pskRo = View.slice 0 (hlen - 1) (View.asReadOnly (View.ofArray conn.SecScratch))
+                                    let encodedTicketRo = View.slice (15 + nonceLen) (15 + nonceLen + tidLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                                    match storeRegisterTicket store conn.SelectedSuite lifetimeSeconds ageAdd conn.CurrentTimeMs encodedTicketRo pskRo with
+                                    | Error e -> Error e
+                                    | Ok () -> Ok emittedLen
                 conn.WipeBuf conn.SecScratch
+                conn.WipeBuf conn.WorkBuf
                 match res with
                 | Ok n -> Ok n
                 | Error e ->
