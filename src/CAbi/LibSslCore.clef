@@ -174,9 +174,9 @@ module SslCore : gradeZero =
     let literal MAX_SSL_CTX_SLOTS    = 64
     let literal MAX_SSL_SLOTS        = 128
     let literal MAX_TLS_RECORD_WIRE  = 18437
-    let literal MAX_FLIGHT_WIRE      = 131072
+    let literal MAX_FLIGHT_WIRE      = 262144
     let literal MAX_RX_WIRE_BUF      = 65536
-    let literal MAX_TX_WIRE_BUF      = 131072
+    let literal MAX_TX_WIRE_BUF      = 262144
     let literal MAX_APP_PLAIN_BUF    = 65536
     let literal MAX_CHAIN_CERTS      = 8
     let literal MAX_CERT_FILE_BYTES  = 262144
@@ -595,6 +595,7 @@ module SslCore : gradeZero =
         mutable ScratchAlert512: int array
         mutable ScratchSni255: int array
         ScratchStepMeta4: int array
+        ScratchTime16: int array
         mutable LocalQuicTp: int array
         mutable QuicOutCount: int
         mutable QuicOutLvl0: int
@@ -697,6 +698,7 @@ module SslCore : gradeZero =
             ScratchAlert512 = emptyOctetArr
             ScratchSni255 = emptyOctetArr
             ScratchStepMeta4 = Array.zeroCreate 4
+            ScratchTime16 = Array.zeroCreate 16
             LocalQuicTp = emptyOctetArr
             QuicOutCount = 0
             QuicOutLvl0 = 0
@@ -1133,9 +1135,21 @@ module SslCore : gradeZero =
         else
             Ok emptyAnchors
 
+    let refreshConnClockMs (s: SslConnState) (conn: TlsConnection) : bool =
+        let ms = LinuxAdapter.monotonicNowMsInto s.ScratchTime16
+        if ms < 0 then false
+        else
+            Handshake.setConnectionNowMs conn ms
+            true
+
     let ensureTlsConnection (s: SslConnState) (wantRole: int) : Result<TlsConnection, int> =
         match s.TlsConnOpt with
-        | Some conn -> Ok conn
+        | Some conn ->
+            if not (refreshConnClockMs s conn) then
+                retireSlotOnFatal s ERR_R_INTERNAL_ERROR
+                Error ERR_R_INTERNAL_ERROR
+            else
+                Ok conn
         | None ->
             if s.VerifyCallbackPoisoned then
                 Error ERR_R_UNSUPPORTED
@@ -1175,8 +1189,12 @@ module SslCore : gradeZero =
                                         None with
                                     | Error he -> Error (mapHandshakeErrToReason he)
                                     | Ok conn ->
-                                        // Bind volatile explicit_bzero wipe hook immediately so EVERY lifecycle transition uses explicit_bzero@plt (Codex B2)
+                                        // Bind volatile explicit_bzero wipe hook and live monotonic clock immediately (SAFESSL-ADL-16 §5)
                                         Handshake.setConnectionVolatileWipe conn zeroizeIntBuf
+                                        if not (refreshConnClockMs s conn) then
+                                            Handshake.retireConnection conn
+                                            Error ERR_R_INTERNAL_ERROR
+                                        else
                                         let cliAlpnOk : Result<unit, HandshakeError> =
                                             if s.AlpnWire.Length > 0 then
                                                 Handshake.setAlpnProtocolList conn (View.asReadOnly (View.ofArray s.AlpnWire))
@@ -1207,7 +1225,7 @@ module SslCore : gradeZero =
                                         if (s.VerifyMode &&& SSL_VERIFY_PEER) = 0 then Ok None
                                         else
                                             match resolveTrustAnchors s with
-                                            | Ok anchors -> Ok (Some (AuthX509 (anchors, nowDt, emptyRo)))
+                                            | Ok anchors -> Ok (Some (AuthX509AllowEmptyHost (anchors, nowDt)))
                                             | Error r -> Error r
                                     match clientPeerAuthRes with
                                     | Error r -> Error r
@@ -1227,8 +1245,12 @@ module SslCore : gradeZero =
                                             None with
                                         | Error he -> Error (mapHandshakeErrToReason he)
                                         | Ok conn ->
-                                            // Bind volatile explicit_bzero wipe hook immediately so EVERY lifecycle transition uses explicit_bzero@plt (Codex B2)
+                                            // Bind volatile explicit_bzero wipe hook and live monotonic clock immediately (SAFESSL-ADL-16 §5)
                                             Handshake.setConnectionVolatileWipe conn zeroizeIntBuf
+                                            if not (refreshConnClockMs s conn) then
+                                                Handshake.retireConnection conn
+                                                Error ERR_R_INTERNAL_ERROR
+                                            else
                                             let srvAlpnOk : Result<unit, HandshakeError> =
                                                 if s.AlpnWire.Length > 0 then
                                                     Handshake.setAlpnProtocolList conn (View.asReadOnly (View.ofArray s.AlpnWire))
@@ -1303,7 +1325,7 @@ module SslCore : gradeZero =
                         let kexEnt = s.ScratchKexEnt
                         let kexView = View.slice 0 (kexEntLen - 1) (View.ofArray kexEnt)
                         let outFlight = s.ScratchOutFlight
-                        if not (fillOsEntropy cRand32 && fillOsEntropy sessId32 && fillOsEntropy kexEnt) then
+                        if not (fillOsEntropy cRand32 && fillOsEntropy sessId32 && fillOsEntropy kexEnt && refreshConnClockMs s conn) then
                             startErr <- ERR_R_INTERNAL_ERROR
                         else
                             match Handshake.clientStartHandshakeInto conn (View.asReadOnly (View.ofArray cRand32)) (View.asReadOnly (View.ofArray sessId32)) kexView (View.ofArray outFlight) with
@@ -1361,7 +1383,7 @@ module SslCore : gradeZero =
                                         retVal <- -1
                                         keepGoing <- false
                                     else
-                                        if not (fillOsEntropy srvRand32 && fillOsEntropy kexEnt) then
+                                        if not (fillOsEntropy srvRand32 && fillOsEntropy kexEnt && refreshConnClockMs s conn) then
                                             retireSlotOnFatal s ERR_R_INTERNAL_ERROR
                                             retVal <- -1
                                             keepGoing <- false
@@ -2268,6 +2290,11 @@ module SslCore : gradeZero =
                                     retVal <- -1
                                     doneRead <- true
                                 else
+                                    if not (refreshConnClockMs s conn) then
+                                        retireSlotOnFatal s ERR_R_INTERNAL_ERROR
+                                        retVal <- -1
+                                        doneRead <- true
+                                    else
                                     let recRo = View.slice 0 (recLen - 1) (View.asReadOnly (View.ofArray recBuf))
                                     match Handshake.processIncomingRecordHalfCloseFlatInto conn recRo (View.asReadOnly (View.ofArray dummy32)) (View.ofArray dummyKex) (View.ofArray outFlight) (View.ofArray outApp) s.ScratchStepMeta4 with
                                     | Error HsPeerCloseNotify ->
@@ -2488,6 +2515,11 @@ module SslCore : gradeZero =
                                     rc <- -1
                                     doneWait <- true
                                 else
+                                    if not (refreshConnClockMs s conn) then
+                                        retireSlotOnFatal s ERR_R_INTERNAL_ERROR
+                                        rc <- -1
+                                        doneWait <- true
+                                    else
                                     let recRo = View.slice 0 (recLen - 1) (View.asReadOnly (View.ofArray recBuf))
                                     match Handshake.processIncomingRecordHalfCloseInto conn recRo (View.asReadOnly (View.ofArray dummy32)) (View.ofArray dummyKex) (View.ofArray outFlight) (View.ofArray outApp) with
                                     | Error HsPeerCloseNotify ->
@@ -2994,7 +3026,7 @@ module SslCore : gradeZero =
                                 let outFlight = s.ScratchOutFlight
                                 let kexView = View.slice 0 (kexEntLen - 1) (View.ofArray kexEnt)
                                 let rc =
-                                    if not (fillOsEntropy cRand32 && fillOsEntropy kexEnt) then
+                                    if not (fillOsEntropy cRand32 && fillOsEntropy kexEnt && refreshConnClockMs s conn) then
                                         retireSlotOnFatal s ERR_R_INTERNAL_ERROR; 0
                                     else
                                         match Handshake.clientStartHandshakeInto conn (View.asReadOnly (View.ofArray cRand32)) (View.asReadOnly (View.ofArray emptyOctetArr)) kexView (View.ofArray outFlight) with
@@ -3014,7 +3046,7 @@ module SslCore : gradeZero =
                                 let kexEnt = s.ScratchKexEnt
                                 let outFlight = s.ScratchOutFlight
                                 let rc =
-                                    if not (fillOsEntropy srvRand32 && fillOsEntropy kexEnt) then
+                                    if not (fillOsEntropy srvRand32 && fillOsEntropy kexEnt && refreshConnClockMs s conn) then
                                         retireSlotOnFatal s ERR_R_INTERNAL_ERROR; 0
                                     else
                                         let inRo = View.slice 0 (inLen - 1) (View.asReadOnly (View.ofArray inFlight))

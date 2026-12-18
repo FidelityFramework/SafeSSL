@@ -34,8 +34,15 @@ signature
 end
 module TlsCmds : gradeZero =
     let literal MAX_TLS_RECORD_WIRE = 18437
-    let literal MAX_FLIGHT_WIRE = 131072
+    let literal MAX_FLIGHT_WIRE = 262144
     let literal MAX_RX_RING = 65536
+
+    let refreshConnClockMs (conn: TlsConnection) : bool =
+        match LinuxAdapter.monotonicNow () with
+        | Ok mt ->
+            Handshake.setConnectionNowMs conn mt.TotalMs
+            true
+        | Error _ -> false
     let literal MAX_SOCKET_IO_ITERS = 4000
 
     let groupNameOf (g: int) : string =
@@ -510,6 +517,10 @@ module TlsCmds : gradeZero =
                                             let r3 = LinuxAdapter.readOsEntropyInto (View.ofArray kexEnt)
                                             match r1, r2, r3 with
                                             | Ok (), Ok (), Ok () ->
+                                                if not (refreshConnClockMs conn) then
+                                                    Console.ewriteln "safessl s_client: monotonic clock unavailable"
+                                                    rc <- CliCommon.cliExitError
+                                                else
                                                 match Handshake.clientStartHandshakeInto conn (View.asReadOnly (View.ofArray cRand32)) (View.asReadOnly (View.ofArray sessId)) (View.ofArray kexEnt) (View.ofArray outFlight) with
                                                 | Error he ->
                                                     Console.ewriteln $"safessl s_client: ClientHello build failed ({Handshake.hsAutomatonErrTag he})"
@@ -527,9 +538,9 @@ module TlsCmds : gradeZero =
                                                             | Ok 0 -> Console.ewriteln "safessl s_client: peer closed connection during handshake"; rc <- CliCommon.cliExitError
                                                             | Ok recLen ->
                                                                 let hrrEnt : int array = Array.zeroCreate 96
-                                                                if not (readFreshEntropyChecked hrrEnt) then
+                                                                if not (readFreshEntropyChecked hrrEnt && refreshConnClockMs conn) then
                                                                     CliCommon.zeroizeBytes hrrEnt
-                                                                    Console.ewriteln "safessl s_client: OS CSPRNG failed during handshake"
+                                                                    Console.ewriteln "safessl s_client: OS CSPRNG or monotonic clock failed during handshake"
                                                                     rc <- CliCommon.cliExitError
                                                                 else
                                                                 let stepRes = Handshake.processIncomingRecordInto conn (View.asReadOnly (View.slice 0 (recLen - 1) (View.ofArray recBuf))) (View.asReadOnly (View.ofArray dummyRand)) (View.ofArray hrrEnt) (View.ofArray outFlight) (View.ofArray outApp)
@@ -577,6 +588,11 @@ module TlsCmds : gradeZero =
                                                                             | Ok 0 -> gotReply <- true
                                                                             | Error _ -> gotReply <- true
                                                                             | Ok rLen ->
+                                                                                if not (refreshConnClockMs conn) then
+                                                                                    Console.ewriteln "safessl s_client: monotonic clock unavailable"
+                                                                                    rc <- CliCommon.cliExitError
+                                                                                    gotReply <- true
+                                                                                else
                                                                                 let emptyEnt : int array = Array.zeroCreate 0
                                                                                 match Handshake.processIncomingRecordInto conn (View.asReadOnly (View.slice 0 (rLen - 1) (View.ofArray recBuf))) (View.asReadOnly (View.ofArray dummyRand)) (View.ofArray emptyEnt) (View.ofArray outFlight) (View.ofArray outApp) with
                                                                                 | Error HsPeerCloseNotify -> gotReply <- true
@@ -711,8 +727,7 @@ module TlsCmds : gradeZero =
                                     match LinuxAdapter.wallClockNowDerTime () with
                                     | Error _ -> Console.ewriteln "safessl s_server: wall clock failed"; Error CliCommon.cliExitError
                                     | Ok nowDt ->
-                                        let emptyHost : int array = Array.zeroCreate 0
-                                        Ok (ClientAuthRequired, Some (AuthX509 (TrustStore.trustAnchorsArray bundle, nowDt, View.asReadOnly (View.ofArray emptyHost))))
+                                        Ok (ClientAuthRequired, Some (AuthX509AllowEmptyHost (TrustStore.trustAnchorsArray bundle, nowDt)))
                         else
                             Ok (ClientAuthNone, None)
                     match clientAuthRes with
@@ -798,8 +813,8 @@ module TlsCmds : gradeZero =
                                             | Ok recLen ->
                                                 // Refill kexEnt with fresh checked OS CSPRNG entropy BEFORE EVERY record call
                                                 // (prevents zeroed-entropy encapsulation across split ClientHello or HRR!)
-                                                if not (readFreshEntropyChecked kexEnt) then
-                                                    Console.ewriteln "safessl s_server: OS CSPRNG failed for key-exchange entropy"
+                                                if not (readFreshEntropyChecked kexEnt && refreshConnClockMs conn) then
+                                                    Console.ewriteln "safessl s_server: OS CSPRNG or monotonic clock failed for key-exchange entropy"
                                                     connRc <- CliCommon.cliExitError
                                                 else
                                                 match Handshake.processIncomingRecordInto conn (View.asReadOnly (View.slice 0 (recLen - 1) (View.ofArray recBuf))) (View.asReadOnly (View.ofArray sRand32)) (View.ofArray kexEnt) (View.ofArray outFlight) (View.ofArray outApp) with
@@ -837,6 +852,10 @@ module TlsCmds : gradeZero =
                                             // Wait briefly for client app data (if sent) and respond when -reply or -www is set
                                             match recvOneTlsRecord sock rxBuf rxState recBuf 2000 with
                                             | Ok rLen when rLen > 0 ->
+                                                if not (refreshConnClockMs conn) then
+                                                    Console.ewriteln "safessl s_server: monotonic clock unavailable"
+                                                    connRc <- CliCommon.cliExitError
+                                                else
                                                 let emptyEnt : int array = Array.zeroCreate 0
                                                 match Handshake.processIncomingRecordInto conn (View.asReadOnly (View.slice 0 (rLen - 1) (View.ofArray recBuf))) (View.asReadOnly (View.ofArray sRand32)) (View.ofArray emptyEnt) (View.ofArray outFlight) (View.ofArray outApp) with
                                                 | Ok st when st.OutAppDataLength > 0 ->

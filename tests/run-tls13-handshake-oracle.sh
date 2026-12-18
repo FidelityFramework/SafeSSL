@@ -18,7 +18,7 @@ if [[ ! -x "$BIN" ]]; then
 fi
 
 PASS=0
-EXPECTED=44
+EXPECTED=47
 
 sym_of_suffix() {
     local suf="$1"
@@ -83,7 +83,9 @@ echo "PASS [elf_octets_zeroize_indexed_store]"
 
 RET_CONN_FN="$(sym_of_suffix retireConnection)"
 HS_PFX="${RET_CONN_FN%_retireConnection}"
+DEF_WIPE_FN="${HS_PFX}_defaultConnWipe"
 RET_TICK_FN="${HS_PFX}_retirePskTicket"
+RET_TICK_WITH_FN="${HS_PFX}_retirePskTicketWith"
 RET_STORE_FN="${HS_PFX}_retireServerTicketStore"
 ZERO_TRAN_FN="${HS_PFX}_zeroizeTransientSecrets"
 CLI_START_FN="${HS_PFX}_clientStartHandshakeInto"
@@ -93,29 +95,35 @@ RET_REC_FN="$(sym_of_suffix retireRecordState)"
 RET_KS_FN="$(sym_of_suffix retireKeySchedule)"
 RET_TS_FN="$(sym_of_suffix retireTranscript)"
 RET_KEX_FN="$(sym_of_suffix retireKeyShareSecret)"
+SRV_INIT_KS_FN="${HS_PFX}_serverInitEarlyKeySchedule"
+
+llvm-objdump -d --disassemble-symbols="$DEF_WIPE_FN" "$BIN" > "$WORKDIR/def_wipe.txt"
+DW_ZERO="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/def_wipe.txt" || true)"
+assert_exact "elf_defaultConnWipe_calls_zeroize" "$DW_ZERO" "1"
 
 llvm-objdump -d --disassemble-symbols="$RET_CONN_FN" "$BIN" > "$WORKDIR/ret_conn.txt"
-RC_ZERO="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/ret_conn.txt" || true)"
+RC_WIPE="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/ret_conn.txt" || true)"
 RC_REC="$(grep -Ec "callq?[[:space:]].*<${RET_REC_FN}>" "$WORKDIR/ret_conn.txt" || true)"
 RC_KS="$(grep -Ec "callq?[[:space:]].*<${RET_KS_FN}>" "$WORKDIR/ret_conn.txt" || true)"
 RC_TS="$(grep -Ec "callq?[[:space:]].*<${RET_TS_FN}>" "$WORKDIR/ret_conn.txt" || true)"
 RC_KEX="$(grep -Ec "callq?[[:space:]].*<${RET_KEX_FN}>" "$WORKDIR/ret_conn.txt" || true)"
-RC_TICK="$(grep -Ec "callq?[[:space:]].*<${RET_TICK_FN}>" "$WORKDIR/ret_conn.txt" || true)"
 RC_TRAN="$(grep -Ec "callq?[[:space:]].*<${ZERO_TRAN_FN}>" "$WORKDIR/ret_conn.txt" || true)"
 RC_MALLOC="$(grep -Ec "callq?[[:space:]].*<malloc@plt>" "$WORKDIR/ret_conn.txt" || true)"
 assert_exact "elf_retireConnection_exact_erasure" \
-    "z=$RC_ZERO rec=$RC_REC ks=$RC_KS ts=$RC_TS kex=$RC_KEX tick=$RC_TICK tran=$RC_TRAN m=$RC_MALLOC" \
-    "z=7 rec=2 ks=2 ts=1 kex=1 tick=2 tran=1 m=0"
+    "w=$RC_WIPE rec=$RC_REC ks=$RC_KS ts=$RC_TS kex=$RC_KEX tran=$RC_TRAN m=$RC_MALLOC" \
+    "w=11 rec=2 ks=2 ts=1 kex=1 tran=1 m=0"
 
 llvm-objdump -d --disassemble-symbols="$ZERO_TRAN_FN" "$BIN" > "$WORKDIR/zero_tran.txt"
-ZT_ZERO="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/zero_tran.txt" || true)"
-assert_exact "elf_zeroizeTransientSecrets_exact" "$ZT_ZERO" "4"
+ZT_WIPE="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/zero_tran.txt" || true)"
+assert_exact "elf_zeroizeTransientSecrets_exact" "$ZT_WIPE" "4"
 
 llvm-objdump -d --disassemble-symbols="$RET_TICK_FN" "$BIN" > "$WORKDIR/ret_tick.txt"
-RT_ZERO="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/ret_tick.txt" || true)"
+RT_DEL="$(grep -Ec "callq?[[:space:]].*<${RET_TICK_WITH_FN}>" "$WORKDIR/ret_tick.txt" || true)"
+llvm-objdump -d --disassemble-symbols="$RET_TICK_WITH_FN" "$BIN" > "$WORKDIR/ret_tick_w.txt"
+RTW_WIPE="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/ret_tick_w.txt" || true)"
 llvm-objdump -d --disassemble-symbols="$RET_STORE_FN" "$BIN" > "$WORKDIR/ret_store.txt"
-RS_ZERO="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/ret_store.txt" || true)"
-assert_exact "elf_retireTicketAndStore_exact" "t=$RT_ZERO s=$RS_ZERO" "t=2 s=2"
+RS_WIPE="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/ret_store.txt" || true)"
+assert_exact "elf_retireTicketAndStore_exact" "t=$RT_DEL tw=$RTW_WIPE s=$RS_WIPE" "t=1 tw=2 s=2"
 
 llvm-objdump -d --disassemble-symbols="$CLI_START_FN" "$BIN" > "$WORKDIR/cli_start.txt"
 CS_ZERO="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/cli_start.txt" || true)"
@@ -124,6 +132,10 @@ PR_ZERO="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/proc_rec.txt" ||
 llvm-objdump -d --disassemble-symbols="$PROV_QUIC_FN" "$BIN" > "$WORKDIR/prov_quic.txt"
 PQ_ZERO="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/prov_quic.txt" || true)"
 assert_exact "elf_entrypoints_erase_entropy" "cs=$CS_ZERO pr=$PR_ZERO pq=$PQ_ZERO" "cs=1 pr=1 pq=1"
+
+llvm-objdump -d --disassemble-symbols="$SRV_INIT_KS_FN" "$BIN" > "$WORKDIR/srv_init_ks.txt"
+SIK_RET_KS="$(grep -Ec "callq?[[:space:]].*<${RET_KS_FN}>" "$WORKDIR/srv_init_ks.txt" || true)"
+assert_exact "elf_serverInitEarlyKeySchedule_retire_exact" "$SIK_RET_KS" "3"
 
 count_malloc_zero() {
     awk '
@@ -195,6 +207,11 @@ read -r FN_F FN_G FN_BIGF FN_BIGG < <(extract_kat_entry "sign_KAT512" 1)
 assert_exact "fndsa512_full_tls13_handshake_loopback" \
     "$("$BIN" --fndsa-loopback "$FN_F" "$FN_G" "$FN_BIGF" "$FN_BIGG")" \
     "FNDSA512_TLS13_LOOPBACK_OK"
+
+read -r FN1024_F FN1024_G FN1024_BIGF FN1024_BIGG < <(extract_kat_entry "sign_KAT1024" 4)
+assert_exact "fndsa1024_full_tls13_handshake_loopback" \
+    "$("$BIN" --fndsa-loopback-1024 "$FN1024_F" "$FN1024_G" "$FN1024_BIGF" "$FN1024_BIGG")" \
+    "FNDSA1024_TLS13_LOOPBACK_OK"
 
 # =========================================================================
 # 4. Real OpenSSL 4.1.1 X.509v3 PQ PKI + Live SSL_connect/SSL_accept + MITM Proxy Harness
@@ -747,16 +764,32 @@ static int cmd_ossl_server(int argc, char **argv) {
         if (r <= 0 && SSL_get_error(ssl, r) != SSL_ERROR_WANT_READ) die_ossl("SSL_accept_hrr");
         s2_hex = drain_wbio_hex(wbio);
 
+        char sh_ver_report[40];
+        sh_ver_report[0] = '\0';
         if (strcmp(rec_filter, "test16") == 0) {
-            /* Test 16: change_server_hello_version — mutate post-HRR plaintext ServerHello record version to 0x0301! */
+            /* Test 16: change_server_hello_version — mutate post-HRR plaintext ServerHello record version 0x0303 -> 0x0301! */
             size_t s2_len = 0;
             unsigned char *s2_raw = hex_to_bytes(s2_hex, &s2_len);
-            if (s2_len >= 5 && s2_raw[0] == 22) {
-                s2_raw[1] = 0x03; s2_raw[2] = 0x01;
+            if (!(s2_len >= 5 && s2_raw[0] == 22 && s2_raw[1] == 0x03 && s2_raw[2] == 0x03)) {
+                fprintf(stderr, "Test 16 expected plaintext ServerHello record with version 0x0303, got type=%u ver=%02x%02x len=%zu\n",
+                        s2_len >= 1 ? (unsigned)s2_raw[0] : 0u,
+                        s2_len >= 2 ? (unsigned)s2_raw[1] : 0u,
+                        s2_len >= 3 ? (unsigned)s2_raw[2] : 0u,
+                        s2_len);
+                free(s2_raw);
+                return 8;
             }
+            unsigned char orig_v1 = s2_raw[1], orig_v2 = s2_raw[2];
+            s2_raw[1] = 0x03; s2_raw[2] = 0x01;
             free(s2_hex);
             s2_hex = bytes_to_hex(s2_raw, s2_len);
             free(s2_raw);
+            if (strlen(s2_hex) < 6) {
+                free(s2_hex);
+                return 8;
+            }
+            snprintf(sh_ver_report, sizeof(sh_ver_report), "sh_ver_mutated=%02x%02x->%.2s%.2s",
+                     (unsigned)orig_v1, (unsigned)orig_v2, s2_hex + 2, s2_hex + 4);
         }
 
         char *a3[] = { (char *)bin, "--ossl-client", (char *)profile, (char *)s_group, (char *)s_alpn,
@@ -777,7 +810,11 @@ static int cmd_ossl_server(int argc, char **argv) {
             fprintf(stderr, "HRR app mismatch: got '%s' want '%s'\n", rbuf, app_send);
             return 7;
         }
-        printf("OK_HRR cipher=%s recv=%s %s\n", SSL_get_cipher_name(ssl), rbuf, c3.state);
+        if (sh_ver_report[0] != '\0') {
+            printf("OK_HRR %s cipher=%s recv=%s %s\n", sh_ver_report, SSL_get_cipher_name(ssl), rbuf, c3.state);
+        } else {
+            printf("OK_HRR cipher=%s recv=%s %s\n", SSL_get_cipher_name(ssl), rbuf, c3.state);
+        }
         free(s2_hex); free_cmd_out(&c3);
     } else {
         feed_rbio_hex(rbio, c2.flight);
@@ -1210,6 +1247,7 @@ int main(int argc, char **argv) {
 EOF
 
 "$CC_BIN" -O2 -Wall -Wextra -o "$WORKDIR/ossl_tls13_interop" "$WORKDIR/ossl_tls13_interop.c" -lssl -lcrypto
+echo "OSSL_HELPER_BIN_SHA256=$(sha256sum "$WORKDIR/ossl_tls13_interop" | awk '{print $1}')"
 echo "OPENSSL_LIBSSL_VERSION=$("$WORKDIR/ossl_tls13_interop" version)"
 
 to_hex_file() { od -An -tx1 -v "$1" | tr -d ' \n'; }
@@ -1391,7 +1429,7 @@ assert_exact "live_ossl_sslrecords_test15_fragmented_keyupdate_ok" "$OUT" "FILTE
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-server "$BIN" "$WORKDIR/srv87.pem" "$WORKDIR/srv87.key" "$WORKDIR/ca.pem" \
     "MLKEM1024" "TLS_AES_256_GCM_SHA384" "NONE" 13 13 0 \
     "default" "x25519mlkem768" "NONE" "cnsa.safessl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "1" "HELLO_T16" 0 "test16")"
-assert_contains "live_ossl_sslrecords_test16_post_hrr_0301_ok" "$OUT" "OK_HRR cipher=TLS_AES_256_GCM_SHA384 recv=HELLO_T16"
+assert_contains "live_ossl_sslrecords_test16_post_hrr_0301_ok" "$OUT" "OK_HRR sh_ver_mutated=0303->0301 cipher=TLS_AES_256_GCM_SHA384 recv=HELLO_T16"
 
 echo "ALL_TLS13_HANDSHAKE_ORACLE_PASSED: $PASS/$EXPECTED"
 if [[ "$PASS" -ne "$EXPECTED" ]]; then

@@ -90,6 +90,8 @@ type ParsedClientHello = {
     KeyShareLength: int
     SelectedSigAlg: PqSignatureAlg
     SelectedSigWireCode: int
+    SigAlgsOffset: int
+    SigAlgsLength: int
     HasSni: bool
     SniOffset: int
     SniLength: int
@@ -147,6 +149,8 @@ type ParsedCertificateRequest = {
     ContextLength: int
     SelectedSigAlg: PqSignatureAlg
     SelectedSigWireCode: int
+    SigAlgsOffset: int
+    SigAlgsLength: int
 }
 
 type ParsedCertificateMessage = {
@@ -432,7 +436,7 @@ module HandshakeCodec : gradeZero =
     let literal TLS_LEGACY_VERSION = 0x0303
     let literal TLS_VERSION_13 = 0x0304
     let literal MAX_TICKET_LIFETIME = 604800
-    let literal MAX_CERT_ENTRIES = 8
+    let literal MAX_CERT_ENTRIES = 16
     let literal MAX_EXTENSIONS = 32
     let literal MAX_MLKEM_DK_LEN = 3168
 
@@ -2254,6 +2258,8 @@ module HandshakeCodec : gradeZero =
                                                             KeyShareLength = ksMatchLen
                                                             SelectedSigAlg = selSigAlg
                                                             SelectedSigWireCode = selSigCode
+                                                            SigAlgsOffset = sigOff + 2
+                                                            SigAlgsLength = sigLen - 2
                                                             HasSni = hasSni
                                                             SniOffset = so
                                                             SniLength = sl
@@ -2385,7 +2391,7 @@ module HandshakeCodec : gradeZero =
         (outMsg: View<int>) : Result<EncodedHelloResult, HandshakeCodecError> =
         let sidLen = View.length sessionIdEcho
         let ckLen = View.length cookieOpt
-        if sidLen > 32 || (selectedGroup = 0 && ckLen = 0) then
+        if sidLen > 32 || ckLen > 65500 || (selectedGroup = 0 && ckLen = 0) then
             Octets.zeroize outMsg
             Error HsIllegalParameter
         elif not (Octets.allOctetsValid sessionIdEcho) || not (Octets.allOctetsValid cookieOpt) then
@@ -2473,7 +2479,7 @@ module HandshakeCodec : gradeZero =
                 let isHrr = isHrrMagicRandom randView
                 if not isHrr && hasDowngradeSentinel randView then
                     Error HsDowngradeDetected
-                elif hdr.BodyLength < 40 then
+                elif hdr.BodyLength < 38 then
                     Error HsDecodeError
                 else
                     let endMsg = 4 + hdr.BodyLength
@@ -2482,7 +2488,7 @@ module HandshakeCodec : gradeZero =
                         Error HsProtocolVersionRejected
                     else
                         let sidLen = msg.[38] &&& 255
-                        if sidLen > 32 || 39 + sidLen + 5 > endMsg then
+                        if sidLen > 32 || 39 + sidLen + 3 > endMsg then
                             Error HsDecodeError
                         else
                             let sidOff = 39
@@ -2493,136 +2499,150 @@ module HandshakeCodec : gradeZero =
                                 Error HsIllegalParameter
                             else
                                 let extLenOff = suiteOff + 3
+                                if extLenOff = endMsg then
+                                    // RFC 5246 §7.4.1.3 / RFC 8446 §4.1.3: valid extensionless legacy TLS 1.2 ServerHello lacks supported_versions -> protocol_version (alert 70)
+                                    Error HsProtocolVersionRejected
+                                elif extLenOff + 2 > endMsg then
+                                    Error HsDecodeError
+                                else
                                 let extTotalLen = readU16BE msg extLenOff
                                 if extLenOff + 2 + extTotalLen <> endMsg then
                                     Error HsDecodeError
                                 else
-                                    match admitSuiteCode opts suiteCode with
-                                    | Error e -> Error e
-                                    | Ok (selSuite, suiteAdm) ->
-                                        let seenExts : int array = Array.zeroCreate 16
-                                        let mutable seenCount = 0
-                                        let mutable p = extLenOff + 2
-                                        let mutable err : option<HandshakeCodecError> = hsCodecErrNone
-                                        let mutable hasSv13 = false
-                                        let mutable hasKs = false
-                                        let mutable selGroup = 0
-                                        let mutable ksOff = 0
-                                        let mutable ksLen = 0
-                                        let mutable hasCookie = false
-                                        let mutable ckOff = 0
-                                        let mutable ckLen = 0
-                                        let mutable hasPsk = false
-                                        let mutable selPskId = 0
-                                        while p < endMsg && (match err with | None -> true | Some _ -> false) do
-                                            if p + 4 > endMsg then
+                                    let seenExts : int array = Array.zeroCreate 16
+                                    let mutable seenCount = 0
+                                    let mutable p = extLenOff + 2
+                                    let mutable err : option<HandshakeCodecError> = hsCodecErrNone
+                                    let mutable svFlags = 0
+                                    let mutable hasKs = false
+                                    let mutable selGroup = 0
+                                    let mutable ksOff = 0
+                                    let mutable ksLen = 0
+                                    let mutable hasCookie = false
+                                    let mutable ckOff = 0
+                                    let mutable ckLen = 0
+                                    let mutable hasPsk = false
+                                    let mutable selPskId = 0
+                                    while p < endMsg && (match err with | None -> true | Some _ -> false) do
+                                        if p + 4 > endMsg then
+                                            err <- Some HsDecodeError
+                                        else
+                                            let et = readU16BE msg p
+                                            let el = readU16BE msg (p + 2)
+                                            let dataOff = p + 4
+                                            if dataOff + el > endMsg then
                                                 err <- Some HsDecodeError
+                                            elif seenContains seenExts seenCount et then
+                                                err <- Some HsDuplicateExtension
+                                            elif seenCount >= 16 then
+                                                err <- Some HsIllegalParameter
                                             else
-                                                let et = readU16BE msg p
-                                                let el = readU16BE msg (p + 2)
-                                                let dataOff = p + 4
-                                                if dataOff + el > endMsg then
-                                                    err <- Some HsDecodeError
-                                                elif seenContains seenExts seenCount et then
-                                                    err <- Some HsDuplicateExtension
-                                                elif seenCount >= 16 then
-                                                    err <- Some HsIllegalParameter
-                                                else
-                                                    seenExts.[seenCount] <- et
-                                                    seenCount <- seenCount + 1
-                                                    if et = EXT_SUPPORTED_VERSIONS then
+                                                seenExts.[seenCount] <- et
+                                                seenCount <- seenCount + 1
+                                                if et = EXT_SUPPORTED_VERSIONS then
+                                                    if el <> 2 then err <- Some HsDecodeError
+                                                    elif readU16BE msg dataOff <> TLS_VERSION_13 then err <- Some HsProtocolVersionRejected
+                                                    else svFlags <- svFlags ||| 1
+                                                elif et = EXT_KEY_SHARE then
+                                                    hasKs <- true
+                                                    if isHrr then
                                                         if el <> 2 then err <- Some HsDecodeError
-                                                        elif readU16BE msg dataOff <> TLS_VERSION_13 then err <- Some HsProtocolVersionRejected
-                                                        else hasSv13 <- true
-                                                    elif et = EXT_KEY_SHARE then
-                                                        hasKs <- true
-                                                        if isHrr then
-                                                            if el <> 2 then err <- Some HsDecodeError
-                                                            else selGroup <- readU16BE msg dataOff
-                                                        else
-                                                            if el < 4 then err <- Some HsDecodeError
-                                                            else
-                                                                let g = readU16BE msg dataOff
-                                                                let kl = readU16BE msg (dataOff + 2)
-                                                                if 4 + kl <> el then err <- Some HsDecodeError
-                                                                else
-                                                                    selGroup <- g
-                                                                    ksOff <- dataOff + 4
-                                                                    ksLen <- kl
-                                                    elif et = EXT_COOKIE then
-                                                        if not isHrr then err <- Some HsUnsupportedExtension
-                                                        elif el < 3 then err <- Some HsDecodeError
-                                                        else
-                                                            let cl = readU16BE msg dataOff
-                                                            if cl <= 0 || 2 + cl <> el then err <- Some HsDecodeError
-                                                            else
-                                                                hasCookie <- true
-                                                                ckOff <- dataOff + 2
-                                                                ckLen <- cl
-                                                    elif et = EXT_PRE_SHARED_KEY then
-                                                        if isHrr || el <> 2 then err <- Some HsIllegalParameter
-                                                        else
-                                                            hasPsk <- true
-                                                            selPskId <- readU16BE msg dataOff
+                                                        else selGroup <- readU16BE msg dataOff
                                                     else
-                                                        // RFC 8446 §4.1.3: ServerHello MUST NOT carry unsolicited extensions
-                                                        err <- Some HsUnsupportedExtension
-                                                    p <- dataOff + el
-                                        match err with
-                                        | Some e -> Error e
-                                        | None ->
-                                            if not hasSv13 then
-                                                Error HsProtocolVersionRejected
-                                            elif not hasKs && (not isHrr || not hasCookie) then
-                                                Error HsMissingExtension
-                                            elif not hasKs then
-                                                // RFC 8446 §4.1.4: cookie-only HelloRetryRequest (no key_share extension)
-                                                Ok {
-                                                    IsHelloRetryRequest = true
-                                                    RandomOffset = randOff
-                                                    SessionIdOffset = sidOff
-                                                    SessionIdLength = sidLen
-                                                    SelectedSuite = selSuite
-                                                    SuiteAdmission = suiteAdm
-                                                    SuiteWarningTag = Symmetric.warningCodeString suiteAdm.Warning
-                                                    HasKeyShare = false
-                                                    SelectedGroup = 0
-                                                    GroupAdmission = suiteAdm
-                                                    KeyShareOffset = 0
-                                                    KeyShareLength = 0
-                                                    HasCookie = true
-                                                    CookieOffset = ckOff
-                                                    CookieLength = ckLen
-                                                    HasPreSharedKey = false
-                                                    SelectedPskIdentity = 0
-                                                }
-                                            else
-                                                match admitNamedGroup opts selGroup, keyShareServerLength selGroup with
-                                                | Error e, _ -> Error e
-                                                | _, Error e -> Error e
-                                                | Ok grpAdm, Ok expSrvLen ->
-                                                    if not isHrr && ksLen <> expSrvLen then
-                                                        Error HsInvalidKeyShareLength
+                                                        if el < 4 then err <- Some HsDecodeError
+                                                        else
+                                                            let g = readU16BE msg dataOff
+                                                            let kl = readU16BE msg (dataOff + 2)
+                                                            if 4 + kl <> el then err <- Some HsDecodeError
+                                                            else
+                                                                selGroup <- g
+                                                                ksOff <- dataOff + 4
+                                                                ksLen <- kl
+                                                elif et = EXT_COOKIE then
+                                                    if not isHrr then svFlags <- svFlags ||| 2
+                                                    elif el < 3 then err <- Some HsDecodeError
                                                     else
-                                                        Ok {
-                                                            IsHelloRetryRequest = isHrr
-                                                            RandomOffset = randOff
-                                                            SessionIdOffset = sidOff
-                                                            SessionIdLength = sidLen
-                                                            SelectedSuite = selSuite
-                                                            SuiteAdmission = suiteAdm
-                                                            SuiteWarningTag = Symmetric.warningCodeString suiteAdm.Warning
-                                                            HasKeyShare = true
-                                                            SelectedGroup = selGroup
-                                                            GroupAdmission = grpAdm
-                                                            KeyShareOffset = ksOff
-                                                            KeyShareLength = ksLen
-                                                            HasCookie = hasCookie
-                                                            CookieOffset = ckOff
-                                                            CookieLength = ckLen
-                                                            HasPreSharedKey = hasPsk
-                                                            SelectedPskIdentity = selPskId
-                                                        }
+                                                        let cl = readU16BE msg dataOff
+                                                        if cl <= 0 || cl > 65500 || 2 + cl <> el then err <- Some HsDecodeError
+                                                        else
+                                                            hasCookie <- true
+                                                            ckOff <- dataOff + 2
+                                                            ckLen <- cl
+                                                elif et = EXT_PRE_SHARED_KEY then
+                                                    if isHrr || el <> 2 then err <- Some HsIllegalParameter
+                                                    else
+                                                        hasPsk <- true
+                                                        selPskId <- readU16BE msg dataOff
+                                                else
+                                                    // RFC 8446 §4.1.3: defer unsolicited-extension failure until after supported_versions=0x0304 check
+                                                    svFlags <- svFlags ||| 2
+                                                p <- dataOff + el
+                                    match err with
+                                    | Some e -> Error e
+                                    | None ->
+                                        if (svFlags &&& 1) = 0 then
+                                            // RFC 8446 §4.1.3: ServerHello without supported_versions=0x0304 MUST abort with protocol_version (alert 70)
+                                            Error HsProtocolVersionRejected
+                                        elif (svFlags &&& 2) <> 0 then
+                                            // RFC 8446 §4.1.3: TLS 1.3 ServerHello MUST NOT carry unsolicited extensions
+                                            Error HsUnsupportedExtension
+                                        else
+                                            match admitSuiteCode opts suiteCode with
+                                            | Error e -> Error e
+                                            | Ok (selSuite, suiteAdm) ->
+                                                if not hasKs && not isHrr then
+                                                    Error HsMissingExtension
+                                                elif isHrr && not hasKs && not hasCookie then
+                                                    // RFC 8446 §4.1.4: HRR that causes no change in ClientHello MUST abort with illegal_parameter (47)
+                                                    Error HsIllegalParameter
+                                                elif not hasKs then
+                                                    // RFC 8446 §4.1.4: cookie-only HelloRetryRequest (no key_share extension)
+                                                    Ok {
+                                                        IsHelloRetryRequest = true
+                                                        RandomOffset = randOff
+                                                        SessionIdOffset = sidOff
+                                                        SessionIdLength = sidLen
+                                                        SelectedSuite = selSuite
+                                                        SuiteAdmission = suiteAdm
+                                                        SuiteWarningTag = Symmetric.warningCodeString suiteAdm.Warning
+                                                        HasKeyShare = false
+                                                        SelectedGroup = 0
+                                                        GroupAdmission = suiteAdm
+                                                        KeyShareOffset = 0
+                                                        KeyShareLength = 0
+                                                        HasCookie = true
+                                                        CookieOffset = ckOff
+                                                        CookieLength = ckLen
+                                                        HasPreSharedKey = false
+                                                        SelectedPskIdentity = 0
+                                                    }
+                                                else
+                                                    match admitNamedGroup opts selGroup, keyShareServerLength selGroup with
+                                                    | Error e, _ -> Error e
+                                                    | _, Error e -> Error e
+                                                    | Ok grpAdm, Ok expSrvLen ->
+                                                        if not isHrr && ksLen <> expSrvLen then
+                                                            Error HsInvalidKeyShareLength
+                                                        else
+                                                            Ok {
+                                                                IsHelloRetryRequest = isHrr
+                                                                RandomOffset = randOff
+                                                                SessionIdOffset = sidOff
+                                                                SessionIdLength = sidLen
+                                                                SelectedSuite = selSuite
+                                                                SuiteAdmission = suiteAdm
+                                                                SuiteWarningTag = Symmetric.warningCodeString suiteAdm.Warning
+                                                                HasKeyShare = true
+                                                                SelectedGroup = selGroup
+                                                                GroupAdmission = grpAdm
+                                                                KeyShareOffset = ksOff
+                                                                KeyShareLength = ksLen
+                                                                HasCookie = hasCookie
+                                                                CookieOffset = ckOff
+                                                                CookieLength = ckLen
+                                                                HasPreSharedKey = hasPsk
+                                                                SelectedPskIdentity = selPskId
+                                                            }
 
     // =========================================================================
     // RFC 8446 §4.3.1 EncryptedExtensions & §4.3.2 CertificateRequest
@@ -2879,6 +2899,8 @@ module HandshakeCodec : gradeZero =
                                         ContextLength = ctxLen
                                         SelectedSigAlg = alg
                                         SelectedSigWireCode = code
+                                        SigAlgsOffset = sigOff + 2
+                                        SigAlgsLength = sigLen - 2
                                     }
 
     // =========================================================================
