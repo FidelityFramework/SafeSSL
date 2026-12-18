@@ -91,6 +91,7 @@ signature
     val validateNameDer (nameDer: ReadOnlyView<int>) : Result<unit, PkixError>
     val validateGeneralNames (gnContentDer: ReadOnlyView<int>) : Result<unit, PkixError>
     val validateSanDer (extValDer: ReadOnlyView<int>) : Result<unit, PkixError>
+    val validateBasicConstraintsDer (extValDer: ReadOnlyView<int>) : Result<unit, PkixError>
     val validateKeyUsageDer (extValDer: ReadOnlyView<int>) : Result<int, PkixError>
     val validateEkuDer (extValDer: ReadOnlyView<int>) : Result<unit, PkixError>
     val validateSkiDer (isCrit: bool) (extValDer: ReadOnlyView<int>) : Result<unit, PkixError>
@@ -1015,82 +1016,113 @@ module X509Parser : gradeZero =
 
     let parseBasicConstraintsExt (evView: ReadOnlyView<int>) (isCrit: bool) (acc: ExtAccum) : Result<unit, PkixError> =
         match Asn1.initDecoderForSlice evView with
-        | Error _ -> Error PkixMalformedExtension
+        | Error ae -> Error (mapAsn1Err ae)
         | Ok bcRoot ->
-            match DerCodec.enterSequence bcRoot with
-            | Error _ -> Error PkixMalformedExtension
-            | Ok bcDec ->
-                if not (expectEndOk bcRoot) then
-                    Error PkixMalformedExtension
-                else
-                    let mutable bcCa = false
-                    let mutable bcHasPl = false
-                    let mutable bcPl = 0
-                    let mutable ok = true
-                    match DerCodec.peekTag bcDec with
-                    | Ok (Some ct) when ct.TagClass = DerCodec.classUniversal && not ct.Constructed && ct.TagNumber = DerCodec.tagNumBoolean ->
-                        match DerCodec.readBoolean bcDec with
-                        | Ok true -> bcCa <- true
-                        | _ -> ok <- false
-                    | Ok _ -> ()
-                    | Error _ -> ok <- false
-                    if ok then
+            let res : Result<unit, PkixError> =
+                match DerCodec.enterSequence bcRoot with
+                | Error ae -> Error (mapAsn1Err ae)
+                | Ok bcDec ->
+                    match Asn1.expectEnd bcRoot with
+                    | Error ae -> Error (mapAsn1Err ae)
+                    | Ok () ->
+                        let mutable bcCa = false
+                        let mutable bcHasPl = false
+                        let mutable bcPl = 0
+                        let mutable hasErr = false
+                        let mutable errVal = PkixMalformedExtension
                         match DerCodec.peekTag bcDec with
-                        | Ok None -> ()
-                        | Ok (Some pt) when pt.TagClass = DerCodec.classUniversal && not pt.Constructed && pt.TagNumber = DerCodec.tagNumInteger ->
-                            if not bcCa then ok <- false
-                            else
-                                match DerCodec.readNonNegativeSmallInt bcDec with
-                                | Ok v ->
-                                    bcHasPl <- true
-                                    bcPl <- v
-                                | Error _ -> ok <- false
-                        | _ -> ok <- false
-                    if not ok || not (expectEndOk bcDec) then
-                        Error PkixMalformedExtension
-                    else
-                        acc.Flags.[0] <- 1
-                        acc.Flags.[1] <- if isCrit then 1 else 0
-                        acc.Flags.[2] <- if bcCa then 1 else 0
-                        acc.Flags.[3] <- if bcHasPl then 1 else 0
-                        acc.Flags.[4] <- bcPl
-                        Ok ()
+                        | Error ae ->
+                            hasErr <- true
+                            errVal <- mapAsn1Err ae
+                        | Ok (Some ct) when ct.TagClass = DerCodec.classUniversal && not ct.Constructed && ct.TagNumber = DerCodec.tagNumBoolean ->
+                            match DerCodec.readBoolean bcDec with
+                            | Ok true -> bcCa <- true
+                            | Ok false ->
+                                // X.690 §11.5 DEFAULT FALSE MUST NOT be encoded in canonical DER
+                                hasErr <- true
+                                errVal <- PkixAsn1Error Asn1NonCanonicalBoolean
+                            | Error ae ->
+                                hasErr <- true
+                                errVal <- mapAsn1Err ae
+                        | Ok _ -> ()
+                        if not hasErr then
+                            match DerCodec.peekTag bcDec with
+                            | Error ae ->
+                                hasErr <- true
+                                errVal <- mapAsn1Err ae
+                            | Ok None -> ()
+                            | Ok (Some pt) when pt.TagClass = DerCodec.classUniversal && not pt.Constructed && pt.TagNumber = DerCodec.tagNumInteger ->
+                                if not bcCa then
+                                    hasErr <- true
+                                    errVal <- PkixMalformedExtension
+                                else
+                                    match DerCodec.readNonNegativeSmallInt bcDec with
+                                    | Ok v ->
+                                        bcHasPl <- true
+                                        bcPl <- v
+                                    | Error ae ->
+                                        hasErr <- true
+                                        errVal <- mapAsn1Err ae
+                            | Ok (Some _) ->
+                                hasErr <- true
+                                errVal <- PkixMalformedExtension
+                        if hasErr then
+                            Error errVal
+                        else
+                            match Asn1.expectEnd bcDec with
+                            | Error ae -> Error (mapAsn1Err ae)
+                            | Ok () ->
+                                acc.Flags.[0] <- 1
+                                acc.Flags.[1] <- if isCrit then 1 else 0
+                                acc.Flags.[2] <- if bcCa then 1 else 0
+                                acc.Flags.[3] <- if bcHasPl then 1 else 0
+                                acc.Flags.[4] <- bcPl
+                                Ok ()
+            Asn1.retireDecoder bcRoot
+            if not (Asn1.isRetiredAndZeroized bcRoot) then
+                Error (PkixAsn1Error Asn1DecoderRetired)
+            else
+                res
 
     // RFC 5280 §4.2.1.3 canonical KeyUsage named BIT STRING validator (single-input ReadOnlyView<int>).
     let validateKeyUsageDer (extValDer: ReadOnlyView<int>) : Result<int, PkixError> =
         match Asn1.initDecoderForSlice extValDer with
-        | Error _ -> Error PkixMalformedExtension
+        | Error ae -> Error (mapAsn1Err ae)
         | Ok kuRoot ->
             let res : Result<int, PkixError> =
                 match DerCodec.readBitString kuRoot with
-                | Error _ -> Error PkixMalformedExtension
+                | Error ae -> Error (mapAsn1Err ae)
                 | Ok kuBs ->
-                    if not (expectEndOk kuRoot) || kuBs.BytesLength < 1 || kuBs.BytesLength > 2 then
-                        Error PkixMalformedExtension
-                    else
-                        match Asn1.byteAt kuRoot kuBs.BytesStart, Asn1.byteAt kuRoot (kuBs.BytesStart + kuBs.BytesLength - 1) with
-                        | Ok b0, Ok lastB ->
-                            if (lastB &&& (1 <<< kuBs.UnusedBits)) = 0 then
-                                Error PkixMalformedExtension
-                            elif kuBs.BytesLength = 2 && (kuBs.UnusedBits <> 7 || lastB <> 0x80) then
-                                Error PkixMalformedExtension
-                            else
-                                let mutable m = 0
-                                if (b0 &&& 0x80) <> 0 then m <- m ||| PkixOids.kuDigitalSignature
-                                if (b0 &&& 0x40) <> 0 then m <- m ||| PkixOids.kuContentCommitment
-                                if (b0 &&& 0x20) <> 0 then m <- m ||| PkixOids.kuKeyEncipherment
-                                if (b0 &&& 0x10) <> 0 then m <- m ||| PkixOids.kuDataEncipherment
-                                if (b0 &&& 0x08) <> 0 then m <- m ||| PkixOids.kuKeyAgreement
-                                if (b0 &&& 0x04) <> 0 then m <- m ||| PkixOids.kuKeyCertSign
-                                if (b0 &&& 0x02) <> 0 then m <- m ||| PkixOids.kuCrlSign
-                                if (b0 &&& 0x01) <> 0 then m <- m ||| PkixOids.kuEncipherOnly
-                                if kuBs.BytesLength = 2 && (lastB &&& 0x80) <> 0 then m <- m ||| PkixOids.kuDecipherOnly
-                                if m = 0 then Error PkixMalformedExtension
-                                else Ok m
-                        | _ -> Error PkixMalformedExtension
+                    match Asn1.expectEnd kuRoot with
+                    | Error ae -> Error (mapAsn1Err ae)
+                    | Ok () ->
+                        if kuBs.BytesLength < 1 || kuBs.BytesLength > 2 then
+                            Error PkixMalformedExtension
+                        else
+                            match Asn1.byteAt kuRoot kuBs.BytesStart, Asn1.byteAt kuRoot (kuBs.BytesStart + kuBs.BytesLength - 1) with
+                            | Ok b0, Ok lastB ->
+                                if (lastB &&& (1 <<< kuBs.UnusedBits)) = 0 then
+                                    Error PkixMalformedExtension
+                                elif kuBs.BytesLength = 2 && (kuBs.UnusedBits <> 7 || lastB <> 0x80) then
+                                    Error PkixMalformedExtension
+                                else
+                                    let mutable m = 0
+                                    if (b0 &&& 0x80) <> 0 then m <- m ||| PkixOids.kuDigitalSignature
+                                    if (b0 &&& 0x40) <> 0 then m <- m ||| PkixOids.kuContentCommitment
+                                    if (b0 &&& 0x20) <> 0 then m <- m ||| PkixOids.kuKeyEncipherment
+                                    if (b0 &&& 0x10) <> 0 then m <- m ||| PkixOids.kuDataEncipherment
+                                    if (b0 &&& 0x08) <> 0 then m <- m ||| PkixOids.kuKeyAgreement
+                                    if (b0 &&& 0x04) <> 0 then m <- m ||| PkixOids.kuKeyCertSign
+                                    if (b0 &&& 0x02) <> 0 then m <- m ||| PkixOids.kuCrlSign
+                                    if (b0 &&& 0x01) <> 0 then m <- m ||| PkixOids.kuEncipherOnly
+                                    if kuBs.BytesLength = 2 && (lastB &&& 0x80) <> 0 then m <- m ||| PkixOids.kuDecipherOnly
+                                    if m = 0 then Error PkixMalformedExtension
+                                    else Ok m
+                            | Error ae, _ -> Error (mapAsn1Err ae)
+                            | _, Error ae -> Error (mapAsn1Err ae)
             Asn1.retireDecoder kuRoot
             if not (Asn1.isRetiredAndZeroized kuRoot) then
-                Error PkixMalformedExtension
+                Error (PkixAsn1Error Asn1DecoderRetired)
             else
                 res
 
@@ -1173,23 +1205,23 @@ module X509Parser : gradeZero =
 
     let parseSanExt (rawCopy: int array) (evStart: int) (evView: ReadOnlyView<int>) (isCrit: bool) (acc: ExtAccum) : Result<unit, PkixError> =
         match Asn1.initDecoderForSlice evView with
-        | Error _ -> Error PkixMalformedExtension
+        | Error ae -> Error (mapAsn1Err ae)
         | Ok sanRoot ->
             let res : Result<unit, PkixError> =
                 match DerCodec.enterSequence sanRoot with
-                | Error _ -> Error PkixMalformedExtension
+                | Error ae -> Error (mapAsn1Err ae)
                 | Ok sanDec ->
-                    if not (expectEndOk sanRoot) then
-                        Error PkixMalformedExtension
-                    else
+                    match Asn1.expectEnd sanRoot with
+                    | Error ae -> Error (mapAsn1Err ae)
+                    | Ok () ->
                         let mutable cnt = 0
                         let mutable inSan = true
                         let mutable errOpt : Option<PkixError> = None
                         while inSan do
                             match Asn1.remaining sanDec with
                             | Ok 0 -> inSan <- false
-                            | Error _ ->
-                                errOpt <- Some PkixMalformedExtension
+                            | Error ae ->
+                                errOpt <- Some (mapAsn1Err ae)
                                 inSan <- false
                             | Ok _ ->
                                 if cnt >= maxSanEntries then
@@ -1519,6 +1551,27 @@ module X509Parser : gradeZero =
             let r = parseEkuExt buf 0 (View.asReadOnly (View.ofArray buf)) false acc
             Octets.zeroize (View.ofArray buf)
             r
+
+    let validateBasicConstraintsDer (extValDer: ReadOnlyView<int>) : Result<unit, PkixError> =
+        let n = View.length extValDer
+        if n <= 0 || n > maxCertificateBytes then
+            Error PkixMalformedExtension
+        elif not (Octets.allOctetsValid extValDer) then
+            Error (PkixAsn1Error Asn1InvalidOctet)
+        else
+            let acc : ExtAccum = {
+                Flags = Array.zeroCreate 24
+                SanKinds = Array.zeroCreate 1
+                SanStarts = Array.zeroCreate 1
+                SanLens = Array.zeroCreate 1
+                PermKinds = Array.zeroCreate 1
+                PermStarts = Array.zeroCreate 1
+                PermLens = Array.zeroCreate 1
+                ExclKinds = Array.zeroCreate 1
+                ExclStarts = Array.zeroCreate 1
+                ExclLens = Array.zeroCreate 1
+            }
+            parseBasicConstraintsExt extValDer false acc
 
     let validateSkiDer (isCrit: bool) (extValDer: ReadOnlyView<int>) : Result<unit, PkixError> =
         let n = View.length extValDer
@@ -1937,6 +1990,106 @@ module X509Parser : gradeZero =
                                                 ExtAcc = acc
                                             }
 
+    let parseCertificateWithRoot (parseBuf: int array) (rawRo: ReadOnlyView<int>) (rootDec: FlatDecoder) (certLen: int) : Result<ParsedCertificate, PkixError> =
+        match DerCodec.enterSequence rootDec with
+        | Error e -> Error (mapAsn1Err e)
+        | Ok certDec ->
+            match Asn1.expectEnd rootDec with
+            | Error e -> Error (mapAsn1Err e)
+            | Ok () ->
+                match Asn1.offset certDec with
+                | Error e -> Error (mapAsn1Err e)
+                | Ok tbsStart ->
+                    match DerCodec.enterSequence certDec with
+                    | Error e -> Error (mapAsn1Err e)
+                    | Ok tbsDec ->
+                        match Asn1.offset certDec with
+                        | Error e -> Error (mapAsn1Err e)
+                        | Ok tbsEnd ->
+                            let tbsLen = tbsEnd - tbsStart
+                            match parseTbs parseBuf rawRo rootDec tbsDec with
+                            | Error pe -> Error pe
+                            | Ok tbs ->
+                                match parsePqAlgorithmId certDec with
+                                | Error pe -> Error pe
+                                | Ok (outerSigAlg, outerAlgStart, outerAlgLen) ->
+                                    if PkixOids.pqAlgCode outerSigAlg <> PkixOids.pqAlgCode tbs.TbsSigAlg
+                                       || not (rangesEqual parseBuf tbs.TbsAlgStart tbs.TbsAlgLen outerAlgStart outerAlgLen) then
+                                        Error PkixAlgorithmMismatch
+                                    else
+                                        match DerCodec.readBitString certDec with
+                                        | Error e -> Error (mapAsn1Err e)
+                                        | Ok sigBs ->
+                                            let expectedSigLen = PkixOids.expectedSignatureBytes outerSigAlg
+                                            match Asn1.expectEnd certDec with
+                                            | Error e -> Error (mapAsn1Err e)
+                                            | Ok () ->
+                                                if sigBs.UnusedBits <> 0 || sigBs.BytesLength <> expectedSigLen then
+                                                    Error PkixSignatureInvalid
+                                                else
+                                                    let acc = tbs.ExtAcc
+                                                    let summary : CertExtensionsSummary = {
+                                                        HasBasicConstraints = acc.Flags.[0] <> 0
+                                                        BasicConstraintsCritical = acc.Flags.[1] <> 0
+                                                        IsCa = acc.Flags.[2] <> 0
+                                                        HasPathLen = acc.Flags.[3] <> 0
+                                                        PathLen = acc.Flags.[4]
+                                                        HasKeyUsage = acc.Flags.[5] <> 0
+                                                        KeyUsageCritical = acc.Flags.[6] <> 0
+                                                        KeyUsageMask = acc.Flags.[7]
+                                                        HasEku = acc.Flags.[8] <> 0
+                                                        EkuCritical = acc.Flags.[9] <> 0
+                                                        EkuMask = acc.Flags.[10]
+                                                        HasSan = acc.Flags.[11] <> 0
+                                                        SanCritical = acc.Flags.[12] <> 0
+                                                        SanCount = acc.Flags.[13]
+                                                        HasSki = acc.Flags.[14] <> 0
+                                                        SkiLength = acc.Flags.[16]
+                                                        HasAki = acc.Flags.[17] <> 0
+                                                        AkiKeyIdLength = acc.Flags.[19]
+                                                        HasNameConstraints = acc.Flags.[20] <> 0
+                                                        PermittedSubtreeCount = acc.Flags.[21]
+                                                        ExcludedSubtreeCount = acc.Flags.[22]
+                                                    }
+                                                    let rawCopy : int array = Array.zeroCreate certLen
+                                                    let mutable rci = 0
+                                                    while rci < certLen do
+                                                        rawCopy.[rci] <- parseBuf.[rci]
+                                                        rci <- rci + 1
+                                                    Ok {
+                                                        RawDer = rawCopy
+                                                        TbsStart = tbsStart
+                                                        TbsLen = tbsLen
+                                                        SerialStart = tbs.SerialStart
+                                                        SerialLen = tbs.SerialLen
+                                                        SigAlg = outerSigAlg
+                                                        SpkiAlg = tbs.SpkiAlg
+                                                        IssuerStart = tbs.IssuerStart
+                                                        IssuerLen = tbs.IssuerLen
+                                                        SubjectStart = tbs.SubjectStart
+                                                        SubjectLen = tbs.SubjectLen
+                                                        NotBefore = tbs.NotBefore
+                                                        NotAfter = tbs.NotAfter
+                                                        PkStart = tbs.PkStart
+                                                        PkLen = tbs.PkLen
+                                                        SigStart = sigBs.BytesStart
+                                                        SigLen = sigBs.BytesLength
+                                                        SkiStart = acc.Flags.[15]
+                                                        SkiLen = acc.Flags.[16]
+                                                        AkiKeyIdStart = acc.Flags.[18]
+                                                        AkiKeyIdLen = acc.Flags.[19]
+                                                        SanKinds = acc.SanKinds
+                                                        SanStarts = acc.SanStarts
+                                                        SanLens = acc.SanLens
+                                                        PermKinds = acc.PermKinds
+                                                        PermStarts = acc.PermStarts
+                                                        PermLens = acc.PermLens
+                                                        ExclKinds = acc.ExclKinds
+                                                        ExclStarts = acc.ExclStarts
+                                                        ExclLens = acc.ExclLens
+                                                        ExtSummary = summary
+                                                    }
+
     let parseCertificate (certDer: ReadOnlyView<int>) : Result<ParsedCertificate, PkixError> =
         let certLen = View.length certDer
         if certLen < 16 || certLen > maxCertificateBytes then
@@ -1951,107 +2104,25 @@ module X509Parser : gradeZero =
                 ci <- ci + 1
             let rawRo = View.asReadOnly (View.ofArray parseBuf)
             match Asn1.initDecoderForSlice rawRo with
-            | Error e -> Error (mapAsn1Err e)
+            | Error e ->
+                Octets.zeroize (View.ofArray parseBuf)
+                Error (mapAsn1Err e)
             | Ok rootDec ->
-                match DerCodec.enterSequence rootDec with
-                | Error e -> Error (mapAsn1Err e)
-                | Ok certDec ->
-                    if not (expectEndOk rootDec) then
-                        Error (PkixAsn1Error Asn1TrailingGarbage)
+                match parseCertificateWithRoot parseBuf rawRo rootDec certLen with
+                | Ok cert ->
+                    Asn1.retireDecoder rootDec
+                    Octets.zeroize (View.ofArray parseBuf)
+                    if not (Asn1.isRetiredAndZeroized rootDec) then
+                        Error (PkixAsn1Error Asn1DecoderRetired)
                     else
-                        match Asn1.offset certDec with
-                        | Error e -> Error (mapAsn1Err e)
-                        | Ok tbsStart ->
-                            match DerCodec.enterSequence certDec with
-                            | Error e -> Error (mapAsn1Err e)
-                            | Ok tbsDec ->
-                                match Asn1.offset certDec with
-                                | Error e -> Error (mapAsn1Err e)
-                                | Ok tbsEnd ->
-                                    let tbsLen = tbsEnd - tbsStart
-                                    match parseTbs parseBuf rawRo rootDec tbsDec with
-                                    | Error pe -> Error pe
-                                    | Ok tbs ->
-                                        match parsePqAlgorithmId certDec with
-                                        | Error pe -> Error pe
-                                        | Ok (outerSigAlg, outerAlgStart, outerAlgLen) ->
-                                            if PkixOids.pqAlgCode outerSigAlg <> PkixOids.pqAlgCode tbs.TbsSigAlg
-                                               || not (rangesEqual parseBuf tbs.TbsAlgStart tbs.TbsAlgLen outerAlgStart outerAlgLen) then
-                                                Asn1.retireDecoder rootDec
-                                                Error PkixAlgorithmMismatch
-                                            else
-                                                match DerCodec.readBitString certDec with
-                                                | Error e -> Error (mapAsn1Err e)
-                                                | Ok sigBs ->
-                                                    let expectedSigLen = PkixOids.expectedSignatureBytes outerSigAlg
-                                                    if not (expectEndOk certDec) then
-                                                        Error (PkixAsn1Error Asn1TrailingGarbage)
-                                                    elif sigBs.UnusedBits <> 0 || sigBs.BytesLength <> expectedSigLen then
-                                                        Asn1.retireDecoder rootDec
-                                                        Error PkixSignatureInvalid
-                                                    else
-                                                        let acc = tbs.ExtAcc
-                                                        let summary : CertExtensionsSummary = {
-                                                            HasBasicConstraints = acc.Flags.[0] <> 0
-                                                            BasicConstraintsCritical = acc.Flags.[1] <> 0
-                                                            IsCa = acc.Flags.[2] <> 0
-                                                            HasPathLen = acc.Flags.[3] <> 0
-                                                            PathLen = acc.Flags.[4]
-                                                            HasKeyUsage = acc.Flags.[5] <> 0
-                                                            KeyUsageCritical = acc.Flags.[6] <> 0
-                                                            KeyUsageMask = acc.Flags.[7]
-                                                            HasEku = acc.Flags.[8] <> 0
-                                                            EkuCritical = acc.Flags.[9] <> 0
-                                                            EkuMask = acc.Flags.[10]
-                                                            HasSan = acc.Flags.[11] <> 0
-                                                            SanCritical = acc.Flags.[12] <> 0
-                                                            SanCount = acc.Flags.[13]
-                                                            HasSki = acc.Flags.[14] <> 0
-                                                            SkiLength = acc.Flags.[16]
-                                                            HasAki = acc.Flags.[17] <> 0
-                                                            AkiKeyIdLength = acc.Flags.[19]
-                                                            HasNameConstraints = acc.Flags.[20] <> 0
-                                                            PermittedSubtreeCount = acc.Flags.[21]
-                                                            ExcludedSubtreeCount = acc.Flags.[22]
-                                                        }
-                                                        let rawCopy : int array = Array.zeroCreate certLen
-                                                        let mutable rci = 0
-                                                        while rci < certLen do
-                                                            rawCopy.[rci] <- parseBuf.[rci]
-                                                            rci <- rci + 1
-                                                        Ok {
-                                                            RawDer = rawCopy
-                                                            TbsStart = tbsStart
-                                                            TbsLen = tbsLen
-                                                            SerialStart = tbs.SerialStart
-                                                            SerialLen = tbs.SerialLen
-                                                            SigAlg = outerSigAlg
-                                                            SpkiAlg = tbs.SpkiAlg
-                                                            IssuerStart = tbs.IssuerStart
-                                                            IssuerLen = tbs.IssuerLen
-                                                            SubjectStart = tbs.SubjectStart
-                                                            SubjectLen = tbs.SubjectLen
-                                                            NotBefore = tbs.NotBefore
-                                                            NotAfter = tbs.NotAfter
-                                                            PkStart = tbs.PkStart
-                                                            PkLen = tbs.PkLen
-                                                            SigStart = sigBs.BytesStart
-                                                            SigLen = sigBs.BytesLength
-                                                            SkiStart = acc.Flags.[15]
-                                                            SkiLen = acc.Flags.[16]
-                                                            AkiKeyIdStart = acc.Flags.[18]
-                                                            AkiKeyIdLen = acc.Flags.[19]
-                                                            SanKinds = acc.SanKinds
-                                                            SanStarts = acc.SanStarts
-                                                            SanLens = acc.SanLens
-                                                            PermKinds = acc.PermKinds
-                                                            PermStarts = acc.PermStarts
-                                                            PermLens = acc.PermLens
-                                                            ExclKinds = acc.ExclKinds
-                                                            ExclStarts = acc.ExclStarts
-                                                            ExclLens = acc.ExclLens
-                                                            ExtSummary = summary
-                                                        }
+                        Ok cert
+                | Error pe ->
+                    Asn1.retireDecoder rootDec
+                    Octets.zeroize (View.ofArray parseBuf)
+                    if not (Asn1.isRetiredAndZeroized rootDec) then
+                        Error (PkixAsn1Error Asn1DecoderRetired)
+                    else
+                        Error pe
 
     let signatureAlgorithm (cert: ParsedCertificate) : PqSignatureAlg = cert.SigAlg
     let publicKeyAlgorithm (cert: ParsedCertificate) : PqSignatureAlg = cert.SpkiAlg

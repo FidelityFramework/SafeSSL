@@ -299,6 +299,19 @@ mldsa87_san_hex="$(file_to_hex mldsa87_san.csr.der)"
 expect_exact "live_csr_mldsa87_san_cnsa20" 0 "CSR_OK alg=19 attrs=1 exts=1 pkLen=2592" \
   "$BIN" --verify-csr-hex cnsa20 "$mldsa87_san_hex"
 
+# Explicit openssl pkcs8 CLI command alignment (forward: OpenSSL pkcs8 -topk8 -nocrypt -> SafeSSL)
+openssl pkcs8 -topk8 -nocrypt -in ML_DSA_87.key -outform DER -out mldsa87_pkcs8_cmd.der
+mldsa87_pkcs8_cmd_hex="$(file_to_hex mldsa87_pkcs8_cmd.der)"
+expect_exact "live_pkcs8_cmd_mldsa87_cnsa20" 0 "PKCS8_OK alg=19 fmt=both ver=0 hasSeed=true hasPk=true expLen=4896 pkLen=2592" \
+  "$BIN" --decode-pkcs8-hex cnsa20 "$mldsa87_pkcs8_cmd_hex"
+check_pub_exact_against_ossl_key "live_pkcs8_cmd_mldsa87" "-in ML_DSA_87.key" "$mldsa87_pkcs8_cmd_hex" 2592
+
+openssl pkcs8 -topk8 -nocrypt -in ML_KEM_1024.pem -outform DER -out mlkem1024_pkcs8_cmd.der
+mlkem1024_pkcs8_cmd_hex="$(file_to_hex mlkem1024_pkcs8_cmd.der)"
+expect_exact "live_pkcs8_cmd_mlkem1024_cnsa20" 0 "PKCS8_OK alg=1024 fmt=both ver=0 hasSeed=true hasPk=true expLen=3168 pkLen=1568" \
+  "$BIN" --decode-pkcs8-hex cnsa20 "$mlkem1024_pkcs8_cmd_hex"
+check_pub_exact_against_ossl_key "live_pkcs8_cmd_mlkem1024" "-in ML_KEM_1024.pem" "$mlkem1024_pkcs8_cmd_hex" 1568
+
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa.key 2>/dev/null
 openssl req -new -key rsa.key -subj "/CN=Classical-RSA" -outform DER -out rsa.csr.der 2>/dev/null
 expect_exact "live_neg_rsa_pkcs8" 1 "PKCS8_ERR code=102" "$BIN" --decode-pkcs8-hex default "$(pem_to_der_hex rsa.key)"
@@ -395,6 +408,20 @@ check_rev_pkcs8_sig "SLH-DSA-SHAKE-192s" raw "$SEED72" 48 1
 check_rev_pkcs8_sig "SLH-DSA-SHAKE-192f" raw "$SEED72" 48 1
 check_rev_pkcs8_sig "SLH-DSA-SHAKE-256s" raw "$SEED96" 64 1
 check_rev_pkcs8_sig "SLH-DSA-SHAKE-256f" raw "$SEED96" 64 1
+
+# Explicit openssl pkcs8 CLI command alignment (reverse: SafeSSL DER -> OpenSSL pkcs8 -inform DER -nocrypt -> PEM -> DER -> SafeSSL)
+for rpair in "ML_DSA_87:19:both:4896:2592" "ML_KEM_1024:1024:both:3168:1568"; do
+  IFS=: read -r rsafe rcode rfmt rexp rpk <<< "$rpair"
+  openssl pkcs8 -inform DER -nocrypt -in "rev_${rsafe}_seed.der" -out "rev_${rsafe}_pkcs8_cmd.pem"
+  openssl pkcs8 -topk8 -nocrypt -in "rev_${rsafe}_pkcs8_cmd.pem" -outform DER -out "rev_${rsafe}_pkcs8_cmd_rt.der"
+  rt_hex="$(file_to_hex "rev_${rsafe}_pkcs8_cmd_rt.der")"
+  expect_exact "rev_pkcs8_cmd_${rsafe}_rt" 0 "PKCS8_OK alg=${rcode} fmt=${rfmt} ver=0 hasSeed=true hasPk=true expLen=${rexp} pkLen=${rpk}" \
+    "$BIN" --decode-pkcs8-hex cnsa20 "$rt_hex"
+  "$BIN" --pkcs8-pub-hex "$rt_hex" > "rev_${rsafe}_pkcs8_cmd_rt.pub.hex"
+  hex_to_file "$(tr -d '\r\n' < "rev_${rsafe}_pkcs8_cmd_rt.pub.hex")" "rev_${rsafe}_pkcs8_cmd_rt.pub.bin"
+  echo "[rev_pkcs8_cmd_${rsafe}_pub_exact] bytes=$(wc -c < "rev_${rsafe}_pkcs8_cmd_rt.pub.bin") sha256=$(sha256sum "rev_${rsafe}_pkcs8_cmd_rt.pub.bin" | awk '{print $1}')"
+  cmp -s "rev_${rsafe}_pkcs8_cmd_rt.pub.bin" "rev_${rsafe}_seed.safessl.pub.bin"
+done
 
 check_rev_csr() {
   local alg="$1" seed="$2" leaf="$3" pk_len="$4" ref_fmt="$5"
