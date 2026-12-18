@@ -19,7 +19,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FARSCAPE_BIN="${FARSCAPE_BIN:-/home/hhh/repos/Farscape/clef/build/Farscape}"
 OSSL_BIN="${OSSL_BIN:-$(command -v openssl)}"
 LOG_DIR="${SAFESSL_ORACLE_LOG_DIR:-}"
-EXPECTED_CONSUMER_PASSES=246
+EXPECTED_CONSUMER_PASSES=250
 
 PASS=0
 FAIL=0
@@ -151,18 +151,47 @@ ZINT_VOL_CALLS="$(awk '/<clef_zeroizeIntBuf>:/{p=1; next} /^[0-9a-f]+ </{p=0} p 
 VOL_CHK_CALLS="$(awk '/<clef_m[0-9]+_zeroizeArrayVolatile>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<clef_m[0-9]+_explicitBzeroWordsChecked>/{c++} END{print c+0}' "$WORK/libssl.disasm")"
 CHK_W_CALLS="$(awk '/<clef_m[0-9]+_explicitBzeroWordsChecked>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<clef_c_explicit_bzero_words>/{c++} END{print c+0}' "$WORK/libssl.disasm")"
 W_PLT_CALLS="$(awk '/<clef_c_explicit_bzero_words>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<explicit_bzero@plt>/{c++} END{print c+0}' "$WORK/libssl.disasm")"
-# Codex B1-B3 + Claude F3: BOTH zero non-volatile clef_m0_zeroize AND positive volatile-wipe (__clef_apply_0 / WithWipe)
-# counts in intermediate TLS 1.3 transitions, PSK ticket retirement, key-share error cleanup, and PKCS#8 decoding in BOTH .so and .a!
-SO_INTERMED_NONVOL="$(awk '/<clef_m[0-9]+_(advanceToHandshakeSecret|advanceToMasterSecret|deriveResumptionMasterSecret|rekeyRecordState|retirePskTicketWith|zeroizePkcs8KeyWith|decodePkcs8PemWithWipe)>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<clef_m0_zeroize>/{c++} END{print c+0}' "$WORK/libssl.disasm")"
-A_INTERMED_NONVOL="$(awk '/<clef_m[0-9]+_(advanceToHandshakeSecret|advanceToMasterSecret|deriveResumptionMasterSecret|rekeyRecordState|retirePskTicketWith|zeroizePkcs8KeyWith|decodePkcs8PemWithWipe)>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /R_X86_64_PLT32[[:space:]]+clef_m0_zeroize/{c++} END{print c+0}' "$WORK/libssl_a.disasm")"
-SO_INTERMED_VOL="$(awk '/<clef_m[0-9]+_(advanceToHandshakeSecret|advanceToMasterSecret|deriveResumptionMasterSecret|rekeyRecordState)>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<__clef_apply_0>/{c++} END{print c+0}' "$WORK/libssl.disasm")"
-A_INTERMED_VOL="$(awk '/<clef_m[0-9]+_(advanceToHandshakeSecret|advanceToMasterSecret|deriveResumptionMasterSecret|rekeyRecordState)>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /R_X86_64_PLT32[[:space:]]+__clef_apply_0/{c++} END{print c+0}' "$WORK/libssl_a.disasm")"
-SO_B1B3_VOL="$(awk '/<clef_m[0-9]+_(retirePskTicketWith|generateClientKeyShareCore|zeroizePkcs8KeyWith|decodePkcs8PemWithWipe)>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<__clef_apply_0>/{c++} END{print c+0}' "$WORK/libssl.disasm")"
-A_B1B3_VOL="$(awk '/<clef_m[0-9]+_(retirePskTicketWith|generateClientKeyShareCore|zeroizePkcs8KeyWith|decodePkcs8PemWithWipe)>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /R_X86_64_PLT32[[:space:]]+__clef_apply_0/{c++} END{print c+0}' "$WORK/libssl_a.disasm")"
-SO_PKCS8_WIRE="$(awk '/<clef_m[0-9]+_loadPrivKeyBytesIntoCtx>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<clef_m[0-9]+_(decodePkcs8PemWithWipe|zeroizePkcs8KeyWith)>/{c++} END{print c+0}' "$WORK/libssl.disasm")"
-A_PKCS8_WIRE="$(awk '/<clef_m[0-9]+_loadPrivKeyBytesIntoCtx>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /R_X86_64_PLT32[[:space:]]+clef_m[0-9]+_(decodePkcs8PemWithWipe|zeroizePkcs8KeyWith)/{c++} END{print c+0}' "$WORK/libssl_a.disasm")"
-check "$([[ "$BZERO_CALLS" -ge 10 && "$WIPE_Z_CALLS" -eq 15 && "$STATIC_WIPE_Z_CALLS" -eq 15 && "$STATIC_W_PLT_CALLS" -ge 1 && "$STATIC_SET_WIPE" -ge 2 && "$STATIC_RET_KS" -ge 2 && "$STATIC_RET_REC" -ge 2 && "$STATIC_RET_KSEC" -ge 1 && "$STATIC_RESET_Z" -ge 1 && "$WIPE_RET_CALLS" -ge 1 && "$SET_WIPE_CALLS" -ge 2 && "$RET_KS_CALLS" -ge 2 && "$RET_REC_CALLS" -ge 2 && "$RET_KSEC_CALLS" -ge 1 && "$RESET_Z_CALLS" -ge 1 && "$ZINT_VOL_CALLS" -ge 1 && "$VOL_CHK_CALLS" -ge 1 && "$CHK_W_CALLS" -ge 1 && "$W_PLT_CALLS" -ge 1 && "$SO_INTERMED_NONVOL" -eq 0 && "$A_INTERMED_NONVOL" -eq 0 && "$SO_INTERMED_VOL" -eq 7 && "$A_INTERMED_VOL" -eq 7 && "$SO_B1B3_VOL" -eq 14 && "$A_B1B3_VOL" -eq 14 && "$SO_PKCS8_WIRE" -eq 2 && "$A_PKCS8_WIRE" -eq 2 ]] && echo 1 || echo 0)" \
-    "libssl.so.3+libssl.a: exact symbol-level explicit_bzero chain + positive intermediate/B1-B3 volatile wipes verified (so_wipe=$WIPE_Z_CALLS, a_wipe=$STATIC_WIPE_Z_CALLS, a_bzero=$STATIC_W_PLT_CALLS, setWipe=$SET_WIPE_CALLS/$STATIC_SET_WIPE, retireWith=$WIPE_RET_CALLS->ks=$RET_KS_CALLS/$STATIC_RET_KS+rec=$RET_REC_CALLS/$STATIC_RET_REC+ksec=$RET_KSEC_CALLS/$STATIC_RET_KSEC, resetCtxSlot=$RESET_Z_CALLS/$STATIC_RESET_Z, intermed_vol=$SO_INTERMED_VOL/$A_INTERMED_VOL, b1b3_vol=$SO_B1B3_VOL/$A_B1B3_VOL, pkcs8_wire=$SO_PKCS8_WIRE/$A_PKCS8_WIRE, intermed_nonvol=$SO_INTERMED_NONVOL/$A_INTERMED_NONVOL, zeroizeIntBuf->volatile->checked->words->plt=$ZINT_VOL_CALLS/$VOL_CHK_CALLS/$CHK_W_CALLS/$W_PLT_CALLS, total=$BZERO_CALLS)"
+# Codex B1-B3 + SafeSSL#44: BOTH zero non-volatile clef_m0_zeroize AND positive volatile-wipe (__clef_apply_* / WithWipe)
+# counts in intermediate TLS 1.3 transitions, PSK ticket retirement, key-share encapsulation/error cleanup,
+# half-close direction traffic secret wipe, and cross-library PKCS#8/ASN.1/PEM decoding in BOTH .so and .a!
+SO_INTERMED_NONVOL="$(awk '/<clef_m[0-9]+_(advanceToHandshakeSecret|advanceToMasterSecret|deriveResumptionMasterSecret|rekeyRecordState|retirePskTicketWith|decodePkcs8PemIntoWithWipe|retireDecoderWith|zeroizeDirectionAppSecret)>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<clef_m0_zeroize>/{c++} END{print c+0}' "$WORK/libssl.disasm")"
+A_INTERMED_NONVOL="$(awk '/<clef_m[0-9]+_(advanceToHandshakeSecret|advanceToMasterSecret|deriveResumptionMasterSecret|rekeyRecordState|retirePskTicketWith|decodePkcs8PemIntoWithWipe|retireDecoderWith|zeroizeDirectionAppSecret)>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /R_X86_64_PLT32[[:space:]]+clef_m0_zeroize/{c++} END{print c+0}' "$WORK/libssl_a.disasm")"
+SO_INTERMED_VOL="$(awk '/<clef_m[0-9]+_(advanceToHandshakeSecret|advanceToMasterSecret|deriveResumptionMasterSecret|rekeyRecordState)>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<__clef_apply_[0-9]+>/{c++} END{print c+0}' "$WORK/libssl.disasm")"
+A_INTERMED_VOL="$(awk '/<clef_m[0-9]+_(advanceToHandshakeSecret|advanceToMasterSecret|deriveResumptionMasterSecret|rekeyRecordState)>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /R_X86_64_PLT32[[:space:]]+__clef_apply_[0-9]+/{c++} END{print c+0}' "$WORK/libssl_a.disasm")"
+SO_B1B3_VOL="$(awk '/<clef_m[0-9]+_(retirePskTicketWith|generateClientKeyShareCore|encapsulateServerKeyShareWithWipe|zeroizeDirectionAppSecret|decodePkcs8PemIntoWithWipe|decodePkcs8DerIntoWithWipe|pemDecodeIntoWithWipe|retireDecoderWith)>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<__clef_apply_[0-9]+>/{c++} END{print c+0}' "$WORK/libssl.disasm")"
+A_B1B3_VOL="$(awk '/<clef_m[0-9]+_(retirePskTicketWith|generateClientKeyShareCore|encapsulateServerKeyShareWithWipe|zeroizeDirectionAppSecret|decodePkcs8PemIntoWithWipe|decodePkcs8DerIntoWithWipe|pemDecodeIntoWithWipe|retireDecoderWith)>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /R_X86_64_PLT32[[:space:]]+__clef_apply_[0-9]+/{c++} END{print c+0}' "$WORK/libssl_a.disasm")"
+SO_ZTAG="$(awk '/<__clef_apply_[0-9]+>:/{p=1; t=""} /^[0-9a-f]+ </ && !/__clef_apply_/{p=0} p && /cmp[[:space:]]+\$0x[0-9a-f]+,%rax/{ match($0, /\$0x[0-9a-f]+/); t=substr($0, RSTART, RLENGTH) } p && /call.*<clef_zeroizeIntBuf>/{print t; exit}' "$WORK/libssl.disasm")"
+A_ZTAG="$(awk '/<__clef_apply_[0-9]+>:/{p=1; t=""} /^[0-9a-f]+ </ && !/__clef_apply_/{p=0} p && /cmp[[:space:]]+\$0x[0-9a-f]+,%rax/{ match($0, /\$0x[0-9a-f]+/); t=substr($0, RSTART, RLENGTH) } p && /R_X86_64_PLT32[[:space:]]+clef_zeroizeIntBuf/{print t; exit}' "$WORK/libssl_a.disasm")"
+SO_PKCS8_WIRE="$(awk -v want="$SO_ZTAG" '/<clef_m[0-9]+_loadPrivKeyBytesIntoCtx>:/{p=1; tag=""; next} /^[0-9a-f]+ </{p=0} p && /movq[[:space:]]+\$0x[0-9a-f]+,-0x10\(/{ match($0, /\$0x[0-9a-f]+/); tag=substr($0, RSTART, RLENGTH) } p && /call.*<clef_m[0-9]+_(decodePkcs8PemIntoWithWipe|decodePkcs8DerIntoWithWipe)>/{ if (want != "" && tag == want) c++; tag="" } END{print c+0}' "$WORK/libssl.disasm")"
+A_PKCS8_WIRE="$(awk -v want="$A_ZTAG" '/<clef_m[0-9]+_loadPrivKeyBytesIntoCtx>:/{p=1; tag=""; next} /^[0-9a-f]+ </{p=0} p && /movq[[:space:]]+\$0x[0-9a-f]+,-0x10\(/{ match($0, /\$0x[0-9a-f]+/); tag=substr($0, RSTART, RLENGTH) } p && /R_X86_64_PLT32[[:space:]]+clef_m[0-9]+_(decodePkcs8PemIntoWithWipe|decodePkcs8DerIntoWithWipe)/{ if (want != "" && tag == want) c++; tag="" } END{print c+0}' "$WORK/libssl_a.disasm")"
+SO_PKCS8_INNER="$(awk '/<clef_m[0-9]+_decodePkcs8DerIntoWithWipe>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<clef_m[0-9]+_(dispatchInnerDecodeIntoWithWipe|retireDecoderWith)>/{c++} END{print c+0}' "$WORK/libssl.disasm")"
+A_PKCS8_INNER="$(awk '/<clef_m[0-9]+_decodePkcs8DerIntoWithWipe>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /R_X86_64_PLT32[[:space:]]+clef_m[0-9]+_(dispatchInnerDecodeIntoWithWipe|retireDecoderWith)/{c++} END{print c+0}' "$WORK/libssl_a.disasm")"
+# SafeSSL#44 item 1 (Codex Cycle-2 B1): per-function inner-decoder ELF volatile erasure checks (exact symbol def == 1, exact vol count, 0 nonvol) on BOTH .so and .a
+check_inner_fn_elf() {
+    local dis="$1" mode="$2" fn="$3" want_vol="$4"
+    awk -v fn="$fn" -v mode="$mode" -v wv="$want_vol" '
+        $0 ~ ("<clef_m[0-9]+_" fn ">:") { defs++; p=1; next }
+        /^[0-9a-f]+ </ { p=0 }
+        p && mode == "so" && /call.*<__clef_apply_[0-9]+>/ { vol++ }
+        p && mode == "a"  && /R_X86_64_PLT32[[:space:]]+__clef_apply_[0-9]+/ { vol++ }
+        p && mode == "so" && /call.*<clef_m0_zeroize>/ { nonvol++ }
+        p && mode == "a"  && /R_X86_64_PLT32[[:space:]]+clef_m0_zeroize/ { nonvol++ }
+        END { printf "%d:%d:%d", defs+0, vol+0, nonvol+0; exit !(defs==1 && vol==wv && nonvol==0) }
+    ' "$dis"
+}
+SSL_INNER_OK=1
+SO_MLKEM_IN="$(check_inner_fn_elf "$WORK/libssl.disasm" so decodeMlKemInnerIntoWithWipe 10)" || SSL_INNER_OK=0
+A_MLKEM_IN="$(check_inner_fn_elf "$WORK/libssl_a.disasm" a decodeMlKemInnerIntoWithWipe 10)" || SSL_INNER_OK=0
+SO_MLDSA_IN="$(check_inner_fn_elf "$WORK/libssl.disasm" so decodeMlDsaInnerIntoWithWipe 9)" || SSL_INNER_OK=0
+A_MLDSA_IN="$(check_inner_fn_elf "$WORK/libssl_a.disasm" a decodeMlDsaInnerIntoWithWipe 9)" || SSL_INNER_OK=0
+SO_SLHDSA_IN="$(check_inner_fn_elf "$WORK/libssl.disasm" so decodeSlhDsaInnerIntoWithWipe 2)" || SSL_INNER_OK=0
+A_SLHDSA_IN="$(check_inner_fn_elf "$WORK/libssl_a.disasm" a decodeSlhDsaInnerIntoWithWipe 2)" || SSL_INNER_OK=0
+SO_FNDSA_IN="$(check_inner_fn_elf "$WORK/libssl.disasm" so decodeFnDsaInnerIntoWithWipe 4)" || SSL_INNER_OK=0
+A_FNDSA_IN="$(check_inner_fn_elf "$WORK/libssl_a.disasm" a decodeFnDsaInnerIntoWithWipe 4)" || SSL_INNER_OK=0
+SO_HALFCLOSE_WIRE="$(awk '/<clef_m[0-9]+_processIncomingRecordHalfCloseInto>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<clef_m[0-9]+_zeroizeDirectionAppSecret>/{c++} END{print c+0}' "$WORK/libssl.disasm")"
+A_HALFCLOSE_WIRE="$(awk '/<clef_m[0-9]+_processIncomingRecordHalfCloseInto>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /R_X86_64_PLT32[[:space:]]+clef_m[0-9]+_zeroizeDirectionAppSecret/{c++} END{print c+0}' "$WORK/libssl_a.disasm")"
+check "$([[ "$BZERO_CALLS" -ge 10 && "$WIPE_Z_CALLS" -eq 15 && "$STATIC_WIPE_Z_CALLS" -eq 15 && "$STATIC_W_PLT_CALLS" -ge 1 && "$STATIC_SET_WIPE" -ge 2 && "$STATIC_RET_KS" -ge 2 && "$STATIC_RET_REC" -ge 2 && "$STATIC_RET_KSEC" -ge 1 && "$STATIC_RESET_Z" -ge 1 && "$WIPE_RET_CALLS" -ge 1 && "$SET_WIPE_CALLS" -ge 2 && "$RET_KS_CALLS" -ge 2 && "$RET_REC_CALLS" -ge 2 && "$RET_KSEC_CALLS" -ge 1 && "$RESET_Z_CALLS" -ge 1 && "$ZINT_VOL_CALLS" -ge 1 && "$VOL_CHK_CALLS" -ge 1 && "$CHK_W_CALLS" -ge 1 && "$W_PLT_CALLS" -ge 1 && "$SO_INTERMED_NONVOL" -eq 0 && "$A_INTERMED_NONVOL" -eq 0 && "$SO_INTERMED_VOL" -eq 7 && "$A_INTERMED_VOL" -eq 7 && "$SO_B1B3_VOL" -ge 30 && "$A_B1B3_VOL" -ge 30 && "$SO_PKCS8_WIRE" -eq 2 && "$A_PKCS8_WIRE" -eq 2 && "$SO_PKCS8_INNER" -eq 2 && "$A_PKCS8_INNER" -eq 2 && "$SSL_INNER_OK" -eq 1 && "$SO_HALFCLOSE_WIRE" -ge 1 && "$A_HALFCLOSE_WIRE" -ge 1 ]] && echo 1 || echo 0)" \
+    "libssl.so.3+libssl.a: exact symbol-level explicit_bzero chain + PKCS#8/ASN.1/PEM + inner-decoders + TLS 1.3 half-close/encaps volatile wipes verified (so_wipe=$WIPE_Z_CALLS, a_wipe=$STATIC_WIPE_Z_CALLS, a_bzero=$STATIC_W_PLT_CALLS, setWipe=$SET_WIPE_CALLS/$STATIC_SET_WIPE, retireWith=$WIPE_RET_CALLS->ks=$RET_KS_CALLS/$STATIC_RET_KS+rec=$RET_REC_CALLS/$STATIC_RET_REC+ksec=$RET_KSEC_CALLS/$STATIC_RET_KSEC, resetCtxSlot=$RESET_Z_CALLS/$STATIC_RESET_Z, intermed_vol=$SO_INTERMED_VOL/$A_INTERMED_VOL, b1b3_vol=$SO_B1B3_VOL/$A_B1B3_VOL, pkcs8_wire=$SO_PKCS8_WIRE/$A_PKCS8_WIRE, pkcs8_inner=$SO_PKCS8_INNER/$A_PKCS8_INNER, mlkem_in=$SO_MLKEM_IN|$A_MLKEM_IN, mldsa_in=$SO_MLDSA_IN|$A_MLDSA_IN, slhdsa_in=$SO_SLHDSA_IN|$A_SLHDSA_IN, fndsa_in=$SO_FNDSA_IN|$A_FNDSA_IN, halfclose_dirwipe=$SO_HALFCLOSE_WIRE/$A_HALFCLOSE_WIRE, intermed_nonvol=$SO_INTERMED_NONVOL/$A_INTERMED_NONVOL, zeroizeIntBuf->volatile->checked->words->plt=$ZINT_VOL_CALLS/$VOL_CHK_CALLS/$CHK_W_CALLS/$W_PLT_CALLS, total=$BZERO_CALLS)"
 check "$([[ "$VER_CNT" -eq 74 && "$DEF_CNT" -eq 74 && "$MACHO_CNT" -eq 74 ]] && echo 1 || echo 0)" "libssl: .ver/.def/.exports parity == 74"
 
 nm -D --defined-only build/libssl.so.3 | awk '$2 == "T" { sub(/@@.*/, "", $3); print $3 }' | sort > "$WORK/syms_so.txt"
@@ -292,7 +321,6 @@ LSAN_CONSUMER_LEAKS="$(awk '/^(Direct|Indirect) leak/{p=1; b=$0"\n"; next} p{b=b
 LSAN_ZONEB_LEAKS="$(awk '/^(Direct|Indirect) leak/{p=1; b=$0"\n"; next} p{b=b $0"\n"; if($0==""){ if(b ~ /#0 0x[0-9a-f]+ in (calloc|realloc)|clef_c_(calloc|realloc)_for_c/) c++; p=0 }} END{if(p && b ~ /#0 0x[0-9a-f]+ in (calloc|realloc)|clef_c_(calloc|realloc)_for_c/) c++; print c+0}' "$WORK/lsan.log")"
 LSAN_CLEF_MALLOC_GROUPS="$(awk '/^(Direct|Indirect) leak/{p=1; b=$0"\n"; next} p{b=b $0"\n"; if($0==""){ if(b ~ /#0 0x[0-9a-f]+ in malloc/ && b ~ /#1 0x[0-9a-f]+ .*build\/lib(ssl|crypto)\.so\.3/ && b !~ /#1 0x[0-9a-f]+ in (main|test_)/) c++; p=0 }} END{if(p && b ~ /#0 0x[0-9a-f]+ in malloc/ && b ~ /#1 0x[0-9a-f]+ .*build\/lib(ssl|crypto)\.so\.3/ && b !~ /#1 0x[0-9a-f]+ in (main|test_)/) c++; print c+0}' "$WORK/lsan.log")"
 LSAN_UNCLASSIFIED_LEAKS=$((LSAN_TOTAL_GROUPS - LSAN_CLEF_MALLOC_GROUPS))
-LSAN_RC_VALID="$([[ "$LSAN_RC" -eq 0 || "$LSAN_RC" -eq 1 ]] && echo 1 || echo 0)"
 echo "  dynamic: $DYN_SUM (counted=$DYN_PASS_CNT)"
 echo "  static:  $STAT_SUM (counted=$STAT_PASS_CNT)"
 echo "  asan:    $ASAN_SUM (counted=$ASAN_PASS_CNT, rc=$ASAN_RC)"
@@ -304,8 +332,34 @@ check "$([[ "$STAT_RC" -eq 0 && "$STAT_PASS_CNT" -eq "$EXPECTED_CONSUMER_PASSES"
     "static C11 consumer (libssl.a + libcrypto.a) passed exact $EXPECTED_CONSUMER_PASSES/0 assertions (rc=$STAT_RC)"
 check "$([[ "$ASAN_RC" -eq 0 && "$ASAN_PASS_CNT" -eq "$EXPECTED_CONSUMER_PASSES" && "$ASAN_SUM" == "SUMMARY: $EXPECTED_CONSUMER_PASSES passed, 0 failed" ]] && echo 1 || echo 0)" \
     "AddressSanitizer consumer passed exact $EXPECTED_CONSUMER_PASSES/0 assertions with 0 memory errors (rc=$ASAN_RC)"
-check "$([[ "$LSAN_RC_VALID" -eq 1 && "$LSAN_PASS_CNT" -eq "$EXPECTED_CONSUMER_PASSES" && "$LSAN_PASS_LINE" == "SUMMARY: $EXPECTED_CONSUMER_PASSES passed, 0 failed" && "$LSAN_CONSUMER_LEAKS" -eq 0 && "$LSAN_ZONEB_LEAKS" -eq 0 && "$LSAN_UNCLASSIFIED_LEAKS" -eq 0 ]] && echo 1 || echo 0)" \
-    "LeakSanitizer confirmed rc=$LSAN_RC, 0 consumer leaks, 0 Zone-B calloc/realloc leaks, and 0 unclassified leaks across $LSAN_PASS_CNT/0 assertions (all $LSAN_CLEF_MALLOC_GROUPS/$LSAN_TOTAL_GROUPS groups positively bound to Clef memref.alloc malloc, Composer#221)"
+check "$([[ "$LSAN_RC" -eq 0 && "$LSAN_PASS_CNT" -eq "$EXPECTED_CONSUMER_PASSES" && "$LSAN_PASS_LINE" == "SUMMARY: $EXPECTED_CONSUMER_PASSES passed, 0 failed" && "$LSAN_TOTAL_GROUPS" -eq 0 && "$LSAN_CONSUMER_LEAKS" -eq 0 && "$LSAN_ZONEB_LEAKS" -eq 0 && "$LSAN_UNCLASSIFIED_LEAKS" -eq 0 ]] && echo 1 || echo 0)" \
+    "LeakSanitizer confirmed EXACT 0 bytes leaked (rc=$LSAN_RC, total_groups=$LSAN_TOTAL_GROUPS, 0 consumer/Zone-B/Clef leaks across $LSAN_PASS_CNT/0 assertions, Composer#221 + SafeSSL#44)"
+
+# Steady-state N vs 2N heap-delta & LSan=0 control (Composer#221 + SafeSSL#44 item 4)
+set +e
+"$WORK/cabi_libssl_dyn" --steady-loop 50 "$WORK/ca.pem" "$WORK/srv.pem" "$WORK/srv.key" > "$WORK/steady_n.log" 2>&1
+STN_RC=$?
+"$WORK/cabi_libssl_dyn" --steady-loop 100 "$WORK/ca.pem" "$WORK/srv.pem" "$WORK/srv.key" > "$WORK/steady_2n.log" 2>&1
+ST2N_RC=$?
+LSAN_OPTIONS=detect_leaks=1 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 "$WORK/cabi_libssl_lsan" --steady-loop 50 "$WORK/ca.pem" "$WORK/srv.pem" "$WORK/srv.key" > "$WORK/steady_lsan_n.log" 2>&1
+STLN_RC=$?
+LSAN_OPTIONS=detect_leaks=1 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 "$WORK/cabi_libssl_lsan" --steady-loop 100 "$WORK/ca.pem" "$WORK/srv.pem" "$WORK/srv.key" > "$WORK/steady_lsan_2n.log" 2>&1
+STL2N_RC=$?
+set -e
+if [[ -n "$LOG_DIR" ]]; then
+    cp "$WORK/steady_n.log" "$LOG_DIR/cabi_libssl_steady_n50.log"
+    cp "$WORK/steady_2n.log" "$LOG_DIR/cabi_libssl_steady_n100.log"
+    cp "$WORK/steady_lsan_n.log" "$LOG_DIR/cabi_libssl_steady_lsan_n50.log"
+    cp "$WORK/steady_lsan_2n.log" "$LOG_DIR/cabi_libssl_steady_lsan_n100.log"
+fi
+STN_LINE="$(cat "$WORK/steady_n.log" | tr '\n' ' ')"
+ST2N_LINE="$(cat "$WORK/steady_2n.log" | tr '\n' ' ')"
+STN_DELTA="$(sed -n 's/.*delta=\([-0-9]*\).*/\1/p' "$WORK/steady_n.log" | head -n 1)"
+ST2N_DELTA="$(sed -n 's/.*delta=\([-0-9]*\).*/\1/p' "$WORK/steady_2n.log" | head -n 1)"
+echo "  steady N=50:  $STN_LINE (lsan_rc=$STLN_RC)"
+echo "  steady 2N=100: $ST2N_LINE (lsan_rc=$STL2N_RC)"
+check "$([[ "$STN_RC" -eq 0 && "$ST2N_RC" -eq 0 && "$STLN_RC" -eq 0 && "$STL2N_RC" -eq 0 && "$STN_DELTA" == "0" && "$ST2N_DELTA" == "0" ]] && echo 1 || echo 0)" \
+    "Steady-state N=50 vs 2N=100 TLS 1.3 read/write/SNI/EKM loop: 0 bytes LSan leaked AND 0 bytes heap uordblks delta (N50_delta=${STN_DELTA:-err}, N100_delta=${ST2N_DELTA:-err}, lsan_rc=$STLN_RC/$STL2N_RC)"
 
 echo "=== 6. Live TCP TLS 1.3 Interop against stock OpenSSL 4.1.1 (both directions + mTLS) ==="
 pick_port() {
@@ -437,5 +491,7 @@ check "$(echo "$LDD_SSL" | grep -q "$ROOT_DIR/build/libssl.so.3" && echo "$LDD_C
     "ldd confirms zero-recompile binary resolved BOTH libssl.so.3 and libcrypto.so.3 from SafeSSL build/"
 
 echo ""
+echo "=== Artifact SHA-256 Binding ==="
+sha256sum build/libssl.so.3 build/libssl.a exports/libssl.fbare
 echo "=== SafeSSL#12 Gate Summary: $PASS passed, $FAIL failed ==="
 [[ "$FAIL" -eq 0 ]]

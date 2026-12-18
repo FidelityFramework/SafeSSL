@@ -873,13 +873,18 @@ int main(int argc, char **argv) {
         }
         EVP_CIPHER_free(ctr);
 
-        /* CBC encryption unconditionally refused even with opt-in */
+        /* CBC encryption unconditionally refused even with opt-in (both 16-byte IV and short 12-byte IV must not over-read stack) */
+        unsigned char cbc_iv16[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
         EVP_CIPHER *cbc = EVP_CIPHER_fetch(cctx, "AES-256-CBC", NULL);
         EVP_CIPHER_CTX *ec = EVP_CIPHER_CTX_new();
         ERR_clear_error();
-        check(cbc != NULL && EVP_EncryptInit_ex2(ec, cbc, k32, iv12, NULL) == 0 &&
+        check(cbc != NULL && EVP_EncryptInit_ex2(ec, cbc, k32, cbc_iv16, NULL) == 0 &&
               ERR_GET_REASON(ERR_get_error()) == ERR_R_UNSUPPORTED,
               "Negative: AES-256-CBC encryption unconditionally refused");
+        ERR_clear_error();
+        check(cbc != NULL && EVP_EncryptInit_ex2(ec, cbc, k32, iv12, NULL) == 0 &&
+              ERR_GET_REASON(ERR_get_error()) == ERR_R_UNSUPPORTED,
+              "Negative: AES-256-CBC refused encryption with short 12-byte IV does not over-read caller stack");
         EVP_CIPHER_CTX_free(ec);
         EVP_CIPHER_free(cbc);
 

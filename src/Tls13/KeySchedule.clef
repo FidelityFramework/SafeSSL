@@ -180,6 +180,7 @@ signature
     val retireKeySchedule (ks: KeyScheduleState) : unit
     val retireKeyScheduleWith (wipe: int array -> unit) (ks: KeyScheduleState) : unit
     val setKeyScheduleVolatileWipe (ks: KeyScheduleState) (wipe: int array -> unit) : unit
+    val zeroizeDirectionAppSecret (ks: KeyScheduleState) (role: TrafficRole) : unit
     val ksEarlySecretZeroed (ks: KeyScheduleState) : bool
     val ksHandshakeSecretsZeroed (ks: KeyScheduleState) : bool
     val ksMasterSecretZeroed (ks: KeyScheduleState) : bool
@@ -254,6 +255,7 @@ module KeySchedule : gradeZero =
         ResumptionMasterSecret: int array
         ScratchA: int array
         ScratchB: int array
+        ScratchC: int array
         ZeroHashBuf: int array
         mutable Epoch: KeyScheduleEpoch
         mutable HasPsk: bool
@@ -843,6 +845,7 @@ module KeySchedule : gradeZero =
     let zeroizeScratch (ks: KeyScheduleState) : unit =
         ks.WipeBuf ks.ScratchA
         ks.WipeBuf ks.ScratchB
+        ks.WipeBuf ks.ScratchC
 
     let zeroizeEarlySecrets (ks: KeyScheduleState) : unit =
         ks.WipeBuf ks.EarlySecret
@@ -880,6 +883,15 @@ module KeySchedule : gradeZero =
     let setKeyScheduleVolatileWipe (ks: KeyScheduleState) (wipe: int array -> unit) : unit =
         ks.WipeBuf <- wipe
 
+    let zeroizeDirectionAppSecret (ks: KeyScheduleState) (role: TrafficRole) : unit =
+        match role with
+        | RoleClient ->
+            ks.WipeBuf ks.ClientAppTrafficSecretA
+            ks.WipeBuf ks.ClientAppTrafficSecretB
+        | RoleServer ->
+            ks.WipeBuf ks.ServerAppTrafficSecretA
+            ks.WipeBuf ks.ServerAppTrafficSecretB
+
     let retireKeySchedule (ks: KeyScheduleState) : unit =
         ks.Epoch <- EpochRetired
         ks.HasPsk <- false
@@ -907,6 +919,7 @@ module KeySchedule : gradeZero =
         wipe ks.ResumptionMasterSecret
         wipe ks.ScratchA
         wipe ks.ScratchB
+        wipe ks.ScratchC
 
     let retireWithError (ks: KeyScheduleState) (err: KeyScheduleError) : unit =
         ks.Epoch <- EpochRetired
@@ -944,6 +957,7 @@ module KeySchedule : gradeZero =
                 ResumptionMasterSecret = Array.zeroCreate MAX_HASH_LEN
                 ScratchA = Array.zeroCreate MAX_HASH_LEN
                 ScratchB = Array.zeroCreate MAX_HASH_LEN
+                ScratchC = Array.zeroCreate MAX_HASH_LEN
                 ZeroHashBuf = Array.zeroCreate MAX_HASH_LEN
                 Epoch = EpochInitial
                 HasPsk = false
@@ -995,7 +1009,7 @@ module KeySchedule : gradeZero =
         && arrayAllZero ks.ResumptionMasterSecret
 
     let ksScratchZeroed (ks: KeyScheduleState) : bool =
-        arrayAllZero ks.ScratchA && arrayAllZero ks.ScratchB
+        arrayAllZero ks.ScratchA && arrayAllZero ks.ScratchB && arrayAllZero ks.ScratchC
 
     let ksAllSecretsZeroed (ks: KeyScheduleState) : bool =
         ksEarlySecretZeroed ks
@@ -1401,7 +1415,32 @@ module KeySchedule : gradeZero =
         else
             let src = match role with | RoleClient -> ks.ClientHsTrafficSecret | RoleServer -> ks.ServerHsTrafficSecret
             let secRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray src))
-            match computeFinishedVerifyDataWithWipe ks.WipeBuf ks.Suite secRo transcriptHash outVerifyData with
+            let finKeyView = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ScratchB)
+            let finRes : Result<int, KeyScheduleError> =
+                if View.length transcriptHash <> ks.HashLen then
+                    Octets.zeroize outVerifyData
+                    Error KsInvalidHashLength
+                elif View.length outVerifyData < ks.HashLen then
+                    Octets.zeroize outVerifyData
+                    Error KsBufferTooSmall
+                elif not (Octets.allOctetsValid transcriptHash) then
+                    Octets.zeroize outVerifyData
+                    Error KsInvalidOctet
+                else
+                    match deriveFinishedKeyInternal ks.Suite secRo finKeyView with
+                    | Error e ->
+                        Octets.zeroize outVerifyData
+                        Error e
+                    | Ok _ ->
+                        let finKeyRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchB))
+                        let macOut = View.slice 0 (ks.HashLen - 1) outVerifyData
+                        match hmacForSuiteInto ks.Suite finKeyRo transcriptHash macOut with
+                        | Ok () -> Ok ks.HashLen
+                        | Error ce ->
+                            Octets.zeroize outVerifyData
+                            Error (mapCryptoErr ce)
+            ks.WipeBuf ks.ScratchB
+            match finRes with
             | Ok n -> Ok n
             | Error e ->
                 retireWithError ks e
@@ -1418,10 +1457,36 @@ module KeySchedule : gradeZero =
         elif (match ks.Epoch with | EpochHandshake -> false | _ -> true) || not ks.HsTrafficDerived then
             retireWithError ks KsInvalidStateTransition
             Error KsInvalidStateTransition
+        elif View.length peerVerifyData <> ks.HashLen then
+            retireWithError ks KsFinishedVerifyFailed
+            Error KsFinishedVerifyFailed
+        elif not (Octets.allOctetsValid peerVerifyData) then
+            retireWithError ks KsInvalidOctet
+            Error KsInvalidOctet
         else
             let src = match role with | RoleClient -> ks.ClientHsTrafficSecret | RoleServer -> ks.ServerHsTrafficSecret
             let secRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray src))
-            match verifyFinishedVerifyDataWithWipe ks.WipeBuf ks.Suite secRo transcriptHash peerVerifyData with
+            let finKeyView = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ScratchB)
+            let expView = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ScratchC)
+            let verRes : Result<unit, KeyScheduleError> =
+                if View.length transcriptHash <> ks.HashLen then
+                    Error KsInvalidHashLength
+                elif not (Octets.allOctetsValid transcriptHash) then
+                    Error KsInvalidOctet
+                else
+                    match deriveFinishedKeyInternal ks.Suite secRo finKeyView with
+                    | Error e -> Error e
+                    | Ok _ ->
+                        let finKeyRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchB))
+                        match hmacForSuiteInto ks.Suite finKeyRo transcriptHash expView with
+                        | Error ce -> Error (mapCryptoErr ce)
+                        | Ok () ->
+                            let expRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchC))
+                            if Octets.constantTimeEqual expRo peerVerifyData then Ok ()
+                            else Error KsFinishedVerifyFailed
+            ks.WipeBuf ks.ScratchB
+            ks.WipeBuf ks.ScratchC
+            match verRes with
             | Ok () -> Ok ()
             | Error e ->
                 retireWithError ks e
@@ -1589,7 +1654,16 @@ module KeySchedule : gradeZero =
                 Error e
             | Ok _ ->
                 let bkRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchA))
-                let res = computeFinishedVerifyDataWithWipe ks.WipeBuf ks.Suite bkRo partialChHash outBinder
+                let finKeyView = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ScratchB)
+                let res : Result<int, KeyScheduleError> =
+                    match deriveFinishedKeyInternal ks.Suite bkRo finKeyView with
+                    | Error e -> Error e
+                    | Ok _ ->
+                        let finKeyRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchB))
+                        let macOut = View.slice 0 (ks.HashLen - 1) outBinder
+                        match hmacForSuiteInto ks.Suite finKeyRo partialChHash macOut with
+                        | Ok () -> Ok ks.HashLen
+                        | Error ce -> Error (mapCryptoErr ce)
                 zeroizeScratch ks
                 match res with
                 | Ok n -> Ok n
@@ -1613,6 +1687,12 @@ module KeySchedule : gradeZero =
         elif not (Octets.allOctetsValid partialChHash) then
             retireWithError ks KsInvalidOctet
             Error KsInvalidOctet
+        elif View.length peerBinder <> ks.HashLen then
+            retireWithError ks KsFinishedVerifyFailed
+            Error KsFinishedVerifyFailed
+        elif not (Octets.allOctetsValid peerBinder) then
+            retireWithError ks KsInvalidOctet
+            Error KsInvalidOctet
         else
             let bkView = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ScratchA)
             match deriveResumptionBinderKeyInternal ks bkView with
@@ -1621,7 +1701,19 @@ module KeySchedule : gradeZero =
                 Error e
             | Ok _ ->
                 let bkRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchA))
-                let res = verifyFinishedVerifyDataWithWipe ks.WipeBuf ks.Suite bkRo partialChHash peerBinder
+                let finKeyView = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ScratchB)
+                let expView = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ScratchC)
+                let res : Result<unit, KeyScheduleError> =
+                    match deriveFinishedKeyInternal ks.Suite bkRo finKeyView with
+                    | Error e -> Error e
+                    | Ok _ ->
+                        let finKeyRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchB))
+                        match hmacForSuiteInto ks.Suite finKeyRo partialChHash expView with
+                        | Error ce -> Error (mapCryptoErr ce)
+                        | Ok () ->
+                            let expRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchC))
+                            if Octets.constantTimeEqual expRo peerBinder then Ok ()
+                            else Error KsFinishedVerifyFailed
                 zeroizeScratch ks
                 match res with
                 | Ok () -> Ok ()

@@ -1063,29 +1063,37 @@ let decodePkcs8DerToPkey (derBytes: int array) : int =
     match libCtxPolicyOptions 0 with
     | Error r -> pushError ERR_LIB_EVP r; 0
     | Ok opts ->
-        match Pkcs8.decodePkcs8Der opts (View.asReadOnly (View.ofArray derBytes)) with
-        | Error (PkcsPolicyRejected pe) -> pushError ERR_LIB_EVP (mapPolicyErrToReason pe); 0
-        | Error (PkcsPkixError PkixLegacyClassicalKeyRetired) -> pushError ERR_LIB_EVP SAFESSL_ERR_R_LEGACY_KEY_RETIRED; 0
-        | Error _ -> pushError ERR_LIB_EVP ERR_R_NESTED_ASN1_ERROR; 0
-        | Ok dk ->
-            let alg = pkeyAlgFromPkcs (Pkcs8.decodedAlgorithm dk)
-            let pkLen = Pkcs8.publicKeyLength dk
-            let skLen = Pkcs8.expandedKeyLength dk
-            let seedLen = Pkcs8.seedLength dk
-            let pk : int array = Array.zeroCreate (if pkLen > 0 then pkLen else 0)
-            let sk : int array = Array.zeroCreate (if skLen > 0 then skLen else 0)
-            let seed : int array = Array.zeroCreate (if seedLen > 0 then seedLen else 0)
-            let r1 = if pkLen > 0 then Pkcs8.copyPublicKeyInto dk (View.ofArray pk) else Ok 0
-            let r2 = if skLen > 0 then Pkcs8.copyExpandedKeyInto dk (View.ofArray sk) else Ok 0
-            let r3 = if seedLen > 0 then Pkcs8.copySeedInto dk (View.ofArray seed) else Ok 0
-            Pkcs8.zeroizePkcs8Key dk
-            match (r1, r2, r3) with
-            | (Ok _, Ok _, Ok _) ->
+        let seedTmp : int array = Array.zeroCreate 64
+        let expTmp : int array = Array.zeroCreate 4896
+        let pkTmp : int array = Array.zeroCreate 2592
+        let decRes = Pkcs8.decodePkcs8DerIntoWithWipe zeroizeIntBuf opts (View.asReadOnly (View.ofArray derBytes)) (View.ofArray seedTmp) (View.ofArray expTmp) (View.ofArray pkTmp)
+        let res =
+            match decRes with
+            | Error (PkcsPolicyRejected pe) -> pushError ERR_LIB_EVP (mapPolicyErrToReason pe); 0
+            | Error (PkcsPkixError PkixLegacyClassicalKeyRetired) -> pushError ERR_LIB_EVP SAFESSL_ERR_R_LEGACY_KEY_RETIRED; 0
+            | Error _ -> pushError ERR_LIB_EVP ERR_R_NESTED_ASN1_ERROR; 0
+            | Ok meta ->
+                let alg = pkeyAlgFromPkcs meta.Alg
+                let pkLen = meta.PublicKeyLen
+                let skLen = meta.ExpandedLen
+                let seedLen = meta.SeedLen
+                let pk : int array = Array.zeroCreate (if pkLen > 0 then pkLen else 0)
+                let sk : int array = Array.zeroCreate (if skLen > 0 then skLen else 0)
+                let seed : int array = Array.zeroCreate (if seedLen > 0 then seedLen else 0)
+                let mutable i1 = 0
+                while i1 < pkLen do pk.[i1] <- pkTmp.[i1]; i1 <- i1 + 1
+                let mutable i2 = 0
+                while i2 < skLen do sk.[i2] <- expTmp.[i2]; i2 <- i2 + 1
+                let mutable i3 = 0
+                while i3 < seedLen do seed.[i3] <- seedTmp.[i3]; i3 <- i3 + 1
                 let h = allocPkeySlot alg 0 pk sk seed true
                 if h = 0 then
                     zeroizeIntBuf pk; zeroizeIntBuf sk; zeroizeIntBuf seed
                 h
-            | _ -> zeroizeIntBuf pk; zeroizeIntBuf sk; zeroizeIntBuf seed; pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
+        zeroizeIntBuf seedTmp
+        zeroizeIntBuf expTmp
+        zeroizeIntBuf pkTmp
+        res
 
 // Compute exact outer DER TLV total length (tag + length bytes + content) for OpenSSL d2i_* cursor advancement.
 let derElementTotalLen (der: int array) : int =
@@ -1116,14 +1124,6 @@ let derElementTotalLen (der: int array) : int =
                             let total = 2 + nOct + contentLen
                             if total <= der.Length then total else -1
 
-let sliceDerPrefix (der: int array) (n: int) : int array =
-    if n = der.Length then der
-    else
-        let out : int array = Array.zeroCreate n
-        let mutable i = 0
-        while i < n do out.[i] <- der.[i] &&& 255; i <- i + 1
-        out
-
 let d2iPubkey (aCell: int array) (der: int array) (consumedCell: int array) (_length: int) : int =
     require (aCell.Length >= 1 && consumedCell.Length >= 1)
     consumedCell.[0] <- 0
@@ -1132,9 +1132,16 @@ let d2iPubkey (aCell: int array) (der: int array) (consumedCell: int array) (_le
         pushError ERR_LIB_EVP ERR_R_NESTED_ASN1_ERROR
         0
     else
-        let exact = sliceDerPrefix der elemLen
-        let h = decodeSpkiDerToPkey exact
-        if elemLen <> der.Length then zeroizeIntBuf exact
+        let h =
+            if elemLen = der.Length then
+                decodeSpkiDerToPkey der
+            else
+                let exact : int array = Array.zeroCreate elemLen
+                let mutable i = 0
+                while i < elemLen do exact.[i] <- der.[i] &&& 255; i <- i + 1
+                let hh = decodeSpkiDerToPkey exact
+                zeroizeIntBuf exact
+                hh
         if h <> 0 then
             let prevH = aCell.[0]
             if prevH <> 0 then evpPkeyFree prevH
@@ -1150,9 +1157,16 @@ let d2iPrivateKey (_keyType: int) (aCell: int array) (der: int array) (consumedC
         pushError ERR_LIB_EVP ERR_R_NESTED_ASN1_ERROR
         0
     else
-        let exact = sliceDerPrefix der elemLen
-        let h = decodePkcs8DerToPkey exact
-        if elemLen <> der.Length then zeroizeIntBuf exact
+        let h =
+            if elemLen = der.Length then
+                decodePkcs8DerToPkey der
+            else
+                let exact : int array = Array.zeroCreate elemLen
+                let mutable i = 0
+                while i < elemLen do exact.[i] <- der.[i] &&& 255; i <- i + 1
+                let hh = decodePkcs8DerToPkey exact
+                zeroizeIntBuf exact
+                hh
         if h <> 0 then
             let prevH = aCell.[0]
             if prevH <> 0 then evpPkeyFree prevH
@@ -1191,26 +1205,30 @@ let pemReadBioPrivateKey (bioH: int) (xCell: int array) : int =
         match libCtxPolicyOptions 0 with
         | Error r -> zeroizeIntBuf pem; pushError ERR_LIB_EVP r; 0
         | Ok opts ->
-            let decRes = Pkcs8.decodePkcs8Pem opts (View.asReadOnly (View.ofArray pem))
+            let seedTmp : int array = Array.zeroCreate 64
+            let expTmp : int array = Array.zeroCreate 4896
+            let pkTmp : int array = Array.zeroCreate 2592
+            let decRes = Pkcs8.decodePkcs8PemIntoWithWipe zeroizeIntBuf opts (View.asReadOnly (View.ofArray pem)) (View.ofArray seedTmp) (View.ofArray expTmp) (View.ofArray pkTmp)
             zeroizeIntBuf pem
-            match decRes with
-            | Error (PkcsPolicyRejected pe) -> pushError ERR_LIB_EVP (mapPolicyErrToReason pe); 0
-            | Error (PkcsPkixError PkixLegacyClassicalKeyRetired) -> pushError ERR_LIB_EVP SAFESSL_ERR_R_LEGACY_KEY_RETIRED; 0
-            | Error _ -> pushError ERR_LIB_EVP ERR_R_NESTED_ASN1_ERROR; 0
-            | Ok dk ->
-                let alg = pkeyAlgFromPkcs (Pkcs8.decodedAlgorithm dk)
-                let pkLen = Pkcs8.publicKeyLength dk
-                let skLen = Pkcs8.expandedKeyLength dk
-                let seedLen = Pkcs8.seedLength dk
-                let pk : int array = Array.zeroCreate (if pkLen > 0 then pkLen else 0)
-                let sk : int array = Array.zeroCreate (if skLen > 0 then skLen else 0)
-                let seed : int array = Array.zeroCreate (if seedLen > 0 then seedLen else 0)
-                let r1 = if pkLen > 0 then Pkcs8.copyPublicKeyInto dk (View.ofArray pk) else Ok 0
-                let r2 = if skLen > 0 then Pkcs8.copyExpandedKeyInto dk (View.ofArray sk) else Ok 0
-                let r3 = if seedLen > 0 then Pkcs8.copySeedInto dk (View.ofArray seed) else Ok 0
-                Pkcs8.zeroizePkcs8Key dk
-                match (r1, r2, r3) with
-                | (Ok _, Ok _, Ok _) ->
+            let res =
+                match decRes with
+                | Error (PkcsPolicyRejected pe) -> pushError ERR_LIB_EVP (mapPolicyErrToReason pe); 0
+                | Error (PkcsPkixError PkixLegacyClassicalKeyRetired) -> pushError ERR_LIB_EVP SAFESSL_ERR_R_LEGACY_KEY_RETIRED; 0
+                | Error _ -> pushError ERR_LIB_EVP ERR_R_NESTED_ASN1_ERROR; 0
+                | Ok meta ->
+                    let alg = pkeyAlgFromPkcs meta.Alg
+                    let pkLen = meta.PublicKeyLen
+                    let skLen = meta.ExpandedLen
+                    let seedLen = meta.SeedLen
+                    let pk : int array = Array.zeroCreate (if pkLen > 0 then pkLen else 0)
+                    let sk : int array = Array.zeroCreate (if skLen > 0 then skLen else 0)
+                    let seed : int array = Array.zeroCreate (if seedLen > 0 then seedLen else 0)
+                    let mutable i1 = 0
+                    while i1 < pkLen do pk.[i1] <- pkTmp.[i1]; i1 <- i1 + 1
+                    let mutable i2 = 0
+                    while i2 < skLen do sk.[i2] <- expTmp.[i2]; i2 <- i2 + 1
+                    let mutable i3 = 0
+                    while i3 < seedLen do seed.[i3] <- seedTmp.[i3]; i3 <- i3 + 1
                     let h = allocPkeySlot alg 0 pk sk seed true
                     if h = 0 then
                         zeroizeIntBuf pk; zeroizeIntBuf sk; zeroizeIntBuf seed
@@ -1219,7 +1237,10 @@ let pemReadBioPrivateKey (bioH: int) (xCell: int array) : int =
                         if prevH <> 0 then evpPkeyFree prevH
                         xCell.[0] <- h
                     h
-                | _ -> zeroizeIntBuf pk; zeroizeIntBuf sk; zeroizeIntBuf seed; pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
+            zeroizeIntBuf seedTmp
+            zeroizeIntBuf expTmp
+            zeroizeIntBuf pkTmp
+            res
 
 let pemWriteBioPubkey (bioH: int) (pkeyH: int) : int =
     match ensurePkeyTable () with
@@ -1450,9 +1471,16 @@ let d2iX509 (pxCell: int array) (der: int array) (consumedCell: int array) (_len
         pushError ERR_LIB_X509 ERR_R_NESTED_ASN1_ERROR
         0
     else
-        let exact = sliceDerPrefix der elemLen
-        let h = parseAndAllocX509 exact
-        if elemLen <> der.Length then zeroizeIntBuf exact
+        let h =
+            if elemLen = der.Length then
+                parseAndAllocX509 der
+            else
+                let exact : int array = Array.zeroCreate elemLen
+                let mutable i = 0
+                while i < elemLen do exact.[i] <- der.[i] &&& 255; i <- i + 1
+                let hh = parseAndAllocX509 exact
+                zeroizeIntBuf exact
+                hh
         if h <> 0 then
             if pxCell.[0] <> 0 then x509Free pxCell.[0]
             consumedCell.[0] <- elemLen

@@ -1718,6 +1718,90 @@ let runLoopbackSuite (tc: TestCounts) : unit =
             | Error _ -> false
         expect "fault.hrrUnofferedGroupAlert47" okHrrUnofferedGroup
 
+        // SafeSSL#44 item 2c: Encrypted record_overflow alert when WriteEncrypted is active (RFC 8446 §6)
+        // Positive control: server emits outer ContentApplicationData (23), NOT plaintext ContentAlert (21),
+        // and peer decrypts the exact fatal record_overflow alert (22).
+        let okEncRecOverflow =
+            match Handshake.createClientConnection defOpts false (toRo [ 0x1302 ]) (toRo [ Tls13.groupX25519MlKem768 ]) (toRo [ 0x0905 ]) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchors, tNow, toRo sniPq)) NoIdentity None,
+                  Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) None with
+            | Ok c, Ok s ->
+                let r =
+                    match Handshake.clientStartHandshakeInto c (toRo (makePattern 201 32)) (toRo emptyArr) (View.ofArray (makePattern 202 96)) (View.ofArray f1) with
+                    | Ok l1 ->
+                        match feedAllRecords s f1 l1 (makePattern 203 32) (makePattern 204 64) f2 app1 with
+                        | Ok (l2, _, _, _, _) ->
+                            match feedAllRecords c f2 l2 (makePattern 203 32) (Array.zeroCreate 0) f3 app1 with
+                            | Ok (l3, _, _, _, _) ->
+                                match feedAllRecords s f3 l3 (makePattern 203 32) (Array.zeroCreate 0) f1 app1 with
+                                | Ok _ ->
+                                    Handshake.failWithRecordOverflowAlert s
+                                    let alertOut : int array = Array.zeroCreate 128
+                                    let srvRetired = Handshake.connIsRetired s && Handshake.connTerminalAlertCode s = 22 && Handshake.connSecretsZeroed s
+                                    match Handshake.popPendingAlertRecordInto s (View.ofArray alertOut) with
+                                    | Ok aLen when aLen >= 24 && alertOut.[0] = 23 ->
+                                        match Handshake.processIncomingRecordInto c (View.slice 0 (aLen - 1) (toRo alertOut)) (toRo (makePattern 203 32)) (View.ofArray (Array.zeroCreate 0)) (View.ofArray f1) (View.ofArray app1) with
+                                        | Error (HsPeerFatalAlert 22) -> srvRetired && Handshake.connIsRetired c
+                                        | _ -> false
+                                    | _ -> false
+                                | Error _ -> false
+                            | Error _ -> false
+                        | Error _ -> false
+                    | Error _ -> false
+                Handshake.retireConnection c
+                Handshake.retireConnection s
+                r
+            | _ -> false
+        expect "alert.encryptedRecordOverflowDeliveredAndDecrypted" okEncRecOverflow
+
+        // SafeSSL#44 item 2c fault control: once WriteEncrypted is active and write state is retired
+        // (via RFC 8446 §6.1 write half-close), failWithRecordOverflowAlert MUST emit 0 bytes (NEVER downgrade to plaintext alert 21).
+        let okEncRecOverflowNoPlaintextAfterHalfClose =
+            match Handshake.createClientConnection defOpts false (toRo [ 0x1302 ]) (toRo [ Tls13.groupX25519MlKem768 ]) (toRo [ 0x0905 ]) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchors, tNow, toRo sniPq)) NoIdentity None,
+                  Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) None with
+            | Ok c, Ok s ->
+                let r =
+                    match Handshake.clientStartHandshakeInto c (toRo (makePattern 211 32)) (toRo emptyArr) (View.ofArray (makePattern 212 96)) (View.ofArray f1) with
+                    | Ok l1 ->
+                        match feedAllRecords s f1 l1 (makePattern 213 32) (makePattern 214 64) f2 app1 with
+                        | Ok (l2, _, _, _, _) ->
+                            match feedAllRecords c f2 l2 (makePattern 213 32) (Array.zeroCreate 0) f3 app1 with
+                            | Ok (l3, _, _, _, _) ->
+                                match feedAllRecords s f3 l3 (makePattern 213 32) (Array.zeroCreate 0) f1 app1 with
+                                | Ok _ ->
+                                    let cnBuf : int array = Array.zeroCreate 128
+                                    match Handshake.sendHalfCloseNotifyInto s (View.ofArray cnBuf) with
+                                    | Ok cnLen when cnLen >= 24 && not (Handshake.connIsRetired s) ->
+                                        Handshake.failWithRecordOverflowAlert s
+                                        not (Handshake.connHasPendingAlert s)
+                                        && Handshake.connIsRetired s
+                                        && Handshake.connTerminalAlertCode s = 22
+                                        && Handshake.connSecretsZeroed s
+                                    | _ -> false
+                                | Error _ -> false
+                            | Error _ -> false
+                        | Error _ -> false
+                    | Error _ -> false
+                Handshake.retireConnection c
+                Handshake.retireConnection s
+                r
+            | _ -> false
+        expect "alert.encryptedRecordOverflowNoPlaintextAfterWriteHalfClose" okEncRecOverflowNoPlaintextAfterHalfClose
+
+        // SafeSSL#44 item 2c contrast control: before WriteEncrypted is active, record_overflow emits plaintext alert 21,
+        // and once retired a second failWithRecordOverflowAlert emits 0 bytes.
+        let okPlaintextPreEncAndRetiredNoReemit =
+            match Handshake.createClientConnection defOpts false (toRo [ 0x1302 ]) (toRo [ Tls13.groupX25519MlKem768 ]) (toRo [ 0x0905 ]) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchors, tNow, toRo sniPq)) NoIdentity None with
+            | Ok c ->
+                Handshake.failWithRecordOverflowAlert c
+                let alertOut : int array = Array.zeroCreate 64
+                match Handshake.popPendingAlertRecordInto c (View.ofArray alertOut) with
+                | Ok aLen when aLen = 7 && alertOut.[0] = 21 && alertOut.[5] = 2 && alertOut.[6] = 22 && Handshake.connIsRetired c ->
+                    Handshake.failWithRecordOverflowAlert c
+                    not (Handshake.connHasPendingAlert c)
+                | _ -> false
+            | Error _ -> false
+        expect "alert.plaintextPreEncryptedAndRetiredNoReemit" okPlaintextPreEncAndRetiredNoReemit
+
 // =========================================================================
 // Deterministic CLI Bridge for Live OpenSSL 4.1.1 Bidirectional Cross-Interop
 // =========================================================================
@@ -2359,7 +2443,7 @@ let main (args: string array) : int =
     else
         let tc = { Passed = 0; Failed = 0 }
         runLoopbackSuite tc
-        let expected = 43
+        let expected = 46
         let p = tc.Passed
         let f = tc.Failed
         Console.writeln $"Tls13HandshakeTests: {p} passed, {f} failed, expected={expected}"

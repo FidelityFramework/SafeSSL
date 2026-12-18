@@ -330,23 +330,79 @@ module LinuxAdapter : gradeZero =
                         zeroizeArrayVolatile outBuf
                         Ok exact
 
-    let parseStrictNonNegDecimal (raw: int array) : option<int> =
-        if raw.Length = 0 then None
+    let parseStrictNonNegDecimalSlice (raw: int array) (len: int) : option<int> =
+        if len <= 0 || len > raw.Length then None
         else
             let mutable i = 0
             let mutable digits = 0
             let mutable value = 0
             let mutable ok = true
-            while i < raw.Length && ok && raw.[i] >= 48 && raw.[i] <= 57 do
+            while i < len && ok && raw.[i] >= 48 && raw.[i] <= 57 do
                 if digits >= 9 then
                     ok <- false
                 else
                     value <- value * 10 + (raw.[i] - 48)
                     digits <- digits + 1
                     i <- i + 1
-            while i < raw.Length && ok && (raw.[i] = 10 || raw.[i] = 13) do
+            while i < len && ok && (raw.[i] = 10 || raw.[i] = 13) do
                 i <- i + 1
-            if ok && digits > 0 && i = raw.Length then Some value else None
+            if ok && digits > 0 && i = len then Some value else None
+
+    let readSmallFileInto (filePath: string) (outBuf: int array) : Result<int, PlatformError> =
+        let maxBytes = outBuf.Length
+        if String.length filePath = 0 then
+            Error PlatTrustStoreEmpty
+        elif maxBytes <= 0 then
+            Error PlatTrustStoreNotFound
+        else
+            match c_fopen filePath "rbe" with
+            | None -> Error PlatTrustStoreNotFound
+            | Some fp ->
+                let fd = c_fileno fp
+                if fd < 0 then
+                    let _ = c_fclose fp
+                    Error PlatTrustStoreNotFound
+                else
+                    let chunkWords : int array = Array.zeroCreate 16
+                    let chunkCap = chunkWords.Length * 8
+                    let mutable total = 0
+                    let mutable eintrRetries = 0
+                    let mutable eof = false
+                    let mutable ioErr = false
+                    let mutable tooBig = false
+                    while (not eof) && (not ioErr) && (not tooBig) do
+                        let rem = maxBytes - total
+                        let want0 = if rem <= 0 then 1 else rem
+                        let want = if want0 > chunkCap then chunkCap else want0
+                        if want <= 0 then
+                            ioErr <- true
+                        else
+                            let nr = readWordsChecked fd chunkWords want
+                            if nr = 0 then
+                                eof <- true
+                            elif nr < 0 then
+                                let err = readErrno ()
+                                if err = EINTR then
+                                    eintrRetries <- eintrRetries + 1
+                                    if eintrRetries > MAX_FILE_EINTR_RETRIES then ioErr <- true
+                                else
+                                    ioErr <- true
+                            elif total + nr > maxBytes then
+                                tooBig <- true
+                            else
+                                let mutable i = 0
+                                while i < nr do
+                                    let wIdx = i >>> 3
+                                    let shift = (i &&& 7) * 8
+                                    outBuf.[total + i] <- (chunkWords.[wIdx] >>> shift) &&& 255
+                                    i <- i + 1
+                                total <- total + nr
+                    let _ = c_fclose fp
+                    zeroizeArrayVolatile chunkWords
+                    if tooBig then Error PlatTrustStoreCapacityExceeded
+                    elif ioErr then Error PlatTrustStoreNotFound
+                    elif total = 0 then Error PlatTrustStoreEmpty
+                    else Ok total
 
     // Live Linux kernel CRNG health probe:
     // Verifies /proc/sys/kernel/random/entropy_avail >= 256 (kernel ChaCha20 CRNG initialized)
@@ -354,11 +410,14 @@ module LinuxAdapter : gradeZero =
     // Fails closed with PlatEntropyHealthFailed if the procfs node is missing, malformed, < 256,
     // or if the monotonic clock is unavailable.
     let probeLinuxKernelCrngHealth () : Result<EntropySourceHealth, PlatformError> =
-        match readFileBytesBounded kernelEntropyAvailPath 64 with
-        | Error _ -> Error PlatEntropyHealthFailed
-        | Ok rawBytes ->
-            let availOpt = parseStrictNonNegDecimal rawBytes
-            zeroizeArrayVolatile rawBytes
+        let rawBuf : int array = Array.zeroCreate 64
+        match readSmallFileInto kernelEntropyAvailPath rawBuf with
+        | Error _ ->
+            zeroizeArrayVolatile rawBuf
+            Error PlatEntropyHealthFailed
+        | Ok n ->
+            let availOpt = parseStrictNonNegDecimalSlice rawBuf n
+            zeroizeArrayVolatile rawBuf
             match availOpt with
             | None -> Error PlatEntropyHealthFailed
             | Some avail ->

@@ -55,6 +55,9 @@ val c_calloc_for_c ([<Abi(Uint64)>] nmemb: int) ([<Abi(Uint64)>] size: int) : in
 [<FidelityExtern("c", "realloc", Ret = Uint64)>]
 val c_realloc_for_c ([<Abi(Uint64)>] ptr: int) ([<Abi(Uint64)>] size: int) : int
 
+[<FidelityExtern("c", "free")>]
+val c_free_raw ([<Abi(Uint64)>] ptr: int) : unit
+
 [<FidelityExtern("c", "read", Ret = Sint64)>]
 val c_bio_posix_read ([<Abi(Sint32)>] fd: int) ([<Abi(Uint8)>] dst: outref<int array>) ([<Abi(Uint64)>] n: int) : int
 
@@ -118,13 +121,10 @@ let bioFdClose (fd: int) : unit =
         let _ = c_bio_posix_close fd
         ()
 
-// Note: Alex's runtime already declares `@free`, so `[<FidelityExtern("c", "free")>]` triggers MLIR
-// symbol collision renaming (`free_0..`). On Linux/glibc (current M4 target), `realloc(ptr, 0)` frees cleanly;
-// direct `free` extern deduplication in Alex is tracked in Alex#80 (and portable C23 allocator cleanup in SafeSSL#42).
+// Portable direct libc `free(ptr)` (enabled by Alex#80 runtime `@free` extern deduplication).
 let c_free_for_c (ptr: int) : unit =
     if ptr <> 0 then
-        let _ = c_realloc_for_c ptr 0
-        ()
+        c_free_raw ptr
 
 // =========================================================================
 // OpenSSL 3.5+ Exact Numeric Error Codes & SafeSSL Structured Reason Codes
@@ -239,18 +239,17 @@ let writeBytesToC (dstAddr: int) (src: int array) (len: int) : Result<unit, int>
         Ok ()
     elif dstAddr = 0 then
         Error ERR_R_PASSED_NULL_PARAMETER
+    elif len = src.Length then
+        let _ = c_memcpy_to_c dstAddr src len
+        Ok ()
     else
-        let tmp : int array =
-            if len = src.Length then src
-            else
-                let t : int array = Array.zeroCreate len
-                let mutable i = 0
-                while i < len do
-                    t.[i] <- src.[i] &&& 255
-                    i <- i + 1
-                t
-        let _ = c_memcpy_to_c dstAddr tmp len
-        if len <> src.Length then zeroizeIntBuf tmp
+        let t : int array = Array.zeroCreate len
+        let mutable i = 0
+        while i < len do
+            t.[i] <- src.[i] &&& 255
+            i <- i + 1
+        let _ = c_memcpy_to_c dstAddr t len
+        zeroizeIntBuf t
         Ok ()
 
 let writeViewToC (dstAddr: int) (src: ReadOnlyView<int>) (len: int) : Result<unit, int> =
@@ -448,11 +447,13 @@ type OsslMacParsed = {
     OutReq: int
 }
 
+let emptyBoundaryIntArr : int array = Array.zeroCreate 0
+
 let parseOsslMacParams (defaultSubAlg: string) (paramsAddr: int) (maxBytes: int) : Result<OsslMacParsed, int> =
     if maxBytes <= 0 then Error ERR_R_PASSED_INVALID_ARGUMENT
     else
         let mutable subAlg = defaultSubAlg
-        let mutable custArr : int array = Array.zeroCreate 0
+        let mutable custArr : int array = emptyBoundaryIntArr
         let mutable outReq = 0
         let mutable parseErr = 0
         let mutable usedBytes = 0
@@ -530,14 +531,14 @@ type OsslKdfParsed = {
 }
 
 let mkEmptyMacParsed () : OsslMacParsed =
-    { SubAlg = ""; Custom = Array.zeroCreate 0; OutReq = 0 }
+    { SubAlg = ""; Custom = emptyBoundaryIntArr; OutReq = 0 }
 
 let mkEmptyKdfParsed () : OsslKdfParsed =
     {
         DigestName = ""
         HasModeStr = false; ModeStr = ""
         HasModeInt = false; ModeInt = 0
-        KeyB = Array.zeroCreate 0; SaltB = Array.zeroCreate 0; InfoB = Array.zeroCreate 0
+        KeyB = emptyBoundaryIntArr; SaltB = emptyBoundaryIntArr; InfoB = emptyBoundaryIntArr
         Iter = 0; NCost = 0; RParam = 0; PParam = 0
         MCost = 0; Lanes = 0; Threads = 0; MaxMem = 0
     }
@@ -551,9 +552,9 @@ let parseOsslKdfParams (paramsAddr: int) (maxBytes: int) : Result<OsslKdfParsed,
         let mutable modeStr = ""
         let mutable hasModeInt = false
         let mutable modeInt = 0
-        let mutable keyB : int array = Array.zeroCreate 0
-        let mutable saltB : int array = Array.zeroCreate 0
-        let mutable infoB : int array = Array.zeroCreate 0
+        let mutable keyB : int array = emptyBoundaryIntArr
+        let mutable saltB : int array = emptyBoundaryIntArr
+        let mutable infoB : int array = emptyBoundaryIntArr
         let mutable iter = 0
         let mutable nCost = 0
         let mutable rParam = 0
@@ -1577,7 +1578,9 @@ let fsMarshalCheckCStr (ptr: int) (maxBytes: int) : int =
         if n < 0 || n > lim then -1 else n
 
 let fsMarshalReadCStr (ptr: int) (len: int) : string =
-    if ptr = 0 || len <= 0 then ""
+    if ptr = 0 || len <= 0 then
+        let z : int array = Array.zeroCreate 0
+        String.fromBytes z
     else
         let buf : int array = Array.zeroCreate len
         let _ = c_memcpy_from_c buf ptr len
@@ -1586,17 +1589,17 @@ let fsMarshalReadCStr (ptr: int) (len: int) : string =
         let mutable eff = 0
         while eff < len && (buf.[eff] &&& 255) <> 0 do eff <- eff + 1
         if eff = len then
-            let s = String.fromBytes buf
+            let sFull = String.fromBytes buf
             zeroizeIntBuf buf
-            s
+            sFull
         else
             let exact : int array = Array.zeroCreate eff
             let mutable i = 0
             while i < eff do exact.[i] <- buf.[i] &&& 255; i <- i + 1
-            let s = String.fromBytes exact
+            let sTrim = String.fromBytes exact
             zeroizeIntBuf exact
             zeroizeIntBuf buf
-            s
+            sTrim
 
 let fsMarshalSnapshotIn (ptr: int) (len: int) : int array =
     if ptr = 0 || len <= 0 then Array.zeroCreate 0

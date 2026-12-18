@@ -144,12 +144,7 @@ let b64EncodeBytes (src: int array) (srcLen: int) (noNl: bool) : int array =
         if not noNl && col > 0 && oi < out.Length then
             out.[oi] <- 10
             oi <- oi + 1
-        if oi = out.Length then out
-        else
-            let exact : int array = Array.zeroCreate oi
-            let mutable k = 0
-            while k < oi do exact.[k] <- out.[k]; k <- k + 1
-            exact
+        out
 
 let b64DecodeBytes (src: int array) (srcLen: int) (noNl: bool) : Result<int array, int> =
     let clean : int array = Array.zeroCreate srcLen
@@ -219,28 +214,42 @@ let b64DecodeBytes (src: int array) (srcLen: int) (noNl: bool) : Result<int arra
             Ok exact
 
 let bioAppendBytes (slot: BioSlotState) (data: int array) (dlen: int) : bool =
-    if dlen < 0 || slot.Len + dlen > MAX_BIO_BYTES then false
+    if dlen < 0 then false
     elif dlen = 0 then true
     else
-        let newLen = slot.Len + dlen
-        if newLen > slot.Buf.Length then
-            let mutable newCap = if slot.Buf.Length > 0 then slot.Buf.Length * 2 else 256
-            while newCap < newLen && newCap < MAX_BIO_BYTES do
-                newCap <- newCap * 2
-            if newCap < newLen then newCap <- newLen
-            let nb : int array = Array.zeroCreate newCap
-            let mutable i = 0
-            while i < slot.Len do
-                nb.[i] <- slot.Buf.[i]
-                i <- i + 1
-            zeroizeIntBuf slot.Buf
-            slot.Buf <- nb
-        let mutable k = 0
-        while k < dlen do
-            slot.Buf.[slot.Len + k] <- data.[k] &&& 255
-            k <- k + 1
-        slot.Len <- newLen
-        true
+        // Compact consumed prefix before checking capacity (OpenSSL bss_mem semantics: prevents unbounded BIO_s_mem growth)
+        if slot.ReadPos > 0 && not slot.ReadOnly then
+            let avail = slot.Len - slot.ReadPos
+            if avail > 0 then
+                let mutable ci = 0
+                while ci < avail do
+                    slot.Buf.[ci] <- slot.Buf.[slot.ReadPos + ci]
+                    ci <- ci + 1
+                slot.Len <- avail
+            else
+                slot.Len <- 0
+            slot.ReadPos <- 0
+        if slot.Len + dlen > MAX_BIO_BYTES then false
+        else
+            let newLen = slot.Len + dlen
+            if newLen > slot.Buf.Length then
+                let mutable newCap = if slot.Buf.Length > 0 then slot.Buf.Length * 2 else 256
+                while newCap < newLen && newCap < MAX_BIO_BYTES do
+                    newCap <- newCap * 2
+                if newCap < newLen then newCap <- newLen
+                let nb : int array = Array.zeroCreate newCap
+                let mutable i = 0
+                while i < slot.Len do
+                    nb.[i] <- slot.Buf.[i]
+                    i <- i + 1
+                zeroizeIntBuf slot.Buf
+                slot.Buf <- nb
+            let mutable k = 0
+            while k < dlen do
+                slot.Buf.[slot.Len + k] <- data.[k] &&& 255
+                k <- k + 1
+            slot.Len <- newLen
+            true
 
 let bioSnapshotContents (bioHandle: int) : Result<int array, int> =
     match ensureBioTable () with
@@ -557,6 +566,9 @@ let bioRead (bHandle: int) (outBuf: int array) (outPresent: bool) (dlen: int) : 
                             outBuf.[i] <- st.Buf.[st.ReadPos + i] &&& 255
                             i <- i + 1
                         st.ReadPos <- st.ReadPos + take
+                        if st.ReadPos >= st.Len && not st.ReadOnly then
+                            st.ReadPos <- 0
+                            st.Len <- 0
                         take
                 elif st.Kind = 2 then
                     // Base64 filter BIO read: if decoded buffer empty, decode entire underlying BIO once

@@ -139,11 +139,24 @@ signature
         (plaintext: ReadOnlyView<int>)
         (paddingLen: int)
         (outRecord: View<int>) : Result<RecordEncryptResult, RecordError>
+    val encryptRecordBytesInto
+        (st: RecordLayerState)
+        (opts: PolicyOptions)
+        (contentType: RecordContentType)
+        (plaintext: ReadOnlyView<int>)
+        (paddingLen: int)
+        (outRecord: View<int>) : Result<int, RecordError>
     val decryptRecordInto
         (st: RecordLayerState)
         (opts: PolicyOptions)
         (wireRecord: ReadOnlyView<int>)
         (outPlaintext: View<int>) : Result<RecordDecryptResult, RecordError>
+    val decryptRecordFlatInto
+        (st: RecordLayerState)
+        (opts: PolicyOptions)
+        (wireRecord: ReadOnlyView<int>)
+        (outPlaintext: View<int>)
+        (outMeta3: int array) : Result<int, RecordError>
     val retireRecordState (st: RecordLayerState) : unit
     val retireRecordStateWith (wipe: int array -> unit) (st: RecordLayerState) : unit
     val setRecordVolatileWipe (st: RecordLayerState) (wipe: int array -> unit) : unit
@@ -626,41 +639,150 @@ module RecordLayer : gradeZero =
                     st.WarningTag <- Symmetric.warningCodeString adm.Warning
                     Ok adm
 
-    let sealWithSuite
+    let greenAdmRecord : AdmissionOutcome = { Tier = TierGreen; Warning = WarnNone }
+    let amber128AdmRecord : AdmissionOutcome = { Tier = TierAmber; Warning = WarnReducedSymmetricMargin }
+
+    let admOfWarnCode (warnCode: int) : AdmissionOutcome =
+        if warnCode = 1 then amber128AdmRecord else greenAdmRecord
+
+    let suiteWireCode (suite: TlsCipherSuite) : int =
+        match suite with
+        | SuiteAes256GcmSha384 -> 0x1302
+        | SuiteChaCha20Poly1305Sha256 -> 0x1303
+        | SuiteAes128GcmSha256 -> 0x1301
+
+    let sealWithSuiteDisjoint
         (st: RecordLayerState)
         (opts: PolicyOptions)
-        (innerLen: int) : Result<SymmetricResult, SymmetricError> =
+        (innerLen: int) : Result<int, SymmetricError> =
         let keyRo = View.slice 0 (st.KeyLen - 1) (View.asReadOnly (View.ofArray st.KeyBuf))
         let nonceRo = View.asReadOnly (View.ofArray st.NonceBuf)
         let aadRo = View.asReadOnly (View.ofArray st.AadBuf)
         let innerRo = View.slice 0 (innerLen - 1) (View.asReadOnly (View.ofArray st.InnerBuf))
         let ctView = View.slice 0 (innerLen - 1) (View.ofArray st.CipherScratch)
         let tagView = View.ofArray st.TagBuf
-        match st.Suite with
-        | SuiteAes256GcmSha384 ->
-            Symmetric.sealAes256GcmInto opts RoleTlsCipherSuite keyRo nonceRo aadRo innerRo ctView tagView
-        | SuiteChaCha20Poly1305Sha256 ->
-            Symmetric.sealChaCha20Poly1305Into opts RoleTlsCipherSuite keyRo nonceRo aadRo innerRo ctView tagView
-        | SuiteAes128GcmSha256 ->
-            Symmetric.sealAes128GcmInto opts RoleTlsCipherSuite keyRo nonceRo aadRo innerRo ctView tagView
+        Symmetric.sealTlsDisjointInto opts (suiteWireCode st.Suite) keyRo nonceRo aadRo innerRo ctView tagView
 
-    let openWithSuite
+    let openWithSuiteDisjoint
         (st: RecordLayerState)
         (opts: PolicyOptions)
         (ctPayload: ReadOnlyView<int>)
         (tag16: ReadOnlyView<int>)
-        (innerLen: int) : Result<SymmetricResult, SymmetricError> =
+        (innerLen: int) : Result<int, SymmetricError> =
         let keyRo = View.slice 0 (st.KeyLen - 1) (View.asReadOnly (View.ofArray st.KeyBuf))
         let nonceRo = View.asReadOnly (View.ofArray st.NonceBuf)
         let aadRo = View.asReadOnly (View.ofArray st.AadBuf)
         let outInner = View.slice 0 (innerLen - 1) (View.ofArray st.InnerBuf)
-        match st.Suite with
-        | SuiteAes256GcmSha384 ->
-            Symmetric.openAes256GcmInto opts RoleTlsCipherSuite keyRo nonceRo aadRo ctPayload tag16 outInner
-        | SuiteChaCha20Poly1305Sha256 ->
-            Symmetric.openChaCha20Poly1305Into opts RoleTlsCipherSuite keyRo nonceRo aadRo ctPayload tag16 outInner
-        | SuiteAes128GcmSha256 ->
-            Symmetric.openAes128GcmInto opts RoleTlsCipherSuite keyRo nonceRo aadRo ctPayload tag16 outInner
+        Symmetric.openTlsDisjointInto opts (suiteWireCode st.Suite) keyRo nonceRo aadRo ctPayload tag16 outInner
+
+    let encryptRecordBytesInto
+        (st: RecordLayerState)
+        (opts: PolicyOptions)
+        (contentType: RecordContentType)
+        (plaintext: ReadOnlyView<int>)
+        (paddingLen: int)
+        (outRecord: View<int>) : Result<int, RecordError> =
+        if st.Retired then
+            Octets.zeroize outRecord
+            Error RecConnectionRetired
+        else
+            let ptLen = View.length plaintext
+            let shapeBadCode =
+                match contentType with
+                | ContentChangeCipherSpec -> 1
+                | ContentHandshake -> if ptLen = 0 then 1 else 0
+                | ContentAlert ->
+                    if ptLen <> 2 then 1
+                    elif not (isValidAlertLevel plaintext.[0]) then 2
+                    else 0
+                | ContentApplicationData -> 0
+            if shapeBadCode = 1 then
+                retireWithTerminalError st RecUnexpectedMessage
+                Octets.zeroize outRecord
+                Error RecUnexpectedMessage
+            elif shapeBadCode = 2 then
+                retireWithTerminalError st RecDecodeError
+                Octets.zeroize outRecord
+                Error RecDecodeError
+            elif ptLen > maxPlaintextLength then
+                retireWithTerminalError st RecRecordOverflow
+                Octets.zeroize outRecord
+                Error RecRecordOverflow
+            elif not (Octets.allOctetsValid plaintext) then
+                retireWithTerminalError st RecDecodeError
+                Octets.zeroize outRecord
+                Error RecDecodeError
+            else
+                let maxAllowedPad = maxPlaintextLength - ptLen
+                if paddingLen < 0 || paddingLen > maxAllowedPad then
+                    retireWithTerminalError st RecInvalidPaddingLen
+                    Octets.zeroize outRecord
+                    Error RecInvalidPaddingLen
+                else
+                    let innerLen = ptLen + 1 + paddingLen
+                    let encryptedLen = innerLen + aeadTagLength
+                    let wireLen = recordHeaderLength + encryptedLen
+                    if View.length outRecord < wireLen then
+                        retireWithTerminalError st RecBufferTooSmall
+                        Octets.zeroize outRecord
+                        Error RecBufferTooSmall
+                    elif isSequenceAtWrapLimit st then
+                        Octets.zeroize outRecord
+                        Error RecSequenceExhausted
+                    else
+                        let mutable i = 0
+                        while i < ptLen do
+                            st.InnerBuf.[i] <- plaintext.[i] &&& 255
+                            i <- i + 1
+                        st.InnerBuf.[ptLen] <- contentTypeWireCode contentType
+                        i <- 0
+                        while i < paddingLen do
+                            st.InnerBuf.[ptLen + 1 + i] <- 0
+                            i <- i + 1
+                        st.AadBuf.[0] <- 23
+                        st.AadBuf.[1] <- 3
+                        st.AadBuf.[2] <- 3
+                        st.AadBuf.[3] <- (encryptedLen >>> 8) &&& 255
+                        st.AadBuf.[4] <- encryptedLen &&& 255
+                        let usedHi = st.SeqHi
+                        let usedLo = st.SeqLo
+                        buildRecordNonceInto st.IvBuf usedHi usedLo st.NonceBuf
+                        match sealWithSuiteDisjoint st opts innerLen with
+                        | Error (PolicyRejected pe) ->
+                            retireWithTerminalError st (RecPolicyRejected pe)
+                            Octets.zeroize outRecord
+                            Error (RecPolicyRejected pe)
+                        | Error (CryptoFailed ce) ->
+                            retireWithTerminalError st (RecCryptoError ce)
+                            Octets.zeroize outRecord
+                            Error (RecCryptoError ce)
+                        | Ok warnCode ->
+                            outRecord.[0] <- st.AadBuf.[0]
+                            outRecord.[1] <- st.AadBuf.[1]
+                            outRecord.[2] <- st.AadBuf.[2]
+                            outRecord.[3] <- st.AadBuf.[3]
+                            outRecord.[4] <- st.AadBuf.[4]
+                            i <- 0
+                            while i < innerLen do
+                                outRecord.[recordHeaderLength + i] <- st.CipherScratch.[i] &&& 255
+                                i <- i + 1
+                            i <- 0
+                            while i < aeadTagLength do
+                                outRecord.[recordHeaderLength + innerLen + i] <- st.TagBuf.[i] &&& 255
+                                i <- i + 1
+                            incrementSequence st
+                            let adm = admOfWarnCode warnCode
+                            st.Admission <- adm
+                            st.WarningTag <- Symmetric.warningCodeString adm.Warning
+                            let retireAfterAlert =
+                                match contentType with
+                                | ContentAlert -> isRetiringAlert plaintext.[0] plaintext.[1]
+                                | _ -> false
+                            if retireAfterAlert then
+                                retireRecordState st
+                            else
+                                zeroizeScratch st
+                            Ok wireLen
 
     let encryptRecordInto
         (st: RecordLayerState)
@@ -669,257 +791,165 @@ module RecordLayer : gradeZero =
         (plaintext: ReadOnlyView<int>)
         (paddingLen: int)
         (outRecord: View<int>) : Result<RecordEncryptResult, RecordError> =
-        if st.Retired then
-            Octets.zeroize outRecord
-            Error RecConnectionRetired
+        let usedHi = st.SeqHi
+        let usedLo = st.SeqLo
+        match encryptRecordBytesInto st opts contentType plaintext paddingLen outRecord with
+        | Error re -> Error re
+        | Ok wireLen ->
+            Ok {
+                BytesWritten = wireLen
+                Admission = st.Admission
+                WarningTag = st.WarningTag
+                SeqHiUsed = usedHi
+                SeqLoUsed = usedLo
+            }
+
+    let decryptRecordFlatInto
+        (st: RecordLayerState)
+        (opts: PolicyOptions)
+        (wireRecord: ReadOnlyView<int>)
+        (outPlaintext: View<int>)
+        (outMeta3: int array) : Result<int, RecordError> =
+        if outMeta3.Length < 3 then
+            Octets.zeroize outPlaintext
+            Error RecBufferTooSmall
         else
-            let ptLen = View.length plaintext
-            let shapeErr : option<RecordError> =
-                match contentType with
-                | ContentChangeCipherSpec -> Some RecUnexpectedMessage
-                | ContentHandshake ->
-                    if ptLen = 0 then Some RecUnexpectedMessage else None
-                | ContentAlert ->
-                    if ptLen <> 2 then Some RecUnexpectedMessage
-                    elif not (isValidAlertLevel plaintext.[0]) then Some RecDecodeError
-                    else None
-                | ContentApplicationData -> None
-            match shapeErr with
-            | Some e ->
-                retireWithTerminalError st e
-                Octets.zeroize outRecord
-                Error e
-            | None ->
-                if ptLen > maxPlaintextLength then
-                    retireWithTerminalError st RecRecordOverflow
-                    Octets.zeroize outRecord
-                    Error RecRecordOverflow
-                elif not (Octets.allOctetsValid plaintext) then
+            outMeta3.[0] <- 0
+            outMeta3.[1] <- 0
+            outMeta3.[2] <- 0
+            if st.Retired then
+                Octets.zeroize outPlaintext
+                Error RecConnectionRetired
+            else
+                let wireLen = View.length wireRecord
+                if wireLen < recordHeaderLength || not (Octets.allOctetsValid wireRecord) then
                     retireWithTerminalError st RecDecodeError
-                    Octets.zeroize outRecord
+                    Octets.zeroize outPlaintext
                     Error RecDecodeError
                 else
-                    // RFC 8446 §5.4: TLSInnerPlaintext (content + 1B type + padding) MUST NOT exceed 2^14 + 1 = 16385.
-                    // Bound paddingLen BEFORE addition so Int64.MaxValue cannot overflow ptLen + 1 + paddingLen.
-                    let maxAllowedPad = maxPlaintextLength - ptLen
-                    if paddingLen < 0 || paddingLen > maxAllowedPad then
-                        retireWithTerminalError st RecInvalidPaddingLen
-                        Octets.zeroize outRecord
-                        Error RecInvalidPaddingLen
+                    let outerType = wireRecord.[0]
+                    let outerVer = (wireRecord.[1] <<< 8) ||| wireRecord.[2]
+                    let recLen = (wireRecord.[3] <<< 8) ||| wireRecord.[4]
+                    if outerType <> 23 then
+                        retireWithTerminalError st RecUnexpectedMessage
+                        Octets.zeroize outPlaintext
+                        Error RecUnexpectedMessage
+                    elif outerVer <> legacyVersionTls12 then
+                        retireWithTerminalError st RecInvalidRecordVersion
+                        Octets.zeroize outPlaintext
+                        Error RecInvalidRecordVersion
+                    elif recLen > maxCiphertextLength then
+                        retireWithTerminalError st RecRecordOverflow
+                        Octets.zeroize outPlaintext
+                        Error RecRecordOverflow
+                    elif wireLen <> recordHeaderLength + recLen then
+                        retireWithTerminalError st RecDecodeError
+                        Octets.zeroize outPlaintext
+                        Error RecDecodeError
+                    elif recLen < aeadTagLength + 1 then
+                        retireWithTerminalError st RecDecodeError
+                        Octets.zeroize outPlaintext
+                        Error RecDecodeError
+                    elif isSequenceAtWrapLimit st then
+                        Octets.zeroize outPlaintext
+                        Error RecSequenceExhausted
                     else
-                        let innerLen = ptLen + 1 + paddingLen
-                        let encryptedLen = innerLen + aeadTagLength
-                        let wireLen = recordHeaderLength + encryptedLen
-                        if View.length outRecord < wireLen then
-                            retireWithTerminalError st RecBufferTooSmall
-                            Octets.zeroize outRecord
-                            Error RecBufferTooSmall
-                        elif isSequenceAtWrapLimit st then
-                            // RFC 8446 §5.3 strict pre-encryption non-wrap guard: caller must rekey or close.
-                            Octets.zeroize outRecord
-                            Error RecSequenceExhausted
-                        else
-                            // Assemble TLSInnerPlaintext = content || ContentType || zeros[paddingLen]
-                            let mutable i = 0
-                            while i < ptLen do
-                                st.InnerBuf.[i] <- plaintext.[i] &&& 255
-                                i <- i + 1
-                            st.InnerBuf.[ptLen] <- contentTypeWireCode contentType
-                            i <- 0
-                            while i < paddingLen do
-                                st.InnerBuf.[ptLen + 1 + i] <- 0
-                                i <- i + 1
-                            // Assemble 5-byte TLSCiphertext header (RFC 8446 §5.2 AAD)
-                            st.AadBuf.[0] <- 23
-                            st.AadBuf.[1] <- 3
-                            st.AadBuf.[2] <- 3
-                            st.AadBuf.[3] <- (encryptedLen >>> 8) &&& 255
-                            st.AadBuf.[4] <- encryptedLen &&& 255
-                            let usedHi = st.SeqHi
-                            let usedLo = st.SeqLo
-                            buildRecordNonceInto st.IvBuf usedHi usedLo st.NonceBuf
-                            match sealWithSuite st opts innerLen with
-                            | Error (PolicyRejected pe) ->
-                                retireWithTerminalError st (RecPolicyRejected pe)
-                                Octets.zeroize outRecord
-                                Error (RecPolicyRejected pe)
-                            | Error (CryptoFailed ce) ->
-                                retireWithTerminalError st (RecCryptoError ce)
-                                Octets.zeroize outRecord
-                                Error (RecCryptoError ce)
-                            | Ok sr ->
-                                outRecord.[0] <- st.AadBuf.[0]
-                                outRecord.[1] <- st.AadBuf.[1]
-                                outRecord.[2] <- st.AadBuf.[2]
-                                outRecord.[3] <- st.AadBuf.[3]
-                                outRecord.[4] <- st.AadBuf.[4]
-                                i <- 0
-                                while i < innerLen do
-                                    outRecord.[recordHeaderLength + i] <- st.CipherScratch.[i] &&& 255
-                                    i <- i + 1
-                                i <- 0
-                                while i < aeadTagLength do
-                                    outRecord.[recordHeaderLength + innerLen + i] <- st.TagBuf.[i] &&& 255
-                                    i <- i + 1
-                                incrementSequence st
-                                st.Admission <- sr.Admission
-                                st.WarningTag <- sr.WarningTag
-                                // RFC 8446 §6: sending close_notify or any fatal alert retires the write half permanently.
-                                let retireAfterAlert =
-                                    match contentType with
-                                    | ContentAlert -> isRetiringAlert plaintext.[0] plaintext.[1]
-                                    | _ -> false
-                                if retireAfterAlert then
-                                    retireRecordState st
+                        let innerLen = recLen - aeadTagLength
+                        st.AadBuf.[0] <- wireRecord.[0]
+                        st.AadBuf.[1] <- wireRecord.[1]
+                        st.AadBuf.[2] <- wireRecord.[2]
+                        st.AadBuf.[3] <- wireRecord.[3]
+                        st.AadBuf.[4] <- wireRecord.[4]
+                        let usedHi = st.SeqHi
+                        let usedLo = st.SeqLo
+                        buildRecordNonceInto st.IvBuf usedHi usedLo st.NonceBuf
+                        let ctRo = View.slice recordHeaderLength (recordHeaderLength + innerLen - 1) wireRecord
+                        let tagRo = View.slice (recordHeaderLength + innerLen) (wireLen - 1) wireRecord
+                        match openWithSuiteDisjoint st opts ctRo tagRo innerLen with
+                        | Error (PolicyRejected pe) ->
+                            retireWithTerminalError st (RecPolicyRejected pe)
+                            Octets.zeroize outPlaintext
+                            Error (RecPolicyRejected pe)
+                        | Error (CryptoFailed _) ->
+                            retireWithTerminalError st RecBadRecordMac
+                            Octets.zeroize outPlaintext
+                            Error RecBadRecordMac
+                        | Ok warnCode ->
+                            if innerLen > maxInnerPlaintextLength then
+                                retireWithTerminalError st RecRecordOverflow
+                                Octets.zeroize outPlaintext
+                                Error RecRecordOverflow
+                            else
+                                let mutable idx = innerLen - 1
+                                while idx >= 0 && st.InnerBuf.[idx] = 0 do
+                                    idx <- idx - 1
+                                if idx < 0 then
+                                    retireWithTerminalError st RecUnexpectedMessage
+                                    Octets.zeroize outPlaintext
+                                    Error RecUnexpectedMessage
                                 else
-                                    zeroizeScratch st
-                                Ok {
-                                    BytesWritten = wireLen
-                                    Admission = sr.Admission
-                                    WarningTag = sr.WarningTag
-                                    SeqHiUsed = usedHi
-                                    SeqLoUsed = usedLo
-                                }
+                                    let innerTypeByte = st.InnerBuf.[idx]
+                                    let contentLen = idx
+                                    let paddingLen = (innerLen - 1) - idx
+                                    if innerTypeByte <> 21 && innerTypeByte <> 22 && innerTypeByte <> 23 then
+                                        retireWithTerminalError st RecUnexpectedMessage
+                                        Octets.zeroize outPlaintext
+                                        Error RecUnexpectedMessage
+                                    elif (innerTypeByte = 22 && contentLen = 0) || (innerTypeByte = 21 && contentLen <> 2) then
+                                        retireWithTerminalError st RecUnexpectedMessage
+                                        Octets.zeroize outPlaintext
+                                        Error RecUnexpectedMessage
+                                    elif innerTypeByte = 21 && not (isValidAlertLevel st.InnerBuf.[0]) then
+                                        retireWithTerminalError st RecDecodeError
+                                        Octets.zeroize outPlaintext
+                                        Error RecDecodeError
+                                    elif View.length outPlaintext < contentLen then
+                                        retireWithTerminalError st RecBufferTooSmall
+                                        Octets.zeroize outPlaintext
+                                        Error RecBufferTooSmall
+                                    else
+                                        let retireAfterAlert = innerTypeByte = 21 && isRetiringAlert st.InnerBuf.[0] st.InnerBuf.[1]
+                                        let mutable i = 0
+                                        while i < contentLen do
+                                            outPlaintext.[i] <- st.InnerBuf.[i] &&& 255
+                                            i <- i + 1
+                                        incrementSequence st
+                                        let adm = admOfWarnCode warnCode
+                                        st.Admission <- adm
+                                        st.WarningTag <- Symmetric.warningCodeString adm.Warning
+                                        if retireAfterAlert then
+                                            retireRecordState st
+                                        else
+                                            zeroizeScratch st
+                                        outMeta3.[0] <- innerTypeByte
+                                        outMeta3.[1] <- contentLen
+                                        outMeta3.[2] <- paddingLen
+                                        Ok contentLen
 
     let decryptRecordInto
         (st: RecordLayerState)
         (opts: PolicyOptions)
         (wireRecord: ReadOnlyView<int>)
         (outPlaintext: View<int>) : Result<RecordDecryptResult, RecordError> =
-        if st.Retired then
-            Octets.zeroize outPlaintext
-            Error RecConnectionRetired
-        else
-            let wireLen = View.length wireRecord
-            if wireLen < recordHeaderLength || not (Octets.allOctetsValid wireRecord) then
-                retireWithTerminalError st RecDecodeError
-                Octets.zeroize outPlaintext
-                Error RecDecodeError
-            else
-                let outerType = wireRecord.[0]
-                let outerVer = (wireRecord.[1] <<< 8) ||| wireRecord.[2]
-                let recLen = (wireRecord.[3] <<< 8) ||| wireRecord.[4]
-                if outerType <> 23 then
-                    retireWithTerminalError st RecUnexpectedMessage
-                    Octets.zeroize outPlaintext
-                    Error RecUnexpectedMessage
-                elif outerVer <> legacyVersionTls12 then
-                    retireWithTerminalError st RecInvalidRecordVersion
-                    Octets.zeroize outPlaintext
-                    Error RecInvalidRecordVersion
-                elif recLen > maxCiphertextLength then
-                    retireWithTerminalError st RecRecordOverflow
-                    Octets.zeroize outPlaintext
-                    Error RecRecordOverflow
-                elif wireLen <> recordHeaderLength + recLen then
-                    retireWithTerminalError st RecDecodeError
-                    Octets.zeroize outPlaintext
-                    Error RecDecodeError
-                elif recLen < aeadTagLength + 1 then
-                    retireWithTerminalError st RecDecodeError
-                    Octets.zeroize outPlaintext
-                    Error RecDecodeError
-                elif isSequenceAtWrapLimit st then
-                    // RFC 8446 §5.3 pre-decryption non-wrap guard: caller must rekey or close.
-                    Octets.zeroize outPlaintext
-                    Error RecSequenceExhausted
-                else
-                    let innerLen = recLen - aeadTagLength
-                    st.AadBuf.[0] <- wireRecord.[0]
-                    st.AadBuf.[1] <- wireRecord.[1]
-                    st.AadBuf.[2] <- wireRecord.[2]
-                    st.AadBuf.[3] <- wireRecord.[3]
-                    st.AadBuf.[4] <- wireRecord.[4]
-                    let usedHi = st.SeqHi
-                    let usedLo = st.SeqLo
-                    buildRecordNonceInto st.IvBuf usedHi usedLo st.NonceBuf
-                    let ctRo = View.slice recordHeaderLength (recordHeaderLength + innerLen - 1) wireRecord
-                    let tagRo = View.slice (recordHeaderLength + innerLen) (wireLen - 1) wireRecord
-                    match openWithSuite st opts ctRo tagRo innerLen with
-                    | Error (PolicyRejected pe) ->
-                        retireWithTerminalError st (RecPolicyRejected pe)
-                        Octets.zeroize outPlaintext
-                        Error (RecPolicyRejected pe)
-                    | Error (CryptoFailed _) ->
-                        retireWithTerminalError st RecBadRecordMac
-                        Octets.zeroize outPlaintext
-                        Error RecBadRecordMac
-                    | Ok sr ->
-                        // RFC 8446 §5.4: TLSInnerPlaintext (content + 1B type + zero padding) MUST NOT exceed 2^14 + 1 = 16385.
-                        if innerLen > maxInnerPlaintextLength then
-                            retireWithTerminalError st RecRecordOverflow
-                            Octets.zeroize outPlaintext
-                            Error RecRecordOverflow
-                        else
-                            // RFC 8446 §5.4: strip trailing 0x00 padding from authenticated TLSInnerPlaintext
-                            // to locate the inner ContentType byte.
-                            let mutable idx = innerLen - 1
-                            while idx >= 0 && st.InnerBuf.[idx] = 0 do
-                                idx <- idx - 1
-                            if idx < 0 then
-                                retireWithTerminalError st RecUnexpectedMessage
-                                Octets.zeroize outPlaintext
-                                Error RecUnexpectedMessage
-                            else
-                                let innerTypeByte = st.InnerBuf.[idx]
-                                let contentLen = idx
-                                let paddingLen = (innerLen - 1) - idx
-                                match contentTypeFromWireCode innerTypeByte with
-                                | Error _ ->
-                                    retireWithTerminalError st RecUnexpectedMessage
-                                    Octets.zeroize outPlaintext
-                                    Error RecUnexpectedMessage
-                                | Ok ContentChangeCipherSpec ->
-                                    // RFC 8446 §5: ChangeCipherSpec is forbidden inside encrypted records.
-                                    retireWithTerminalError st RecUnexpectedMessage
-                                    Octets.zeroize outPlaintext
-                                    Error RecUnexpectedMessage
-                                | Ok innerCt ->
-                                    let innerShapeBad =
-                                        match innerCt with
-                                        | ContentHandshake -> contentLen = 0
-                                        | ContentAlert -> contentLen <> 2
-                                        | ContentApplicationData -> false
-                                        | ContentChangeCipherSpec -> true
-                                    if innerShapeBad then
-                                        retireWithTerminalError st RecUnexpectedMessage
-                                        Octets.zeroize outPlaintext
-                                        Error RecUnexpectedMessage
-                                    elif innerCt = ContentAlert && not (isValidAlertLevel st.InnerBuf.[0]) then
-                                        retireWithTerminalError st RecDecodeError
-                                        Octets.zeroize outPlaintext
-                                        Error RecDecodeError
-                                    else
-                                        let retireAfterAlert =
-                                            match innerCt with
-                                            | ContentAlert -> isRetiringAlert st.InnerBuf.[0] st.InnerBuf.[1]
-                                            | _ -> false
-                                        if View.length outPlaintext < contentLen then
-                                            // Always retire on buffer-size failure (including terminating alerts).
-                                            retireWithTerminalError st RecBufferTooSmall
-                                            Octets.zeroize outPlaintext
-                                            Error RecBufferTooSmall
-                                        else
-                                            let mutable i = 0
-                                            while i < contentLen do
-                                                outPlaintext.[i] <- st.InnerBuf.[i] &&& 255
-                                                i <- i + 1
-                                            incrementSequence st
-                                            st.Admission <- sr.Admission
-                                            st.WarningTag <- sr.WarningTag
-                                            if retireAfterAlert then
-                                                retireRecordState st
-                                            else
-                                                zeroizeScratch st
-                                            Ok {
-                                                ContentType = innerCt
-                                                BytesWritten = contentLen
-                                                PaddingBytes = paddingLen
-                                                Admission = sr.Admission
-                                                WarningTag = sr.WarningTag
-                                                SeqHiUsed = usedHi
-                                                SeqLoUsed = usedLo
-                                            }
+        let usedHi = st.SeqHi
+        let usedLo = st.SeqLo
+        let meta3 : int array = Array.zeroCreate 3
+        match decryptRecordFlatInto st opts wireRecord outPlaintext meta3 with
+        | Error re -> Error re
+        | Ok contentLen ->
+            let innerCt =
+                if meta3.[0] = 21 then ContentAlert
+                elif meta3.[0] = 22 then ContentHandshake
+                else ContentApplicationData
+            Ok {
+                ContentType = innerCt
+                BytesWritten = contentLen
+                PaddingBytes = meta3.[2]
+                Admission = st.Admission
+                WarningTag = st.WarningTag
+                SeqHiUsed = usedHi
+                SeqLoUsed = usedLo
+            }
 
     let arrayAllZero (arr: int array) : bool =
         let mutable i = 0

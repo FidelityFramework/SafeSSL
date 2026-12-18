@@ -11,6 +11,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FARSCAPE_BIN="${FARSCAPE_BIN:-/home/hhh/repos/Farscape/clef/build/Farscape}"
 OSSL_BIN="${OSSL_BIN:-$(command -v openssl)}"
+LOG_DIR="${SAFESSL_ORACLE_LOG_DIR:-}"
 
 PASS=0
 FAIL=0
@@ -96,6 +97,47 @@ check "$(cmp -s "$WORK/syms_so.txt" "$WORK/syms_ver.txt" && cmp -s "$WORK/syms_s
     "01-test_symbol_presence: exact 191-symbol set equality across ELF/.ver/.def/.exports"
 check "$([[ "$BZERO_CALLS" -ge 1 ]] && echo 1 || echo 0)" "01-test_symbol_presence: explicit_bzero volatile erasure present in ELF ($BZERO_CALLS)"
 
+# SafeSSL#44 item 1: Cross-library PKCS#8 / ASN.1 / PEM volatile erasure chain on BOTH build/libcrypto.so.3 AND build/libcrypto.a
+objdump -d build/libcrypto.so.3 > "$WORK/libcrypto.disasm"
+objdump -dr build/libcrypto.a > "$WORK/libcrypto_a.disasm"
+LC_SO_ZTAG="$(awk '/<__clef_apply_[0-9]+>:/{p=1; t=""} /^[0-9a-f]+ </ && !/__clef_apply_/{p=0} p && /cmp[[:space:]]+\$0x[0-9a-f]+,%rax/{ match($0, /\$0x[0-9a-f]+/); t=substr($0, RSTART, RLENGTH) } p && /call.*<clef_zeroizeIntBuf>/{print t; exit}' "$WORK/libcrypto.disasm")"
+LC_A_ZTAG="$(awk '/<__clef_apply_[0-9]+>:/{p=1; t=""} /^[0-9a-f]+ </ && !/__clef_apply_/{p=0} p && /cmp[[:space:]]+\$0x[0-9a-f]+,%rax/{ match($0, /\$0x[0-9a-f]+/); t=substr($0, RSTART, RLENGTH) } p && /R_X86_64_PLT32[[:space:]]+clef_zeroizeIntBuf/{print t; exit}' "$WORK/libcrypto_a.disasm")"
+LC_SO_DER_WIRE="$(awk -v want="$LC_SO_ZTAG" '/<clef_decodePkcs8DerToPkey>:/{p=1; tag=""; next} /^[0-9a-f]+ </{p=0} p && /movq[[:space:]]+\$0x[0-9a-f]+,-0x10\(/{ match($0, /\$0x[0-9a-f]+/); tag=substr($0, RSTART, RLENGTH) } p && /call.*<clef_m[0-9]+_decodePkcs8DerIntoWithWipe>/{ if (want != "" && tag == want) c++; tag="" } END{print c+0}' "$WORK/libcrypto.disasm")"
+LC_A_DER_WIRE="$(awk -v want="$LC_A_ZTAG" '/<clef_decodePkcs8DerToPkey>:/{p=1; tag=""; next} /^[0-9a-f]+ </{p=0} p && /movq[[:space:]]+\$0x[0-9a-f]+,-0x10\(/{ match($0, /\$0x[0-9a-f]+/); tag=substr($0, RSTART, RLENGTH) } p && /R_X86_64_PLT32[[:space:]]+clef_m[0-9]+_decodePkcs8DerIntoWithWipe/{ if (want != "" && tag == want) c++; tag="" } END{print c+0}' "$WORK/libcrypto_a.disasm")"
+LC_SO_PEM_WIRE="$(awk -v want="$LC_SO_ZTAG" '/<clef_pemReadBioPrivateKey>:/{p=1; tag=""; next} /^[0-9a-f]+ </{p=0} p && /movq[[:space:]]+\$0x[0-9a-f]+,-0x10\(/{ match($0, /\$0x[0-9a-f]+/); tag=substr($0, RSTART, RLENGTH) } p && /call.*<clef_m[0-9]+_decodePkcs8PemIntoWithWipe>/{ if (want != "" && tag == want) c++; tag="" } END{print c+0}' "$WORK/libcrypto.disasm")"
+LC_A_PEM_WIRE="$(awk -v want="$LC_A_ZTAG" '/<clef_pemReadBioPrivateKey>:/{p=1; tag=""; next} /^[0-9a-f]+ </{p=0} p && /movq[[:space:]]+\$0x[0-9a-f]+,-0x10\(/{ match($0, /\$0x[0-9a-f]+/); tag=substr($0, RSTART, RLENGTH) } p && /R_X86_64_PLT32[[:space:]]+clef_m[0-9]+_decodePkcs8PemIntoWithWipe/{ if (want != "" && tag == want) c++; tag="" } END{print c+0}' "$WORK/libcrypto_a.disasm")"
+LC_SO_INNER="$(awk '/<clef_m[0-9]+_decodePkcs8DerIntoWithWipe>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<clef_m[0-9]+_(dispatchInnerDecodeIntoWithWipe|retireDecoderWith)>/{c++} END{print c+0}' "$WORK/libcrypto.disasm")"
+LC_A_INNER="$(awk '/<clef_m[0-9]+_decodePkcs8DerIntoWithWipe>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /R_X86_64_PLT32[[:space:]]+clef_m[0-9]+_(dispatchInnerDecodeIntoWithWipe|retireDecoderWith)/{c++} END{print c+0}' "$WORK/libcrypto_a.disasm")"
+LC_SO_VOL="$(awk '/<clef_m[0-9]+_(decodePkcs8PemIntoWithWipe|decodePkcs8DerIntoWithWipe|pemDecodeIntoWithWipe|retireDecoderWith)>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<__clef_apply_[0-9]+>/{c++} END{print c+0}' "$WORK/libcrypto.disasm")"
+LC_A_VOL="$(awk '/<clef_m[0-9]+_(decodePkcs8PemIntoWithWipe|decodePkcs8DerIntoWithWipe|pemDecodeIntoWithWipe|retireDecoderWith)>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /R_X86_64_PLT32[[:space:]]+__clef_apply_[0-9]+/{c++} END{print c+0}' "$WORK/libcrypto_a.disasm")"
+LC_SO_NONVOL="$(awk '/<clef_m[0-9]+_(decodePkcs8PemIntoWithWipe|retireDecoderWith)>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<clef_m0_zeroize>/{c++} END{print c+0}' "$WORK/libcrypto.disasm")"
+LC_A_NONVOL="$(awk '/<clef_m[0-9]+_(decodePkcs8PemIntoWithWipe|retireDecoderWith)>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /R_X86_64_PLT32[[:space:]]+clef_m0_zeroize/{c++} END{print c+0}' "$WORK/libcrypto_a.disasm")"
+LC_ZINT_PLT="$(awk '/<clef_c_explicit_bzero_words>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<explicit_bzero@plt>/{c++} END{print c+0}' "$WORK/libcrypto.disasm")"
+# SafeSSL#44 item 1 (Codex Cycle-2 B1): per-function inner-decoder ELF volatile erasure checks (exact symbol def == 1, exact vol count, 0 nonvol) on BOTH .so and .a
+check_lc_inner_fn_elf() {
+    local dis="$1" mode="$2" fn="$3" want_vol="$4"
+    awk -v fn="$fn" -v mode="$mode" -v wv="$want_vol" '
+        $0 ~ ("<clef_m[0-9]+_" fn ">:") { defs++; p=1; next }
+        /^[0-9a-f]+ </ { p=0 }
+        p && mode == "so" && /call.*<__clef_apply_[0-9]+>/ { vol++ }
+        p && mode == "a"  && /R_X86_64_PLT32[[:space:]]+__clef_apply_[0-9]+/ { vol++ }
+        p && mode == "so" && /call.*<clef_m0_zeroize>/ { nonvol++ }
+        p && mode == "a"  && /R_X86_64_PLT32[[:space:]]+clef_m0_zeroize/ { nonvol++ }
+        END { printf "%d:%d:%d", defs+0, vol+0, nonvol+0; exit !(defs==1 && vol==wv && nonvol==0) }
+    ' "$dis"
+}
+LC_INNER_OK=1
+LC_SO_MLKEM_IN="$(check_lc_inner_fn_elf "$WORK/libcrypto.disasm" so decodeMlKemInnerIntoWithWipe 10)" || LC_INNER_OK=0
+LC_A_MLKEM_IN="$(check_lc_inner_fn_elf "$WORK/libcrypto_a.disasm" a decodeMlKemInnerIntoWithWipe 10)" || LC_INNER_OK=0
+LC_SO_MLDSA_IN="$(check_lc_inner_fn_elf "$WORK/libcrypto.disasm" so decodeMlDsaInnerIntoWithWipe 9)" || LC_INNER_OK=0
+LC_A_MLDSA_IN="$(check_lc_inner_fn_elf "$WORK/libcrypto_a.disasm" a decodeMlDsaInnerIntoWithWipe 9)" || LC_INNER_OK=0
+LC_SO_SLHDSA_IN="$(check_lc_inner_fn_elf "$WORK/libcrypto.disasm" so decodeSlhDsaInnerIntoWithWipe 2)" || LC_INNER_OK=0
+LC_A_SLHDSA_IN="$(check_lc_inner_fn_elf "$WORK/libcrypto_a.disasm" a decodeSlhDsaInnerIntoWithWipe 2)" || LC_INNER_OK=0
+LC_SO_FNDSA_IN="$(check_lc_inner_fn_elf "$WORK/libcrypto.disasm" so decodeFnDsaInnerIntoWithWipe 4)" || LC_INNER_OK=0
+LC_A_FNDSA_IN="$(check_lc_inner_fn_elf "$WORK/libcrypto_a.disasm" a decodeFnDsaInnerIntoWithWipe 4)" || LC_INNER_OK=0
+check "$([[ "$LC_SO_DER_WIRE" -ge 1 && "$LC_A_DER_WIRE" -ge 1 && "$LC_SO_PEM_WIRE" -ge 1 && "$LC_A_PEM_WIRE" -ge 1 && "$LC_SO_INNER" -eq 2 && "$LC_A_INNER" -eq 2 && "$LC_SO_VOL" -ge 20 && "$LC_A_VOL" -ge 20 && "$LC_SO_NONVOL" -eq 0 && "$LC_A_NONVOL" -eq 0 && "$LC_INNER_OK" -eq 1 && "$LC_ZINT_PLT" -ge 1 ]] && echo 1 || echo 0)" \
+    "libcrypto.so.3+libcrypto.a: exact symbol-level PKCS#8/ASN.1/PEM + inner-decoders volatile erasure chain verified (der=$LC_SO_DER_WIRE/$LC_A_DER_WIRE, pem=$LC_SO_PEM_WIRE/$LC_A_PEM_WIRE, inner=$LC_SO_INNER/$LC_A_INNER, mlkem_in=$LC_SO_MLKEM_IN|$LC_A_MLKEM_IN, mldsa_in=$LC_SO_MLDSA_IN|$LC_A_MLDSA_IN, slhdsa_in=$LC_SO_SLHDSA_IN|$LC_A_SLHDSA_IN, fndsa_in=$LC_SO_FNDSA_IN|$LC_A_FNDSA_IN, vol=$LC_SO_VOL/$LC_A_VOL, nonvol=$LC_SO_NONVOL/$LC_A_NONVOL, plt=$LC_ZINT_PLT)"
+
 # Full-scope Zone-A CAbi hygiene gate (Codex B1 + Claude B1):
 # 1. ZERO c_* externs, raw C memory helpers, static C-string address helpers, or Zone-B memory primitive entrypoints outside BoundaryMem.clef
 RAW_C_LEAKS="$(grep -rnE 'snapshotBytesFromC|writeBytesToC|writeViewToC|writeCStringToBuf|readCStringBounded|cStrLenBounded|readU32FromC|writeU32ToC|readU64FromC|writeU64ToC|readOsslParamEntry|readOsslParamUIntVal|readOsslParamStrVal|boundary[A-Z]|rodataStaticAlgNamePtr|fsMarshalStaticCStrPtr|impl_OPENSSL_cleanse|impl_CRYPTO_malloc|impl_CRYPTO_zalloc|impl_CRYPTO_free|impl_CRYPTO_clear_free|impl_CRYPTO_secure_|c_rodata_cstr_ptr|c_memcpy|c_explicit_bzero|c_strnlen|c_mmap|c_munmap|c_mlock|c_calloc|c_realloc|c_malloc|c_free|c_gettid|c_pthread_' src/CAbi/CAbi.clef src/CAbi/LibCryptoBio.clef src/CAbi/LibCryptoEvp.clef src/CAbi/LibCryptoPkeyX509.clef src/CAbi/LibCryptoCore.clef | wc -l || true)"
@@ -157,7 +199,7 @@ check "$([[ -x "$WORK/consumer_static" ]] && echo 1 || echo 0)" "ISO C11 consume
 
 DYN_OUT="$("$WORK/consumer_dyn" "$WORK")"
 echo "  dynamic: $DYN_OUT"
-check "$([[ "$DYN_OUT" == "cabi_libcrypto_consumer: passed=260, failed=0" ]] && echo 1 || echo 0)" "Dynamic libcrypto.so.3 consumer suite passed exact count ($DYN_OUT)"
+check "$([[ "$DYN_OUT" == "cabi_libcrypto_consumer: passed=261, failed=0" ]] && echo 1 || echo 0)" "Dynamic libcrypto.so.3 consumer suite passed exact count ($DYN_OUT)"
 
 # Cross-verify SafeSSL's ML-DSA-65 public key & signature with LIVE OpenSSL 4.1.1!
 printf 'abc' > "$WORK/abc.bin"
@@ -166,7 +208,26 @@ check "$([[ "$OSSL_VER_OK" -eq 1 ]] && echo 1 || echo 0)" "Live OpenSSL 4.1.1 pk
 
 STAT_OUT="$("$WORK/consumer_static" "$WORK")"
 echo "  static:  $STAT_OUT"
-check "$([[ "$STAT_OUT" == "cabi_libcrypto_consumer: passed=260, failed=0" ]] && echo 1 || echo 0)" "Static libcrypto.a consumer suite passed exact count ($STAT_OUT)"
+check "$([[ "$STAT_OUT" == "cabi_libcrypto_consumer: passed=261, failed=0" ]] && echo 1 || echo 0)" "Static libcrypto.a consumer suite passed exact count ($STAT_OUT)"
+
+# SafeSSL#44 + Composer#221: ASan + LSan zero-error / zero-leak gate on cabi_libcrypto_consumer (261/261)
+cc -std=c11 -Wall -Wextra -Werror -g -O1 -fsanitize=address,leak -fno-omit-frame-pointer -I"$ROOT_DIR/include" \
+    tests/cabi_libcrypto_consumer.c \
+    "$ROOT_DIR/build/libcrypto.a" -lpthread \
+    -o "$WORK/consumer_asan_lsan"
+set +e
+LSAN_OPTIONS=detect_leaks=1 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 "$WORK/consumer_asan_lsan" "$WORK" > "$WORK/libcrypto_asan_lsan.log" 2>&1
+LC_ASAN_RC=$?
+set -e
+if [[ -n "$LOG_DIR" ]]; then
+    mkdir -p "$LOG_DIR"
+    cp "$WORK/libcrypto_asan_lsan.log" "$LOG_DIR/cabi_libcrypto_asan_lsan.log"
+fi
+LC_ASAN_SUM="$(tail -n 1 "$WORK/libcrypto_asan_lsan.log" || true)"
+LC_ASAN_LEAKS="$(grep -cE '^(Direct|Indirect) leak' "$WORK/libcrypto_asan_lsan.log" || true)"
+echo "  asan+lsan: $LC_ASAN_SUM (rc=$LC_ASAN_RC, leak_groups=$LC_ASAN_LEAKS)"
+check "$([[ "$LC_ASAN_RC" -eq 0 && "$LC_ASAN_LEAKS" -eq 0 && "$LC_ASAN_SUM" == "cabi_libcrypto_consumer: passed=261, failed=0" ]] && echo 1 || echo 0)" \
+    "ASan+LSan libcrypto.a consumer passed exact 261/0 with 0 memory errors and EXACT 0 bytes leaked (rc=$LC_ASAN_RC, leak_groups=$LC_ASAN_LEAKS, Composer#221 + SafeSSL#44)"
 
 echo "=== 6. True binary drop-in (compiled & linked against stock OpenSSL 3.5 /usr/lib/libcrypto.so.3, swapped via LD_LIBRARY_PATH) ==="
 cc -std=c11 -Wall -Wextra -Werror \
@@ -342,7 +403,7 @@ run_fbare_neg "$WORK/bad_ord.fbare" src/CAbi/SafeSSL.LibCrypto.fidproj "$WORK/ba
 run_fbare_neg "$WORK/bad_car.fbare" src/CAbi/SafeSSL.LibCrypto.fidproj "$WORK/bad_car.so" "CountedBy target parameter is not an integer carrier" "non-integer CountedBy target carrier in .fbare rejected fail-closed"
 
 "$WORK/corrupt_fbare" 4 exports/libcrypto.fbare "$WORK/bad_ver.fbare"
-run_fbare_neg "$WORK/bad_ver.fbare" src/CAbi/SafeSSL.LibCrypto.fidproj "$WORK/bad_ver.so" "unsupported .fbare format version (expected 2)" "unsupported .fbare format version (!=2) rejected fail-closed"
+run_fbare_neg "$WORK/bad_ver.fbare" src/CAbi/SafeSSL.LibCrypto.fidproj "$WORK/bad_ver.so" "unsupported .fbare format version (expected 2 or 3)" "unsupported .fbare format version (!=2,3) rejected fail-closed"
 
 "$WORK/corrupt_fbare" 5 exports/libcrypto.fbare "$WORK/bad_ext.fbare"
 run_fbare_neg "$WORK/bad_ext.fbare" src/CAbi/SafeSSL.LibCrypto.fidproj "$WORK/bad_ext.so" "invalid boundary extent tag in .fbare" "invalid ExtentTag (>3) in .fbare rejected fail-closed"

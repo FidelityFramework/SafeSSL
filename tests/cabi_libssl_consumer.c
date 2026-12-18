@@ -17,6 +17,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <malloc.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -251,12 +252,14 @@ static void test_handle_safety_and_callback_poison(const char *ca_pem, const cha
     SSL *ssl = SSL_new(ctx);
     check(SSL_get_SSL_CTX(ssl) == ctx, "SSL_get_SSL_CTX returns parent SSL_CTX*");
     check(SSL_is_quic(ssl) == 0, "SSL_is_quic == 0 on TLS 1.3 connection");
-    /* Codex B6: uninitialized SSL_shutdown fails closed (-1 / SSL_ERROR_SSL) without fabricating shutdown flags */
+    /* Codex B6 + SafeSSL#44: uninitialized SSL_shutdown fails closed (-1 / SSL_ERROR_SSL / SSL_R_UNINITIALIZED=276) without fabricating shutdown flags */
     drain_errors();
     int uninit_sd = SSL_shutdown(ssl);
+    unsigned long uninit_err = ERR_get_error();
     check(uninit_sd == -1 && SSL_get_error(ssl, uninit_sd) == SSL_ERROR_SSL &&
+          ERR_GET_REASON(uninit_err) == 276 &&
           SSL_get_shutdown(ssl) == 0,
-          "SSL_shutdown prior to handshake initialization fails closed (-1 / SSL_ERROR_SSL, flags==0)");
+          "SSL_shutdown prior to handshake initialization fails closed (-1 / SSL_ERROR_SSL / SSL_R_UNINITIALIZED=276, flags==0)");
     /* Codex B8: live non-NULL OSSL_LIB_CTX* positive control on SSL_CTX_new_ex */
     OSSL_LIB_CTX *live_lctx = OSSL_LIB_CTX_new();
     SSL_CTX *live_ex_ctx = SSL_CTX_new_ex(live_lctx, NULL, TLS_client_method());
@@ -2028,9 +2031,163 @@ static void test_large_slhdsa_peer_cert(const char *ca_pem, const char *slh_ca, 
         SSL_CTX_free(rogue_cctx);
         SSL_CTX_free(m_sctx);
     }
+
+    /* SafeSSL#44 item 2c: Encrypted record_overflow alert controls over live C-ABI (RFC 8446 §6) */
+    {
+        SSL_CTX *ov_cctx = SSL_CTX_new(TLS_client_method());
+        SSL_CTX *ov_sctx = SSL_CTX_new(TLS_server_method());
+        SSL_CTX_load_verify_locations(ov_cctx, slh_ca, NULL);
+        SSL_CTX_use_certificate_file(ov_sctx, slh_srv_cert, SSL_FILETYPE_PEM);
+        SSL_CTX_use_PrivateKey_file(ov_sctx, slh_srv_key, SSL_FILETYPE_PEM);
+
+        /* Control 1 & 2: After handshake completes (WriteEncrypted=true), oversize record header triggers
+           an ENCRYPTED TLS 1.3 alert (outer ContentType 0x17, len >= 24, NEVER plaintext 0x15), and peer
+           SSL_read decrypts exact fatal alert 22 (record_overflow). */
+        SSL *ocli = SSL_new(ov_cctx);
+        SSL *osrv = SSL_new(ov_sctx);
+        SSL_set_tlsext_host_name(ocli, "server.safessl.test");
+        BIO *ocr = BIO_new(BIO_s_mem()), *ocw = BIO_new(BIO_s_mem());
+        BIO *osr = BIO_new(BIO_s_mem()), *osw = BIO_new(BIO_s_mem());
+        SSL_set_bio(ocli, ocr, ocw);
+        SSL_set_bio(osrv, osr, osw);
+        int oce = 0, ose = 0;
+        int oh = pump_bio_handshake(ocli, osrv, ocw, osr, osw, ocr, &oce, &ose);
+        const unsigned char oversize_hdr[5] = { 0x17, 0x03, 0x03, 0x48, 0x01 }; /* len=18433 -> needTotal=18438 > MAX_TLS_RECORD_WIRE(18437) */
+        BIO_write(osr, oversize_hdr, (int)sizeof(oversize_hdr));
+        unsigned char obuf[16] = { 0 };
+        int orr = SSL_read(osrv, obuf, (int)sizeof(obuf));
+        unsigned char alert_wire[256] = { 0 };
+        int alen = BIO_read(osw, alert_wire, (int)sizeof(alert_wire));
+        check(oh == 1 && orr == -1 && SSL_get_error(osrv, orr) == SSL_ERROR_SSL &&
+              SAFESSL_SSL_get_quic_alert(osrv) == (0x0100 | 22) &&
+              alen >= 24 && alert_wire[0] == 0x17,
+              "SafeSSL#44: post-handshake record_overflow emits encrypted TLS 1.3 alert (outer 0x17, len>=24, not plaintext 0x15)");
+        drain_errors();
+        if (alen > 0) BIO_write(ocr, alert_wire, alen);
+        int crr = SSL_read(ocli, obuf, (int)sizeof(obuf));
+        check(crr == -1 && SSL_get_error(ocli, crr) == SSL_ERROR_SSL &&
+              SAFESSL_SSL_get_quic_alert(ocli) == (0x0100 | 22),
+              "SafeSSL#44: peer client decrypts encrypted record_overflow alert as exact fatal alert 22 (0x0116)");
+        drain_errors();
+        SSL_free(osrv);
+        SSL_free(ocli);
+
+        /* Control 3 & 4: After write half-close (SSL_shutdown retires WriteRecOpt while WriteEncrypted=true),
+           oversize record header MUST emit 0 alert bytes (NEVER downgrade to plaintext 0x15), and subsequent
+           calls on the retired slot MUST also emit 0 alert bytes. */
+        SSL *hcli = SSL_new(ov_cctx);
+        SSL *hsrv = SSL_new(ov_sctx);
+        SSL_set_tlsext_host_name(hcli, "server.safessl.test");
+        BIO *hcr = BIO_new(BIO_s_mem()), *hcw = BIO_new(BIO_s_mem());
+        BIO *hsr = BIO_new(BIO_s_mem()), *hsw = BIO_new(BIO_s_mem());
+        SSL_set_bio(hcli, hcr, hcw);
+        SSL_set_bio(hsrv, hsr, hsw);
+        int hce = 0, hse = 0;
+        int hh = pump_bio_handshake(hcli, hsrv, hcw, hsr, hsw, hcr, &hce, &hse);
+        int sd0 = SSL_shutdown(hsrv);
+        unsigned char drain_cn[256] = { 0 };
+        int cn_len = BIO_read(hsw, drain_cn, (int)sizeof(drain_cn));
+        BIO_write(hsr, oversize_hdr, (int)sizeof(oversize_hdr));
+        int sd1 = SSL_shutdown(hsrv);
+        size_t pend_after_halfclose = BIO_ctrl_pending(hsw);
+        check(hh == 1 && sd0 == 0 && cn_len >= 24 && sd1 == -1 &&
+              SAFESSL_SSL_get_quic_alert(hsrv) == (0x0100 | 22) && pend_after_halfclose == 0,
+              "SafeSSL#44: record_overflow after write half-close (WriteRecOpt retired) emits 0 bytes (no plaintext 0x15 downgrade)");
+        drain_errors();
+        BIO_write(hsr, oversize_hdr, (int)sizeof(oversize_hdr));
+        int post_ret = SSL_read(hsrv, obuf, (int)sizeof(obuf));
+        size_t pend_after_retired = BIO_ctrl_pending(hsw);
+        check(post_ret == -1 && ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_RETIRED &&
+              pend_after_retired == 0,
+              "SafeSSL#44: retired encrypted slot emits 0 bytes on subsequent oversize input");
+        drain_errors();
+        SSL_free(hsrv);
+        SSL_free(hcli);
+
+        SSL_CTX_free(ov_sctx);
+        SSL_CTX_free(ov_cctx);
+    }
+}
+
+static int run_steady_loop(int iters, const char *ca_pem, const char *srv_chain, const char *srv_key) {
+    if (iters <= 0) return 2;
+    SSL_CTX *cctx = SSL_CTX_new(TLS_client_method());
+    SSL_CTX *sctx = SSL_CTX_new(TLS_server_method());
+    if (!cctx || !sctx) return 1;
+    if (SSL_CTX_load_verify_locations(cctx, ca_pem, NULL) != 1) return 1;
+    if (SSL_CTX_use_certificate_chain_file(sctx, srv_chain) != 1) return 1;
+    if (SSL_CTX_use_PrivateKey_file(sctx, srv_key, SSL_FILETYPE_PEM) != 1) return 1;
+
+    SSL *cli = SSL_new(cctx);
+    SSL *srv = SSL_new(sctx);
+    SSL_set_tlsext_host_name(cli, "server.safessl.test");
+    BIO *cr = BIO_new(BIO_s_mem()), *cw = BIO_new(BIO_s_mem());
+    BIO *sr = BIO_new(BIO_s_mem()), *sw = BIO_new(BIO_s_mem());
+    SSL_set_bio(cli, cr, cw);
+    SSL_set_bio(srv, sr, sw);
+    int ce = 0, se = 0;
+    if (pump_bio_handshake(cli, srv, cw, sr, sw, cr, &ce, &se) != 1) return 1;
+
+    /* Warmup 2 iterations before measuring steady-state uordblks */
+    const unsigned char msg[32] = "STEADY-STATE-DMM-LOOP-PAYLOAD!!";
+    unsigned char rbuf[64], ekm_c[32], ekm_s[32];
+    const char *ekm_lbl = "EXPORTER-SafeSSL-Steady";
+    const unsigned char ekm_ctx[4] = { 1, 2, 3, 4 };
+    for (int i = 0; i < 2; i++) {
+        if (SSL_write(cli, msg, (int)sizeof(msg)) != (int)sizeof(msg)) return 1;
+        forward_bio(cw, sr);
+        if (SSL_read(srv, rbuf, (int)sizeof(rbuf)) != (int)sizeof(msg)) return 1;
+        if (SSL_write(srv, rbuf, (int)sizeof(msg)) != (int)sizeof(msg)) return 1;
+        forward_bio(sw, cr);
+        if (SSL_read(cli, rbuf, (int)sizeof(rbuf)) != (int)sizeof(msg)) return 1;
+        const char *sni = SSL_get_servername(srv, TLSEXT_NAMETYPE_host_name);
+        if (!sni || strcmp(sni, "server.safessl.test") != 0) return 1;
+        if (SSL_export_keying_material(cli, ekm_c, sizeof(ekm_c), ekm_lbl, strlen(ekm_lbl), ekm_ctx, sizeof(ekm_ctx), 1) != 1) return 1;
+        if (SSL_export_keying_material(srv, ekm_s, sizeof(ekm_s), ekm_lbl, strlen(ekm_lbl), ekm_ctx, sizeof(ekm_ctx), 1) != 1) return 1;
+        if (memcmp(ekm_c, ekm_s, sizeof(ekm_c)) != 0) return 1;
+    }
+
+    struct mallinfo2 mi0 = mallinfo2();
+    for (int i = 0; i < iters; i++) {
+        if (SSL_write(cli, msg, (int)sizeof(msg)) != (int)sizeof(msg)) return 1;
+        forward_bio(cw, sr);
+        if (SSL_read(srv, rbuf, (int)sizeof(rbuf)) != (int)sizeof(msg)) return 1;
+        if (memcmp(rbuf, msg, sizeof(msg)) != 0) return 1;
+        if (SSL_write(srv, rbuf, (int)sizeof(msg)) != (int)sizeof(msg)) return 1;
+        forward_bio(sw, cr);
+        if (SSL_read(cli, rbuf, (int)sizeof(rbuf)) != (int)sizeof(msg)) return 1;
+        if (memcmp(rbuf, msg, sizeof(msg)) != 0) return 1;
+        const char *sni = SSL_get_servername(srv, TLSEXT_NAMETYPE_host_name);
+        if (!sni || strcmp(sni, "server.safessl.test") != 0) return 1;
+        if (SSL_export_keying_material(cli, ekm_c, sizeof(ekm_c), ekm_lbl, strlen(ekm_lbl), ekm_ctx, sizeof(ekm_ctx), 1) != 1) return 1;
+        if (SSL_export_keying_material(srv, ekm_s, sizeof(ekm_s), ekm_lbl, strlen(ekm_lbl), ekm_ctx, sizeof(ekm_ctx), 1) != 1) return 1;
+        if (memcmp(ekm_c, ekm_s, sizeof(ekm_c)) != 0) return 1;
+    }
+    struct mallinfo2 mi1 = mallinfo2();
+    long long delta = (long long)mi1.uordblks - (long long)mi0.uordblks;
+
+    SSL_shutdown(cli);
+    forward_bio(cw, sr);
+    unsigned char dummy[8];
+    SSL_read(srv, dummy, sizeof(dummy));
+    SSL_shutdown(srv);
+    forward_bio(sw, cr);
+    SSL_shutdown(cli);
+    SSL_free(cli);
+    SSL_free(srv);
+    SSL_CTX_free(cctx);
+    SSL_CTX_free(sctx);
+
+    printf("STEADY_LOOP_OK iters=%d uordblks_before=%zu uordblks_after=%zu delta=%lld\n",
+           iters, mi0.uordblks, mi1.uordblks, delta);
+    fflush(stdout);
+    return 0;
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 6 && strcmp(argv[1], "--steady-loop") == 0) {
+        return run_steady_loop(atoi(argv[2]), argv[3], argv[4], argv[5]);
+    }
     if (argc >= 6 && strcmp(argv[1], "--client") == 0) {
         const char *cc = argc >= 8 ? argv[6] : NULL;
         const char *ck = argc >= 8 ? argv[7] : NULL;

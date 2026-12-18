@@ -245,6 +245,16 @@ signature
         (outServerShare: View<int>)
         (outSharedSecret: View<int>) : Result<AdmissionOutcome, HandshakeCodecError>
 
+    val encapsulateServerKeyShareWithWipe
+        (wipe: int array -> unit)
+        (opts: PolicyOptions)
+        (groupCode: int)
+        (clientShare: ReadOnlyView<int>)
+        (entropyBuf: int array)
+        (entropyLen: int)
+        (outServerShare: View<int>)
+        (outSharedSecret: View<int>) : Result<AdmissionOutcome, HandshakeCodecError>
+
     val decapsulateClientKeyShare
         (ksSec: PqKeyShareSecret)
         (serverShare: ReadOnlyView<int>)
@@ -501,6 +511,10 @@ module HandshakeCodec : gradeZero =
         | ErrAmberOptInRequired -> "POLICY_AMBER_OPT_IN_REQUIRED"
         | ErrProhibitedForUsageRole -> "POLICY_PROHIBITED_FOR_ROLE"
         | ErrHybridDisabledInPurePq -> "POLICY_HYBRID_DISABLED_IN_PURE_PQ"
+
+    let hsCodecErrNone : option<HandshakeCodecError> = None
+    let polErrNone : option<PolicyError> = None
+    let greenAdmStatic : AdmissionOutcome = { Tier = TierGreen; Warning = WarnNone }
 
     let hsErrCode (err: HandshakeCodecError) : int =
         match err with
@@ -1047,6 +1061,26 @@ module HandshakeCodec : gradeZero =
                 Error HsNoMutualGroup
 
     // Immediately erases caller ephemeral entropy (m || xSk) on EVERY exit path (SAFESSL-ADL-07/08).
+    let encapsulateServerKeyShareWithWipe
+        (wipe: int array -> unit)
+        (opts: PolicyOptions)
+        (groupCode: int)
+        (clientShare: ReadOnlyView<int>)
+        (entropyBuf: int array)
+        (entropyLen: int)
+        (outServerShare: View<int>)
+        (outSharedSecret: View<int>) : Result<AdmissionOutcome, HandshakeCodecError> =
+        let res : Result<AdmissionOutcome, HandshakeCodecError> =
+            if entropyLen <= 0 || entropyLen > entropyBuf.Length then
+                Octets.zeroize outServerShare
+                Octets.zeroize outSharedSecret
+                Error HsBufferTooSmall
+            else
+                let entRo = View.slice 0 (entropyLen - 1) (View.asReadOnly (View.ofArray entropyBuf))
+                encapsulateServerKeyShareCore opts groupCode clientShare entRo outServerShare outSharedSecret
+        wipe entropyBuf
+        res
+
     let encapsulateServerKeyShare
         (opts: PolicyOptions)
         (groupCode: int)
@@ -1109,9 +1143,9 @@ module HandshakeCodec : gradeZero =
                 Octets.zeroize outSharedSecret
                 Error HsBufferTooSmall
             else
-                let res = decapsHybridCore ksSec serverShare outSharedSecret
+                let resHybrid = decapsHybridCore ksSec serverShare outSharedSecret
                 retireKeyShareSecret ksSec
-                match res with
+                match resHybrid with
                 | Ok n -> Ok n
                 | Error e ->
                     Octets.zeroize outSharedSecret
@@ -1126,9 +1160,9 @@ module HandshakeCodec : gradeZero =
                 Octets.zeroize outSharedSecret
                 Error HsBufferTooSmall
             else
-                let res = decapsPureMlKemCore MlKem1024Param 3168 ksSec serverShare outSharedSecret
+                let res1024 = decapsPureMlKemCore MlKem1024Param 3168 ksSec serverShare outSharedSecret
                 retireKeyShareSecret ksSec
-                match res with
+                match res1024 with
                 | Ok n -> Ok n
                 | Error e ->
                     Octets.zeroize outSharedSecret
@@ -1143,9 +1177,9 @@ module HandshakeCodec : gradeZero =
                 Octets.zeroize outSharedSecret
                 Error HsBufferTooSmall
             else
-                let res = decapsPureMlKemCore MlKem768Param 2400 ksSec serverShare outSharedSecret
+                let res768 = decapsPureMlKemCore MlKem768Param 2400 ksSec serverShare outSharedSecret
                 retireKeyShareSecret ksSec
-                match res with
+                match res768 with
                 | Ok n -> Ok n
                 | Error e ->
                     Octets.zeroize outSharedSecret
@@ -1513,8 +1547,8 @@ module HandshakeCodec : gradeZero =
                     // Outbound strict per-item policy admission (SAFESSL-ADL-04, SAFESSL-ADL-10):
                     // SafeSSL never emits classical or policy-rejected suites, groups, or signature schemes,
                     // and propagates any Tier Amber warning outcome to the caller.
-                    let mutable outboundErr : option<HandshakeCodecError> = None
-                    let mutable aggAdm : AdmissionOutcome = { Tier = TierGreen; Warning = WarnNone }
+                    let mutable outboundErr : option<HandshakeCodecError> = hsCodecErrNone
+                    let mutable aggAdm : AdmissionOutcome = greenAdmStatic
                     let mutable ci = 0
                     while ci < csCount && (match outboundErr with | None -> true | Some _ -> false) do
                         match admitSuiteCode opts p.CipherSuites.[ci] with
@@ -1731,8 +1765,8 @@ module HandshakeCodec : gradeZero =
             let mutable bestFound = false
             let mutable bestRank = -1
             let mutable bestSuite = SuiteAes256GcmSha384
-            let mutable bestAdm : AdmissionOutcome = { Tier = TierGreen; Warning = WarnNone }
-            let mutable policyErrOpt : option<PolicyError> = None
+            let mutable bestAdm : AdmissionOutcome = greenAdmStatic
+            let mutable policyErrOpt : option<PolicyError> = polErrNone
             let mutable p = off
             let endOff = off + lenBytes
             while p < endOff do
@@ -1792,8 +1826,8 @@ module HandshakeCodec : gradeZero =
                     let mutable ai = 0
                     let mutable found = false
                     let mutable chosenG = 0
-                    let mutable chosenAdm : AdmissionOutcome = { Tier = TierGreen; Warning = WarnNone }
-                    let mutable polErr : option<PolicyError> = None
+                    let mutable chosenAdm : AdmissionOutcome = greenAdmStatic
+                    let mutable polErr : option<PolicyError> = polErrNone
                     while ai < aLen && not found do
                         let g = allowedGroups.[ai]
                         if viewIndexOfCode cliRo g >= 0 then
@@ -1839,7 +1873,7 @@ module HandshakeCodec : gradeZero =
                 let mutable bestAlg = AlgMlDsa65
                 let mutable bestCode = SIG_MLDSA65
                 let mutable anyClassical = false
-                let mutable polErr : option<PolicyError> = None
+                let mutable polErr : option<PolicyError> = polErrNone
                 let mutable p = extOff + 2
                 let endOff = extOff + extLen
                 while p < endOff do
@@ -1884,7 +1918,7 @@ module HandshakeCodec : gradeZero =
                 let mutable found = false
                 let mutable matchOff = 0
                 let mutable matchLen = 0
-                let mutable err : option<HandshakeCodecError> = None
+                let mutable err : option<HandshakeCodecError> = hsCodecErrNone
                 let mutable p = extOff + 2
                 let endOff = extOff + extLen
                 while p < endOff && (match err with | None -> true | Some _ -> false) do
@@ -2065,7 +2099,7 @@ module HandshakeCodec : gradeZero =
                                     let seenExts : int array = Array.zeroCreate MAX_EXTENSIONS
                                     let mutable seenCount = 0
                                     let mutable p = extLenOff + 2
-                                    let mutable err : option<HandshakeCodecError> = None
+                                    let mutable err : option<HandshakeCodecError> = hsCodecErrNone
                                     let mutable hasSv13 = false
                                     let mutable hasSvExt = false
                                     let mutable grpOff = -1
@@ -2460,7 +2494,7 @@ module HandshakeCodec : gradeZero =
                                         let seenExts : int array = Array.zeroCreate 16
                                         let mutable seenCount = 0
                                         let mutable p = extLenOff + 2
-                                        let mutable err : option<HandshakeCodecError> = None
+                                        let mutable err : option<HandshakeCodecError> = hsCodecErrNone
                                         let mutable hasSv13 = false
                                         let mutable hasKs = false
                                         let mutable selGroup = 0
@@ -2631,7 +2665,7 @@ module HandshakeCodec : gradeZero =
                     let seenExts : int array = Array.zeroCreate 16
                     let mutable seenCount = 0
                     let mutable p = 6
-                    let mutable err : option<HandshakeCodecError> = None
+                    let mutable err : option<HandshakeCodecError> = hsCodecErrNone
                     let mutable hasAlpn = false
                     let mutable alpnOff = 0
                     let mutable alpnLen = 0
@@ -2715,7 +2749,7 @@ module HandshakeCodec : gradeZero =
             Error HsInvalidOctet
         else
             // Outbound strict per-item admission (SAFESSL-ADL-04, SAFESSL-ADL-10)
-            let mutable sigErr : option<HandshakeCodecError> = None
+            let mutable sigErr : option<HandshakeCodecError> = hsCodecErrNone
             let mutable i = 0
             while i < sigCount && (match sigErr with | None -> true | Some _ -> false) do
                 match signatureSchemeFromWireCode opts sigAlgs.[i] with
@@ -2779,7 +2813,7 @@ module HandshakeCodec : gradeZero =
                         let mutable p = extLenOff + 2
                         let mutable sigOff = -1
                         let mutable sigLen = 0
-                        let mutable err : option<HandshakeCodecError> = None
+                        let mutable err : option<HandshakeCodecError> = hsCodecErrNone
                         while p < endMsg && (match err with | None -> true | Some _ -> false) do
                             if p + 4 > endMsg then err <- Some HsDecodeError
                             else
@@ -2899,7 +2933,7 @@ module HandshakeCodec : gradeZero =
                         let lens : int array = Array.zeroCreate MAX_CERT_ENTRIES
                         let mutable count = 0
                         let mutable p = listLenOff + 3
-                        let mutable err : option<HandshakeCodecError> = None
+                        let mutable err : option<HandshakeCodecError> = hsCodecErrNone
                         while p < endMsg && (match err with | None -> true | Some _ -> false) do
                             if p + 3 > endMsg then err <- Some HsDecodeError
                             else
@@ -3118,7 +3152,7 @@ module HandshakeCodec : gradeZero =
                             let seenExts : int array = Array.zeroCreate 16
                             let mutable seenCount = 0
                             let mutable ep = extLenOff + 2
-                            let mutable extErr : option<HandshakeCodecError> = None
+                            let mutable extErr : option<HandshakeCodecError> = hsCodecErrNone
                             while ep < endMsg && (match extErr with | None -> true | Some _ -> false) do
                                 if ep + 4 > endMsg then extErr <- Some HsDecodeError
                                 else
