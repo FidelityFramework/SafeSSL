@@ -2,7 +2,7 @@
 # SafeSSL#11 end-to-end verification gate:
 #   1. Regenerates Farscape export thin-shim from curated OpenSSL 3.5+ headers and checks zero drift
 #   2. Builds libcrypto.so.3 (PIC ELF + OPENSSL_3.0.0 version script) & libcrypto.a (deterministic archive)
-#   3. 01-test_symbol_presence: exact 191 versioned exports, 0 leaks, SONAME, NEEDED=libc.so.6, BIND_NOW, 0 TCP imports, .ver/.def/.exports parity
+#   3. 01-test_symbol_presence: exact 192 versioned exports, 0 leaks, SONAME, NEEDED=libc.so.6, BIND_NOW, 0 TCP imports, .ver/.def/.exports parity
 #   4. Compiles real ISO C11 consumer (-Wall -Wextra -Werror) dynamically (-lcrypto) AND statically (libcrypto.a)
 #   5. Runs live OpenSSL 4.1.1 oracle fixtures (ML-DSA-65 cert chain, P-256 cert refusal, CBC migration, HMAC, ML-DSA-65 cross-verify)
 #   6. Executes both dynamic and static C consumers covering 02-test_errstr, 30-test_evp*, 90-test_bio_*, 90-test_secmem, 90-test_threads, active snapshotting, opaque-handle safety
@@ -95,22 +95,22 @@ BZERO_CALLS="$(objdump -d build/libcrypto.so.3 | grep -c 'explicit_bzero' || tru
 BIND_NOW_OK="$(readelf -d build/libcrypto.so.3 | grep -c 'BIND_NOW' || true)"
 TCP_LEAK="$(nm -D build/libcrypto.so.3 | grep -cE ' (socket|connect|listen|bind|accept4|poll)@' || true)"
 
-check "$([[ "$EXP_CNT" -eq 191 ]] && echo 1 || echo 0)" "01-test_symbol_presence: exact 191 exported T symbols ($EXP_CNT)"
-check "$([[ "$NON_VER" -eq 0 && "$VER_300" -eq 175 && "$VER_SAFE" -eq 16 && "$SAFE_VER_EQ" -eq 1 ]] && echo 1 || echo 0)" "01-test_symbol_presence: exact ELF version split (175 OPENSSL_3.0.0 + 16 SAFESSL_1.0.0, set_eq=$SAFE_VER_EQ, unversioned=$NON_VER)"
-check "$([[ "$STATIC_EXP_CNT" -eq 191 && "$STATIC_ALL_CNT" -eq 191 && "$STATIC_LEAK" -eq 0 ]] && echo 1 || echo 0)" "01-test_symbol_presence: sealed libcrypto.a exposes exact 191 globals (T=$STATIC_EXP_CNT, all=$STATIC_ALL_CNT) & 0 clef_/__phg_ leaks ($STATIC_LEAK)"
+check "$([[ "$EXP_CNT" -eq 192 ]] && echo 1 || echo 0)" "01-test_symbol_presence: exact 192 exported T symbols ($EXP_CNT)"
+check "$([[ "$NON_VER" -eq 0 && "$VER_300" -eq 175 && "$VER_SAFE" -eq 17 && "$SAFE_VER_EQ" -eq 1 ]] && echo 1 || echo 0)" "01-test_symbol_presence: exact ELF version split (175 OPENSSL_3.0.0 + 17 SAFESSL_1.0.0, set_eq=$SAFE_VER_EQ, unversioned=$NON_VER)"
+check "$([[ "$STATIC_EXP_CNT" -eq 192 && "$STATIC_ALL_CNT" -eq 192 && "$STATIC_LEAK" -eq 0 ]] && echo 1 || echo 0)" "01-test_symbol_presence: sealed libcrypto.a exposes exact 192 globals (T=$STATIC_EXP_CNT, all=$STATIC_ALL_CNT) & 0 clef_/__phg_ leaks ($STATIC_LEAK)"
 check "$([[ "$INTERNAL_LEAK" -eq 0 ]] && echo 1 || echo 0)" "01-test_symbol_presence: zero leaked clef_/__phg_ symbols ($INTERNAL_LEAK)"
 check "$([[ "$RED_LEAK" -eq 0 ]] && echo 1 || echo 0)" "01-test_symbol_presence: Tier Red RSA/EC_KEY/DSA/ENGINE omitted ($RED_LEAK)"
 check "$([[ "$SONAME_OK" -eq 1 ]] && echo 1 || echo 0)" "01-test_symbol_presence: SONAME == libcrypto.so.3"
 check "$([[ "$NEEDED_CNT" -eq 1 && "$NEEDED_LIBC" -eq 1 ]] && echo 1 || echo 0)" "01-test_symbol_presence: single NEEDED=[libc.so.6] (zero .NET/OpenSSL)"
 check "$([[ "$BIND_NOW_OK" -ge 1 ]] && echo 1 || echo 0)" "01-test_symbol_presence: ELF hardened with BIND_NOW ($BIND_NOW_OK)"
 check "$([[ "$TCP_LEAK" -eq 0 ]] && echo 1 || echo 0)" "01-test_symbol_presence: CExport library reachability pruned all TCP imports ($TCP_LEAK)"
-check "$([[ "$VER_CNT" -eq 191 && "$DEF_CNT" -eq 191 && "$MACHO_CNT" -eq 191 ]] && echo 1 || echo 0)" "01-test_symbol_presence: .ver/.def/.exports parity == 191"
+check "$([[ "$VER_CNT" -eq 192 && "$DEF_CNT" -eq 192 && "$MACHO_CNT" -eq 192 ]] && echo 1 || echo 0)" "01-test_symbol_presence: .ver/.def/.exports parity == 192"
 nm -D --defined-only build/libcrypto.so.3 | awk '$2 == "T" { sub(/@@.*/, "", $3); print $3 }' | sort > "$WORK/syms_so.txt"
 grep -E '^        [A-Za-z0-9_]+;$' exports/libcrypto.ver | sed 's/^        //; s/;$//' | sort > "$WORK/syms_ver.txt"
 grep -E '^    [A-Za-z0-9_]+$' exports/libcrypto.def | sed 's/^    //' | sort > "$WORK/syms_def.txt"
 sed 's/^_//' exports/libcrypto.exports | sort > "$WORK/syms_macho.txt"
 check "$(cmp -s "$WORK/syms_so.txt" "$WORK/syms_ver.txt" && cmp -s "$WORK/syms_so.txt" "$WORK/syms_def.txt" && cmp -s "$WORK/syms_so.txt" "$WORK/syms_macho.txt" && echo 1 || echo 0)" \
-    "01-test_symbol_presence: exact 191-symbol set equality across ELF/.ver/.def/.exports"
+    "01-test_symbol_presence: exact 192-symbol set equality across ELF/.ver/.def/.exports"
 check "$([[ "$BZERO_CALLS" -ge 1 ]] && echo 1 || echo 0)" "01-test_symbol_presence: explicit_bzero volatile erasure present in ELF ($BZERO_CALLS)"
 
 # SafeSSL#44 item 1: Cross-library PKCS#8 / ASN.1 / PEM volatile erasure chain on BOTH build/libcrypto.so.3 AND build/libcrypto.a
@@ -156,7 +156,7 @@ check "$([[ "$LC_SO_DER_WIRE" -ge 1 && "$LC_A_DER_WIRE" -ge 1 && "$LC_SO_PEM_WIR
 
 # Full-scope Zone-A CAbi hygiene gate (Codex B1 + Claude B1):
 # 1. ZERO c_* externs, raw C memory helpers, static C-string address helpers, or Zone-B memory primitive entrypoints outside BoundaryMem.clef
-RAW_C_LEAKS="$(grep -rnE 'snapshotBytesFromC|writeBytesToC|writeViewToC|writeCStringToBuf|readCStringBounded|cStrLenBounded|readU32FromC|writeU32ToC|readU64FromC|writeU64ToC|readOsslParamEntry|readOsslParamUIntVal|readOsslParamStrVal|boundary[A-Z]|rodataStaticAlgNamePtr|fsMarshalStaticCStrPtr|impl_OPENSSL_cleanse|impl_CRYPTO_malloc|impl_CRYPTO_zalloc|impl_CRYPTO_free|impl_CRYPTO_clear_free|impl_CRYPTO_secure_|c_rodata_cstr_ptr|c_memcpy|c_explicit_bzero|c_strnlen|c_mmap|c_munmap|c_mprotect|c_sysconf|c_mlock|c_calloc|c_realloc|c_malloc|c_free|c_gettid|c_pthread_' src/CAbi/CAbi.clef src/CAbi/LibCryptoBio.clef src/CAbi/LibCryptoEvp.clef src/CAbi/LibCryptoPkeyX509.clef src/CAbi/LibCryptoCore.clef | wc -l || true)"
+RAW_C_LEAKS="$(grep -rnE 'snapshotBytesFromC|writeBytesToC|writeViewToC|writeCStringToBuf|readCStringBounded|cStrLenBounded|readU32FromC|writeU32ToC|readU64FromC|writeU64ToC|readOsslParamEntry|readOsslParamUIntVal|readOsslParamStrVal|boundary[A-Z]|rodataStaticAlgNamePtr|fsMarshalStaticCStrPtr|impl_OPENSSL_cleanse|impl_CRYPTO_malloc|impl_CRYPTO_zalloc|impl_CRYPTO_free|impl_CRYPTO_clear_free|impl_CRYPTO_secure_|c_rodata_cstr_ptr|c_memcpy|c_explicit_bzero|c_strnlen|c_mmap|c_munmap|c_mprotect|c_madvise|c_xpg_strerror_r|c_sysconf|c_mlock|c_calloc|c_realloc|c_malloc|c_free|c_gettid|c_pthread_' src/CAbi/CAbi.clef src/CAbi/LibCryptoBio.clef src/CAbi/LibCryptoEvp.clef src/CAbi/LibCryptoPkeyX509.clef src/CAbi/LibCryptoCore.clef | wc -l || true)"
 check "$([[ "$RAW_C_LEAKS" -eq 0 ]] && echo 1 || echo 0)" "Zone-A CAbi hygiene: zero raw C addresses, c_* externs, or Zone-B memory primitives outside BoundaryMem.clef ($RAW_C_LEAKS)"
 # 2. marshal_raw = true strictly restricted to Zone-B memory primitives (OPENSSL_cleanse + CRYPTO_{malloc,zalloc,free,clear_free} + CRYPTO_secure_*, exact 15)
 MARSHAL_RAW_TOTAL="$(grep -c 'marshal_raw = true' exports/libcrypto.farscape.toml || true)"
@@ -215,7 +215,7 @@ check "$([[ -x "$WORK/consumer_static" ]] && echo 1 || echo 0)" "ISO C11 consume
 
 DYN_OUT="$("$WORK/consumer_dyn" "$WORK")"
 echo "  dynamic: $DYN_OUT"
-check "$([[ "$DYN_OUT" == "cabi_libcrypto_consumer: passed=270, failed=0" ]] && echo 1 || echo 0)" "Dynamic libcrypto.so.3 consumer suite passed exact count ($DYN_OUT)"
+check "$([[ "$DYN_OUT" == "cabi_libcrypto_consumer: passed=278, failed=0" ]] && echo 1 || echo 0)" "Dynamic libcrypto.so.3 consumer suite passed exact count ($DYN_OUT)"
 
 # Cross-verify SafeSSL's ML-DSA-65 public key & signature with LIVE OpenSSL 4.1.1!
 printf 'abc' > "$WORK/abc.bin"
@@ -224,7 +224,7 @@ check "$([[ "$OSSL_VER_OK" -eq 1 ]] && echo 1 || echo 0)" "Live OpenSSL 4.1.1 pk
 
 STAT_OUT="$("$WORK/consumer_static" "$WORK")"
 echo "  static:  $STAT_OUT"
-check "$([[ "$STAT_OUT" == "cabi_libcrypto_consumer: passed=270, failed=0" ]] && echo 1 || echo 0)" "Static libcrypto.a consumer suite passed exact count ($STAT_OUT)"
+check "$([[ "$STAT_OUT" == "cabi_libcrypto_consumer: passed=278, failed=0" ]] && echo 1 || echo 0)" "Static libcrypto.a consumer suite passed exact count ($STAT_OUT)"
 
 # SafeSSL#44 + Composer#221: ASan + LSan zero-error / zero-leak gate on cabi_libcrypto_consumer (262/262)
 cc -std=c11 -Wall -Wextra -Werror -g -O1 -fsanitize=address,leak -fno-omit-frame-pointer -I"$ROOT_DIR/include" \
@@ -242,8 +242,8 @@ fi
 LC_ASAN_SUM="$(tail -n 1 "$WORK/libcrypto_asan_lsan.log" || true)"
 LC_ASAN_LEAKS="$(grep -cE '^(Direct|Indirect) leak' "$WORK/libcrypto_asan_lsan.log" || true)"
 echo "  asan+lsan: $LC_ASAN_SUM (rc=$LC_ASAN_RC, leak_groups=$LC_ASAN_LEAKS)"
-check "$([[ "$LC_ASAN_RC" -eq 0 && "$LC_ASAN_LEAKS" -eq 0 && "$LC_ASAN_SUM" == "cabi_libcrypto_consumer: passed=270, failed=0" ]] && echo 1 || echo 0)" \
-    "ASan+LSan libcrypto.a consumer passed exact 270/0 with 0 memory errors and EXACT 0 bytes leaked (rc=$LC_ASAN_RC, leak_groups=$LC_ASAN_LEAKS, Composer#221 + SafeSSL#44 + SafeSSL#54)"
+check "$([[ "$LC_ASAN_RC" -eq 0 && "$LC_ASAN_LEAKS" -eq 0 && "$LC_ASAN_SUM" == "cabi_libcrypto_consumer: passed=278, failed=0" ]] && echo 1 || echo 0)" \
+    "ASan+LSan libcrypto.a consumer passed exact 278/0 with 0 memory errors and EXACT 0 bytes leaked (rc=$LC_ASAN_RC, leak_groups=$LC_ASAN_LEAKS, Composer#221 + SafeSSL#44 + SafeSSL#54 + SafeSSL#55)"
 
 echo "=== 6. True binary drop-in (compiled & linked against stock OpenSSL 3.5 /usr/lib/libcrypto.so.3, swapped via LD_LIBRARY_PATH) ==="
 cc -std=c11 -Wall -Wextra -Werror \
@@ -335,12 +335,12 @@ cc -std=c11 -Wall -Wextra -Werror \
     -o "$WORK/secmem_guard_stat"
 SG_DYN_OUT="$("$WORK/secmem_guard_dyn")"
 echo "$SG_DYN_OUT"
-check "$(echo "$SG_DYN_OUT" | grep -qxF 'cabi_secmem_guard_probe: passed=10, failed=0' && echo 1 || echo 0)" \
-    "Dynamic libcrypto.so.3 secmem mprotect(PROT_NONE) read+write guards, /proc/self/maps teardown & RLIMIT_MEMLOCK=0 rc=2 probe passed (10/10)"
+check "$(echo "$SG_DYN_OUT" | grep -qxF 'cabi_secmem_guard_probe: passed=12, failed=0' && echo 1 || echo 0)" \
+    "Dynamic libcrypto.so.3 secmem mprotect(PROT_NONE) guards, smaps dd+wf, wipeonfork, teardown & RLIMIT_MEMLOCK=0 rc=2 probe passed (12/12)"
 SG_STAT_OUT="$("$WORK/secmem_guard_stat")"
 echo "$SG_STAT_OUT"
-check "$(echo "$SG_STAT_OUT" | grep -qxF 'cabi_secmem_guard_probe: passed=10, failed=0' && echo 1 || echo 0)" \
-    "Static sealed libcrypto.a secmem mprotect(PROT_NONE) read+write guards, /proc/self/maps teardown & RLIMIT_MEMLOCK=0 rc=2 probe passed (10/10)"
+check "$(echo "$SG_STAT_OUT" | grep -qxF 'cabi_secmem_guard_probe: passed=12, failed=0' && echo 1 || echo 0)" \
+    "Static sealed libcrypto.a secmem mprotect(PROT_NONE) guards, smaps dd+wf, wipeonfork, teardown & RLIMIT_MEMLOCK=0 rc=2 probe passed (12/12)"
 
 # Live LD_PRELOAD fault injection for BOTH mprotect(PROT_NONE) calls (gp1=call 1, gp2=call 2):
 # proves fail-closed return 0, initialized==0, exact munmap(mapBase, totalMapSz), and 0 residual VMA in /proc/self/maps
@@ -384,6 +384,18 @@ int mprotect(void *addr, size_t len, int prot) {
         }
     }
     return real_mprotect(addr, len, prot);
+}
+
+int madvise(void *addr, size_t len, int advice) {
+    static int (*real_madvise)(void *, size_t, int) = NULL;
+    if (!real_madvise) real_madvise = dlsym(RTLD_NEXT, "madvise");
+    const char *env = getenv("SAFESSL_FAIL_MADVISE_ADVICE");
+    int fail_adv = env ? atoi(env) : 0;
+    if (fail_adv > 0 && advice == fail_adv) {
+        errno = EINVAL;
+        return -1;
+    }
+    return real_madvise(addr, len, advice);
 }
 
 int munmap(void *addr, size_t len) {
@@ -654,6 +666,82 @@ echo "  repeated reclaim fault: $REP_OUT"
 check "$([[ "$REP_OUT" == "init1=0 mmaps1=1 init2=0 mmaps2=1 done1=0 gone_mid=0 done2=1 inited=0 mm=1 gone_end=1" ]] && echo 1 || echo 0)" \
     "Repeated LD_PRELOAD munmap failures (count=3): secmemInit refuses second mmap & secmemDone retains ownership until 4th munmap succeeds"
 
+# SafeSSL#55: Live LD_PRELOAD madvise(MADV_DONTDUMP=16) and madvise(MADV_WIPEONFORK=18) fault injection ->
+# both return OpenSSL rc=2 (initialized=1, unaffected advisory still set in /proc/self/smaps, clean full-span teardown)
+cat > "$WORK/madvise_fault_probe.c" << 'EOF'
+#define _POSIX_C_SOURCE 200809L
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <openssl/crypto.h>
+static int smaps_has_vmflag(uintptr_t addr, size_t len, const char *flag) {
+    FILE *f = fopen("/proc/self/smaps", "r");
+    if (!f) return -1;
+    char line[512];
+    int in_vma = 0, found = 0;
+    uintptr_t end = addr + len;
+    size_t flen = strlen(flag);
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long long lo = 0, hi = 0;
+        char perms[8] = {0};
+        if (sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) == 3 && strlen(perms) == 4 && strchr(line, '-') != NULL) {
+            in_vma = ((uintptr_t)lo <= addr && (uintptr_t)hi >= end) ? 1 : 0;
+        } else if (in_vma && strncmp(line, "VmFlags:", 8) == 0) {
+            const char *p = line + 8;
+            while (*p) {
+                while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+                if (!*p) break;
+                const char *tok = p;
+                while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+                if ((size_t)(p - tok) == flen && memcmp(tok, flag, flen) == 0) { found = 1; break; }
+            }
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+static int maps_unmapped(uintptr_t lo, uintptr_t hi) {
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f || lo == 0 || hi <= lo) return 0;
+    char line[512];
+    int overlap = 0;
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long long a = 0, b = 0;
+        if (sscanf(line, "%llx-%llx", &a, &b) == 2) {
+            if ((uintptr_t)a < hi && (uintptr_t)b > lo) { overlap = 1; break; }
+        }
+    }
+    fclose(f);
+    return overlap ? 0 : 1;
+}
+int main(void) {
+    uintptr_t (*get_lo)(void) = dlsym(RTLD_DEFAULT, "safessl_test_get_last_mmap_lo");
+    uintptr_t (*get_hi)(void) = dlsym(RTLD_DEFAULT, "safessl_test_get_last_mmap_hi");
+    int rc = CRYPTO_secure_malloc_init(65536, 16);
+    int inited = CRYPTO_secure_malloc_initialized();
+    unsigned char *p = (unsigned char *)CRYPTO_secure_malloc(16, __FILE__, __LINE__);
+    int has_dd = p ? smaps_has_vmflag((uintptr_t)p, 65536U, "dd") : -1;
+    int has_wf = p ? smaps_has_vmflag((uintptr_t)p, 65536U, "wf") : -1;
+    if (p) CRYPTO_secure_clear_free(p, 16, __FILE__, __LINE__);
+    uintptr_t lo = get_lo ? get_lo() : 0;
+    uintptr_t hi = get_hi ? get_hi() : 0;
+    int done = CRYPTO_secure_malloc_done();
+    int gone = maps_unmapped(lo, hi);
+    printf("rc=%d inited=%d dd=%d wf=%d done=%d gone=%d\n", rc, inited, has_dd, has_wf, done, gone);
+    return (rc == 2 && inited == 1 && done == 1 && gone == 1) ? 0 : 1;
+}
+EOF
+cc -std=c11 -Wall -Wextra -Werror -I"$ROOT_DIR/include" "$WORK/madvise_fault_probe.c" \
+    -L"$ROOT_DIR/build" -Wl,-rpath,"$ROOT_DIR/build" -lcrypto -ldl -o "$WORK/madvise_fault_probe"
+MADV_DD_OUT="$(SAFESSL_FAIL_MADVISE_ADVICE=16 LD_PRELOAD="$WORK/fail_mprotect.so" "$WORK/madvise_fault_probe")"
+MADV_WF_OUT="$(SAFESSL_FAIL_MADVISE_ADVICE=18 LD_PRELOAD="$WORK/fail_mprotect.so" "$WORK/madvise_fault_probe")"
+echo "  madvise fault MADV_DONTDUMP:   $MADV_DD_OUT"
+echo "  madvise fault MADV_WIPEONFORK: $MADV_WF_OUT"
+check "$([[ "$MADV_DD_OUT" == "rc=2 inited=1 dd=0 wf=1 done=1 gone=1" && "$MADV_WF_OUT" == "rc=2 inited=1 dd=1 wf=0 done=1 gone=1" ]] && echo 1 || echo 0)" \
+    "SafeSSL#55: LD_PRELOAD madvise(MADV_DONTDUMP/MADV_WIPEONFORK) failures each return rc=2 with isolated VmFlags (dd/wf) and clean full-span teardown"
+
 cat > "$WORK/evp_nodig_diff.c" << 'EOF'
 #include <stdio.h>
 #include <openssl/evp.h>
@@ -665,10 +753,18 @@ static void probe_one(const char *tag, int r) {
 }
 static void probe_pack(const char *tag, int lib, int reason) {
     unsigned long e = ERR_PACK(lib, 0, reason);
+    const char *ls = ERR_lib_error_string(e);
     const char *s = ERR_reason_error_string(e);
     char buf[160];
     ERR_error_string_n(e, buf, sizeof(buf));
-    printf("%s:reason=%s|full=%s\n", tag, s ? s : "(null)", buf);
+    printf("%s:lib=%s|reason=%s|full=%s\n", tag, ls ? ls : "(null)", s ? s : "(null)", buf);
+}
+static void probe_raw(const char *tag, unsigned long e) {
+    const char *ls = ERR_lib_error_string(e);
+    const char *s = ERR_reason_error_string(e);
+    char buf[160];
+    ERR_error_string_n(e, buf, sizeof(buf));
+    printf("%s:lib=%s|reason=%s|full=%s\n", tag, ls ? ls : "(null)", s ? s : "(null)", buf);
 }
 int main(void) {
     /* Independent fresh and reset contexts for EVP_DigestInit_ex vs EVP_DigestInit_ex2 */
@@ -694,7 +790,9 @@ int main(void) {
     probe_one("reset_ex2", EVP_DigestInit_ex2(c4, NULL, NULL));
     EVP_MD_CTX_free(c4);
 
-    /* Cross-library qualification of reason 139 across all declared libs: EVP/X509/CRYPTO/SSL/BIO/RAND/CMS */
+    /* Cross-library qualification across ALL 9 declared ERR_LIB_* libraries + lib=0/99/200 + common 264/265 + ERR_SYSTEM_FLAG */
+    probe_pack("pack_none_139", ERR_LIB_NONE, 139);
+    probe_pack("pack_sys_139", ERR_LIB_SYS, 139);
     probe_pack("pack_evp_139", ERR_LIB_EVP, 139);
     probe_pack("pack_x509_139", ERR_LIB_X509, 139);
     probe_pack("pack_crypto_139", ERR_LIB_CRYPTO, 139);
@@ -702,9 +800,32 @@ int main(void) {
     probe_pack("pack_bio_139", ERR_LIB_BIO, 139);
     probe_pack("pack_rand_139", ERR_LIB_RAND, 139);
     probe_pack("pack_cms_139", ERR_LIB_CMS, 139);
-    /* Short-buffer (32B) + exact-fit OpenSSL 3.5 boundaries (EVP 55/56/57, CRYPTO 54/55, RAND 67/68, CMS 45/46, flagged 0x0784008B 54/55/160) */
+    probe_pack("pack_lib0_139", 0, 139);
+    probe_pack("pack_lib99_139", 99, 139);
+    probe_pack("pack_lib200_139", 200, 139);
+    probe_pack("pack_crypto_264", ERR_LIB_CRYPTO, ERR_R_INVALID_PROVIDER_FUNCTIONS);
+    probe_pack("pack_crypto_265", ERR_LIB_CRYPTO, ERR_R_INTERRUPTED_OR_CANCELLED);
+    probe_pack("pack_evp_264", ERR_LIB_EVP, ERR_R_INVALID_PROVIDER_FUNCTIONS);
+    probe_pack("pack_evp_265", ERR_LIB_EVP, ERR_R_INTERRUPTED_OR_CANCELLED);
+    probe_pack("pack_none_264", ERR_LIB_NONE, ERR_R_INVALID_PROVIDER_FUNCTIONS);
+    probe_pack("pack_sys_264", ERR_LIB_SYS, ERR_R_INVALID_PROVIDER_FUNCTIONS);
+    probe_pack("pack_lib99_264", 99, ERR_R_INVALID_PROVIDER_FUNCTIONS);
+    probe_pack("pack_lib99_265", 99, ERR_R_INTERRUPTED_OR_CANCELLED);
+    probe_pack("pack_264_badflag", ERR_LIB_CRYPTO, 264 | ERR_RFLAG_COMMON);
+    probe_pack("pack_265_badflag", ERR_LIB_CRYPTO, 265 | ERR_R_FATAL);
+    probe_raw("raw_sysflag_264", ERR_SYSTEM_FLAG | (unsigned long)ERR_R_INVALID_PROVIDER_FUNCTIONS);
+    probe_raw("raw_sysflag_265", ERR_SYSTEM_FLAG | (unsigned long)ERR_R_INTERRUPTED_OR_CANCELLED);
+    probe_raw("raw_sys_eacces", ERR_SYSTEM_FLAG | 13UL);
+    probe_raw("raw_sys_enoent", ERR_SYSTEM_FLAG | 2UL);
+    probe_raw("raw_sys_eacces_flag", ERR_SYSTEM_FLAG | 13UL | (unsigned long)ERR_RFLAG_FATAL);
+    probe_raw("raw_sys_hi24", ERR_SYSTEM_FLAG | 0x01000001UL);
+    probe_raw("raw_sys_hi24_flag", ERR_SYSTEM_FLAG | 0x01040001UL);
+    probe_raw("raw_sys_max", 0xFFFFFFFFUL);
+    /* Short-buffer (32B) + exact-fit OpenSSL 3.5 boundaries across declared, system & unknown libs */
     char s32_evp[32], s32_crypto[32], f55[55], f56[56], f57[57], c54[54], c55[55];
     char r67[67], r68[68], m45[45], m46[46], cf54[54], cf55[55], cf160[160];
+    char n44[44], n45[45], nf44[44], nf45[45], sy43[43], sy44[44], u36[36], u37[37], p69[69], p70[70], q67[67], q68[68];
+    char ea49[49], ea50[50], en57[57], en58[58], hi48[48], hi49[49];
     ERR_error_string_n(ERR_PACK(ERR_LIB_EVP, 0, 139), s32_evp, sizeof(s32_evp));
     ERR_error_string_n(ERR_PACK(ERR_LIB_CRYPTO, 0, 139), s32_crypto, sizeof(s32_crypto));
     ERR_error_string_n(ERR_PACK(ERR_LIB_EVP, 0, 139), f55, sizeof(f55));
@@ -720,23 +841,50 @@ int main(void) {
     ERR_error_string_n(ef, cf54, sizeof(cf54));
     ERR_error_string_n(ef, cf55, sizeof(cf55));
     ERR_error_string_n(ef, cf160, sizeof(cf160));
-    printf("short32_evp=%s\nshort32_crypto=%s\nfit55_evp=%s\nfit56_evp=%s\nfit57_evp=%s\nfit54_crypto=%s\nfit55_crypto=%s\nfit67_rand=%s\nfit68_rand=%s\nfit45_cms=%s\nfit46_cms=%s\ncflag54=%s\ncflag55=%s\ncflag160=%s\n",
-           s32_evp, s32_crypto, f55, f56, f57, c54, c55, r67, r68, m45, m46, cf54, cf55, cf160);
+    ERR_error_string_n(ERR_PACK(ERR_LIB_NONE, 0, 139), n44, sizeof(n44));
+    ERR_error_string_n(ERR_PACK(ERR_LIB_NONE, 0, 139), n45, sizeof(n45));
+    ERR_error_string_n(ERR_PACK(ERR_LIB_NONE, 0, 139 | ERR_RFLAG_FATAL), nf44, sizeof(nf44));
+    ERR_error_string_n(ERR_PACK(ERR_LIB_NONE, 0, 139 | ERR_RFLAG_FATAL), nf45, sizeof(nf45));
+    ERR_error_string_n(ERR_PACK(ERR_LIB_SYS, 0, 139), sy43, sizeof(sy43));
+    ERR_error_string_n(ERR_PACK(ERR_LIB_SYS, 0, 139), sy44, sizeof(sy44));
+    ERR_error_string_n(ERR_PACK(99, 0, 139), u36, sizeof(u36));
+    ERR_error_string_n(ERR_PACK(99, 0, 139), u37, sizeof(u37));
+    ERR_error_string_n(ERR_PACK(ERR_LIB_CRYPTO, 0, ERR_R_INVALID_PROVIDER_FUNCTIONS), p69, sizeof(p69));
+    ERR_error_string_n(ERR_PACK(ERR_LIB_CRYPTO, 0, ERR_R_INVALID_PROVIDER_FUNCTIONS), p70, sizeof(p70));
+    ERR_error_string_n(ERR_PACK(ERR_LIB_CRYPTO, 0, ERR_R_INTERRUPTED_OR_CANCELLED), q67, sizeof(q67));
+    ERR_error_string_n(ERR_PACK(ERR_LIB_CRYPTO, 0, ERR_R_INTERRUPTED_OR_CANCELLED), q68, sizeof(q68));
+    ERR_error_string_n(ERR_SYSTEM_FLAG | 13UL, ea49, sizeof(ea49));
+    ERR_error_string_n(ERR_SYSTEM_FLAG | 13UL, ea50, sizeof(ea50));
+    ERR_error_string_n(ERR_SYSTEM_FLAG | 2UL, en57, sizeof(en57));
+    ERR_error_string_n(ERR_SYSTEM_FLAG | 2UL, en58, sizeof(en58));
+    ERR_error_string_n(ERR_SYSTEM_FLAG | 0x01000001UL, hi48, sizeof(hi48));
+    ERR_error_string_n(ERR_SYSTEM_FLAG | 0x01000001UL, hi49, sizeof(hi49));
+    printf("short32_evp=%s\nshort32_crypto=%s\nfit55_evp=%s\nfit56_evp=%s\nfit57_evp=%s\nfit54_crypto=%s\nfit55_crypto=%s\nfit67_rand=%s\nfit68_rand=%s\nfit45_cms=%s\nfit46_cms=%s\ncflag54=%s\ncflag55=%s\ncflag160=%s\nnone44=%s\nnone45=%s\nnonef44=%s\nnonef45=%s\nsys43=%s\nsys44=%s\nunk36=%s\nunk37=%s\np264_69=%s\np264_70=%s\np265_67=%s\np265_68=%s\nea49=%s\nea50=%s\nen57=%s\nen58=%s\nhi48=%s\nhi49=%s\n",
+           s32_evp, s32_crypto, f55, f56, f57, c54, c55, r67, r68, m45, m46, cf54, cf55, cf160,
+           n44, n45, nf44, nf45, sy43, sy44, u36, u37, p69, p70, q67, q68,
+           ea49, ea50, en57, en58, hi48, hi49);
     return 0;
 }
 EOF
 cc -std=c11 -Wall -Wextra -Werror -I/usr/include/openssl-3 "$WORK/evp_nodig_diff.c" /usr/lib/libcrypto.so.3 -o "$WORK/evp_nodig_diff"
-NODIG_STOCK="$("$WORK/evp_nodig_diff")"
-NODIG_SAFE="$(LD_LIBRARY_PATH="$ROOT_DIR/build" "$WORK/evp_nodig_diff")"
+NODIG_STOCK="$(LC_ALL=C "$WORK/evp_nodig_diff")"
+NODIG_SAFE="$(LC_ALL=C LD_LIBRARY_PATH="$ROOT_DIR/build" "$WORK/evp_nodig_diff")"
 echo "  evp_nodig stock:   $(echo "$NODIG_STOCK" | tr '\n' ' ')"
 echo "  evp_nodig safessl: $(echo "$NODIG_SAFE" | tr '\n' ' ')"
 check "$(echo "$NODIG_STOCK" | grep -qxF 'fresh_ex:ret=0 lib=6 reason=139 str=no digest set' && \
     echo "$NODIG_STOCK" | grep -qxF 'fresh_ex2:ret=0 lib=6 reason=139 str=no digest set' && \
     echo "$NODIG_STOCK" | grep -qxF 'reset_ex:ret=0 lib=6 reason=139 str=no digest set' && \
     echo "$NODIG_STOCK" | grep -qxF 'reset_ex2:ret=0 lib=6 reason=139 str=no digest set' && \
-    echo "$NODIG_STOCK" | grep -qxF 'pack_crypto_139:reason=(null)|full=error:0780008B:common libcrypto routines::reason(139)' && \
+    echo "$NODIG_STOCK" | grep -qxF 'pack_none_139:lib=unknown library|reason=(null)|full=error:0080008B:unknown library::reason(139)' && \
+    echo "$NODIG_STOCK" | grep -qxF 'pack_crypto_264:lib=common libcrypto routines|reason=invalid provider functions|full=error:078C0108:common libcrypto routines::invalid provider functions' && \
+    echo "$NODIG_STOCK" | grep -qxF 'pack_crypto_265:lib=common libcrypto routines|reason=interrupted or cancelled|full=error:07880109:common libcrypto routines::interrupted or cancelled' && \
+    echo "$NODIG_STOCK" | grep -qxF 'pack_lib99_139:lib=(null)|reason=(null)|full=error:3180008B:lib(99)::reason(139)' && \
+    echo "$NODIG_STOCK" | grep -qxF 'raw_sys_eacces:lib=system library|reason=(null)|full=error:8000000D:system library::Permission denied' && \
+    echo "$NODIG_STOCK" | grep -qxF 'raw_sys_hi24:lib=system library|reason=(null)|full=error:81000001:system library::reason(16777217)' && \
+    echo "$NODIG_STOCK" | grep -qxF 'ea49=err:8000000d:2:0:d' && \
+    echo "$NODIG_STOCK" | grep -qxF 'ea50=error:8000000D:system library::Permission denied' && \
     [[ "$NODIG_SAFE" == "$NODIG_STOCK" ]] && echo 1 || echo 0)" \
-    "Differential EVP_DigestInit_ex/ex2 (independent fresh & reset ctxs) + cross-library reason 139 (EVP/X509/CRYPTO/BIO) matches stock OpenSSL 3.5 byte-exact"
+    "Differential EVP_DigestInit_ex/ex2 + ALL 9 ERR_LIB_* + unknown lib(N) + common 264/265 + ERR_SYSTEM_FLAG strerror_r/high-bit matches stock OpenSSL 3.5 byte-exact"
 
 echo "=== 7. Fail-closed Composer .fbare manifest rejection controls (status + CCS8424 + exact reason + no output) ==="
 run_fbare_neg() {

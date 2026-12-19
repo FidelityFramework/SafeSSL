@@ -19,7 +19,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FARSCAPE_BIN="${FARSCAPE_BIN:-/home/hhh/repos/Farscape/clef/build/Farscape}"
 OSSL_BIN="${OSSL_BIN:-$(command -v openssl)}"
 LOG_DIR="${SAFESSL_ORACLE_LOG_DIR:-}"
-EXPECTED_CONSUMER_PASSES=250
+EXPECTED_CONSUMER_PASSES=254
 
 PASS=0
 FAIL=0
@@ -143,7 +143,7 @@ check "$([[ "$EXP_CNT" -eq 74 ]] && echo 1 || echo 0)" "libssl.so.3: exact 74 ex
 check "$([[ "$NON_VER" -eq 0 && "$VER_300" -eq 59 && "$VER_320" -eq 1 && "$VER_SAFE" -eq 14 && "$SSL_SAFE_VER_EQ" -eq 1 && "$SSL_VERNEED_SAFE" -ge 1 && "$SSL_IMP_SAFE" -ge 1 ]] && echo 1 || echo 0)" "libssl.so.3: exact ELF versions (59 OPENSSL_3.0.0 + SSL_is_quic@@OPENSSL_3.2.0 + 14 SAFESSL_1.0.0, set_eq=$SSL_SAFE_VER_EQ, verneed_safe=$SSL_VERNEED_SAFE, imp_safe=$SSL_IMP_SAFE, unversioned=$NON_VER)"
 check "$([[ "$INTERNAL_LEAK" -eq 0 ]] && echo 1 || echo 0)" "libssl.so.3: zero leaked clef_/__phg_ symbols ($INTERNAL_LEAK)"
 check "$([[ "$STATIC_EXP_CNT" -eq 74 && "$STATIC_ALL_CNT" -eq 74 && "$STATIC_LEAK" -eq 0 ]] && echo 1 || echo 0)" "libssl.a: sealed static archive exposes exact 74 globals (T=$STATIC_EXP_CNT, all=$STATIC_ALL_CNT) & 0 leaks ($STATIC_LEAK)"
-check "$([[ "$CRYPTO_STATIC_EXP_CNT" -eq 191 && "$CRYPTO_STATIC_ALL_CNT" -eq 191 && "$CRYPTO_STATIC_LEAK" -eq 0 ]] && echo 1 || echo 0)" "libcrypto.a: sealed static archive exposes exact 191 globals (T=$CRYPTO_STATIC_EXP_CNT, all=$CRYPTO_STATIC_ALL_CNT) & 0 leaks ($CRYPTO_STATIC_LEAK)"
+check "$([[ "$CRYPTO_STATIC_EXP_CNT" -eq 192 && "$CRYPTO_STATIC_ALL_CNT" -eq 192 && "$CRYPTO_STATIC_LEAK" -eq 0 ]] && echo 1 || echo 0)" "libcrypto.a: sealed static archive exposes exact 192 globals (T=$CRYPTO_STATIC_EXP_CNT, all=$CRYPTO_STATIC_ALL_CNT) & 0 leaks ($CRYPTO_STATIC_LEAK)"
 check "$([[ "$SONAME_OK" -eq 1 ]] && echo 1 || echo 0)" "libssl.so.3: SONAME == libssl.so.3"
 check "$([[ "$NEEDED_CNT" -eq 2 && "$NEEDED_CRYPTO" -eq 1 && "$NEEDED_LIBC" -eq 1 ]] && echo 1 || echo 0)" "libssl.so.3: exact NEEDED=[libcrypto.so.3, libc.so.6]"
 check "$([[ "$BIND_NOW_OK" -ge 1 ]] && echo 1 || echo 0)" "libssl.so.3: ELF hardened with BIND_NOW ($BIND_NOW_OK)"
@@ -509,6 +509,61 @@ check "$([[ "$SAFESSL_RC" -eq 0 ]] && grep -q 'UPSTREAM_LIBSSL_DROPIN_PASS' "$WO
     "EXACT SAME unmodified ELF binary passes via LD_LIBRARY_PATH on SafeSSL libssl.so.3 + libcrypto.so.3"
 check "$(echo "$LDD_SSL" | grep -q "$ROOT_DIR/build/libssl.so.3" && echo "$LDD_CRYPTO" | grep -q "$ROOT_DIR/build/libcrypto.so.3" && echo 1 || echo 0)" \
     "ldd confirms zero-recompile binary resolved BOTH libssl.so.3 and libcrypto.so.3 from SafeSSL build/"
+
+# SafeSSL#55: Differential pre-SSL_CTX_new / SSL_CTX_new(NULL) / post-SSL_CTX_new SSL_R_UNKNOWN_COMMAND parity against stock OpenSSL 3.5.10
+cat > "$WORK/ssl_errstr_diff.c" << 'EOF'
+#include <stdio.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/ssl.h>
+static void dump(const char *tag, unsigned long e) {
+    const char *ls = ERR_lib_error_string(e);
+    const char *rs = ERR_reason_error_string(e);
+    char b41[41], b42[42], b45[45], b46[46];
+    ERR_error_string_n(e, b41, sizeof(b41));
+    ERR_error_string_n(e, b42, sizeof(b42));
+    ERR_error_string_n(e, b45, sizeof(b45));
+    ERR_error_string_n(e, b46, sizeof(b46));
+    printf("%s:lib=%s|rsn=%s|b41=%s|b42=%s|b45=%s|b46=%s\n",
+           tag, ls ? ls : "(null)", rs ? rs : "(null)", b41, b42, b45, b46);
+}
+int main(void) {
+    /* Trigger libcrypto string loading first (just like EVP_DigestInit_ex2(ctx, NULL, NULL)), BEFORE libssl init */
+    EVP_MD_CTX *mc = EVP_MD_CTX_new();
+    (void)EVP_DigestInit_ex2(mc, NULL, NULL);
+    (void)ERR_get_error();
+    EVP_MD_CTX_free(mc);
+
+    unsigned long e_ssl = ERR_PACK(ERR_LIB_SSL, 0, 139);
+    unsigned long e_ssl_flag = ERR_PACK(ERR_LIB_SSL, 0, 139 | ERR_RFLAG_FATAL);
+    dump("pre_init", e_ssl);
+
+    SSL_CTX *bad = SSL_CTX_new(NULL);
+    printf("null_ctx=%d\n", bad == NULL ? 1 : 0);
+    ERR_clear_error();
+    dump("after_null_ctx", e_ssl);
+
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    printf("valid_ctx=%d\n", ctx != NULL ? 1 : 0);
+    dump("post_init", e_ssl);
+    dump("post_init_flag", e_ssl_flag);
+    if (ctx) SSL_CTX_free(ctx);
+    return 0;
+}
+EOF
+cc -std=c11 -Wall -Wextra -Werror -O2 -I/usr/include/openssl-3 \
+    "$WORK/ssl_errstr_diff.c" -L/usr/lib/openssl-3 -lssl -lcrypto \
+    -o "$WORK/ssl_errstr_diff"
+SSL_ERR_STOCK="$("$WORK/ssl_errstr_diff")"
+SSL_ERR_SAFE="$(LD_LIBRARY_PATH="$ROOT_DIR/build" "$WORK/ssl_errstr_diff")"
+echo "  ssl_errstr stock:   $(echo "$SSL_ERR_STOCK" | tr '\n' ' ')"
+echo "  ssl_errstr safessl: $(echo "$SSL_ERR_SAFE" | tr '\n' ' ')"
+check "$(echo "$SSL_ERR_STOCK" | grep -q '^pre_init:lib=SSL routines|rsn=(null)|' && \
+    echo "$SSL_ERR_STOCK" | grep -q '^after_null_ctx:lib=SSL routines|rsn=(null)|' && \
+    echo "$SSL_ERR_STOCK" | grep -q '^post_init:lib=SSL routines|rsn=unknown command|' && \
+    echo "$SSL_ERR_STOCK" | grep -q '^post_init_flag:lib=SSL routines|rsn=(null)|' && \
+    [[ "$SSL_ERR_SAFE" == "$SSL_ERR_STOCK" ]] && echo 1 || echo 0)" \
+    "SafeSSL#55: Differential pre/null/post-SSL_CTX_new SSL_R_UNKNOWN_COMMAND (0x0A00008B & 0x0A04008B) matches stock OpenSSL 3.5 byte-exact"
 
 echo "=== 8. Live LD_PRELOAD CLOCK_MONOTONIC exact-reason single-queue fault injection ==="
 set +e

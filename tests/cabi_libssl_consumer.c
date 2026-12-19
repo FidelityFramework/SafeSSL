@@ -112,6 +112,52 @@ static int dummy_verify_cb(int preverify_ok, X509_STORE_CTX *ctx) {
 }
 
 /* =========================================================================
+ * Test 0: SafeSSL#55 pre/post-SSL_CTX_new SSL_R_UNKNOWN_COMMAND loading
+ * ========================================================================= */
+static void test_ssl_errstr_loading(void) {
+    printf("=== Test 0: SafeSSL#55 SSL_R_UNKNOWN_COMMAND pre/post-SSL_CTX_new ===\n");
+    unsigned long e_ssl = (((unsigned long)ERR_LIB_SSL & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | 139UL;
+    unsigned long e_ssl_flag = e_ssl | (unsigned long)ERR_RFLAG_FATAL;
+    char pre41[41], pre42[42];
+    ERR_error_string_n(e_ssl, pre41, sizeof(pre41));
+    ERR_error_string_n(e_ssl, pre42, sizeof(pre42));
+    check(ERR_reason_error_string(e_ssl) == NULL &&
+          strcmp(pre41, "err:a00008b:14:0:8b") == 0 &&
+          strcmp(pre42, "error:0A00008B:SSL routines::reason(139)") == 0,
+          "SafeSSL#55: pre-SSL_CTX_new 0x0A00008B returns NULL / reason(139) (41B/42B)");
+
+    SSL_CTX *bad = SSL_CTX_new(NULL);
+    char null42[42];
+    ERR_error_string_n(e_ssl, null42, sizeof(null42));
+    check(bad == NULL &&
+          ERR_reason_error_string(e_ssl) == NULL &&
+          strcmp(null42, "error:0A00008B:SSL routines::reason(139)") == 0,
+          "SafeSSL#55: failed SSL_CTX_new(NULL) leaves SSL error strings unloaded (NULL / reason(139))");
+    drain_errors();
+
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    char post45[45], post46[46];
+    ERR_error_string_n(e_ssl, post45, sizeof(post45));
+    ERR_error_string_n(e_ssl, post46, sizeof(post46));
+    const char *post_rsn = ERR_reason_error_string(e_ssl);
+    check(ctx != NULL &&
+          post_rsn != NULL && strcmp(post_rsn, "unknown command") == 0 &&
+          strcmp(post45, "err:a00008b:14:0:8b") == 0 &&
+          strcmp(post46, "error:0A00008B:SSL routines::unknown command") == 0,
+          "SafeSSL#55: post-SSL_CTX_new 0x0A00008B loads unknown command (45B/46B exact-fit)");
+
+    char fl41[41], fl42[42];
+    ERR_error_string_n(e_ssl_flag, fl41, sizeof(fl41));
+    ERR_error_string_n(e_ssl_flag, fl42, sizeof(fl42));
+    check(ERR_reason_error_string(e_ssl_flag) == NULL &&
+          strcmp(fl41, "err:a04008b:14:0:4008b") == 0 &&
+          strcmp(fl42, "error:0A04008B:SSL routines::reason(139)") == 0,
+          "SafeSSL#55: post-SSL_CTX_new flagged 0x0A04008B stays NULL / reason(139) (41B/42B)");
+
+    if (ctx) SSL_CTX_free(ctx);
+}
+
+/* =========================================================================
  * Test 1: Policy, TLS 1.3-Only Enforcement & Classical Downgrade Refusal
  * ========================================================================= */
 static void test_policy_and_downgrade_refusal(const char *p256_cert, const char *srv_cert, const char *srv_key, const char *other_key) {
@@ -2208,6 +2254,7 @@ int main(int argc, char **argv) {
     const char *cli_key = argv[5];
     const char *p256_cert = argv[6];
 
+    test_ssl_errstr_loading();
     test_policy_and_downgrade_refusal(p256_cert, srv_chain, srv_key, cli_key);
     test_handle_safety_and_callback_poison(ca_pem, srv_chain, srv_key, p256_cert);
     test_mutual_bio_handshake(ca_pem, srv_chain, srv_key, cli_cert, cli_key);

@@ -2067,6 +2067,147 @@ int main(int argc, char **argv) {
                 check(strcmp(cf54, "err:784008b:f:0:4008b") == 0 &&
                       strcmp(cf55, "error:0784008B:common libcrypto routines::reason(139)") == 0,
                       "SafeSSL#54: flagged CRYPTO 0x0784008B strips ERR_RFLAGS in decimal reason(139) while keeping 4008b in compact hex");
+
+                /* SafeSSL#55: OpenSSL 3.5 errstr table parity (ERR_LIB_NONE, ERR_LIB_SYS, common 264/265, unknown lib(N), pre-init SSL 139) */
+                unsigned long e_none = (((unsigned long)ERR_LIB_NONE & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | 139UL;
+                unsigned long e_none_f = e_none | (unsigned long)ERR_RFLAG_FATAL;
+                char n44[44], n45[45], nf44[44], nf45[45];
+                ERR_error_string_n(e_none, n44, sizeof(n44));
+                ERR_error_string_n(e_none, n45, sizeof(n45));
+                ERR_error_string_n(e_none_f, nf44, sizeof(nf44));
+                ERR_error_string_n(e_none_f, nf45, sizeof(nf45));
+                check(ERR_lib_error_string(e_none) != NULL &&
+                      strcmp(ERR_lib_error_string(e_none), "unknown library") == 0 &&
+                      ERR_reason_error_string(e_none) == NULL &&
+                      strcmp(n44, "err:80008b:1:0:8b") == 0 &&
+                      strcmp(n45, "error:0080008B:unknown library::reason(139)") == 0 &&
+                      strcmp(nf44, "err:84008b:1:0:4008b") == 0 &&
+                      strcmp(nf45, "error:0084008B:unknown library::reason(139)") == 0,
+                      "SafeSSL#55: ERR_LIB_NONE -> unknown library with exact-fit 44B/45B parity (0x0080008B & 0x0084008B)");
+
+                unsigned long e_sys = (((unsigned long)ERR_LIB_SYS & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | 139UL;
+                unsigned long e_sys_flag264 = ERR_SYSTEM_FLAG | (unsigned long)ERR_R_INVALID_PROVIDER_FUNCTIONS;
+                char sy43[43], sy44[44], syf[160];
+                ERR_error_string_n(e_sys, sy43, sizeof(sy43));
+                ERR_error_string_n(e_sys, sy44, sizeof(sy44));
+                ERR_error_string_n(e_sys_flag264, syf, sizeof(syf));
+                check(ERR_lib_error_string(e_sys) != NULL &&
+                      strcmp(ERR_lib_error_string(e_sys), "system library") == 0 &&
+                      ERR_reason_error_string(e_sys) == NULL &&
+                      strcmp(sy43, "err:100008b:2:0:8b") == 0 &&
+                      strcmp(sy44, "error:0100008B:system library::reason(139)") == 0 &&
+                      ERR_reason_error_string(e_sys_flag264) == NULL &&
+                      strcmp(syf, "error:800C0108:system library::reason(264)") == 0,
+                      "SafeSSL#55: ERR_LIB_SYS exact-fit 43B/44B & ERR_SYSTEM_FLAG suppresses common-reason lookup");
+
+                unsigned long e_c264 = (((unsigned long)ERR_LIB_CRYPTO & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | (unsigned long)ERR_R_INVALID_PROVIDER_FUNCTIONS;
+                unsigned long e_c265 = (((unsigned long)ERR_LIB_CRYPTO & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | (unsigned long)ERR_R_INTERRUPTED_OR_CANCELLED;
+                unsigned long e_u99_264 = (99UL << ERR_LIB_OFFSET) | (unsigned long)ERR_R_INVALID_PROVIDER_FUNCTIONS;
+                char b69[69], b70[70], b67[67], b68[68], u51[51], u52[52];
+                ERR_error_string_n(e_c264, b69, sizeof(b69));
+                ERR_error_string_n(e_c264, b70, sizeof(b70));
+                ERR_error_string_n(e_c265, b67, sizeof(b67));
+                ERR_error_string_n(e_c265, b68, sizeof(b68));
+                ERR_error_string_n(e_u99_264, u51, sizeof(u51));
+                ERR_error_string_n(e_u99_264, u52, sizeof(u52));
+                check(ERR_reason_error_string(e_c264) != NULL &&
+                      strcmp(ERR_reason_error_string(e_c264), "invalid provider functions") == 0 &&
+                      ERR_reason_error_string(e_c265) != NULL &&
+                      strcmp(ERR_reason_error_string(e_c265), "interrupted or cancelled") == 0 &&
+                      strcmp(b69, "err:78c0108:f:0:c0108") == 0 &&
+                      strcmp(b70, "error:078C0108:common libcrypto routines::invalid provider functions") == 0 &&
+                      strcmp(b67, "err:7880109:f:0:80109") == 0 &&
+                      strcmp(b68, "error:07880109:common libcrypto routines::interrupted or cancelled") == 0 &&
+                      strcmp(u51, "err:318c0108:63:0:c0108") == 0 &&
+                      strcmp(u52, "error:318C0108:lib(99)::invalid provider functions") == 0,
+                      "SafeSSL#55: common reasons 264 & 265 match OpenSSL 3.5 strings and exact-fit boundaries");
+
+                unsigned long e_264_bad1 = (((unsigned long)ERR_LIB_CRYPTO & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | (264UL | (unsigned long)ERR_RFLAG_COMMON);
+                unsigned long e_265_bad1 = (((unsigned long)ERR_LIB_CRYPTO & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | (265UL | (unsigned long)ERR_R_FATAL);
+                char m264[128], m265[128];
+                ERR_error_string_n(e_264_bad1, m264, sizeof(m264));
+                ERR_error_string_n(e_265_bad1, m265, sizeof(m265));
+                check(ERR_reason_error_string(e_264_bad1) == NULL &&
+                      ERR_reason_error_string(e_265_bad1) == NULL &&
+                      strcmp(m264, "error:07880108:common libcrypto routines::reason(264)") == 0 &&
+                      strcmp(m265, "error:078C0109:common libcrypto routines::reason(265)") == 0,
+                      "SafeSSL#55: mismatched ERR_RFLAGS on 264/265 return NULL and reason(N)");
+
+                unsigned long e_u99 = (99UL << ERR_LIB_OFFSET) | 139UL;
+                unsigned long e_u200 = (200UL << ERR_LIB_OFFSET) | 139UL;
+                unsigned long e_u0 = 139UL;
+                int unk_loop_ok = 1;
+                for (int ui = 0; ui < 64; ui++) {
+                    memset(ebuf, 0, sizeof(ebuf));
+                    ERR_error_string_n(e_u99, ebuf, sizeof(ebuf));
+                    if (strcmp(ebuf, "error:3180008B:lib(99)::reason(139)") != 0) unk_loop_ok = 0;
+                }
+                char u99_36[36], u99_37[37], u200_37[37], u200_38[38], u0_35[35], u0_36[36];
+                ERR_error_string_n(e_u99, u99_36, sizeof(u99_36));
+                ERR_error_string_n(e_u99, u99_37, sizeof(u99_37));
+                ERR_error_string_n(e_u200, u200_37, sizeof(u200_37));
+                ERR_error_string_n(e_u200, u200_38, sizeof(u200_38));
+                ERR_error_string_n(e_u0, u0_35, sizeof(u0_35));
+                ERR_error_string_n(e_u0, u0_36, sizeof(u0_36));
+                check(unk_loop_ok == 1 &&
+                      ERR_lib_error_string(e_u99) == NULL &&
+                      ERR_lib_error_string(e_u0) == NULL &&
+                      strcmp(u99_36, "err:3180008b:63:0:8b") == 0 &&
+                      strcmp(u99_37, "error:3180008B:lib(99)::reason(139)") == 0 &&
+                      strcmp(u200_37, "err:6400008b:c8:0:8b") == 0 &&
+                      strcmp(u200_38, "error:6400008B:lib(200)::reason(139)") == 0 &&
+                      strcmp(u0_35, "err:8b:0:0:8b") == 0 &&
+                      strcmp(u0_36, "error:0000008B:lib(0)::reason(139)") == 0,
+                      "SafeSSL#55: unknown lib(0/99/200) formatting matches OpenSSL 3.5 exact-fit with 0 leaked bytes (64x ASan+LSan)");
+
+                unsigned long e_ssl_pre = (((unsigned long)ERR_LIB_SSL & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | 139UL;
+                char sp41[41], sp42[42];
+                ERR_error_string_n(e_ssl_pre, sp41, sizeof(sp41));
+                ERR_error_string_n(e_ssl_pre, sp42, sizeof(sp42));
+                check(ERR_lib_error_string(e_ssl_pre) != NULL &&
+                      strcmp(ERR_lib_error_string(e_ssl_pre), "SSL routines") == 0 &&
+                      ERR_reason_error_string(e_ssl_pre) == NULL &&
+                      strcmp(sp41, "err:a00008b:14:0:8b") == 0 &&
+                      strcmp(sp42, "error:0A00008B:SSL routines::reason(139)") == 0,
+                      "SafeSSL#55: pre-libssl ERR_LIB_SSL reason 139 returns NULL and reason(139) (41B/42B exact-fit)");
+
+                unsigned long e_eacces = ERR_SYSTEM_FLAG | 13UL; /* EACCES */
+                unsigned long e_enoent = ERR_SYSTEM_FLAG | 2UL;  /* ENOENT */
+                char ea49[49], ea50[50], en57[57], en58[58];
+                int sys_loop_ok = 1;
+                for (int si = 0; si < 64; si++) {
+                    memset(ea50, 0, sizeof(ea50));
+                    ERR_error_string_n(e_eacces, ea50, sizeof(ea50));
+                    if (strcmp(ea50, "error:8000000D:system library::Permission denied") != 0) sys_loop_ok = 0;
+                }
+                ERR_error_string_n(e_eacces, ea49, sizeof(ea49));
+                ERR_error_string_n(e_enoent, en57, sizeof(en57));
+                ERR_error_string_n(e_enoent, en58, sizeof(en58));
+                check(sys_loop_ok == 1 &&
+                      ERR_reason_error_string(e_eacces) == NULL &&
+                      strcmp(ea49, "err:8000000d:2:0:d") == 0 &&
+                      strcmp(en57, "err:80000002:2:0:2") == 0 &&
+                      strcmp(en58, "error:80000002:system library::No such file or directory") == 0,
+                      "SafeSSL#55: ERR_SYSTEM_FLAG real errno (EACCES 49B/50B, ENOENT 57B/58B) uses strerror_r with 0 leaked bytes (64x ASan+LSan)");
+
+                unsigned long e_hi = ERR_SYSTEM_FLAG | 0x01000001UL;
+                unsigned long e_hi_f = ERR_SYSTEM_FLAG | 0x01040001UL;
+                unsigned long e_sys_ef = ERR_SYSTEM_FLAG | (13UL | (unsigned long)ERR_RFLAG_FATAL);
+                unsigned long e_sys_max = 0xFFFFFFFFUL;
+                char hi48[48], hi49[49], hif48[48], hif49[49], sef[128], smax[128];
+                ERR_error_string_n(e_hi, hi48, sizeof(hi48));
+                ERR_error_string_n(e_hi, hi49, sizeof(hi49));
+                ERR_error_string_n(e_hi_f, hif48, sizeof(hif48));
+                ERR_error_string_n(e_hi_f, hif49, sizeof(hif49));
+                ERR_error_string_n(e_sys_ef, sef, sizeof(sef));
+                ERR_error_string_n(e_sys_max, smax, sizeof(smax));
+                check(strcmp(hi48, "err:81000001:2:0:1000001") == 0 &&
+                      strcmp(hi49, "error:81000001:system library::reason(16777217)") == 0 &&
+                      strcmp(hif48, "err:81040001:2:0:1040001") == 0 &&
+                      strcmp(hif49, "error:81040001:system library::reason(16777217)") == 0 &&
+                      strcmp(sef, "error:8004000D:system library::reason(13)") == 0 &&
+                      strcmp(smax, "error:FFFFFFFF:system library::reason(2139357183)") == 0,
+                      "SafeSSL#55: ERR_SYSTEM_FLAG preserves high bits >22 while clearing only ERR_RFLAGS [22:18]");
             }
         }
     }

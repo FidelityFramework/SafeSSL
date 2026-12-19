@@ -42,6 +42,12 @@ val c_mlock_addr ([<Abi(Uint64)>] addr: int) ([<Abi(Uint64)>] len: int) : int
 [<FidelityExtern("c", "mprotect", Ret = Sint32)>]
 val c_mprotect_addr ([<Abi(Uint64)>] addr: int) ([<Abi(Uint64)>] len: int) ([<Abi(Sint32)>] prot: int) : int
 
+[<FidelityExtern("c", "madvise", Ret = Sint32)>]
+val c_madvise_addr ([<Abi(Uint64)>] addr: int) ([<Abi(Uint64)>] len: int) ([<Abi(Sint32)>] advice: int) : int
+
+[<FidelityExtern("c", "__xpg_strerror_r", Ret = Sint32)>]
+val c_xpg_strerror_r ([<Abi(Sint32)>] errnum: int) ([<Abi(Uint8)>] dst: outref<int array>) ([<Abi(Uint64)>] buflen: int) : int
+
 [<FidelityExtern("c", "sysconf", Ret = Sint64)>]
 val c_sysconf ([<Abi(Sint32)>] name: int) : int
 
@@ -977,20 +983,17 @@ let warnCodeToInt (w: WarningCode) : int =
     | WarnCbcPaddingRisk -> SAFESSL_WARN_CBC_PADDING_RISK
     | WarnCollisionBrokenDigest -> SAFESSL_WARN_LEGACY_CHECKSUM_ONLY
 
-let errLibStr (lib: int) : string =
-    if lib = ERR_LIB_NONE then "none"
-    elif lib = ERR_LIB_SYS then "system library"
-    elif lib = ERR_LIB_EVP then "digital envelope routines"
-    elif lib = ERR_LIB_X509 then "x509 certificate routines"
-    elif lib = ERR_LIB_CRYPTO then "common libcrypto routines"
-    elif lib = ERR_LIB_SSL then "SSL routines"
-    elif lib = ERR_LIB_BIO then "BIO routines"
-    elif lib = ERR_LIB_RAND then "random number generator"
-    elif lib = ERR_LIB_CMS then "CMS routines"
-    else "libcrypto"
+let sslErrStringsLoaded : int array = Array.zeroCreate 1
+
+let errLoadSslStrings () : int =
+    Atomic.Release.storeAt sslErrStringsLoaded 0 1
+    1
+
+let isSslErrStringsLoaded () : bool =
+    Atomic.Acquire.loadAt sslErrStringsLoaded 0 <> 0
 
 let errLibOptStr (lib: int) : string =
-    if lib = ERR_LIB_NONE then "none"
+    if lib = ERR_LIB_NONE then "unknown library"
     elif lib = ERR_LIB_SYS then "system library"
     elif lib = ERR_LIB_EVP then "digital envelope routines"
     elif lib = ERR_LIB_X509 then "x509 certificate routines"
@@ -1011,11 +1014,14 @@ let errReasonOptStr (lib: int) (reason: int) : string =
     elif reason = ERR_R_INIT_FAIL then "init fail"
     elif reason = ERR_R_PASSED_INVALID_ARGUMENT then "passed invalid argument"
     elif reason = ERR_R_OPERATION_FAIL then "operation fail"
+    elif reason = ERR_R_INVALID_PROVIDER_FUNCTIONS then "invalid provider functions"
+    elif reason = ERR_R_INTERRUPTED_OR_CANCELLED then "interrupted or cancelled"
     elif reason = ERR_R_NESTED_ASN1_ERROR then "nested asn1 error"
     elif reason = ERR_R_MISSING_ASN1_EOS then "missing asn1 eos"
     elif reason = ERR_R_UNSUPPORTED then "unsupported"
     elif lib = ERR_LIB_EVP && reason = EVP_R_NO_DIGEST_SET then "no digest set"
     elif lib = ERR_LIB_X509 && reason = 139 then "certificate verification failed"
+    elif lib = ERR_LIB_SSL && reason = 139 && isSslErrStringsLoaded () then "unknown command"
     elif lib = ERR_LIB_BIO && reason = 139 then "unable to reuseaddr"
     elif lib = ERR_LIB_RAND && reason = 139 then "insufficient drbg strength"
     elif lib = ERR_LIB_CMS && reason = 139 then "signfinal error"
@@ -1096,7 +1102,8 @@ let errLibErrorString (e: int) : string =
     errLibOptStr (errLibOf e)
 
 let errReasonErrorString (e: int) : string =
-    errReasonOptStr (errLibOf e) (errReasonOf e)
+    if (e &&& 2147483648) <> 0 then ""
+    else errReasonOptStr (errLibOf e) (errReasonOf e)
 
 let appendByteToBuf (buf: int array) (lim: int) (pos: int) (b: int) : int =
     if pos < lim then
@@ -1175,18 +1182,39 @@ let decDigitsLen (v: int) : int =
             cnt <- cnt + 1
         cnt
 
+let appendBytesToBuf (buf: int array) (lim: int) (pos: int) (src: int array) (count: int) : int =
+    let mutable p = pos
+    let mutable i = 0
+    while i < count && i < src.Length && p < lim do
+        buf.[p] <- src.[i] &&& 255
+        p <- p + 1
+        i <- i + 1
+    p
+
 let errErrorStringN (e: int) (buf: int array) (bufPresent: bool) (_len: int) : unit =
     if bufPresent && buf.Length > 0 then
         let lim = buf.Length - 1
+        let isSys = (e &&& 2147483648) <> 0
         let lib = errLibOf e
         let rsn = errReasonOf e
-        // OpenSSL 3.5 crypto/err/err.c:528-537: strip ERR_RFLAGS bits [22:18] (mask 0x3FFFF = 262143)
-        // for decimal fallback reason(N) length and emission, while keeping raw `rsn` in compact hex output.
-        let rsnNoFlags = rsn &&& 262143
-        let libS = errLibStr lib
-        let rsnOpt = errReasonOptStr lib rsn
-        let rsnLen = if rsnOpt.Length > 0 then rsnOpt.Length else 8 + decDigitsLen rsnNoFlags
-        let fullLen = 17 + libS.Length + rsnLen
+        // OpenSSL 3.5 crypto/err/err.c:513-537: clear ONLY ERR_RFLAGS bits [22:18]
+        // (0x1F << 18 = 0x7C0000 = 8126464) for decimal fallback reason(N), preserving
+        // high bits (>22) on system errors while keeping raw `rsn` in compact hex output.
+        let rsnNoFlags = rsn &&& (~~~8126464)
+        let libOpt = errLibOptStr lib
+        let libLen = if libOpt.Length > 0 then libOpt.Length else 5 + decDigitsLen lib
+        let sysBuf : int array = Array.zeroCreate 128
+        let mutable sysLen = 0
+        if isSys then
+            if c_xpg_strerror_r rsn sysBuf 128 = 0 then
+                while sysLen < 128 && (sysBuf.[sysLen] &&& 255) <> 0 do
+                    sysLen <- sysLen + 1
+        let rsnOpt = if isSys then "" else errReasonOptStr lib rsn
+        let rsnLen =
+            if sysLen > 0 then sysLen
+            elif rsnOpt.Length > 0 then rsnOpt.Length
+            else 8 + decDigitsLen rsnNoFlags
+        let fullLen = 17 + libLen + rsnLen
         let mutable p = 0
         if fullLen >= lim then
             // OpenSSL 3.5 crypto/err/err.c:533-537 compact fallback when full string fills or exceeds caller buffer: "err:%lx:%x:0:%x"
@@ -1200,10 +1228,17 @@ let errErrorStringN (e: int) (buf: int array) (bufPresent: bool) (_len: int) : u
             p <- appendStrToBuf buf lim p "error:"
             p <- appendHex8ToBuf buf lim p e
             p <- appendByteToBuf buf lim p 58
-            p <- appendStrToBuf buf lim p libS
+            if libOpt.Length > 0 then
+                p <- appendStrToBuf buf lim p libOpt
+            else
+                p <- appendStrToBuf buf lim p "lib("
+                p <- appendDecToBuf buf lim p lib
+                p <- appendByteToBuf buf lim p 41
             p <- appendByteToBuf buf lim p 58
             p <- appendByteToBuf buf lim p 58
-            if rsnOpt.Length > 0 then
+            if sysLen > 0 then
+                p <- appendBytesToBuf buf lim p sysBuf sysLen
+            elif rsnOpt.Length > 0 then
                 p <- appendStrToBuf buf lim p rsnOpt
             else
                 p <- appendStrToBuf buf lim p "reason("
@@ -1429,6 +1464,8 @@ let cryptoMemcmp (aBuf: int array) (bBuf: int array) (len: int) : int =
 
 let literal SECMEM_MAX_BLOCKS = 256
 let literal LINUX_SC_PAGESIZE = 30
+let literal LINUX_MADV_DONTDUMP = 16
+let literal LINUX_MADV_WIPEONFORK = 18
 let secLock : int array = Array.zeroCreate 1
 let secState : int array = Array.zeroCreate 7  // [0]=init(0/1), [1]=baseAddr, [2]=totalSz, [3]=minSz, [4]=usedBytes, [5]=mapBase, [6]=totalMapSz
 let secBlkOff : int array = Array.zeroCreate SECMEM_MAX_BLOCKS
@@ -1514,6 +1551,8 @@ let secmemInit (sz: int) (minsize: int) : int =
                                 else
                                     let baseA = mapBase + pageSz
                                     let mlockRc = c_mlock_addr baseA arenaMapSz
+                                    let madvDontDumpRc = c_madvise_addr baseA arenaMapSz LINUX_MADV_DONTDUMP
+                                    let madvWipeForkRc = c_madvise_addr baseA arenaMapSz LINUX_MADV_WIPEONFORK
                                     c_explicit_bzero_addr baseA sz
                                     secState.[0] <- 1
                                     secState.[1] <- baseA
@@ -1528,8 +1567,9 @@ let secmemInit (sz: int) (minsize: int) : int =
                                         secBlkOff.[i] <- 0
                                         secBlkSz.[i] <- 0
                                         i <- i + 1
-                                    // OpenSSL crypto/mem_sec.c parity: 1 = mlock succeeded, 2 = initialized without mlock
-                                    if mlockRc = 0 then 1 else 2
+                                    // OpenSSL crypto/mem_sec.c parity: 1 = mlock + MADV_DONTDUMP + MADV_WIPEONFORK succeeded,
+                                    // 2 = initialized with active PROT_NONE guard pages while an optional kernel advisory failed.
+                                    if mlockRc = 0 && madvDontDumpRc = 0 && madvWipeForkRc = 0 then 1 else 2
             spinRelease secLock
             res
 

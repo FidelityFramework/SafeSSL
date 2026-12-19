@@ -86,6 +86,61 @@ static int maps_has_exact_perm(uintptr_t addr, size_t len, const char *want_perm
     return found;
 }
 
+/* Return 1 iff /proc/self/smaps VmFlags for the VMA covering [addr, addr + len) contains exact token `flag` (e.g. "dd", "wf"). */
+static int smaps_has_vmflag(uintptr_t addr, size_t len, const char *flag) {
+    FILE *f = fopen("/proc/self/smaps", "r");
+    if (!f) return -1;
+    char line[512];
+    int in_vma = 0;
+    int found = 0;
+    uintptr_t end = addr + len;
+    size_t flen = strlen(flag);
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long long lo = 0, hi = 0;
+        char perms[8] = {0};
+        if (sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) == 3 && strlen(perms) == 4 && strchr(line, '-') != NULL) {
+            in_vma = ((uintptr_t)lo <= addr && (uintptr_t)hi >= end) ? 1 : 0;
+        } else if (in_vma && strncmp(line, "VmFlags:", 8) == 0) {
+            const char *p = line + 8;
+            while (*p) {
+                while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+                if (!*p) break;
+                const char *tok = p;
+                while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+                if ((size_t)(p - tok) == flen && memcmp(tok, flag, flen) == 0) {
+                    found = 1;
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+/* Live fork() test of MADV_WIPEONFORK: parent fills secret pattern, child must see all zeroes while parent retains pattern. */
+static int probe_wipeonfork(unsigned char *base, size_t n) {
+    for (size_t i = 0; i < n; i++) base[i] = (unsigned char)(0xA5U ^ (i * 17U));
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        for (size_t i = 0; i < n; i++) {
+            if (base[i] != 0) _exit(1);
+        }
+        _exit(0);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) < 0) return -1;
+    if (!(WIFEXITED(st) && WEXITSTATUS(st) == 0)) return 0;
+    for (size_t i = 0; i < n; i++) {
+        if (base[i] != (unsigned char)(0xA5U ^ (i * 17U))) return 0;
+    }
+    return 1;
+}
+
 /* Return 1 iff ZERO VMA in /proc/self/maps overlaps [start, end). */
 static int maps_span_unmapped(uintptr_t start, uintptr_t end) {
     FILE *f = fopen("/proc/self/maps", "r");
@@ -157,6 +212,10 @@ static int probe_mlock_fallback_rc2(long page_sz) {
             fprintf(stderr, "  [child-rc2] trailing guard failed read/write SIGSEGV\n");
             _exit(37);
         }
+        if (smaps_has_vmflag(base_addr, 65536U, "dd") != 1 || smaps_has_vmflag(base_addr, 65536U, "wf") != 1) {
+            fprintf(stderr, "  [child-rc2] smaps missing dd or wf under RLIMIT_MEMLOCK=0\n");
+            _exit(39);
+        }
         CRYPTO_secure_clear_free(q, 64, __FILE__, __LINE__);
         if (CRYPTO_secure_used() != 0) {
             fprintf(stderr, "  [child-rc2] CRYPTO_secure_used() != 0\n");
@@ -209,6 +268,15 @@ int main(void) {
               maps_has_exact_perm(base_addr + 65536U, (size_t)page_sz, "---p") == 1,
               "secmem guard probe: /proc/self/maps confirms exact [---p | rw-p | ---p] layout");
 
+        /* SafeSSL#55: /proc/self/smaps confirms BOTH dd (MADV_DONTDUMP) and wf (MADV_WIPEONFORK) on arena VMA */
+        check(smaps_has_vmflag(base_addr, 65536U, "dd") == 1 &&
+              smaps_has_vmflag(base_addr, 65536U, "wf") == 1,
+              "secmem guard probe: /proc/self/smaps confirms VmFlags dd (MADV_DONTDUMP) and wf (MADV_WIPEONFORK)");
+
+        /* SafeSSL#55: Live fork() confirms kernel wipes secret arena bytes in child (MADV_WIPEONFORK) */
+        check(probe_wipeonfork(first, 16) == 1,
+              "secmem guard probe: live fork() verifies MADV_WIPEONFORK zeroes child arena while preserving parent bytes");
+
         /* Separate READ-only and WRITE-only fault checks (a PROT_READ page cannot pass read fault!) */
         check(probe_read_fault(first, -1) == 1 && probe_write_fault(first, -1) == 1,
               "secmem guard probe: leading PROT_NONE guard page (base - 1) faults on BOTH read-only and write-only access");
@@ -238,6 +306,8 @@ int main(void) {
         sm_lo = (uintptr_t)small_p - (uintptr_t)page_sz;
         sm_hi = (uintptr_t)small_p + (uintptr_t)page_sz + (uintptr_t)page_sz;
         small_ok = (small_rc_ok &&
+                    smaps_has_vmflag((uintptr_t)small_p, (size_t)page_sz, "dd") == 1 &&
+                    smaps_has_vmflag((uintptr_t)small_p, (size_t)page_sz, "wf") == 1 &&
                     probe_read_fault(small_p, -1) == 1 && probe_write_fault(small_p, -1) == 1 &&
                     probe_read_fault(small_p, (ptrdiff_t)page_sz) == 1 && probe_write_fault(small_p, (ptrdiff_t)page_sz) == 1);
         CRYPTO_secure_clear_free(small_p, 16, __FILE__, __LINE__);
@@ -248,5 +318,5 @@ int main(void) {
           "secmem guard probe: sub-page arena (1024B) rounds to pageSz with read/write SIGSEGV guards and full /proc/self/maps teardown");
 
     printf("cabi_secmem_guard_probe: passed=%d, failed=%d\n", g_pass, g_fail);
-    return (g_fail == 0 && g_pass == 10) ? 0 : 1;
+    return (g_fail == 0 && g_pass == 12) ? 0 : 1;
 }
