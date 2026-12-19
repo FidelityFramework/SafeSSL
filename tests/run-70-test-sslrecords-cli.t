@@ -12,7 +12,7 @@
 
 use strict;
 use warnings;
-use Test::More tests => 33;
+use Test::More tests => 36;
 use File::Temp qw(tempdir);
 use POSIX qw(:sys_wait_h);
 use Time::HiRes qw(usleep);
@@ -327,7 +327,8 @@ SKIP: {
     my $ok13 = (
         $r->{cli_rc} == 1 &&
         $r->{prx_rc} == 0 &&
-        $r->{srv_rc} == 0 &&
+        $r->{srv_rc} == 1 &&
+        $r->{srv_err} =~ /unexpected unauthenticated TCP EOF before close_notify/ &&
         $r->{prx_out} =~ /PROXY_OK=1/ &&
         $r->{prx_out} =~ /CLIENT_ALERT level=2 desc=10 encrypted=1/ &&
         $r->{cli_out} =~ /Peer key exchange group: X25519MLKEM768/ &&
@@ -343,7 +344,8 @@ SKIP: {
     my $ok14 = (
         $r->{cli_rc} == 1 &&
         $r->{prx_rc} == 0 &&
-        $r->{srv_rc} == 0 &&
+        $r->{srv_rc} == 1 &&
+        $r->{srv_err} =~ /unexpected unauthenticated TCP EOF before close_notify/ &&
         $r->{prx_out} =~ /PROXY_OK=1/ &&
         $r->{prx_out} =~ /CLIENT_ALERT level=2 desc=10 encrypted=1/ &&
         $r->{cli_out} =~ /Peer key exchange group: X25519MLKEM768/ &&
@@ -607,14 +609,16 @@ sub run_cli_expect_fail {
     my $prx_txt = slurp_file($prx_out);
     my $srv_etxt = slurp_file($srv_err);
     my $c1_txt = slurp_file($c1_out);
+    my $c1_etxt = slurp_file($c1_err);
     my $ok_sa = (
         $srv_rc == 1 &&
         $prx_rc == 0 &&
-        $c1_rc == 0 &&
+        $c1_rc == 1 &&
         $c2_rc == -1 &&
         $prx_txt =~ /SRV_HS_KEYLOG_WRITTEN=1/ &&
         $prx_txt =~ /PROXY_OK=1/ &&
         $srv_etxt =~ /s_server: Cannot create output file/ &&
+        $c1_etxt =~ /unexpected unauthenticated TCP EOF before close_notify/ &&
         $c1_txt !~ /^SAFESSL_TLSPROXY_OK$/m
     );
     ok($ok_sa, "Negative CLI: s_server (-naccept 2) fails closed at app epoch (exit 1) when second -keylogfile flush fails")
@@ -703,4 +707,43 @@ sub run_cli_expect_fail {
     my $ok_dec = ($sigsegv_rc == -139 && $ok_exit0 == 0 && $ok_exit1 == 1);
     ok($ok_dec, "Harness control: decode_wait_status distinguishes SIGSEGV (-139) from clean exit 0/1")
         or diag("sigsegv_rc=$sigsegv_rc ok_exit0=$ok_exit0 ok_exit1=$ok_exit1");
+}
+{
+    # Control: pending encrypted KeyUpdate handshake fragment across a complete TLS 1.3 record stalls until idle timeout -> s_client fails closed without close_notify (SafeSSL#40)
+    my $r = run_proxy_case(tag => 'test15_stall', mode => 'test15_stall');
+    my $ok_stall = (
+        $r->{cli_rc} == 1 &&
+        $r->{prx_rc} == 0 &&
+        $r->{srv_rc} == 0 &&
+        $r->{prx_out} =~ /PROXY_OK=1/ &&
+        $r->{prx_out} =~ /^C2S_AFTER_STALL=0$/m &&
+        $r->{cli_err} =~ /post-handshake receive failed \(TCP read timed out mid-handshake-message\)/
+    );
+    ok($ok_stall, "Control: s_client pending handshake-fragment timeout fails closed without close_notify (exit 1)")
+        or diag("cli_rc=$r->{cli_rc} prx_rc=$r->{prx_rc} srv_rc=$r->{srv_rc}\ncli_err=$r->{cli_err}\nprx_out=$r->{prx_out}\nprx_err=$r->{prx_err}\nsrv_err=$r->{srv_err}");
+}
+{
+    # Control: RFC 8446 §6.1 authenticated server reciprocal close_notify (OpenSSL 4.1.1 libcrypto AEAD decrypt proves level=1 desc=0 encrypted=1)
+    my $r = run_proxy_case(tag => 'bidir_cn_srv', mode => 'bidir_cn_srv');
+    my $ok_srv_cn = (
+        $r->{srv_rc} == 0 &&
+        $r->{prx_rc} == 0 &&
+        $r->{prx_out} =~ /PROXY_OK=1/ &&
+        $r->{prx_out} =~ /^SERVER_RECIPROCAL_CLOSE_NOTIFY level=1 desc=0 encrypted=1$/m
+    );
+    ok($ok_srv_cn, "Control: RFC 8446 §6.1 s_server emits AEAD-verified reciprocal close_notify (level=1, desc=0, encrypted=1)")
+        or diag("cli_rc=$r->{cli_rc} prx_rc=$r->{prx_rc} srv_rc=$r->{srv_rc}\nprx_out=$r->{prx_out}\nprx_err=$r->{prx_err}\nsrv_err=$r->{srv_err}");
+}
+{
+    # Control: RFC 8446 §6.1 authenticated client reciprocal close_notify (OpenSSL 4.1.1 libcrypto AEAD decrypt proves level=1 desc=0 encrypted=1)
+    my $r = run_proxy_case(tag => 'bidir_cn_cli', mode => 'bidir_cn_cli');
+    my $ok_cli_cn = (
+        $r->{cli_rc} == 0 &&
+        $r->{srv_rc} == 0 &&
+        $r->{prx_rc} == 0 &&
+        $r->{prx_out} =~ /PROXY_OK=1/ &&
+        $r->{prx_out} =~ /^CLIENT_RECIPROCAL_CLOSE_NOTIFY level=1 desc=0 encrypted=1$/m
+    );
+    ok($ok_cli_cn, "Control: RFC 8446 §6.1 s_client emits AEAD-verified reciprocal close_notify (level=1, desc=0, encrypted=1)")
+        or diag("cli_rc=$r->{cli_rc} prx_rc=$r->{prx_rc} srv_rc=$r->{srv_rc}\ncli_err=$r->{cli_err}\nprx_out=$r->{prx_out}\nprx_err=$r->{prx_err}\nsrv_err=$r->{srv_err}");
 }

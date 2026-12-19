@@ -80,8 +80,8 @@ ELF_CWRAP_TO_BZERO="$(count_fn_calls "clef_c_explicit_bzero_words" "explicit_bze
 
 echo "ELF_CLI_ZEROIZE appendKeyLogEpochInto=$ELF_APPEND_KL_WIPE cmdSClient=$ELF_SCLIENT_WIPE cmdSServer=$ELF_SSERVER_WIPE zeroizeBytes_to_volatile=$ELF_ZB_TO_VOLATILE volatile_to_checked=$ELF_ZV_TO_CHECKED checked_to_cwrap=$ELF_CHECKED_TO_CWRAP cwrap_to_explicit_bzero=$ELF_CWRAP_TO_BZERO"
 [ "$ELF_APPEND_KL_WIPE" -eq 3 ] || { echo "FAIL: ELF appendKeyLogEpochInto zeroizeBytes count=$ELF_APPEND_KL_WIPE (expected 3)" >&2; exit 1; }
-[ "$ELF_SCLIENT_WIPE" -eq 13 ] || { echo "FAIL: ELF cmdSClient zeroizeBytes count=$ELF_SCLIENT_WIPE (expected 13)" >&2; exit 1; }
-[ "$ELF_SSERVER_WIPE" -eq 10 ] || { echo "FAIL: ELF cmdSServer zeroizeBytes count=$ELF_SSERVER_WIPE (expected 10)" >&2; exit 1; }
+[ "$ELF_SCLIENT_WIPE" -eq 14 ] || { echo "FAIL: ELF cmdSClient zeroizeBytes count=$ELF_SCLIENT_WIPE (expected 14)" >&2; exit 1; }
+[ "$ELF_SSERVER_WIPE" -eq 12 ] || { echo "FAIL: ELF cmdSServer zeroizeBytes count=$ELF_SSERVER_WIPE (expected 12)" >&2; exit 1; }
 [ "$ELF_ZB_TO_VOLATILE" -ge 1 ] || { echo "FAIL: ELF zeroizeBytes -> zeroizeArrayVolatile missing" >&2; exit 1; }
 [ "$ELF_ZV_TO_CHECKED" -ge 1 ] || { echo "FAIL: ELF zeroizeArrayVolatile -> explicitBzeroWordsChecked missing" >&2; exit 1; }
 [ "$ELF_CHECKED_TO_CWRAP" -ge 1 ] || { echo "FAIL: ELF explicitBzeroWordsChecked -> clef_c_explicit_bzero_words missing" >&2; exit 1; }
@@ -151,4 +151,4 @@ SAFESSL_CERT_PEM="$WORKDIR/leaf.pem" \
 SAFESSL_KEY_PEM="$WORKDIR/leaf.key" \
 prove -v "$REPO_ROOT/tests/run-70-test-sslrecords-cli.t"
 
-echo "PASS: SafeSSL#38 70-test_sslrecords.t live TCP CLI AEAD proxy oracle (33/33 TAP assertions)"
+echo "PASS: SafeSSL#38 70-test_sslrecords.t live TCP CLI AEAD proxy oracle (36/36 TAP assertions: 28 executed + 8 ADL-04 skipped)"

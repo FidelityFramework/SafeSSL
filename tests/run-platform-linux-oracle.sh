@@ -41,6 +41,8 @@ sym_of_suffix() {
 
 echo "OPENSSL_BIN=$OPENSSL_BIN"
 "$OPENSSL_BIN" version
+echo "PLATFORM_BIN=$BIN"
+echo "PLATFORM_BIN_SHA256=$(sha256sum "$BIN" | awk '{print $1}')"
 
 # 1. CLI unknown command fails closed
 set +e

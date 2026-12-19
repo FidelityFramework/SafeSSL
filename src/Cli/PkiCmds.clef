@@ -36,6 +36,7 @@ open SafeSSL.Pkix.ChainValidator
 open SafeSSL.Pkcs.Pkcs
 open SafeSSL.Pkcs.Pkcs8
 open SafeSSL.Pkcs.Pkcs10
+open SafeSSL.Pkcs.Pkcs12
 open SafeSSL.Pkcs.Cms
 open SafeSSL.Platform.Platform
 open SafeSSL.Platform.TrustStore
@@ -101,21 +102,8 @@ module PkiCmds : gradeZero =
         | SlhDsaSha2_192s | SlhDsaSha2_192f | SlhDsaShake_192s | SlhDsaShake_192f -> 24
         | SlhDsaSha2_256s | SlhDsaSha2_256f | SlhDsaShake_256s | SlhDsaShake_256f -> 32
 
-    let loadPrivateKeyFile (opts: PolicyOptions) (path: string) : Result<DecodedPkcs8Key, int> =
-        match CliCommon.readInputBytes path 131072 with
-        | Error e ->
-            Console.ewriteln $"safessl: failed to read private key '{path}': {e}"
-            Error CliCommon.cliExitError
-        | Ok raw ->
-            let rv = View.asReadOnly (View.ofArray raw)
-            let isPem = raw.Length >= 11 && raw.[0] = 45 && raw.[1] = 45 && raw.[2] = 45 && raw.[3] = 45 && raw.[4] = 45
-            let decRes =
-                if isPem then Pkcs8.decodePkcs8Pem opts rv
-                else Pkcs8.decodePkcs8Der opts rv
-            CliCommon.zeroizeBytes raw
-            match decRes with
-            | Ok k -> Ok k
-            | Error pe -> Error (emitPkcsErr "key" pe)
+    let loadPrivateKeyFile (opts: PolicyOptions) (path: string) (passSpec: string) : Result<DecodedPkcs8Key, int> =
+        CliCommon.loadPrivateKeyWithPass opts path passSpec
 
     let loadCertDerFromFile (path: string) (inform: string) : Result<int array, string> =
         match CliCommon.readInputBytes path 262144 with
@@ -123,26 +111,156 @@ module PkiCmds : gradeZero =
         | Ok raw ->
             CliCommon.decodePemOrDerWithLabel (View.asReadOnly (View.ofArray raw)) inform "CERTIFICATE" 131072
 
-    let extractCnFromSubj (subj: string) : string =
-        // Accepts "/CN=example.com", "CN=example.com", or bare "example.com"
-        let n = subj.Length
-        let b = CliCommon.strToBytes subj
-        let mutable startIdx = 0
-        let mutable found = false
-        let mutable i = 0
-        while i + 2 < n && not found do
-            let c0 = b.[i]
-            let c1 = b.[i + 1]
-            let c2 = b.[i + 2]
-            if (c0 = 67 || c0 = 99) && (c1 = 78 || c1 = 110) && c2 = 61 then
-                startIdx <- i + 3
-                found <- true
-            i <- i + 1
-        if not found then subj
+    // Strict multi-certificate PEM/DER loader for `-untrusted <file>` bundles (up to 8 intermediates).
+    // Enforces RFC 7468 "CERTIFICATE" framing with zero silent skipping of garbage or classical/malformed certs.
+    let pemLineMatches (buf: ReadOnlyView<int>) (startPos: int) (lineLen: int) (pat: int array) : bool =
+        if lineLen <> pat.Length || startPos < 0 || startPos + lineLen > View.length buf then false
         else
-            let slash = CliCommon.strFindByte subj 47 startIdx
-            let endIdx = if slash >= 0 then slash else n
-            CliCommon.strSliceRange subj startIdx endIdx
+            let mutable eq = true
+            let mutable i = 0
+            while i < lineLen && eq do
+                if buf.[startPos + i] <> pat.[i] then eq <- false
+                i <- i + 1
+            eq
+
+    let isPemBlankOrComment (buf: ReadOnlyView<int>) (startPos: int) (lineLen: int) : bool =
+        if startPos < 0 || lineLen < 0 || startPos + lineLen > View.length buf then false
+        else
+            let mutable i = 0
+            while i < lineLen && (buf.[startPos + i] = 32 || buf.[startPos + i] = 9) do
+                i <- i + 1
+            if i = lineLen then true
+            elif buf.[startPos + i] = 35 then
+                let mutable j = i + 1
+                let mutable printable = true
+                while j < lineLen && printable do
+                    let c = buf.[startPos + j]
+                    if c <> 9 && (c < 32 || c > 126) then printable <- false
+                    j <- j + 1
+                printable
+            else false
+
+    let loadUntrustedCertsFromFile (path: string) : Result<ParsedCertificate array, int> =
+        match CliCommon.readInputBytes path 524288 with
+        | Error e ->
+            Console.ewriteln $"safessl verify -untrusted: {e}"
+            Error CliCommon.cliExitError
+        | Ok raw ->
+            let rv = View.asReadOnly (View.ofArray raw)
+            let totalLen = View.length rv
+            if totalLen <= 0 then
+                Console.ewriteln $"safessl verify -untrusted: empty file '{path}'"
+                Error CliCommon.cliExitError
+            else
+                // Detect single DER (canonical X.509 Certificate SEQUENCE starts with 0x30) vs PEM bundle
+                let isDer = rv.[0] = 0x30
+                if isDer then
+                    match X509Parser.parseCertificate rv with
+                    | Error pe -> Error (emitPkixErr "verify -untrusted" pe)
+                    | Ok c -> Ok (Array.create 1 c)
+                else
+                    let certLbl : int array = [ 67; 69; 82; 84; 73; 70; 73; 67; 65; 84; 69 ]
+                    let beginLine : int array =
+                        [ 45; 45; 45; 45; 45; 66; 69; 71; 73; 78; 32; 67; 69; 82; 84; 73; 70; 73; 67; 65; 84; 69; 45; 45; 45; 45; 45 ]
+                    let endLine : int array =
+                        [ 45; 45; 45; 45; 45; 69; 78; 68; 32; 67; 69; 82; 84; 73; 70; 73; 67; 65; 84; 69; 45; 45; 45; 45; 45 ]
+                    let maxInter = 8
+                    let derBuf : int array = Array.zeroCreate X509Parser.maxCertificateBytes
+                    let mutable certsOpt : option<ParsedCertificate array> = None
+                    let mutable firstOpt : option<ParsedCertificate> = None
+                    let mutable count = 0
+                    let mutable pos = 0
+                    let mutable inBlock = false
+                    let mutable blockStart = 0
+                    let mutable errRc = 0
+                    while pos < totalLen && errRc = 0 do
+                        let lineStart = pos
+                        let mutable lineEnd = pos
+                        let mutable foundLf = false
+                        let mutable badCr = false
+                        while lineEnd < totalLen && not foundLf && not badCr do
+                            let b = rv.[lineEnd]
+                            if b = 10 then foundLf <- true
+                            elif b = 13 then
+                                if lineEnd + 1 < totalLen && rv.[lineEnd + 1] = 10 then foundLf <- true
+                                else badCr <- true
+                            else lineEnd <- lineEnd + 1
+                        if badCr then
+                            Console.ewriteln $"safessl verify -untrusted: malformed CR line ending in '{path}'"
+                            errRc <- CliCommon.cliExitError
+                        else
+                            let lineLen = lineEnd - lineStart
+                            let nextPos =
+                                if not foundLf then totalLen
+                                elif rv.[lineEnd] = 13 then lineEnd + 2
+                                else lineEnd + 1
+                            if not inBlock then
+                                if isPemBlankOrComment rv lineStart lineLen then
+                                    pos <- nextPos
+                                elif pemLineMatches rv lineStart lineLen beginLine then
+                                    inBlock <- true
+                                    blockStart <- lineStart
+                                    pos <- nextPos
+                                else
+                                    Console.ewriteln $"safessl verify -untrusted: unexpected non-CERTIFICATE PEM content in '{path}'"
+                                    errRc <- CliCommon.cliExitError
+                            else
+                                if pemLineMatches rv lineStart lineLen beginLine then
+                                    Console.ewriteln $"safessl verify -untrusted: nested BEGIN CERTIFICATE block in '{path}'"
+                                    errRc <- CliCommon.cliExitError
+                                elif pemLineMatches rv lineStart lineLen endLine then
+                                    let blockSlice = View.slice blockStart (nextPos - 1) rv
+                                    match PemCodec.pemDecodeInto blockSlice (View.asReadOnly (View.ofArray certLbl)) (View.ofArray derBuf) with
+                                    | Error _ ->
+                                        Console.ewriteln $"safessl verify -untrusted: invalid CERTIFICATE PEM block in '{path}'"
+                                        errRc <- CliCommon.cliExitError
+                                    | Ok derLen ->
+                                        if derLen <= 0 then
+                                            Console.ewriteln $"safessl verify -untrusted: empty CERTIFICATE PEM block in '{path}'"
+                                            errRc <- CliCommon.cliExitError
+                                        else
+                                            let derV = View.slice 0 (derLen - 1) (View.asReadOnly (View.ofArray derBuf))
+                                            match X509Parser.parseCertificate derV with
+                                            | Error pe ->
+                                                errRc <- emitPkixErr "verify -untrusted" pe
+                                            | Ok cert ->
+                                                if count >= maxInter then
+                                                    Console.ewriteln $"safessl verify -untrusted: exceeds maximum {maxInter} intermediate certificates"
+                                                    errRc <- CliCommon.cliExitError
+                                                else
+                                                    match certsOpt with
+                                                    | None ->
+                                                        let arr : ParsedCertificate array = Array.create maxInter cert
+                                                        firstOpt <- Some cert
+                                                        certsOpt <- Some arr
+                                                        count <- 1
+                                                    | Some arr ->
+                                                        arr.[count] <- cert
+                                                        count <- count + 1
+                                    inBlock <- false
+                                    pos <- nextPos
+                                else
+                                    pos <- nextPos
+                    CliCommon.zeroizeBytes derBuf
+                    if errRc <> 0 then Error errRc
+                    elif inBlock then
+                        Console.ewriteln $"safessl verify -untrusted: unclosed CERTIFICATE PEM block in '{path}'"
+                        Error CliCommon.cliExitError
+                    elif count = 0 then
+                        Console.ewriteln $"safessl verify -untrusted: no CERTIFICATE blocks found in '{path}'"
+                        Error CliCommon.cliExitError
+                    else
+                        match firstOpt, certsOpt with
+                        | Some firstCert, Some arr ->
+                            let trimmed : ParsedCertificate array = Array.create count firstCert
+                            let mutable k = 0
+                            while k < count do
+                                trimmed.[k] <- arr.[k]
+                                k <- k + 1
+                            Ok trimmed
+                        | _ ->
+                            Console.ewriteln $"safessl verify -untrusted: empty intermediate bundle '{path}'"
+                            Error CliCommon.cliExitError
 
     let pad2Digits (v: int) : string =
         if v < 10 then $"0{v}" else $"{v}"
@@ -157,6 +275,9 @@ module PkiCmds : gradeZero =
         let mutable outPath = ""
         let mutable outPubPath = ""
         let mutable outForm = "pem"
+        let mutable encryptAes256Gcm = false
+        let mutable hasPassArg = false
+        let mutable passSpec = ""
         let mutable i = 1
         let mutable errCode = 0
         while i < args.Length && errCode = 0 do
@@ -175,17 +296,35 @@ module PkiCmds : gradeZero =
                     elif low = "-out" && i + 1 < args.Length then outPath <- args.[i + 1]; i <- i + 2
                     elif low = "-outpubkey" && i + 1 < args.Length then outPubPath <- args.[i + 1]; i <- i + 2
                     elif low = "-outform" && i + 1 < args.Length then outForm <- CliCommon.toLowerAscii args.[i + 1]; i <- i + 2
+                    elif low = "-aes-256-gcm" || low = "-aes256-gcm" then encryptAes256Gcm <- true; i <- i + 1
+                    elif low = "-pass" || low = "-passout" then
+                        if i + 1 >= args.Length then
+                            Console.ewriteln $"safessl genpkey: {a} requires pass:<secret> or file:<path>"
+                            errCode <- CliCommon.cliExitError
+                        else
+                            hasPassArg <- true
+                            passSpec <- args.[i + 1]
+                            i <- i + 2
+                    elif low = "-aes-256-cbc" || low = "-aes256" || low = "-aes-192-cbc" || low = "-aes192" || low = "-aes-128-cbc" || low = "-aes128"
+                         || (CliCommon.strStartsWith low "-" && (CliCommon.strEndsWith low "-cbc" || CliCommon.strEndsWith low "-ecb")) then
+                        errCode <- CliCommon.emitPolicyError $"genpkey {a}" ErrProhibitedForUsageRole
                     else
                         Console.ewriteln $"safessl genpkey: unknown option '{a}'"
                         errCode <- CliCommon.cliExitError
         if errCode <> 0 then errCode
         elif algName.Length = 0 then
-            Console.ewriteln "Usage: safessl genpkey -algorithm <ML-KEM-768|ML-KEM-1024|ML-DSA-44|ML-DSA-65|ML-DSA-87|SLH-DSA-*> [-out <file>] [-outform PEM|DER] [-outpubkey <file>]"
+            Console.ewriteln "Usage: safessl genpkey -algorithm <ML-KEM-768|ML-KEM-1024|ML-DSA-44|ML-DSA-65|ML-DSA-87|SLH-DSA-*> [-out <file>] [-outform PEM|DER] [-outpubkey <file>] [-aes-256-gcm -pass pass:<secret>|file:<path>]"
             CliCommon.cliExitError
         elif CliCommon.isTierRedAlgName algName then
             CliCommon.emitTierRedRefusal $"genpkey -algorithm {algName}" $"Algorithm '{algName}' is Tier Red (permanently retired by SAFESSL-ADL-00 / SAFESSL-ADL-01)"
         elif outForm <> "pem" && outForm <> "der" then
             Console.ewriteln $"safessl genpkey: unsupported -outform '{outForm}' (expected PEM or DER)"
+            CliCommon.cliExitError
+        elif encryptAes256Gcm && (not hasPassArg || passSpec.Length = 0) then
+            Console.ewriteln "safessl genpkey: -aes-256-gcm requires -pass pass:<secret> or -pass file:<path>"
+            CliCommon.cliExitError
+        elif (not encryptAes256Gcm) && hasPassArg then
+            Console.ewriteln "safessl genpkey: -pass requires -aes-256-gcm (refusing silent plaintext key output)"
             CliCommon.cliExitError
         else
             match CliCommon.parsePkcsAlgName algName with
@@ -218,7 +357,7 @@ module PkiCmds : gradeZero =
                             match MlKem.keygenInternal param d32 z32 (View.ofArray pkBuf) (View.ofArray dkBuf) with
                             | Error _ -> Console.ewriteln "safessl genpkey: ML-KEM keygen failed"; rc <- CliCommon.cliExitError
                             | Ok () ->
-                                match Pkcs8.encodeMlKemPkcs8DerInto opts is1024 Pkcs8FormatSeedOnly (View.asReadOnly (View.ofArray seed64)) (View.asReadOnly (View.ofArray dkBuf)) false (View.ofArray derBuf) with
+                                match Pkcs8.encodeMlKemPkcs8DerIntoWithWipe CliCommon.zeroizeBytes opts is1024 Pkcs8FormatSeedOnly (View.asReadOnly (View.ofArray seed64)) (View.asReadOnly (View.ofArray dkBuf)) false (View.ofArray derBuf) with
                                 | Error pe -> rc <- emitPkcsErr "genpkey" pe
                                 | Ok n -> derLen <- n
                         CliCommon.zeroizeBytes seed64
@@ -235,7 +374,7 @@ module PkiCmds : gradeZero =
                                 match MlDsa.keygenInternal mParam (View.asReadOnly (View.ofArray seed32)) (View.ofArray pkBuf) (View.ofArray skBuf) with
                                 | Error _ -> Console.ewriteln "safessl genpkey: ML-DSA keygen failed"; rc <- CliCommon.cliExitError
                                 | Ok () ->
-                                    match Pkcs8.encodeMlDsaPkcs8DerInto opts mParam Pkcs8FormatSeedOnly (View.asReadOnly (View.ofArray seed32)) (View.asReadOnly (View.ofArray skBuf)) false (View.ofArray derBuf) with
+                                    match Pkcs8.encodeMlDsaPkcs8DerIntoWithWipe CliCommon.zeroizeBytes opts mParam Pkcs8FormatSeedOnly (View.asReadOnly (View.ofArray seed32)) (View.asReadOnly (View.ofArray skBuf)) false (View.ofArray derBuf) with
                                     | Error pe -> rc <- emitPkcsErr "genpkey" pe
                                     | Ok n -> derLen <- n
                             CliCommon.zeroizeBytes seed32
@@ -256,7 +395,7 @@ module PkiCmds : gradeZero =
                                     match SlhDsa.keygenInternal sParam skSeed skPrf pkSeed (View.ofArray pkBuf) (View.ofArray skBuf) with
                                     | Error _ -> Console.ewriteln "safessl genpkey: SLH-DSA keygen failed"; rc <- CliCommon.cliExitError
                                     | Ok () ->
-                                        match Pkcs8.encodeSlhDsaPkcs8DerInto opts sigAlg (View.asReadOnly (View.ofArray skBuf)) false (View.ofArray derBuf) with
+                                        match Pkcs8.encodeSlhDsaPkcs8DerIntoWithWipe CliCommon.zeroizeBytes opts sigAlg (View.asReadOnly (View.ofArray skBuf)) false (View.ofArray derBuf) with
                                         | Error pe -> rc <- emitPkcsErr "genpkey" pe
                                         | Ok n -> derLen <- n
                                 CliCommon.zeroizeBytes ent3n
@@ -269,12 +408,45 @@ module PkiCmds : gradeZero =
                         rc
                     else
                         let derV = View.asReadOnly (View.slice 0 (derLen - 1) (View.ofArray derBuf))
-                        let writeKeyRes =
-                            if outForm = "der" then
+                        let writeKeyRes : Result<unit, string> =
+                            if encryptAes256Gcm then
+                                match CliCommon.readPassArgBytes passSpec with
+                                | Error e -> Error e
+                                | Ok passBytes ->
+                                    let salt16 : int array = Array.zeroCreate 16
+                                    let nonce12 : int array = Array.zeroCreate 12
+                                    let encBuf : int array = Array.zeroCreate (derLen + 1024)
+                                    let encRes : Result<unit, string> =
+                                        match LinuxAdapter.readOsEntropyInto (View.ofArray salt16), LinuxAdapter.readOsEntropyInto (View.ofArray nonce12) with
+                                        | Ok (), Ok () ->
+                                            match Pkcs12.encryptPkcs8DerIntoWithWipe CliCommon.zeroizeBytes opts (View.asReadOnly (View.ofArray passBytes)) (P12Pbkdf2Sha384 210000) (View.asReadOnly (View.ofArray salt16)) (View.asReadOnly (View.ofArray nonce12)) derV (View.ofArray encBuf) with
+                                            | Error pe -> Error $"Failed to encrypt PKCS#8 key (code={Pkcs12.pkcs12ErrCode pe})"
+                                            | Ok encLen ->
+                                                let encV = View.asReadOnly (View.slice 0 (encLen - 1) (View.ofArray encBuf))
+                                                if outForm = "der" then
+                                                    CliCommon.writeOutputBytes outPath encV true
+                                                else
+                                                    let pemBuf : int array = Array.zeroCreate 28672
+                                                    let pr = Pkcs12.encodeEncryptedPkcs8PemFromDerIntoWithWipe CliCommon.zeroizeBytes encV (View.ofArray pemBuf)
+                                                    let wr : Result<unit, string> =
+                                                        match pr with
+                                                        | Error _ -> Error "Failed to PEM-encode encrypted PKCS#8 key"
+                                                        | Ok pemLen ->
+                                                            let pemV = View.asReadOnly (View.slice 0 (pemLen - 1) (View.ofArray pemBuf))
+                                                            CliCommon.writeOutputBytes outPath pemV true
+                                                    CliCommon.zeroizeBytes pemBuf
+                                                    wr
+                                        | _ -> Error "OS CSPRNG failed for PKCS#8 encryption salt/nonce"
+                                    CliCommon.zeroizeBytes salt16
+                                    CliCommon.zeroizeBytes nonce12
+                                    CliCommon.zeroizeBytes encBuf
+                                    CliCommon.zeroizeBytes passBytes
+                                    encRes
+                            elif outForm = "der" then
                                 CliCommon.writeOutputBytes outPath derV true
                             else
                                 let pemBuf : int array = Array.zeroCreate 24576
-                                let pr = Pkcs8.encodePkcs8PemFromDerInto derV (View.ofArray pemBuf)
+                                let pr = Pkcs8.encodePkcs8PemFromDerIntoWithWipe CliCommon.zeroizeBytes derV (View.ofArray pemBuf)
                                 let wr : Result<unit, string> =
                                     match pr with
                                     | Error _ -> Error "Failed to PEM-encode PKCS#8 key"
@@ -300,7 +472,7 @@ module PkiCmds : gradeZero =
                                 CliCommon.cliExitOk
 
     // ======================== pkeyutl ========================
-    let loadPublicKeySource (opts: PolicyOptions) (keyPath: string) (pubIn: bool) (certIn: bool) : Result<ParsedSpki, int> =
+    let loadPublicKeySource (opts: PolicyOptions) (keyPath: string) (passSpec: string) (pubIn: bool) (certIn: bool) : Result<ParsedSpki, int> =
         if certIn then
             match loadCertDerFromFile keyPath "auto" with
             | Error e -> Console.ewriteln $"safessl pkeyutl: {e}"; Error CliCommon.cliExitError
@@ -322,14 +494,14 @@ module PkiCmds : gradeZero =
                 | Error e -> Console.ewriteln $"safessl pkeyutl: {e}"; Error CliCommon.cliExitError
                 | Ok spki -> Ok spki
         else
-            match loadPrivateKeyFile opts keyPath with
+            match loadPrivateKeyFile opts keyPath passSpec with
             | Error ec -> Error ec
             | Ok dec ->
                 let alg = Pkcs8.decodedAlgorithm dec
                 let pkLen = Pkcs8.publicKeyLength dec
                 let pkArr : int array = Array.zeroCreate pkLen
                 let r = Pkcs8.copyPublicKeyInto dec (View.ofArray pkArr)
-                Pkcs8.zeroizePkcs8Key dec
+                Pkcs8.zeroizePkcs8KeyWith CliCommon.zeroizeBytes dec
                 match r with
                 | Error pe -> Error (emitPkcsErr "pkeyutl" pe)
                 | Ok _ -> Ok { Alg = alg; PublicKey = pkArr }
@@ -339,6 +511,7 @@ module PkiCmds : gradeZero =
         // mode: 1=sign, 2=verify, 3=encap, 4=decap
         let mutable mode = 0
         let mutable inKeyPath = ""
+        let mutable passInSpec = ""
         let mutable pubIn = false
         let mutable certIn = false
         let mutable inPath = ""
@@ -368,6 +541,7 @@ module PkiCmds : gradeZero =
                     elif low = "-certin" then certIn <- true; i <- i + 1
                     elif low = "-rawin" then i <- i + 1
                     elif low = "-inkey" && i + 1 < args.Length then inKeyPath <- args.[i + 1]; i <- i + 2
+                    elif low = "-passin" && i + 1 < args.Length then passInSpec <- args.[i + 1]; i <- i + 2
                     elif low = "-in" && i + 1 < args.Length then inPath <- args.[i + 1]; i <- i + 2
                     elif low = "-out" && i + 1 < args.Length then outPath <- args.[i + 1]; i <- i + 2
                     elif low = "-sigfile" && i + 1 < args.Length then sigPath <- args.[i + 1]; i <- i + 2
@@ -388,17 +562,17 @@ module PkiCmds : gradeZero =
                         errCode <- CliCommon.cliExitError
         if errCode <> 0 then errCode
         elif mode = 0 || inKeyPath.Length = 0 then
-            Console.ewriteln "Usage: safessl pkeyutl (-sign|-verify|-encap|-decap) -inkey <file> [-pubin|-certin] [-in <file>] [-out <file>] [-sigfile <file>] [-secret <file>] [-rawin]"
+            Console.ewriteln "Usage: safessl pkeyutl (-sign|-verify|-encap|-decap) -inkey <file> [-passin pass:<secret>|file:<path>] [-pubin|-certin] [-in <file>] [-out <file>] [-sigfile <file>] [-secret <file>] [-rawin]"
             CliCommon.cliExitError
         elif mode = 1 then
             // Sign
-            match loadPrivateKeyFile opts inKeyPath with
+            match loadPrivateKeyFile opts inKeyPath passInSpec with
             | Error ec -> ec
             | Ok dec ->
                 let alg = Pkcs8.decodedAlgorithm dec
                 match CliCommon.readInputBytes inPath CliCommon.maxCliFileBytes with
                 | Error e ->
-                    Pkcs8.zeroizePkcs8Key dec
+                    Pkcs8.zeroizePkcs8KeyWith CliCommon.zeroizeBytes dec
                     Console.ewriteln $"safessl pkeyutl: {e}"; CliCommon.cliExitError
                 | Ok msgBytes ->
                     let ctxBytes = CliCommon.strToBytes ctxStr
@@ -407,7 +581,7 @@ module PkiCmds : gradeZero =
                     let skLen = Pkcs8.expandedKeyLength dec
                     let skBuf : int array = Array.zeroCreate skLen
                     let copySk = Pkcs8.copyExpandedKeyInto dec (View.ofArray skBuf)
-                    Pkcs8.zeroizePkcs8Key dec
+                    Pkcs8.zeroizePkcs8KeyWith CliCommon.zeroizeBytes dec
                     let mutable rc = CliCommon.cliExitOk
                     let mutable sigOut : int array = Array.zeroCreate 0
                     match copySk with
@@ -456,7 +630,7 @@ module PkiCmds : gradeZero =
                 Console.ewriteln "safessl pkeyutl -verify: missing -sigfile <file>"
                 CliCommon.cliExitError
             else
-                match loadPublicKeySource opts inKeyPath pubIn certIn with
+                match loadPublicKeySource opts inKeyPath passInSpec pubIn certIn with
                 | Error ec -> ec
                 | Ok spki ->
                     match CliCommon.readInputBytes inPath CliCommon.maxCliFileBytes with
@@ -499,7 +673,7 @@ module PkiCmds : gradeZero =
                 Console.ewriteln "safessl pkeyutl -encap: missing -secret <file>"
                 CliCommon.cliExitError
             else
-                match loadPublicKeySource opts inKeyPath pubIn certIn with
+                match loadPublicKeySource opts inKeyPath passInSpec pubIn certIn with
                 | Error ec -> ec
                 | Ok spki ->
                     let kemParamOpt =
@@ -532,7 +706,7 @@ module PkiCmds : gradeZero =
                         rc
         else
             // Decapsulate (ML-KEM)
-            match loadPrivateKeyFile opts inKeyPath with
+            match loadPrivateKeyFile opts inKeyPath passInSpec with
             | Error ec -> ec
             | Ok dec ->
                 let alg = Pkcs8.decodedAlgorithm dec
@@ -543,13 +717,13 @@ module PkiCmds : gradeZero =
                     | _ -> None
                 match kemParamOpt with
                 | None ->
-                    Pkcs8.zeroizePkcs8Key dec
+                    Pkcs8.zeroizePkcs8KeyWith CliCommon.zeroizeBytes dec
                     CliCommon.emitPolicyError "pkeyutl -decap" ErrProhibitedForUsageRole
                 | Some kParam ->
                     let dkLen = Pkcs8.expandedKeyLength dec
                     let dkBuf : int array = Array.zeroCreate dkLen
                     let copyDk = Pkcs8.copyExpandedKeyInto dec (View.ofArray dkBuf)
-                    Pkcs8.zeroizePkcs8Key dec
+                    Pkcs8.zeroizePkcs8KeyWith CliCommon.zeroizeBytes dec
                     let mutable rc = CliCommon.cliExitOk
                     match copyDk with
                     | Error pe -> rc <- emitPkcsErr "pkeyutl -decap" pe
@@ -747,6 +921,7 @@ module PkiCmds : gradeZero =
         let mutable isNew = false
         let mutable doVerify = false
         let mutable keyPath = ""
+        let mutable passInSpec = ""
         let mutable subjStr = "/CN=safessl.local"
         let mutable inPath = ""
         let mutable inform = "auto"
@@ -777,6 +952,7 @@ module PkiCmds : gradeZero =
                     elif low = "-subject" then showSubject <- true; i <- i + 1
                     elif low = "-pubkey" then showPubkey <- true; i <- i + 1
                     elif low = "-key" && i + 1 < args.Length then keyPath <- args.[i + 1]; i <- i + 2
+                    elif low = "-passin" && i + 1 < args.Length then passInSpec <- args.[i + 1]; i <- i + 2
                     elif low = "-subj" && i + 1 < args.Length then subjStr <- args.[i + 1]; i <- i + 2
                     elif low = "-in" && i + 1 < args.Length then inPath <- args.[i + 1]; i <- i + 2
                     elif low = "-inform" && i + 1 < args.Length then inform <- CliCommon.toLowerAscii args.[i + 1]; i <- i + 2
@@ -793,7 +969,7 @@ module PkiCmds : gradeZero =
                 Console.ewriteln "safessl req -new: missing -key <file>"
                 CliCommon.cliExitError
             else
-                match loadPrivateKeyFile opts keyPath with
+                match loadPrivateKeyFile opts keyPath passInSpec with
                 | Error ec -> ec
                 | Ok dec ->
                     let alg = Pkcs8.decodedAlgorithm dec
@@ -803,7 +979,7 @@ module PkiCmds : gradeZero =
                     let skBuf : int array = Array.zeroCreate skLen
                     let rPk = Pkcs8.copyPublicKeyInto dec (View.ofArray pkBuf)
                     let rSk = Pkcs8.copyExpandedKeyInto dec (View.ofArray skBuf)
-                    Pkcs8.zeroizePkcs8Key dec
+                    Pkcs8.zeroizePkcs8KeyWith CliCommon.zeroizeBytes dec
                     let mutable rc = CliCommon.cliExitOk
                     let mutable csrLen = 0
                     let csrDer : int array = Array.zeroCreate 131072
@@ -813,10 +989,9 @@ module PkiCmds : gradeZero =
                         match rSk with
                         | Error pe -> rc <- emitPkcsErr "req -new" pe
                         | Ok _ ->
-                            let cn = extractCnFromSubj subjStr
-                            let cnBytes = CliCommon.strToBytes cn
-                            let subjDer : int array = Array.zeroCreate 512
-                            match Pkcs10.buildCommonNameDerInto (View.asReadOnly (View.ofArray cnBytes)) (View.ofArray subjDer) with
+                            let subjBytes = CliCommon.strToBytes subjStr
+                            let subjDer : int array = Array.zeroCreate 4096
+                            match Pkcs10.buildSubjectDerFromSpecInto (View.asReadOnly (View.ofArray subjBytes)) (View.ofArray subjDer) with
                             | Error pe -> rc <- emitPkcsErr "req -new" pe
                             | Ok subjLen ->
                                 let subjV = View.asReadOnly (View.slice 0 (subjLen - 1) (View.ofArray subjDer))
@@ -921,6 +1096,7 @@ module PkiCmds : gradeZero =
         let mutable opts = Policy.defaultOptions
         let mutable caFile = ""
         let mutable caPath = ""
+        let mutable hasUntrustedArg = false
         let mutable untrustedPath = ""
         let mutable verifyHost = ""
         let mutable purposeStr = "any"
@@ -942,7 +1118,20 @@ module PkiCmds : gradeZero =
                         opts <- nopts; i <- ni
                     elif a = "-CAfile" && i + 1 < args.Length then caFile <- args.[i + 1]; i <- i + 2
                     elif a = "-CApath" && i + 1 < args.Length then caPath <- args.[i + 1]; i <- i + 2
-                    elif low = "-untrusted" && i + 1 < args.Length then untrustedPath <- args.[i + 1]; i <- i + 2
+                    elif low = "-untrusted" then
+                        if i + 1 >= args.Length then
+                            Console.ewriteln "safessl verify: -untrusted requires a file path"
+                            errCode <- CliCommon.cliExitError
+                        elif hasUntrustedArg then
+                            Console.ewriteln "safessl verify: duplicate -untrusted option is not supported"
+                            errCode <- CliCommon.cliExitError
+                        elif args.[i + 1].Length = 0 then
+                            Console.ewriteln "safessl verify: -untrusted requires a non-empty file path"
+                            errCode <- CliCommon.cliExitError
+                        else
+                            hasUntrustedArg <- true
+                            untrustedPath <- args.[i + 1]
+                            i <- i + 2
                     elif low = "-verify_hostname" && i + 1 < args.Length then verifyHost <- args.[i + 1]; i <- i + 2
                     elif low = "-purpose" && i + 1 < args.Length then purposeStr <- CliCommon.toLowerAscii args.[i + 1]; i <- i + 2
                     elif low = "-show_chain" then showChain <- true; i <- i + 1
@@ -971,14 +1160,8 @@ module PkiCmds : gradeZero =
                     | Error pe -> emitPkixErr "verify" pe
                     | Ok leafCert ->
                         let interRes : Result<ParsedCertificate array, int> =
-                            if untrustedPath.Length = 0 then Ok (Array.create 0 leafCert)
-                            else
-                                match loadCertDerFromFile untrustedPath "auto" with
-                                | Error e -> Console.ewriteln $"safessl verify: {e}"; Error CliCommon.cliExitError
-                                | Ok iDer ->
-                                    match X509Parser.parseCertificate (View.asReadOnly (View.ofArray iDer)) with
-                                    | Error pe -> Error (emitPkixErr "verify -untrusted" pe)
-                                    | Ok iCert -> Ok (Array.create 1 iCert)
+                            if not hasUntrustedArg then Ok (Array.create 0 leafCert)
+                            else loadUntrustedCertsFromFile untrustedPath
                         match interRes with
                         | Error ec -> ec
                         | Ok interArr ->
@@ -1031,6 +1214,7 @@ module PkiCmds : gradeZero =
         let mutable mode = 0
         let mutable signerPath = ""
         let mutable inKeyPath = ""
+        let mutable passInSpec = ""
         let mutable certFilePath = ""
         let mutable caFilePath = ""
         let mutable recipPath = ""
@@ -1065,6 +1249,7 @@ module PkiCmds : gradeZero =
                     elif low = "-noverify" then noVerify <- true; i <- i + 1
                     elif low = "-signer" && i + 1 < args.Length then signerPath <- args.[i + 1]; i <- i + 2
                     elif low = "-inkey" && i + 1 < args.Length then inKeyPath <- args.[i + 1]; i <- i + 2
+                    elif low = "-passin" && i + 1 < args.Length then passInSpec <- args.[i + 1]; i <- i + 2
                     elif low = "-certfile" && i + 1 < args.Length then certFilePath <- args.[i + 1]; i <- i + 2
                     elif a = "-CAfile" && i + 1 < args.Length then caFilePath <- args.[i + 1]; i <- i + 2
                     elif low = "-recip" && i + 1 < args.Length then recipPath <- args.[i + 1]; i <- i + 2
@@ -1096,14 +1281,14 @@ module PkiCmds : gradeZero =
                     match loadCertDerFromFile signerPath "auto" with
                     | Error e -> Console.ewriteln $"safessl cms: {e}"; CliCommon.cliExitError
                     | Ok certDer ->
-                        match loadPrivateKeyFile opts inKeyPath with
+                        match loadPrivateKeyFile opts inKeyPath passInSpec with
                         | Error ec -> ec
                         | Ok dec ->
                             let alg = Pkcs8.decodedAlgorithm dec
                             let skLen = Pkcs8.expandedKeyLength dec
                             let skBuf : int array = Array.zeroCreate skLen
                             let copySk = Pkcs8.copyExpandedKeyInto dec (View.ofArray skBuf)
-                            Pkcs8.zeroizePkcs8Key dec
+                            Pkcs8.zeroizePkcs8KeyWith CliCommon.zeroizeBytes dec
                             let mutable rc = CliCommon.cliExitOk
                             let mutable cmsLen = 0
                             let cmsOut : int array = Array.zeroCreate 262144
@@ -1239,7 +1424,7 @@ module PkiCmds : gradeZero =
                             let r3 = LinuxAdapter.readOsEntropyInto (View.ofArray nonce12)
                             match r1, r2, r3 with
                             | Ok (), Ok (), Ok () ->
-                                match Cms.encryptKemAuthEnvelopedDerInto opts hkdfAlg (View.asReadOnly (View.ofArray certDer)) (View.asReadOnly (View.ofArray ukmEmpty)) (View.asReadOnly (View.ofArray m32)) (View.asReadOnly (View.ofArray cek32)) (View.asReadOnly (View.ofArray nonce12)) (View.asReadOnly (View.ofArray ptBytes)) (View.ofArray cmsOut) with
+                                match Cms.encryptKemAuthEnvelopedDerIntoWithWipe CliCommon.zeroizeBytes opts hkdfAlg (View.asReadOnly (View.ofArray certDer)) (View.asReadOnly (View.ofArray ukmEmpty)) (View.asReadOnly (View.ofArray m32)) (View.asReadOnly (View.ofArray cek32)) (View.asReadOnly (View.ofArray nonce12)) (View.asReadOnly (View.ofArray ptBytes)) (View.ofArray cmsOut) with
                                 | Error ce -> rc <- emitCmsErr "cms -encrypt" ce
                                 | Ok n -> cmsLen <- n
                             | _ ->
@@ -1271,16 +1456,10 @@ module PkiCmds : gradeZero =
                 match loadCertDerFromFile recipPath "auto" with
                 | Error e -> Console.ewriteln $"safessl cms: {e}"; CliCommon.cliExitError
                 | Ok certDer ->
-                    match CliCommon.readInputBytes inKeyPath 131072 with
-                    | Error e -> Console.ewriteln $"safessl cms: {e}"; CliCommon.cliExitError
-                    | Ok keyRaw ->
-                        match CliCommon.decodePemOrDerWithLabel (View.asReadOnly (View.ofArray keyRaw)) "auto" "PRIVATE KEY" 65536 with
-                        | Error e ->
-                            CliCommon.zeroizeBytes keyRaw
-                            Console.ewriteln $"safessl cms: {e}"; CliCommon.cliExitError
-                        | Ok keyDer ->
-                            CliCommon.zeroizeBytes keyRaw
-                            match CliCommon.readInputBytes inPath 400000 with
+                    match CliCommon.loadPrivateKeyDerWithPass opts inKeyPath passInSpec with
+                    | Error ec -> ec
+                    | Ok keyDer ->
+                        match CliCommon.readInputBytes inPath 400000 with
                             | Error e ->
                                 CliCommon.zeroizeBytes keyDer
                                 Console.ewriteln $"safessl cms: {e}"; CliCommon.cliExitError
@@ -1290,7 +1469,7 @@ module PkiCmds : gradeZero =
                                     CliCommon.zeroizeBytes keyDer
                                     Console.ewriteln $"safessl cms: {e}"; CliCommon.cliExitError
                                 | Ok cmsDer ->
-                                    let decRes = Cms.decryptKemAuthEnvelopedDer opts (View.asReadOnly (View.ofArray certDer)) (View.asReadOnly (View.ofArray keyDer)) (View.asReadOnly (View.ofArray cmsDer))
+                                    let decRes = Cms.decryptKemAuthEnvelopedDerWithWipe CliCommon.zeroizeBytes opts (View.asReadOnly (View.ofArray certDer)) (View.asReadOnly (View.ofArray keyDer)) (View.asReadOnly (View.ofArray cmsDer))
                                     CliCommon.zeroizeBytes keyDer
                                     match decRes with
                                     | Error ce -> emitCmsErr "cms -decrypt" ce
@@ -1298,7 +1477,7 @@ module PkiCmds : gradeZero =
                                         let plen = Cms.decryptedPlaintextLength dec
                                         let ptBuf : int array = Array.zeroCreate plen
                                         let cr = Cms.copyDecryptedPlaintextInto dec (View.ofArray ptBuf)
-                                        Cms.zeroizeDecryptedCms dec
+                                        Cms.zeroizeDecryptedCmsWith CliCommon.zeroizeBytes dec
                                         match cr with
                                         | Error ce -> CliCommon.zeroizeBytes ptBuf; emitCmsErr "cms -decrypt" ce
                                         | Ok _ ->

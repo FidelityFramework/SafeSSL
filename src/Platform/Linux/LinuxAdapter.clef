@@ -73,6 +73,7 @@ signature
     val wallClockNow () : Result<WallClockTime, PlatformError>
     val wallClockNowDerTime () : Result<DerTime, PlatformError>
     val readEnvVar (name: string) : Result<option<string>, PlatformError>
+    val readRegularFileBytesBounded (filePath: string) (maxBytes: int) : Result<int array, PlatformError>
     val loadTrustAnchorsFromFile (opts: PolicyOptions) (filePath: string) : Result<TrustAnchorBundle, PlatformError>
     val loadTrustAnchorsFromDir (opts: PolicyOptions) (dirPath: string) : Result<TrustAnchorBundle, PlatformError>
     val loadTrustAnchorsFromDirList (opts: PolicyOptions) (dirSpec: string) : Result<TrustAnchorBundle, PlatformError>
@@ -87,6 +88,7 @@ signature
     val tcpSocketFd (sock: LinuxTcpSocket) : int
     val tcpSocketHasNonBlockCloexec (sock: LinuxTcpSocket) : Result<bool, PlatformError>
     val tcpPollReadable (sock: LinuxTcpSocket) (timeoutMs: int) : Result<bool, PlatformError>
+    val tcpPollWritable (sock: LinuxTcpSocket) (timeoutMs: int) : Result<bool, PlatformError>
     val tcpSendInto (sock: LinuxTcpSocket) (data: ReadOnlyView<int>) : Result<int, PlatformError>
     val tcpRecvInto (sock: LinuxTcpSocket) (outBuf: View<int>) : Result<int, PlatformError>
     val tcpCloseSocket (sock: LinuxTcpSocket) : unit
@@ -282,7 +284,7 @@ module LinuxAdapter : gradeZero =
             else
                 Ok fd
 
-    let readFileBytesBounded (filePath: string) (maxBytes: int) : Result<int array, PlatformError> =
+    let readFileBytesBoundedCore (filePath: string) (maxBytes: int) (allowEmpty: bool) : Result<int array, PlatformError> =
         if String.length filePath = 0 then
             Error PlatTrustStoreEmpty
         elif maxBytes <= 0 then
@@ -355,7 +357,8 @@ module LinuxAdapter : gradeZero =
                         else Error PlatTrustStoreNotFound
                     elif total = 0 then
                         zeroizeArrayVolatile outBuf
-                        Error PlatTrustStoreEmpty
+                        if allowEmpty then Ok (Array.zeroCreate 0)
+                        else Error PlatTrustStoreEmpty
                     else
                         let exact : int array = Array.zeroCreate total
                         let mutable i = 0
@@ -364,6 +367,12 @@ module LinuxAdapter : gradeZero =
                             i <- i + 1
                         zeroizeArrayVolatile outBuf
                         Ok exact
+
+    let readFileBytesBounded (filePath: string) (maxBytes: int) : Result<int array, PlatformError> =
+        readFileBytesBoundedCore filePath maxBytes false
+
+    let readRegularFileBytesBounded (filePath: string) (maxBytes: int) : Result<int array, PlatformError> =
+        readFileBytesBoundedCore filePath maxBytes true
 
     let parseStrictNonNegDecimalSlice (raw: int array) (len: int) : option<int> =
         if len <= 0 || len > raw.Length then None
@@ -1004,6 +1013,19 @@ module LinuxAdapter : gradeZero =
                 elif (rev &&& POLLNVAL) <> 0 then Error PlatSocketClosed
                 else Ok ((rev &&& (POLLIN ||| POLLHUP ||| POLLERR)) <> 0)
 
+    let tcpPollWritable (sock: LinuxTcpSocket) (timeoutMs: int) : Result<bool, PlatformError> =
+        if sock.Closed || sock.Fd < 0 then
+            Error PlatSocketClosed
+        elif timeoutMs < 0 then
+            Error PlatSocketInvalidArg
+        else
+            match pollWithRemainingTimeout sock.Fd POLLOUT timeoutMs with
+            | Error pe -> Error pe
+            | Ok rev ->
+                if rev < 0 then Ok false
+                elif (rev &&& POLLNVAL) <> 0 then Error PlatSocketClosed
+                else Ok ((rev &&& (POLLOUT ||| POLLHUP ||| POLLERR)) <> 0)
+
     // Per-call MSG_NOSIGNAL prevents SIGPIPE on peer-closed sockets cleanly across all threads.
     // Zero-assigns every touched 64-bit word via Platform.packOctetsIntoWordsZeroed, captures errno
     // immediately after send(2) BEFORE volatile erasure, and erases txWords via explicit_bzero(3).
@@ -1063,9 +1085,8 @@ module LinuxAdapter : gradeZero =
                     zeroizeArrayVolatile rxWords
                     if err = EAGAIN || err = EWOULDBLOCK || err = EINTR then
                         Error PlatSocketWouldBlock
-                    elif err = ECONNRESET || err = EBADF then
-                        Error PlatSocketClosed
                     else
+                        // Clean peer EOF returns nr=0 -> PlatSocketClosed; ECONNRESET/EBADF/etc. are transport errors.
                         Error PlatSocketIoError
 
     let tcpCloseSocket (sock: LinuxTcpSocket) : unit =

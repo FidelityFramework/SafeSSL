@@ -825,6 +825,8 @@ let runSocketTests () : unit =
                 let cliFlagsOk = match LinuxAdapter.tcpSocketHasNonBlockCloexec client with | Ok true -> true | _ -> false
                 expect "socket.acceptedServerHasNonBlockCloexec" srvFlagsOk
                 expect "socket.clientHasNonBlockCloexec" cliFlagsOk
+                expect "socket.pollWritableReadyTrue" (match LinuxAdapter.tcpPollWritable client 1000 with | Ok true -> true | _ -> false)
+                expectPlatErr "socket.pollWritableNegTimeout" 507 isSocketInvalidArg (LinuxAdapter.tcpPollWritable client (-1))
                 if srvFlagsOk then
                     expectPlatErr "socket.acceptedServerNonBlockingWouldBlock" 509 isSocketWouldBlock (LinuxAdapter.tcpRecvInto server (View.ofArray rx1))
                 else
@@ -876,6 +878,35 @@ let runSocketTests () : unit =
                     | _ -> false
                 expect "socket.distinctMultiSendNoStaleBleed" multiSendOk
 
+                // Live kernel send-buffer backpressure & POLLOUT timeout control (SafeSSL#40):
+                // fill loopback send buffer until PlatSocketWouldBlock, assert tcpPollWritable returns Ok false on timeout,
+                // then drain from peer and assert tcpPollWritable recovers to Ok true.
+                let fillChunk : int array = Array.create 4096 0x5A
+                let drainBuf : int array = Array.zeroCreate 4096
+                let mutable hitWouldBlock = false
+                let mutable sentTotal = 0
+                let mutable sendIters = 0
+                while not hitWouldBlock && sendIters < 4096 do
+                    match LinuxAdapter.tcpSendInto client (toRo fillChunk) with
+                    | Ok nw -> sentTotal <- sentTotal + nw; sendIters <- sendIters + 1
+                    | Error PlatSocketWouldBlock -> hitWouldBlock <- true
+                    | Error _ -> sendIters <- 4096
+                let pollTimeoutFalse =
+                    hitWouldBlock && (match LinuxAdapter.tcpPollWritable client 15 with | Ok false -> true | _ -> false)
+                let mutable drained = 0
+                let mutable drainIters = 0
+                while drained < sentTotal && drainIters < 8192 do
+                    match LinuxAdapter.tcpRecvInto server (View.ofArray drainBuf) with
+                    | Ok nr -> drained <- drained + nr; drainIters <- drainIters + 1
+                    | Error PlatSocketWouldBlock ->
+                        match LinuxAdapter.tcpPollReadable server 50 with
+                        | Ok true -> drainIters <- drainIters + 1
+                        | _ -> drainIters <- 8192
+                    | Error _ -> drainIters <- 8192
+                let pollRecoveredTrue =
+                    pollTimeoutFalse && drained = sentTotal && (match LinuxAdapter.tcpPollWritable client 1000 with | Ok true -> true | _ -> false)
+                expect "socket.pollWritableBackpressureAndTimeout" pollRecoveredTrue
+
                 // Close client, confirm server sees EOF (510), confirm idempotent double-close & post-close rejection
                 LinuxAdapter.tcpCloseSocket client
                 LinuxAdapter.tcpCloseSocket client
@@ -884,6 +915,8 @@ let runSocketTests () : unit =
                 let eofRecv = LinuxAdapter.tcpRecvInto server (View.ofArray eofBuf)
                 let postCloseSend = LinuxAdapter.tcpSendInto client (toRo ping)
                 let postClosePoll = LinuxAdapter.tcpPollReadable client 10
+                let postCloseWritePoll = LinuxAdapter.tcpPollWritable client 10
+                expect "socket.pollWritableAfterClose" (match postCloseWritePoll with | Error PlatSocketClosed -> true | _ -> false)
                 expect "socket.peerEofAndPostClose" (
                     (match eofPoll with | Ok true -> true | _ -> false)
                     && (match eofRecv with | Error PlatSocketClosed -> true | _ -> false)
@@ -1362,7 +1395,7 @@ let main (args: string array) : int =
         runDrbgAndHealthTests ()
         runSocketTests ()
         runTrustStoreUnitTests ()
-        let expected = 111
+        let expected = 115
         let p = counts.[0]
         let f = counts.[1]
         Console.writeln $"PlatformTests: {p} passed, {f} failed, expected={expected}"

@@ -24,6 +24,7 @@ open Fidelity.Cryptography.Random.Drbg
 open SafeSSL.Policy.Policy
 open SafeSSL.Asn1.Asn1
 open SafeSSL.Asn1.DerCodec
+open SafeSSL.Asn1.PemCodec
 open SafeSSL.Symmetric.Symmetric
 open SafeSSL.Kdf.Kdf
 open SafeSSL.Pkix.Pkix
@@ -101,11 +102,45 @@ signature
         (opts: PolicyOptions)
         (password: ReadOnlyView<int>)
         (pfxDer: ReadOnlyView<int>) : Result<DecodedPkcs12, Pkcs12Error>
+    val encryptPkcs8DerIntoWithWipe
+        (wipe: int array -> unit)
+        (opts: PolicyOptions)
+        (password: ReadOnlyView<int>)
+        (kdfAlg: Pkcs12KdfAlg)
+        (salt: ReadOnlyView<int>)
+        (nonce12: ReadOnlyView<int>)
+        (pkcs8Der: ReadOnlyView<int>)
+        (outEpkiDer: View<int>) : Result<int, Pkcs12Error>
+    val encryptPkcs8DerInto
+        (opts: PolicyOptions)
+        (password: ReadOnlyView<int>)
+        (kdfAlg: Pkcs12KdfAlg)
+        (salt: ReadOnlyView<int>)
+        (nonce12: ReadOnlyView<int>)
+        (pkcs8Der: ReadOnlyView<int>)
+        (outEpkiDer: View<int>) : Result<int, Pkcs12Error>
+    val decryptPkcs8DerIntoWithWipe
+        (wipe: int array -> unit)
+        (opts: PolicyOptions)
+        (password: ReadOnlyView<int>)
+        (epkiDer: ReadOnlyView<int>)
+        (outPkcs8Der: View<int>) : Result<int * int * string, Pkcs12Error>
+    val decryptPkcs8DerInto
+        (opts: PolicyOptions)
+        (password: ReadOnlyView<int>)
+        (epkiDer: ReadOnlyView<int>)
+        (outPkcs8Der: View<int>) : Result<int * int * string, Pkcs12Error>
+    val encodeEncryptedPkcs8PemFromDerInto (epkiDer: ReadOnlyView<int>) (outPem: View<int>) : Result<int, Pkcs12Error>
+    val encodeEncryptedPkcs8PemFromDerIntoWithWipe (wipe: int array -> unit) (epkiDer: ReadOnlyView<int>) (outPem: View<int>) : Result<int, Pkcs12Error>
+    val decodeEncryptedPkcs8PemToDerIntoWithWipe (wipe: int array -> unit) (pem: ReadOnlyView<int>) (outDer: View<int>) : Result<int, Pkcs12Error>
 end
 module Pkcs12 : gradeZero =
     let maxPfxDerBytes : int = 262144
     let maxPfxCaCerts : int = 8
     let maxPfxTotalCerts : int = 9
+    // "ENCRYPTED PRIVATE KEY" (21 ASCII bytes, RFC 7468 §11)
+    let pemLabelEncryptedPrivateKey : int array =
+        [ 69; 78; 67; 82; 89; 80; 84; 69; 68; 32; 80; 82; 73; 86; 65; 84; 69; 32; 75; 69; 89 ]
 
     // PKCS#7 / PKCS#12 / PKCS#5 / NIST OIDs
     let oidPkcs7Data : int array = [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x07; 0x01 ]
@@ -681,8 +716,8 @@ module Pkcs12 : gradeZero =
                                                 macCheckRes
 
     // Decrypt a PBES2 bag payload (default: strictly id-aes256-GCM; Tier Amber opt-in migration: authenticated id-aes256-CBC).
-    // Returns (plaintextLen, kdfCode, warningTag).
-    let decryptPbes2Bag (opts: PolicyOptions) (rootDec: FlatDecoder) (pbeAlgDec: FlatDecoder) (password: ReadOnlyView<int>) (ctAndTag: ReadOnlyView<int>) (outPlain: View<int>) : Result<int * int * string, Pkcs12Error> =
+    // Returns (plaintextLen, kdfCode, warningTag). Uses injected wipe capability for lowering-preserved volatile erasure.
+    let decryptPbes2BagWithWipe (wipe: int array -> unit) (opts: PolicyOptions) (rootDec: FlatDecoder) (pbeAlgDec: FlatDecoder) (password: ReadOnlyView<int>) (ctAndTag: ReadOnlyView<int>) (outPlain: View<int>) : Result<int * int * string, Pkcs12Error> =
         match DerCodec.readOid pbeAlgDec with
         | Error ae ->
             Octets.zeroize outPlain
@@ -728,7 +763,7 @@ module Pkcs12 : gradeZero =
                                             | _, Error ae -> Error (P12Asn1Error ae)
                                             | Ok (prfBits, iter, saltArr, dkLen), Ok () ->
                                                 if dkLen <> 32 then
-                                                    Octets.zeroize (View.ofArray saltArr)
+                                                    wipe saltArr
                                                     Error P12InvalidLength
                                                 else
                                                     let ka =
@@ -778,7 +813,7 @@ module Pkcs12 : gradeZero =
                                                                                 match DerCodec.copySpanInto rootDec saltSp (View.ofArray saltArr) with
                                                                                 | Ok _ -> Ok (ImpScrypt (nCost, rVal, pVal), saltArr)
                                                                                 | Error ae ->
-                                                                                    Octets.zeroize (View.ofArray saltArr)
+                                                                                    wipe saltArr
                                                                                     Error (P12Asn1Error ae)
                                                                             | Error ae, _ -> Error (P12Asn1Error ae)
                                                                             | _, Error ae -> Error (P12Asn1Error ae)
@@ -838,8 +873,8 @@ module Pkcs12 : gradeZero =
                                                                                     if symRes.BytesWritten <= 0 then Error P12DecryptionFailed
                                                                                     else Ok (symRes.BytesWritten, impKdfAlgCode kdfAlg, symRes.WarningTag)
                                                                                 | Error se -> Error (mapSymError se)
-                                                                    Octets.zeroize (View.ofArray key32)
-                                                                    Octets.zeroize (View.ofArray iv16)
+                                                                    wipe key32
+                                                                    wipe iv16
                                                                     r
                                                     | Error ae, _, _, _ -> Error (P12Asn1Error ae)
                                                     | _, Error ae, _, _ -> Error (P12Asn1Error ae)
@@ -904,22 +939,25 @@ module Pkcs12 : gradeZero =
                                                                                                     | Ok () ->
                                                                                                         let ctV = View.slice 0 (ptLen - 1) ctAndTag
                                                                                                         let tagV = View.slice ptLen (totalCt - 1) ctAndTag
-                                                                                                        match Symmetric.openAes256GcmInto opts RoleGeneralAead (View.asReadOnly (View.ofArray key32)) (View.asReadOnly (View.ofArray iv12)) (View.asReadOnly (View.ofArray emptyAad)) ctV tagV (View.slice 0 (ptLen - 1) outPlain) with
+                                                                                                        match Symmetric.openAes256GcmIntoWithWipe wipe opts RoleGeneralAead (View.asReadOnly (View.ofArray key32)) (View.asReadOnly (View.ofArray iv12)) (View.asReadOnly (View.ofArray emptyAad)) ctV tagV (View.slice 0 (ptLen - 1) outPlain) with
                                                                                                         | Ok _ -> Ok (ptLen, impKdfAlgCode kdfAlg, "")
                                                                                                         | Error se -> Error (mapSymError se)
-                                                                                            Octets.zeroize (View.ofArray key32)
-                                                                                            Octets.zeroize (View.ofArray iv12)
+                                                                                            wipe key32
+                                                                                            wipe iv12
                                                                                             r
                                                                                 | Error ae, _, _, _ -> Error (P12Asn1Error ae)
                                                                                 | _, Error ae, _, _ -> Error (P12Asn1Error ae)
                                                                                 | _, _, Error ae, _ -> Error (P12Asn1Error ae)
                                                                                 | _, _, _, Error ae -> Error (P12Asn1Error ae)
-                            Octets.zeroize (View.ofArray saltArr)
+                            wipe saltArr
                             match decRes with
                             | Ok triple -> Ok triple
                             | Error pe ->
                                 Octets.zeroize outPlain
                                 Error pe
+
+    let decryptPbes2Bag (opts: PolicyOptions) (rootDec: FlatDecoder) (pbeAlgDec: FlatDecoder) (password: ReadOnlyView<int>) (ctAndTag: ReadOnlyView<int>) (outPlain: View<int>) : Result<int * int * string, Pkcs12Error> =
+        decryptPbes2BagWithWipe wipeP12Default opts rootDec pbeAlgDec password ctAndTag outPlain
 
     // Write PBES2 AlgorithmIdentifier (kdf = PBKDF2-SHA384/512 or scrypt, enc = id-aes256-GCM { nonce12, 16 }) into w.
     let writePbes2GcmAlgIdInto (w: DerWriter) (kdfAlg: Pkcs12KdfAlg) (salt: ReadOnlyView<int>) (nonce12: ReadOnlyView<int>) : Result<unit, Pkcs12Error> =
@@ -1169,8 +1207,8 @@ module Pkcs12 : gradeZero =
             step
         | _ -> Error P12CryptoFailed
 
-    // Encrypt a plaintext buffer with PBES2 + AES-256-GCM into ctAndTagOut (ptLen + 16 bytes).
-    let encryptPbes2GcmInto (opts: PolicyOptions) (kdfAlg: Pkcs12KdfAlg) (password: ReadOnlyView<int>) (salt: ReadOnlyView<int>) (nonce12: ReadOnlyView<int>) (plain: ReadOnlyView<int>) (outCtAndTag: View<int>) : Result<int, Pkcs12Error> =
+    // Encrypt a plaintext buffer with PBES2 + AES-256-GCM into ctAndTagOut (ptLen + 16 bytes) using injected wipe capability.
+    let encryptPbes2GcmIntoWithWipe (wipe: int array -> unit) (opts: PolicyOptions) (kdfAlg: Pkcs12KdfAlg) (password: ReadOnlyView<int>) (salt: ReadOnlyView<int>) (nonce12: ReadOnlyView<int>) (plain: ReadOnlyView<int>) (outCtAndTag: View<int>) : Result<int, Pkcs12Error> =
         let ptLen = View.length plain
         if ptLen <= 0 || View.length nonce12 <> 12 || View.length outCtAndTag < ptLen + 16 then
             Octets.zeroize outCtAndTag
@@ -1187,12 +1225,15 @@ module Pkcs12 : gradeZero =
                     match Symmetric.sealAes256GcmInto opts RoleGeneralAead (View.asReadOnly (View.ofArray key32)) nonce12 (View.asReadOnly (View.ofArray emptyAad)) plain ctOut tagOut with
                     | Ok _ -> Ok (ptLen + 16)
                     | Error se -> Error (mapSymError se)
-            Octets.zeroize (View.ofArray key32)
+            wipe key32
             match res with
             | Ok n -> Ok n
             | Error pe ->
                 Octets.zeroize outCtAndTag
                 Error pe
+
+    let encryptPbes2GcmInto (opts: PolicyOptions) (kdfAlg: Pkcs12KdfAlg) (password: ReadOnlyView<int>) (salt: ReadOnlyView<int>) (nonce12: ReadOnlyView<int>) (plain: ReadOnlyView<int>) (outCtAndTag: View<int>) : Result<int, Pkcs12Error> =
+        encryptPbes2GcmIntoWithWipe wipeP12Default opts kdfAlg password salt nonce12 plain outCtAndTag
 
     // Build SafeBag { bagId=oidPkcs8ShroudedKeyBag, [0] EXPLICIT EncryptedPrivateKeyInfo } -> SafeContents -> ContentInfo(id-data).
     let buildKeyContentInfoInto (opts: PolicyOptions) (password: ReadOnlyView<int>) (kdfAlg: Pkcs12KdfAlg) (salt: ReadOnlyView<int>) (nonce12: ReadOnlyView<int>) (pkcs8Der: ReadOnlyView<int>) (outW: DerWriter) : Result<unit, Pkcs12Error> =
@@ -2377,3 +2418,202 @@ module Pkcs12 : gradeZero =
                                                                 Error (P12Asn1Error Asn1DecoderRetired)
                                                             else
                                                                 Error pe
+
+    // =========================================================================
+    // Standalone RFC 5958 / RFC 8018 / RFC 5084 EncryptedPrivateKeyInfo Codec
+    // (Export: strictly PBES2 + id-aes256-GCM AEAD; Import: AEAD default with
+    //  SAFESSL-ADL-10 / SAFESSL-ADL-12 Tier Amber CBC migration opt-in gate).
+    // =========================================================================
+
+    let encryptPkcs8DerIntoWithWipe
+        (wipe: int array -> unit)
+        (opts: PolicyOptions)
+        (password: ReadOnlyView<int>)
+        (kdfAlg: Pkcs12KdfAlg)
+        (salt: ReadOnlyView<int>)
+        (nonce12: ReadOnlyView<int>)
+        (pkcs8Der: ReadOnlyView<int>)
+        (outEpkiDer: View<int>) : Result<int, Pkcs12Error> =
+        let pkLen = View.length pkcs8Der
+        if View.length password <= 0 || View.length password > 1024
+           || View.length salt < Kdf.minSaltLen || View.length salt > 128
+           || View.length nonce12 <> 12
+           || pkLen <= 0 || pkLen > Pkcs.maxPkcs8DerBytes then
+            Octets.zeroize outEpkiDer
+            Error P12InvalidLength
+        elif not (Octets.allOctetsValid password) || not (Octets.allOctetsValid salt)
+             || not (Octets.allOctetsValid nonce12) || not (Octets.allOctetsValid pkcs8Der) then
+            Octets.zeroize outEpkiDer
+            Error P12InvalidOctet
+        else
+            // Validate plaintext is a policy-admitted canonical PQ PKCS#8 key before encrypting.
+            match Pkcs8.decodePkcs8DerWithWipe wipe opts pkcs8Der with
+            | Error (PkcsPolicyRejected pe) ->
+                Octets.zeroize outEpkiDer
+                Error (P12PolicyRejected pe)
+            | Error pkErr ->
+                Octets.zeroize outEpkiDer
+                Error (P12PkcsError pkErr)
+            | Ok decKey ->
+                Pkcs8.zeroizePkcs8KeyWith wipe decKey
+                let ctLen = pkLen + 16
+                let ctBuf : int array = Array.zeroCreate ctLen
+                let res : Result<int, Pkcs12Error> =
+                    match encryptPbes2GcmIntoWithWipe wipe opts kdfAlg password salt nonce12 pkcs8Der (View.ofArray ctBuf) with
+                    | Error pe -> Error pe
+                    | Ok _ ->
+                        match DerCodec.initWriter (ctLen + 768), DerCodec.initWriter (ctLen + 800) with
+                        | Ok epkiW, Ok outW ->
+                            let wr : Result<int, Pkcs12Error> =
+                                match writePbes2GcmAlgIdInto epkiW kdfAlg salt nonce12 with
+                                | Error pe -> Error pe
+                                | Ok () ->
+                                    match DerCodec.writeOctetString epkiW (View.asReadOnly (View.ofArray ctBuf)) with
+                                    | Error ae -> Error (P12Asn1Error ae)
+                                    | Ok () ->
+                                        let bodyLen = DerCodec.writerLength epkiW
+                                        let bodyTmp : int array = Array.zeroCreate bodyLen
+                                        let r1 : Result<int, Pkcs12Error> =
+                                            match DerCodec.copyWriterInto epkiW (View.ofArray bodyTmp) with
+                                            | Error ae -> Error (P12Asn1Error ae)
+                                            | Ok _ ->
+                                                match DerCodec.writeSequenceWithWipe wipe outW (View.asReadOnly (View.ofArray bodyTmp)) with
+                                                | Error ae -> Error (P12Asn1Error ae)
+                                                | Ok () ->
+                                                    let finalLen = DerCodec.writerLength outW
+                                                    if View.length outEpkiDer < finalLen then
+                                                        Error P12BufferTooSmall
+                                                    else
+                                                        match DerCodec.copyWriterInto outW outEpkiDer with
+                                                        | Error ae -> Error (P12Asn1Error ae)
+                                                        | Ok written -> Ok written
+                                        wipe bodyTmp
+                                        r1
+                            DerCodec.zeroizeWriterWith wipe epkiW
+                            DerCodec.zeroizeWriterWith wipe outW
+                            wr
+                        | Ok w1, Error ae ->
+                            DerCodec.zeroizeWriterWith wipe w1
+                            Error (P12Asn1Error ae)
+                        | Error ae, Ok w2 ->
+                            DerCodec.zeroizeWriterWith wipe w2
+                            Error (P12Asn1Error ae)
+                        | Error ae, _ ->
+                            Error (P12Asn1Error ae)
+                wipe ctBuf
+                match res with
+                | Ok n -> Ok n
+                | Error pe ->
+                    Octets.zeroize outEpkiDer
+                    Error pe
+
+    let encryptPkcs8DerInto
+        (opts: PolicyOptions)
+        (password: ReadOnlyView<int>)
+        (kdfAlg: Pkcs12KdfAlg)
+        (salt: ReadOnlyView<int>)
+        (nonce12: ReadOnlyView<int>)
+        (pkcs8Der: ReadOnlyView<int>)
+        (outEpkiDer: View<int>) : Result<int, Pkcs12Error> =
+        encryptPkcs8DerIntoWithWipe wipeP12Default opts password kdfAlg salt nonce12 pkcs8Der outEpkiDer
+
+    let decryptPkcs8DerIntoWithWipe
+        (wipe: int array -> unit)
+        (opts: PolicyOptions)
+        (password: ReadOnlyView<int>)
+        (epkiDer: ReadOnlyView<int>)
+        (outPkcs8Der: View<int>) : Result<int * int * string, Pkcs12Error> =
+        if View.length password <= 0 || View.length password > 1024
+           || View.length epkiDer <= 0 || View.length epkiDer > maxPfxDerBytes then
+            Octets.zeroize outPkcs8Der
+            Error P12InvalidLength
+        elif not (Octets.allOctetsValid password) || not (Octets.allOctetsValid epkiDer) then
+            Octets.zeroize outPkcs8Der
+            Error P12InvalidOctet
+        else
+            match Asn1.initDecoderForSlice epkiDer with
+            | Error ae ->
+                Octets.zeroize outPkcs8Der
+                Error (P12Asn1Error ae)
+            | Ok rootDec ->
+                let res : Result<int * int * string, Pkcs12Error> =
+                    match DerCodec.enterSequence rootDec with
+                    | Error ae -> Error (P12Asn1Error ae)
+                    | Ok epkiSeq ->
+                        match DerCodec.enterSequence epkiSeq, DerCodec.readOctetString epkiSeq, Asn1.expectEnd epkiSeq, Asn1.expectEnd rootDec with
+                        | Ok algDec, Ok ctSp, Ok (), Ok () ->
+                            if ctSp.ValueLength <= 0 || ctSp.ValueLength > Pkcs.maxPkcs8DerBytes + 64 then
+                                Error P12InvalidLength
+                            else
+                                let ctBuf : int array = Array.zeroCreate ctSp.ValueLength
+                                let ptTmp : int array = Array.zeroCreate ctSp.ValueLength
+                                let dr : Result<int * int * string, Pkcs12Error> =
+                                    match DerCodec.copySpanInto rootDec ctSp (View.ofArray ctBuf) with
+                                    | Error ae -> Error (P12Asn1Error ae)
+                                    | Ok _ ->
+                                        match decryptPbes2BagWithWipe wipe opts rootDec algDec password (View.asReadOnly (View.ofArray ctBuf)) (View.ofArray ptTmp) with
+                                        | Error pe -> Error pe
+                                        | Ok (ptLen, kdfCode, warnTag) ->
+                                            if ptLen <= 0 || ptLen > Pkcs.maxPkcs8DerBytes then
+                                                Error P12DecryptionFailed
+                                            elif View.length outPkcs8Der < ptLen then
+                                                Error P12BufferTooSmall
+                                            else
+                                                let plainRo = View.slice 0 (ptLen - 1) (View.asReadOnly (View.ofArray ptTmp))
+                                                match Pkcs8.decodePkcs8DerWithWipe wipe opts plainRo with
+                                                | Ok decKey ->
+                                                    Pkcs8.zeroizePkcs8KeyWith wipe decKey
+                                                    let mutable ci = 0
+                                                    while ci < ptLen do
+                                                        outPkcs8Der.[ci] <- ptTmp.[ci]
+                                                        ci <- ci + 1
+                                                    Ok (ptLen, kdfCode, warnTag)
+                                                | Error (PkcsPolicyRejected pe) ->
+                                                    Error (P12PolicyRejected pe)
+                                                | Error _ ->
+                                                    Error P12DecryptionFailed
+                                wipe ptTmp
+                                wipe ctBuf
+                                dr
+                        | Error ae, _, _, _ -> Error (P12Asn1Error ae)
+                        | _, Error ae, _, _ -> Error (P12Asn1Error ae)
+                        | _, _, Error ae, _ -> Error (P12Asn1Error ae)
+                        | _, _, _, Error ae -> Error (P12Asn1Error ae)
+                Asn1.retireDecoderWith wipe rootDec
+                match res with
+                | Ok triple ->
+                    if not (Asn1.isRetiredAndZeroized rootDec) then
+                        Octets.zeroize outPkcs8Der
+                        Error (P12Asn1Error Asn1DecoderRetired)
+                    else
+                        Ok triple
+                | Error pe ->
+                    Octets.zeroize outPkcs8Der
+                    if not (Asn1.isRetiredAndZeroized rootDec) then
+                        Error (P12Asn1Error Asn1DecoderRetired)
+                    else
+                        Error pe
+
+    let decryptPkcs8DerInto
+        (opts: PolicyOptions)
+        (password: ReadOnlyView<int>)
+        (epkiDer: ReadOnlyView<int>)
+        (outPkcs8Der: View<int>) : Result<int * int * string, Pkcs12Error> =
+        decryptPkcs8DerIntoWithWipe wipeP12Default opts password epkiDer outPkcs8Der
+
+    let encodeEncryptedPkcs8PemFromDerIntoWithWipe (wipe: int array -> unit) (epkiDer: ReadOnlyView<int>) (outPem: View<int>) : Result<int, Pkcs12Error> =
+        match PemCodec.pemEncodeIntoWithWipe wipe (View.asReadOnly (View.ofArray pemLabelEncryptedPrivateKey)) epkiDer outPem with
+        | Ok n -> Ok n
+        | Error ae ->
+            Octets.zeroize outPem
+            Error (P12Asn1Error ae)
+
+    let encodeEncryptedPkcs8PemFromDerInto (epkiDer: ReadOnlyView<int>) (outPem: View<int>) : Result<int, Pkcs12Error> =
+        encodeEncryptedPkcs8PemFromDerIntoWithWipe wipeP12Default epkiDer outPem
+
+    let decodeEncryptedPkcs8PemToDerIntoWithWipe (wipe: int array -> unit) (pem: ReadOnlyView<int>) (outDer: View<int>) : Result<int, Pkcs12Error> =
+        match PemCodec.pemDecodeIntoWithWipe wipe pem (View.asReadOnly (View.ofArray pemLabelEncryptedPrivateKey)) outDer with
+        | Ok n -> Ok n
+        | Error ae ->
+            Octets.zeroize outDer
+            Error (P12Asn1Error ae)

@@ -5,6 +5,8 @@
 set -euo pipefail
 
 BIN="$(realpath "${1:-/home/hhh/repos/SafeSSL/tests/build/SafeSSL.SymmetricPolicyTests}")"
+echo "SYMMETRIC_BIN=$BIN"
+echo "SYMMETRIC_BIN_SHA256=$(sha256sum "$BIN" | awk '{print $1}')"
 OSSL_VER="$(openssl version)"
 echo "OPENSSL_VERSION=$OSSL_VER"
 echo "$OSSL_VER" | grep -q "^OpenSSL 4\.1\.1 "

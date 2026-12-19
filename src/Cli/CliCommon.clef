@@ -20,6 +20,8 @@ open SafeSSL.Asn1.PemCodec
 open SafeSSL.Pkix.Pkix
 open SafeSSL.Pkix.PkixOids
 open SafeSSL.Pkcs.Pkcs
+open SafeSSL.Pkcs.Pkcs8
+open SafeSSL.Pkcs.Pkcs12
 open SafeSSL.Platform.Linux.LinuxAdapter
 
 type ParsedSpki = {
@@ -38,6 +40,7 @@ signature
     val toLowerAscii (s: string) : string
     val strEqIgnoreCase (a: string) (b: string) : bool
     val strStartsWith (s: string) (prefix: string) : bool
+    val strEndsWith (s: string) (suffix: string) : bool
     val strSliceFrom (s: string) (startIdx: int) : string
     val strSliceRange (s: string) (startIdx: int) (endExclusive: int) : string
     val strFindByte (s: string) (targetByte: int) (startIdx: int) : int
@@ -70,6 +73,9 @@ signature
     val decodeSpkiDer (opts: PolicyOptions) (der: ReadOnlyView<int>) : Result<ParsedSpki, string>
     val decodeSpkiPemOrDer (opts: PolicyOptions) (raw: ReadOnlyView<int>) : Result<ParsedSpki, string>
     val decodePemOrDerWithLabel (raw: ReadOnlyView<int>) (inform: string) (pemLabel: string) (maxDer: int) : Result<int array, string>
+    val readPassArgBytes (spec: string) : Result<int array, string>
+    val loadPrivateKeyDerWithPass (opts: PolicyOptions) (path: string) (passSpec: string) : Result<int array, int>
+    val loadPrivateKeyWithPass (opts: PolicyOptions) (path: string) (passSpec: string) : Result<DecodedPkcs8Key, int>
     val zeroizeBytes (buf: int array) : unit
 end
 module CliCommon : gradeZero =
@@ -112,6 +118,7 @@ module CliCommon : gradeZero =
         while i < n do
             out.[i] <- raw.[i] &&& 255
             i <- i + 1
+        zeroizeBytes raw
         out
 
     let bytesToStr (b: ReadOnlyView<int>) : string =
@@ -121,7 +128,9 @@ module CliCommon : gradeZero =
         while i < n do
             out.[i] <- b.[i] &&& 255
             i <- i + 1
-        String.fromBytes out
+        let res = String.fromBytes out
+        zeroizeBytes out
+        res
 
     let toLowerAscii (s: string) : string =
         let b = strToBytes s
@@ -132,7 +141,9 @@ module CliCommon : gradeZero =
             if c >= 65 && c <= 90 then
                 b.[i] <- c + 32
             i <- i + 1
-        String.fromBytes b
+        let res = String.fromBytes b
+        zeroizeBytes b
+        res
 
     let strEqIgnoreCase (a: string) (b: string) : bool =
         toLowerAscii a = toLowerAscii b
@@ -140,15 +151,37 @@ module CliCommon : gradeZero =
     let strStartsWith (s: string) (prefix: string) : bool =
         let sb = strToBytes s
         let pb = strToBytes prefix
-        if pb.Length > sb.Length then
-            false
-        else
-            let mutable ok = true
-            let mutable i = 0
-            while i < pb.Length && ok do
-                if sb.[i] <> pb.[i] then ok <- false
-                i <- i + 1
-            ok
+        let res =
+            if pb.Length > sb.Length then
+                false
+            else
+                let mutable ok = true
+                let mutable i = 0
+                while i < pb.Length && ok do
+                    if sb.[i] <> pb.[i] then ok <- false
+                    i <- i + 1
+                ok
+        zeroizeBytes sb
+        zeroizeBytes pb
+        res
+
+    let strEndsWith (s: string) (suffix: string) : bool =
+        let sb = strToBytes s
+        let xb = strToBytes suffix
+        let res =
+            if xb.Length > sb.Length then
+                false
+            else
+                let off = sb.Length - xb.Length
+                let mutable ok = true
+                let mutable i = 0
+                while i < xb.Length && ok do
+                    if sb.[off + i] <> xb.[i] then ok <- false
+                    i <- i + 1
+                ok
+        zeroizeBytes sb
+        zeroizeBytes xb
+        res
 
     let strSliceRange (s: string) (startIdx: int) (endExclusive: int) : string =
         let sb = strToBytes s
@@ -160,7 +193,10 @@ module CliCommon : gradeZero =
         while i < len do
             out.[i] <- sb.[lo + i]
             i <- i + 1
-        String.fromBytes out
+        let res = String.fromBytes out
+        zeroizeBytes out
+        zeroizeBytes sb
+        res
 
     let strSliceFrom (s: string) (startIdx: int) : string =
         strSliceRange s startIdx s.Length
@@ -172,6 +208,7 @@ module CliCommon : gradeZero =
         while i < sb.Length && found = -1 do
             if sb.[i] = targetByte then found <- i
             i <- i + 1
+        zeroizeBytes sb
         found
 
     let parseDecimalInt (s: string) : Result<int, string> =
@@ -359,15 +396,11 @@ module CliCommon : gradeZero =
         if pathOpt.Length = 0 || pathOpt = "-" then
             readAllFromFd 0 maxBytes
         else
-            match c_fopen pathOpt "rb" with
-            | None -> Error $"Cannot open input file '{pathOpt}'"
-            | Some fh ->
-                let fd = c_fileno fh
-                let res : Result<int array, string> =
-                    if fd < 0 then Error $"Invalid file descriptor for '{pathOpt}'"
-                    else readAllFromFd fd maxBytes
-                let _ = c_fclose fh
-                res
+            match LinuxAdapter.readRegularFileBytesBounded pathOpt maxBytes with
+            | Ok bytes -> Ok bytes
+            | Error PlatTrustStoreCapacityExceeded -> Error $"Input file '{pathOpt}' exceeds maximum allowed size ({maxBytes} bytes)"
+            | Error PlatTrustStoreCorrupt -> Error $"Input file '{pathOpt}' is not a regular file"
+            | Error _ -> Error $"Cannot open input file '{pathOpt}'"
 
     let writeAllToFd (fd: int) (data: ReadOnlyView<int>) : Result<unit, string> =
         let total = View.length data
@@ -501,9 +534,18 @@ module CliCommon : gradeZero =
             Some $"Classical public-key option '{arg}' is Tier Red (permanently retired by SAFESSL-ADL-00 / SAFESSL-ADL-01)"
         elif low = "-engine" then
             Some "Dynamic ENGINE loading ('-engine') is Tier Red (permanently excluded by SAFESSL-ADL-00)"
-        elif low = "-des" || low = "-des3" || low = "-des-ede3" || low = "-des-ede3-cbc"
-             || low = "-rc4" || low = "-rc2" || low = "-bf" || low = "-bf-cbc"
-             || low = "-aes-128-ecb" || low = "-aes-192-ecb" || low = "-aes-256-ecb"
+        elif low = "-des" || strStartsWith low "-des-" || strStartsWith low "-des3" || strStartsWith low "-desx"
+             || low = "-rc2" || strStartsWith low "-rc2-"
+             || low = "-rc4" || strStartsWith low "-rc4-"
+             || low = "-bf" || strStartsWith low "-bf-"
+             || low = "-blowfish" || strStartsWith low "-blowfish-"
+             || low = "-cast" || strStartsWith low "-cast-" || strStartsWith low "-cast5"
+             || low = "-idea" || strStartsWith low "-idea-"
+             || low = "-seed" || strStartsWith low "-seed-"
+             || strStartsWith low "-camellia"
+             || strStartsWith low "-aria"
+             || strStartsWith low "-sm4"
+             || (strStartsWith low "-aes-" && (strEndsWith low "-ecb" || strEndsWith low "-cfb" || strEndsWith low "-cfb1" || strEndsWith low "-cfb8" || strEndsWith low "-ofb"))
              || low = "-aes-128-cbc" || low = "-aes-192-cbc" then
             Some $"Symmetric cipher '{arg}' is Tier Red (permanently excluded by SAFESSL-ADL-00 three-tier primitive rubric)"
         elif (low = "-name" || low = "-curve") && isTierRedAlgName nextArg then
@@ -763,3 +805,238 @@ module CliCommon : gradeZero =
         match decodePemOrDerWithLabel raw "auto" "PUBLIC KEY" 4096 with
         | Error e -> Error e
         | Ok der -> decodeSpkiDer opts (View.asReadOnly (View.ofArray der))
+
+    // Parse OpenSSL -pass / -passin specification directly over the byte array (zero unmanaged
+    // intermediate secret string slices; volatile-zeroizes rawSpec before returning).
+    let rawMatchesAt (buf: int array) (off: int) (pat: int array) : bool =
+        if off < 0 || off + pat.Length > buf.Length then false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while i < pat.Length && ok do
+                if (buf.[off + i] &&& 255) <> pat.[i] then ok <- false
+                i <- i + 1
+            ok
+
+    let readPassArgBytes (spec: string) : Result<int array, string> =
+        if spec.Length = 0 then
+            Error "Empty passphrase specification"
+        else
+            let rawSpec = String.toBytes spec
+            let total = rawSpec.Length
+            let patOut : int array = [ 111; 117; 116; 58 ] // "out:"
+            let patIn : int array = [ 105; 110; 58 ] // "in:"
+            let patPass : int array = [ 112; 97; 115; 115; 58 ] // "pass:"
+            let patFile : int array = [ 102; 105; 108; 101; 58 ] // "file:"
+            let baseOff =
+                if rawMatchesAt rawSpec 0 patOut then 4
+                elif rawMatchesAt rawSpec 0 patIn then 3
+                else 0
+            let res : Result<int array, string> =
+                if rawMatchesAt rawSpec baseOff patPass then
+                    let pwOff = baseOff + 5
+                    let pwLen = total - pwOff
+                    if pwLen <= 0 || pwLen > 1024 then
+                        Error "Passphrase must be between 1 and 1024 bytes"
+                    else
+                        let out : int array = Array.zeroCreate pwLen
+                        let mutable i = 0
+                        while i < pwLen do
+                            out.[i] <- rawSpec.[pwOff + i] &&& 255
+                            i <- i + 1
+                        Ok out
+                elif rawMatchesAt rawSpec baseOff patFile then
+                    let pOff = baseOff + 5
+                    let pLen = total - pOff
+                    if pLen <= 0 then
+                        Error "Empty path in file: passphrase specification"
+                    else
+                        let pathBytes : int array = Array.zeroCreate pLen
+                        let mutable i = 0
+                        while i < pLen do
+                            pathBytes.[i] <- rawSpec.[pOff + i] &&& 255
+                            i <- i + 1
+                        let fPath = String.fromBytes pathBytes
+                        match readInputBytes fPath 4096 with
+                        | Error e -> Error $"Failed to read passphrase file '{fPath}': {e}"
+                        | Ok raw ->
+                            // Take first line (stripping trailing CR/LF)
+                            let mutable lineLen = 0
+                            while lineLen < raw.Length && raw.[lineLen] <> 10 && raw.[lineLen] <> 13 do
+                                lineLen <- lineLen + 1
+                            if lineLen = 0 || lineLen > 1024 then
+                                zeroizeBytes raw
+                                Error "Passphrase file first line must be between 1 and 1024 bytes"
+                            else
+                                let out : int array = Array.zeroCreate lineLen
+                                let mutable k = 0
+                                while k < lineLen do
+                                    out.[k] <- raw.[k]
+                                    k <- k + 1
+                                zeroizeBytes raw
+                                Ok out
+                else
+                    Error "Unsupported passphrase specification (expected pass:<secret> or file:<path>)"
+            zeroizeBytes rawSpec
+            res
+
+    let bytesStartsWithAscii (raw: ReadOnlyView<int>) (pat: int array) : bool =
+        if View.length raw < pat.Length then false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while i < pat.Length && ok do
+                if raw.[i] <> pat.[i] then ok <- false
+                i <- i + 1
+            ok
+
+    let isEncryptedPkcs8Der (der: ReadOnlyView<int>) : bool =
+        match Asn1.initDecoderForSlice der with
+        | Error _ -> false
+        | Ok dec ->
+            let isEnc =
+                match DerCodec.enterSequence dec with
+                | Error _ -> false
+                | Ok seqDec ->
+                    match DerCodec.peekTag seqDec with
+                    | Ok (Some t) ->
+                        t.TagClass = DerCodec.classUniversal && t.Constructed && t.TagNumber = DerCodec.tagNumSequence
+                    | _ -> false
+            Asn1.retireDecoderWith zeroizeBytes dec
+            isEnc
+
+    let loadPrivateKeyDerWithPass (opts: PolicyOptions) (path: string) (passSpec: string) : Result<int array, int> =
+        match readInputBytes path 131072 with
+        | Error e ->
+            Console.ewriteln $"safessl: failed to read private key '{path}': {e}"
+            Error cliExitError
+        | Ok raw ->
+            let rv = View.asReadOnly (View.ofArray raw)
+            // "-----BEGIN ENCRYPTED PRIVATE KEY-----" (37 bytes)
+            let encPemHdr : int array =
+                [ 45; 45; 45; 45; 45; 66; 69; 71; 73; 78; 32; 69; 78; 67; 82; 89; 80; 84; 69; 68; 32; 80; 82; 73; 86; 65; 84; 69; 32; 75; 69; 89; 45; 45; 45; 45; 45 ]
+            let isPem = hasPemPrefix rv
+            let isEncPem = isPem && bytesStartsWithAscii rv encPemHdr
+            let isEncDer = (not isPem) && isEncryptedPkcs8Der rv
+            // Validate explicit -passin specification up front even for unencrypted keys (fail closed on malformed passSpec)
+            let passOptRes : Result<option<int array>, int> =
+                if passSpec.Length = 0 then Ok None
+                else
+                    match readPassArgBytes passSpec with
+                    | Error e ->
+                        Console.ewriteln $"safessl: {e}"
+                        Error cliExitError
+                    | Ok pb -> Ok (Some pb)
+            let res : Result<int array, int> =
+                match passOptRes with
+                | Error ec -> Error ec
+                | Ok passOpt ->
+                    let r : Result<int array, int> =
+                        if isEncPem || isEncDer then
+                            match passOpt with
+                            | None ->
+                                Console.ewriteln $"safessl: private key '{path}' is encrypted; supply -passin pass:<secret> or -passin file:<path>"
+                                Error cliExitError
+                            | Some passBytes ->
+                                let epkiBuf : int array = Array.zeroCreate (Pkcs.maxPkcs8DerBytes + 2048)
+                                let epkiRes : Result<int, int> =
+                                    if isEncPem then
+                                        match Pkcs12.decodeEncryptedPkcs8PemToDerIntoWithWipe zeroizeBytes rv (View.ofArray epkiBuf) with
+                                        | Ok n -> Ok n
+                                        | Error _ ->
+                                            Console.ewriteln $"safessl: invalid ENCRYPTED PRIVATE KEY PEM in '{path}'"
+                                            Error cliExitError
+                                    else
+                                        if raw.Length > epkiBuf.Length then
+                                            Console.ewriteln $"safessl: encrypted private key '{path}' exceeds maximum bounded size"
+                                            Error cliExitError
+                                        else
+                                            let mutable i = 0
+                                            while i < raw.Length do
+                                                epkiBuf.[i] <- raw.[i]
+                                                i <- i + 1
+                                            Ok raw.Length
+                                let decRes : Result<int array, int> =
+                                    match epkiRes with
+                                    | Error ec -> Error ec
+                                    | Ok epkiLen ->
+                                        if epkiLen <= 0 then
+                                            Console.ewriteln $"safessl: empty encrypted private key '{path}'"
+                                            Error cliExitError
+                                        else
+                                            let epkiRo = View.slice 0 (epkiLen - 1) (View.asReadOnly (View.ofArray epkiBuf))
+                                            let plainBuf : int array = Array.zeroCreate Pkcs.maxPkcs8DerBytes
+                                            let pr : Result<int array, int> =
+                                                match Pkcs12.decryptPkcs8DerIntoWithWipe zeroizeBytes opts (View.asReadOnly (View.ofArray passBytes)) epkiRo (View.ofArray plainBuf) with
+                                                | Error (P12PolicyRejected pe) ->
+                                                    Error (emitPolicyError "key decrypt" pe)
+                                                | Error P12DecryptionFailed ->
+                                                    Console.ewriteln $"safessl: failed to decrypt private key '{path}' (wrong passphrase or corrupted ciphertext)"
+                                                    Error cliExitError
+                                                | Error pe ->
+                                                    Console.ewriteln $"safessl: encrypted private key error (code={Pkcs12.pkcs12ErrCode pe})"
+                                                    Error cliExitError
+                                                | Ok (ptLen, _kdfCode, warnTag) ->
+                                                    if warnTag.Length > 0 then
+                                                        Console.ewriteln $"{warnTag}: Tier Amber CBC-encrypted PKCS#8 migration import"
+                                                    let outDer : int array = Array.zeroCreate ptLen
+                                                    let mutable k = 0
+                                                    while k < ptLen do
+                                                        outDer.[k] <- plainBuf.[k]
+                                                        k <- k + 1
+                                                    Ok outDer
+                                            zeroizeBytes plainBuf
+                                            pr
+                                zeroizeBytes epkiBuf
+                                decRes
+                        elif isPem then
+                            let derBuf : int array = Array.zeroCreate Pkcs.maxPkcs8DerBytes
+                            let pemLblPriv : int array = [ 80; 82; 73; 86; 65; 84; 69; 32; 75; 69; 89 ]
+                            let dr : Result<int array, int> =
+                                match PemCodec.pemDecodeIntoWithWipe zeroizeBytes rv (View.asReadOnly (View.ofArray pemLblPriv)) (View.ofArray derBuf) with
+                                | Error _ ->
+                                    Console.ewriteln $"safessl: invalid PRIVATE KEY PEM in '{path}'"
+                                    Error cliExitError
+                                | Ok derLen ->
+                                    if derLen <= 0 then
+                                        Console.ewriteln $"safessl: empty PRIVATE KEY PEM in '{path}'"
+                                        Error cliExitError
+                                    else
+                                        let outDer : int array = Array.zeroCreate derLen
+                                        let mutable k = 0
+                                        while k < derLen do
+                                            outDer.[k] <- derBuf.[k]
+                                            k <- k + 1
+                                        Ok outDer
+                            zeroizeBytes derBuf
+                            dr
+                        else
+                            if raw.Length <= 0 || raw.Length > Pkcs.maxPkcs8DerBytes then
+                                Console.ewriteln $"safessl: invalid private key DER length in '{path}'"
+                                Error cliExitError
+                            else
+                                let outDer : int array = Array.zeroCreate raw.Length
+                                let mutable k = 0
+                                while k < raw.Length do
+                                    outDer.[k] <- raw.[k]
+                                    k <- k + 1
+                                Ok outDer
+                    match passOpt with
+                    | Some pb -> zeroizeBytes pb
+                    | None -> ()
+                    r
+            zeroizeBytes raw
+            res
+
+    let loadPrivateKeyWithPass (opts: PolicyOptions) (path: string) (passSpec: string) : Result<DecodedPkcs8Key, int> =
+        match loadPrivateKeyDerWithPass opts path passSpec with
+        | Error ec -> Error ec
+        | Ok keyDer ->
+            let decRes = Pkcs8.decodePkcs8DerWithWipe zeroizeBytes opts (View.asReadOnly (View.ofArray keyDer))
+            zeroizeBytes keyDer
+            match decRes with
+            | Ok k -> Ok k
+            | Error (PkcsPolicyRejected pe) -> Error (emitPolicyError "key" pe)
+            | Error pe ->
+                Console.ewriteln $"safessl: PKCS#8 private key error (code={Pkcs.pkcsErrCode pe})"
+                Error cliExitError

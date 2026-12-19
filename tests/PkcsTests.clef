@@ -1344,6 +1344,73 @@ let runPkcs10CraftedNegatives (counts: int array) : unit =
     recordCheck counts "pkcs10_neg_version_1" (isExactPkcsErr PkcsUnsupportedVersion (Pkcs10.parseAndVerifyCsrDer Policy.defaultOptions (toRo (buildCraftedCsrDer 1 oidDsa44 pk1312 oidDsa44 sig64))))
     recordCheck counts "pkcs10_neg_alg_mismatch" (isExactPkcsErr PkcsAlgorithmMismatch (Pkcs10.parseAndVerifyCsrDer Policy.defaultOptions (toRo (buildCraftedCsrDer 0 oidDsa44 pk1312 oidDsa87 sig64))))
 
+// 6. Multi-RDN subject DER builder controls (SafeSSL#40)
+let runPkcs10MultiRdnControls (counts: int array) : unit =
+    let subjBuf : int array = Array.zeroCreate 2048
+    let multiSpec = asciiBytes "/C=US/ST=California/L=San Francisco/O=SafeSSL/OU=PQ/CN=multi.safessl.test/serialNumber=42/emailAddress=pq@safessl.test/DC=safessl"
+    let mLen = match Pkcs10.buildSubjectDerFromSpecInto (toRo multiSpec) (View.ofArray subjBuf) with | Ok n -> n | Error _ -> 0
+    let seed65 = makeDetBytes 141 32
+    let rnd65 = makeDetBytes 142 32
+    let p65 = mlDsaParamsOf MlDsa65Param
+    let pk65 : int array = Array.zeroCreate p65.PublicKeyBytes
+    let sk65 : int array = Array.zeroCreate p65.SecretKeyBytes
+    let kgOk = match MlDsa.keygenInternal MlDsa65Param (toRo seed65) (View.ofArray pk65) (View.ofArray sk65) with | Ok () -> true | Error _ -> false
+    let csrBuf : int array = Array.zeroCreate 16384
+    let emptyExt : int array = Array.zeroCreate 0
+    let multiCsrOk =
+        kgOk && mLen > 0 &&
+        (match Pkcs10.generateMlDsaCsrDerInto Policy.defaultOptions MlDsa65Param (slicePrefix subjBuf mLen) (toRo pk65) (toRo sk65) (toRo rnd65) (toRo emptyExt) (View.ofArray csrBuf) with
+         | Ok n ->
+             match Pkcs10.parseAndVerifyCsrDer Policy.defaultOptions (slicePrefix csrBuf n) with
+             | Ok p ->
+                 let gotSubj : int array = Array.zeroCreate (Pkcs10.csrSubjectLength p)
+                 match Pkcs10.copyCsrSubjectDerInto p (View.ofArray gotSubj) with
+                 | Ok sl -> sl = mLen && Octets.constantTimeEqual (toRo gotSubj) (slicePrefix subjBuf mLen)
+                 | Error _ -> false
+             | Error _ -> false
+         | Error _ -> false)
+    recordCheck counts "pkcs10_multi_rdn_valid_csr" multiCsrOk
+    let escSpec = asciiBytes "/O=Safe\\/SSL\\\\Lab/CN=esc.safessl.test"
+    let escExpectedO : int array = [ 0x0C; 12; 83; 97; 102; 101; 47; 83; 83; 76; 92; 76; 97; 98 ]
+    let escOk =
+        match Pkcs10.buildSubjectDerFromSpecInto (toRo escSpec) (View.ofArray subjBuf) with
+        | Ok n ->
+            let mutable foundO = false
+            let mutable off = 0
+            while off <= n - escExpectedO.Length && not foundO do
+                let mutable eq = true
+                let mutable k = 0
+                while k < escExpectedO.Length && eq do
+                    if subjBuf.[off + k] <> escExpectedO.[k] then eq <- false
+                    k <- k + 1
+                if eq then foundO <- true
+                off <- off + 1
+            n > 0 && foundO
+        | Error _ -> false
+    recordCheck counts "pkcs10_multi_rdn_escaped_slash_ok" escOk
+    recordCheck counts "pkcs10_multi_rdn_unknown_key_rejected" (isExactPkcsErr PkcsMalformedCsr (Pkcs10.buildSubjectDerFromSpecInto (toRo (asciiBytes "/FOO=bar")) (View.ofArray subjBuf)))
+    recordCheck counts "pkcs10_multi_rdn_bad_country_rejected" (isExactPkcsErr PkcsInvalidLength (Pkcs10.buildSubjectDerFromSpecInto (toRo (asciiBytes "/C=USA/CN=a")) (View.ofArray subjBuf)))
+    recordCheck counts "pkcs10_multi_rdn_bad_countryname_alias_rejected" (isExactPkcsErr PkcsInvalidLength (Pkcs10.buildSubjectDerFromSpecInto (toRo (asciiBytes "/countryName=USA/CN=a")) (View.ofArray subjBuf)))
+    recordCheck counts "pkcs10_multi_rdn_trailing_slash_rejected" (isExactPkcsErr PkcsMalformedCsr (Pkcs10.buildSubjectDerFromSpecInto (toRo (asciiBytes "/CN=a/")) (View.ofArray subjBuf)))
+    recordCheck counts "pkcs10_multi_rdn_empty_value_rejected" (isExactPkcsErr PkcsInvalidLength (Pkcs10.buildSubjectDerFromSpecInto (toRo (asciiBytes "/CN=")) (View.ofArray subjBuf)))
+    let nulSpec : int array = [ 47; 67; 78; 61; 97; 0; 98 ]
+    recordCheck counts "pkcs10_multi_rdn_nul_byte_rejected" (isExactPkcsErr PkcsInvalidOctet (Pkcs10.buildSubjectDerFromSpecInto (toRo nulSpec) (View.ofArray subjBuf)))
+    recordCheck counts "pkcs10_multi_rdn_dc_space_rejected" (isExactPkcsErr PkcsInvalidOctet (Pkcs10.buildSubjectDerFromSpecInto (toRo (asciiBytes "/DC=bad label")) (View.ofArray subjBuf)))
+    recordCheck counts "pkcs10_multi_rdn_email_newline_rejected" (isExactPkcsErr PkcsInvalidOctet (Pkcs10.buildSubjectDerFromSpecInto (toRo (asciiBytes "/emailAddress=a@b\n")) (View.ofArray subjBuf)))
+    recordCheck counts "pkcs10_multi_rdn_email_comma_domain_rejected" (isExactPkcsErr PkcsInvalidOctet (Pkcs10.buildSubjectDerFromSpecInto (toRo (asciiBytes "/emailAddress=a@b,c")) (View.ofArray subjBuf)))
+    recordCheck counts "pkcs10_multi_rdn_email_double_dot_domain_rejected" (isExactPkcsErr PkcsInvalidOctet (Pkcs10.buildSubjectDerFromSpecInto (toRo (asciiBytes "/emailAddress=a@b..c")) (View.ofArray subjBuf)))
+    recordCheck counts "pkcs10_multi_rdn_email_double_dot_local_rejected" (isExactPkcsErr PkcsInvalidOctet (Pkcs10.buildSubjectDerFromSpecInto (toRo (asciiBytes "/emailAddress=a..b@example.com")) (View.ofArray subjBuf)))
+    recordCheck counts "pkcs10_multi_rdn_email_leading_hyphen_domain_rejected" (isExactPkcsErr PkcsInvalidOctet (Pkcs10.buildSubjectDerFromSpecInto (toRo (asciiBytes "/emailAddress=a@-bad.example")) (View.ofArray subjBuf)))
+    recordCheck counts "pkcs10_multi_rdn_email_trailing_dot_domain_rejected" (isExactPkcsErr PkcsInvalidOctet (Pkcs10.buildSubjectDerFromSpecInto (toRo (asciiBytes "/emailAddress=a@example.com.")) (View.ofArray subjBuf)))
+    let emailPosOk =
+        match Pkcs10.buildSubjectDerFromSpecInto (toRo (asciiBytes "/emailAddress=alice+tag@sub.example-1.org")) (View.ofArray subjBuf) with
+        | Ok n -> n > 0
+        | Error _ -> false
+    recordCheck counts "pkcs10_multi_rdn_email_rfc5322_valid_ok" emailPosOk
+    Octets.zeroize (View.ofArray sk65)
+    Octets.zeroize (View.ofArray seed65)
+    Octets.zeroize (View.ofArray rnd65)
+
 let runSelfContainedSuite () : int =
     let counts : int array = Array.zeroCreate 2
     runMlKemPkcs8Controls counts
@@ -1361,9 +1428,10 @@ let runSelfContainedSuite () : int =
     runSafeSsl31BoundaryAndAkiControls counts
     runSafeSsl31TrailingGarbageControls counts
     runPkcs10CraftedNegatives counts
+    runPkcs10MultiRdnControls counts
     let passed = counts.[0]
     let failed = counts.[1]
-    let expectedPassed = 122
+    let expectedPassed = 138
     Console.writeln $"SafeSSL.PkcsTests: passed={passed} failed={failed} expected={expectedPassed}"
     if failed = 0 && passed = expectedPassed then 0 else 1
 

@@ -43,6 +43,7 @@ signature
     val parseAndVerifyCsrDer (opts: PolicyOptions) (csrDer: ReadOnlyView<int>) : Result<ParsedCsr, PkcsError>
     val parseAndVerifyCsrPem (opts: PolicyOptions) (csrPem: ReadOnlyView<int>) : Result<ParsedCsr, PkcsError>
     val buildCommonNameDerInto (cnUtf8: ReadOnlyView<int>) (outDer: View<int>) : Result<int, PkcsError>
+    val buildSubjectDerFromSpecInto (subjSpec: ReadOnlyView<int>) (outDer: View<int>) : Result<int, PkcsError>
     val generateMlDsaCsrDerInto
         (opts: PolicyOptions)
         (param: MlDsaParameterSet)
@@ -77,8 +78,16 @@ module Pkcs10 : gradeZero =
         [ 67; 69; 82; 84; 73; 70; 73; 67; 65; 84; 69; 32; 82; 69; 81; 85; 69; 83; 84 ]
     // PKCS#9 extensionRequest OID 1.2.840.113549.1.9.14
     let oidExtensionRequest : int array = [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x09; 0x0E ]
-    // id-at-commonName OID 2.5.4.3
+    // id-at-commonName OID 2.5.4.3 and companion RFC 5280 multi-RDN DN attribute OIDs
     let oidCommonName : int array = [ 0x55; 0x04; 0x03 ]
+    let oidSerialNumber : int array = [ 0x55; 0x04; 0x05 ]
+    let oidCountryName : int array = [ 0x55; 0x04; 0x06 ]
+    let oidLocalityName : int array = [ 0x55; 0x04; 0x07 ]
+    let oidStateOrProvinceName : int array = [ 0x55; 0x04; 0x08 ]
+    let oidOrganizationName : int array = [ 0x55; 0x04; 0x0A ]
+    let oidOrganizationalUnitName : int array = [ 0x55; 0x04; 0x0B ]
+    let oidEmailAddress : int array = [ 0x2A; 0x86; 0x48; 0x86; 0xF7; 0x0D; 0x01; 0x09; 0x01 ]
+    let oidDomainComponent : int array = [ 0x09; 0x92; 0x26; 0x89; 0x93; 0xF2; 0x2C; 0x64; 0x01; 0x19 ]
 
     type ParsedCsr = {
         Alg: PqSignatureAlg
@@ -830,6 +839,314 @@ module Pkcs10 : gradeZero =
                 | _, _, _, Error ae ->
                     Octets.zeroize outDer
                     Error (PkcsAsn1Error ae)
+
+    let lowerAsciiByte (b: int) : int =
+        if b >= 65 && b <= 90 then b + 32 else b
+
+    let keyBytesMatchAscii (buf: ReadOnlyView<int>) (startOff: int) (len: int) (pat: int array) : bool =
+        if len <> pat.Length || startOff < 0 || startOff + len > View.length buf then false
+        else
+            let mutable eq = true
+            let mutable i = 0
+            while i < len && eq do
+                if lowerAsciiByte buf.[startOff + i] <> pat.[i] then eq <- false
+                i <- i + 1
+            eq
+
+    // Classify OpenSSL -subj RDN attribute key into (oidBytes, encodingKind: 1=PrintableString, 2=UTF8String, 3=IA5String, minLen, maxLen).
+    let classifyRdnKey (buf: ReadOnlyView<int>) (keyStart: int) (keyLen: int) : option<int array * int * int * int> =
+        if (keyLen = 1 && lowerAsciiByte buf.[keyStart] = 99)
+           || keyBytesMatchAscii buf keyStart keyLen [ 99; 111; 117; 110; 116; 114; 121; 110; 97; 109; 101 ] then
+            Some (oidCountryName, 1, 2, 2)
+        elif (keyLen = 2 && lowerAsciiByte buf.[keyStart] = 115 && lowerAsciiByte buf.[keyStart + 1] = 116)
+             || (keyLen = 1 && lowerAsciiByte buf.[keyStart] = 115)
+             || keyBytesMatchAscii buf keyStart keyLen [ 115; 116; 97; 116; 101; 111; 114; 112; 114; 111; 118; 105; 110; 99; 101; 110; 97; 109; 101 ] then
+            Some (oidStateOrProvinceName, 2, 1, 128)
+        elif (keyLen = 1 && lowerAsciiByte buf.[keyStart] = 108)
+             || keyBytesMatchAscii buf keyStart keyLen [ 108; 111; 99; 97; 108; 105; 116; 121; 110; 97; 109; 101 ] then
+            Some (oidLocalityName, 2, 1, 128)
+        elif (keyLen = 1 && lowerAsciiByte buf.[keyStart] = 111)
+             || keyBytesMatchAscii buf keyStart keyLen [ 111; 114; 103; 97; 110; 105; 122; 97; 116; 105; 111; 110; 110; 97; 109; 101 ] then
+            Some (oidOrganizationName, 2, 1, 64)
+        elif (keyLen = 2 && lowerAsciiByte buf.[keyStart] = 111 && lowerAsciiByte buf.[keyStart + 1] = 117)
+             || keyBytesMatchAscii buf keyStart keyLen [ 111; 114; 103; 97; 110; 105; 122; 97; 116; 105; 111; 110; 97; 108; 117; 110; 105; 116; 110; 97; 109; 101 ] then
+            Some (oidOrganizationalUnitName, 2, 1, 64)
+        elif (keyLen = 2 && lowerAsciiByte buf.[keyStart] = 99 && lowerAsciiByte buf.[keyStart + 1] = 110)
+             || keyBytesMatchAscii buf keyStart keyLen [ 99; 111; 109; 109; 111; 110; 110; 97; 109; 101 ] then
+            Some (oidCommonName, 2, 1, 64)
+        elif keyBytesMatchAscii buf keyStart keyLen [ 115; 101; 114; 105; 97; 108; 110; 117; 109; 98; 101; 114 ] then
+            Some (oidSerialNumber, 1, 1, 64)
+        elif keyBytesMatchAscii buf keyStart keyLen [ 101; 109; 97; 105; 108; 97; 100; 100; 114; 101; 115; 115 ] then
+            Some (oidEmailAddress, 4, 3, 255)
+        elif (keyLen = 2 && lowerAsciiByte buf.[keyStart] = 100 && lowerAsciiByte buf.[keyStart + 1] = 99)
+             || keyBytesMatchAscii buf keyStart keyLen [ 100; 111; 109; 97; 105; 110; 99; 111; 109; 112; 111; 110; 101; 110; 116 ] then
+            Some (oidDomainComponent, 5, 1, 63)
+        else
+            None
+
+    let appendSingleRdnInto
+        (nameBodyW: DerWriter)
+        (oidBytes: int array)
+        (encKind: int)
+        (minLen: int)
+        (maxLen: int)
+        (valBytes: ReadOnlyView<int>) : Result<unit, PkcsError> =
+        let vLen = View.length valBytes
+        if vLen <= 0 || vLen > 512 then
+            Error PkcsInvalidLength
+        else
+            let mutable hasNul = false
+            let mutable badSyntax = false
+            let mutable atCount = 0
+            let mutable atPos = -1
+            let mutable cpCount = 0
+            let mutable i = 0
+            while i < vLen do
+                let b = valBytes.[i]
+                if b = 0 then hasNul <- true
+                if (b &&& 0xC0) <> 0x80 then cpCount <- cpCount + 1
+                if encKind = 4 then
+                    // RFC 5280 / RFC 5321 / RFC 5322 emailAddress IA5String mailbox:
+                    // dot-atom local-part (1..64) '@' RFC 1035 domain labels (1..63 each)
+                    if b < 33 || b > 126 then badSyntax <- true
+                    elif b = 64 then
+                        atCount <- atCount + 1
+                        atPos <- i
+                elif encKind = 5 then
+                    // RFC 4519 / RFC 1035 DC DNS label: [A-Za-z0-9-], no leading or trailing '-'
+                    let isAlnum = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+                    if not isAlnum && b <> 45 then badSyntax <- true
+                    elif b = 45 && (i = 0 || i = vLen - 1) then badSyntax <- true
+                i <- i + 1
+            if encKind = 4 then
+                if atCount <> 1 || atPos <= 0 || atPos > 64 || atPos >= vLen - 1 then
+                    badSyntax <- true
+                else
+                    // Validate local-part dot-atom (RFC 5322 §3.2.3 atext + single internal '.')
+                    let mutable lp = 0
+                    let mutable prevDot = false
+                    while lp < atPos && not badSyntax do
+                        let b = valBytes.[lp]
+                        if b = 46 then
+                            if lp = 0 || lp = atPos - 1 || prevDot then badSyntax <- true
+                            prevDot <- true
+                        else
+                            let isAlnum = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+                            let isAtextSym =
+                                b = 33 || (b >= 35 && b <= 39) || b = 42 || b = 43 || b = 45 || b = 47
+                                || b = 61 || b = 63 || (b >= 94 && b <= 96) || (b >= 123 && b <= 126)
+                            if not isAlnum && not isAtextSym then badSyntax <- true
+                            prevDot <- false
+                        lp <- lp + 1
+                    // Validate domain labels (RFC 1035 / RFC 5321: [A-Za-z0-9-], 1..63 per label, no empty/leading/trailing '.' or '-')
+                    let mutable dp = atPos + 1
+                    let mutable lblLen = 0
+                    let mutable prevByte = 46
+                    while dp < vLen && not badSyntax do
+                        let b = valBytes.[dp]
+                        if b = 46 then
+                            if lblLen = 0 || lblLen > 63 || prevByte = 45 then badSyntax <- true
+                            lblLen <- 0
+                        else
+                            let isAlnum = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+                            if not isAlnum && b <> 45 then badSyntax <- true
+                            elif b = 45 && lblLen = 0 then badSyntax <- true
+                            lblLen <- lblLen + 1
+                            if lblLen > 63 then badSyntax <- true
+                        prevByte <- b
+                        dp <- dp + 1
+                    if lblLen = 0 || lblLen > 63 || prevByte = 45 || prevByte = 46 then
+                        badSyntax <- true
+            let effLen = if encKind = 2 then cpCount else vLen
+            if hasNul then
+                Error PkcsInvalidOctet
+            elif effLen < minLen || effLen > maxLen then
+                Error PkcsInvalidLength
+            elif badSyntax then
+                Error PkcsInvalidOctet
+            else
+                let cap = vLen + 64
+                match DerCodec.initWriter cap, DerCodec.initWriter cap with
+                | Ok atvW, Ok rdnW ->
+                    let res : Result<unit, PkcsError> =
+                        match DerCodec.writeOidBytes atvW (View.asReadOnly (View.ofArray oidBytes)) with
+                        | Error ae -> Error (PkcsAsn1Error ae)
+                        | Ok () ->
+                            let wVal : Result<unit, Asn1Error> =
+                                if encKind = 1 then DerCodec.writePrintableString atvW valBytes
+                                elif encKind = 3 || encKind = 4 || encKind = 5 then DerCodec.writeIa5String atvW valBytes
+                                else DerCodec.writeUtf8String atvW valBytes
+                            match wVal with
+                            | Error ae -> Error (PkcsAsn1Error ae)
+                            | Ok () ->
+                                let atvLen = DerCodec.writerLength atvW
+                                let atvTmp : int array = Array.zeroCreate atvLen
+                                let r1 : Result<unit, PkcsError> =
+                                    match DerCodec.copyWriterInto atvW (View.ofArray atvTmp) with
+                                    | Error ae -> Error (PkcsAsn1Error ae)
+                                    | Ok _ ->
+                                        match DerCodec.writeSequence rdnW (View.asReadOnly (View.ofArray atvTmp)) with
+                                        | Error ae -> Error (PkcsAsn1Error ae)
+                                        | Ok () ->
+                                            let rdnLen = DerCodec.writerLength rdnW
+                                            let rdnTmp : int array = Array.zeroCreate rdnLen
+                                            let r2 : Result<unit, PkcsError> =
+                                                match DerCodec.copyWriterInto rdnW (View.ofArray rdnTmp) with
+                                                | Error ae -> Error (PkcsAsn1Error ae)
+                                                | Ok _ ->
+                                                    match DerCodec.writeSet nameBodyW (View.asReadOnly (View.ofArray rdnTmp)) with
+                                                    | Error ae -> Error (PkcsAsn1Error ae)
+                                                    | Ok () -> Ok ()
+                                            Octets.zeroize (View.ofArray rdnTmp)
+                                            r2
+                                Octets.zeroize (View.ofArray atvTmp)
+                                r1
+                    DerCodec.zeroizeWriter atvW
+                    DerCodec.zeroizeWriter rdnW
+                    res
+                | Ok w1, Error ae ->
+                    DerCodec.zeroizeWriter w1
+                    Error (PkcsAsn1Error ae)
+                | Error ae, Ok w2 ->
+                    DerCodec.zeroizeWriter w2
+                    Error (PkcsAsn1Error ae)
+                | Error ae, _ ->
+                    Error (PkcsAsn1Error ae)
+
+    // Build canonical RFC 5280 multi-RDN DER Name from OpenSSL-format -subj specification
+    // ("/C=US/ST=California/L=San Francisco/O=SafeSSL/OU=PQ/CN=example.com" or single "CN=example.com").
+    // Supports backslash escapes (\/ and \\) inside attribute values and validates the final DER
+    // through X509Parser.validateNameDer (single source of truth). Fails closed on unknown keys,
+    // empty segments, malformed escapes, NUL bytes, or > 16 RDNs.
+    let buildSubjectDerFromSpecInto (subjSpec: ReadOnlyView<int>) (outDer: View<int>) : Result<int, PkcsError> =
+        let n = View.length subjSpec
+        if n <= 0 || n > 2048 then
+            Octets.zeroize outDer
+            Error PkcsInvalidLength
+        elif not (Octets.allOctetsValid subjSpec) then
+            Octets.zeroize outDer
+            Error PkcsInvalidOctet
+        else
+            let cap = n + 512
+            match DerCodec.initWriter cap, DerCodec.initWriter (cap + 32) with
+            | Ok nameBodyW, Ok outW ->
+                let valScratch : int array = Array.zeroCreate 512
+                let mutable pos = if subjSpec.[0] = 47 then 1 else 0
+                let mutable rdnCount = 0
+                let mutable hasErr = false
+                let mutable errVal = PkcsMalformedCsr
+                if pos >= n then
+                    hasErr <- true
+                    errVal <- PkcsInvalidLength
+                while pos < n && not hasErr do
+                    if rdnCount >= 16 then
+                        hasErr <- true
+                        errVal <- PkcsInvalidLength
+                    else
+                        let keyStart = pos
+                        let mutable eqPos = -1
+                        while pos < n && eqPos < 0 && subjSpec.[pos] <> 47 do
+                            if subjSpec.[pos] = 61 then eqPos <- pos
+                            pos <- pos + 1
+                        if eqPos <= keyStart then
+                            hasErr <- true
+                            errVal <- PkcsMalformedCsr
+                        else
+                            let keyLen = eqPos - keyStart
+                            match classifyRdnKey subjSpec keyStart keyLen with
+                            | None ->
+                                hasErr <- true
+                                errVal <- PkcsMalformedCsr
+                            | Some (oidBytes, encKind, minLen, maxLen) ->
+                                // Scan unescaped value until next unescaped '/' or end of spec
+                                let mutable vp = eqPos + 1
+                                let mutable vLen = 0
+                                let mutable segDone = false
+                                while vp < n && not segDone && not hasErr do
+                                    let b = subjSpec.[vp]
+                                    if b = 47 then
+                                        segDone <- true
+                                        vp <- vp + 1
+                                        // Trailing slash with nothing after it is malformed
+                                        if vp >= n then
+                                            hasErr <- true
+                                            errVal <- PkcsMalformedCsr
+                                    elif b = 92 then
+                                        if vp + 1 >= n then
+                                            hasErr <- true
+                                            errVal <- PkcsMalformedCsr
+                                        elif vLen >= 512 then
+                                            hasErr <- true
+                                            errVal <- PkcsInvalidLength
+                                        else
+                                            valScratch.[vLen] <- subjSpec.[vp + 1]
+                                            vLen <- vLen + 1
+                                            vp <- vp + 2
+                                    else
+                                        if vLen >= 512 then
+                                            hasErr <- true
+                                            errVal <- PkcsInvalidLength
+                                        else
+                                            valScratch.[vLen] <- b
+                                            vLen <- vLen + 1
+                                            vp <- vp + 1
+                                pos <- vp
+                                if not hasErr then
+                                    if vLen <= 0 then
+                                        hasErr <- true
+                                        errVal <- PkcsInvalidLength
+                                    else
+                                        let valRo = View.slice 0 (vLen - 1) (View.asReadOnly (View.ofArray valScratch))
+                                        match appendSingleRdnInto nameBodyW oidBytes encKind minLen maxLen valRo with
+                                        | Error pe ->
+                                            hasErr <- true
+                                            errVal <- pe
+                                        | Ok () -> rdnCount <- rdnCount + 1
+                Octets.zeroize (View.ofArray valScratch)
+                let finalRes : Result<int, PkcsError> =
+                    if hasErr then Error errVal
+                    elif rdnCount <= 0 then Error PkcsInvalidLength
+                    else
+                        let bodyLen = DerCodec.writerLength nameBodyW
+                        let bodyTmp : int array = Array.zeroCreate bodyLen
+                        let r1 : Result<int, PkcsError> =
+                            match DerCodec.copyWriterInto nameBodyW (View.ofArray bodyTmp) with
+                            | Error ae -> Error (PkcsAsn1Error ae)
+                            | Ok _ ->
+                                match DerCodec.writeSequence outW (View.asReadOnly (View.ofArray bodyTmp)) with
+                                | Error ae -> Error (PkcsAsn1Error ae)
+                                | Ok () ->
+                                    let finalLen = DerCodec.writerLength outW
+                                    if View.length outDer < finalLen then
+                                        Error PkcsBufferTooSmall
+                                    else
+                                        match DerCodec.copyWriterInto outW outDer with
+                                        | Error ae -> Error (PkcsAsn1Error ae)
+                                        | Ok written ->
+                                            let outRo = View.slice 0 (written - 1) (View.asReadOnly outDer)
+                                            match X509Parser.validateNameDer outRo with
+                                            | Error pkixE -> Error (mapPkixToPkcsError pkixE)
+                                            | Ok () -> Ok written
+                        Octets.zeroize (View.ofArray bodyTmp)
+                        r1
+                DerCodec.zeroizeWriter nameBodyW
+                DerCodec.zeroizeWriter outW
+                match finalRes with
+                | Ok w -> Ok w
+                | Error pe ->
+                    Octets.zeroize outDer
+                    Error pe
+            | Ok w1, Error ae ->
+                DerCodec.zeroizeWriter w1
+                Octets.zeroize outDer
+                Error (PkcsAsn1Error ae)
+            | Error ae, Ok w2 ->
+                DerCodec.zeroizeWriter w2
+                Octets.zeroize outDer
+                Error (PkcsAsn1Error ae)
+            | Error ae, _ ->
+                Octets.zeroize outDer
+                Error (PkcsAsn1Error ae)
 
     // Build canonical CertificationRequestInfo DER bytes into outCri.
     let buildCertificationRequestInfoInto

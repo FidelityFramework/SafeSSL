@@ -1698,6 +1698,33 @@ let runCmsKemEnvelopedTests (passed: int array) (failed: int array) : unit =
                 j <- j + 1
         if aaOidPos2 >= 0 then badAuthAttrCms.[aaOidPos2 + 8] <- badAuthAttrCms.[aaOidPos2 + 8] ^^^ 1
         assertTrue "cms.kem.authAttrs.tamper" (match Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo cert1024) (toRo pkcs8_1024) (toRo badAuthAttrCms) with | Error CmsDecryptionFailed -> true | _ -> false) passed failed
+        // Recording-wipe control for decryptKemAuthEnvelopedDerWithWipe + zeroizeDecryptedCmsWith (transitively wipes ss32, kek32, cek32, encKey40, kemCtBuf, iv12, tag16, dkBuf, ctBuf, Symmetric tmpPt, and decrypted ptBuf)
+        let cmsWipeCounts : int array = Array.zeroCreate 8
+        let recordCmsWipe (buf: int array) : unit =
+            cmsWipeCounts.[0] <- cmsWipeCounts.[0] + 1
+            if buf.Length = 32 then cmsWipeCounts.[1] <- cmsWipeCounts.[1] + 1
+            elif buf.Length = 12 then cmsWipeCounts.[2] <- cmsWipeCounts.[2] + 1
+            elif buf.Length = 16 then cmsWipeCounts.[3] <- cmsWipeCounts.[3] + 1
+            elif buf.Length = sz1024.DecapsulationKeyBytes then cmsWipeCounts.[4] <- cmsWipeCounts.[4] + 1
+            elif buf.Length = pt.Length then cmsWipeCounts.[5] <- cmsWipeCounts.[5] + 1
+            elif buf.Length = 40 then cmsWipeCounts.[6] <- cmsWipeCounts.[6] + 1
+            elif buf.Length = sz1024.CiphertextBytes then cmsWipeCounts.[7] <- cmsWipeCounts.[7] + 1
+            volatileWipe buf
+        let cmsWipeOk =
+            match Cms.decryptKemAuthEnvelopedDerWithWipe recordCmsWipe cnsaOpts (toRo cert1024) (toRo pkcs8_1024) (toRo cmsExact) with
+            | Ok decW ->
+                let gotW : int array = Array.zeroCreate (Cms.decryptedPlaintextLength decW)
+                let eqW = match Cms.copyDecryptedPlaintextInto decW (View.ofArray gotW) with | Ok l -> l = pt.Length && Octets.constantTimeEqual (toRo gotW) (toRo pt) | Error _ -> false
+                Cms.zeroizeDecryptedCmsWith recordCmsWipe decW
+                volatileWipe gotW
+                // Exact discriminating counts:
+                // len32: ss32 + kek32 + cek32 = 3; len12: iv12 = 1; len16: tag16 = 1;
+                // lenDk (3168): Pkcs8 dkArr0 + k.ExpandedBuf + Cms dkBuf = 3;
+                // lenPt (48): ctBuf + Symmetric tmpPt + zeroizeDecryptedCmsWith ptBuf = 3 (exact: deleting ANY of the 3 fails!);
+                // len40: encKey40 = 1; len1568: Pkcs8 + Cms ek/kemCt buffers = 5.
+                eqW && cmsWipeCounts.[1] = 3 && cmsWipeCounts.[2] = 1 && cmsWipeCounts.[3] = 1 && cmsWipeCounts.[4] = 3 && cmsWipeCounts.[5] = 3 && cmsWipeCounts.[6] = 1 && cmsWipeCounts.[7] = 5
+            | Error _ -> false
+        assertTrue "cms.kem1024.recordingWipeDecrypt" cmsWipeOk passed failed
         let nonCanonAaCms = rebuildAuthEnvelopedWithAuthAttrs cnsaOpts cmsExact cek32 nonce12 pt false
         assertTrue "cms.kem.authAttrs.nonCanonical" (match Cms.decryptKemAuthEnvelopedDer cnsaOpts (toRo cert1024) (toRo pkcs8_1024) (toRo nonCanonAaCms) with | Error (CmsAsn1Error Asn1NonCanonicalBoolean) -> true | _ -> false) passed failed
         // RFC 5083 §2.1 AuthAttributes schema conformance: empty SIZE(1..MAX), non-Attribute primitive, empty attrValues SET
@@ -2199,6 +2226,273 @@ let runSafeSsl32DrbgAndHardeningTests (passed: int array) (failed: int array) : 
         fillPoison zPoison
         assertTrue "cms.kem.drbg.zeroizedFailsClosed" (match Cms.encryptKemAuthEnvelopedDerWithDrbgInto volatileWipe cnsaOpts CmsHkdfSha384 drbg (toRo dummy) (toRo emptyUkm) (toRo dummy) (View.ofArray zPoison) with | Error CmsCryptoFailed -> isAllZero zPoison | _ -> false) passed failed
 
+// SafeSSL#40: Standalone EncryptedPrivateKeyInfo (PBES2 + id-aes256-GCM) export/import/PEM controls
+let runSafeSsl40EncryptedPkcs8Tests (passed: int array) (failed: int array) : unit =
+    let defOpts = Policy.defaultOptions
+    let cnsaOpts = Policy.cnsa20Options
+    let seed65 = makeDetBytes 171 32
+    let p65 = mlDsaParamsOf MlDsa65Param
+    let pk65 : int array = Array.zeroCreate p65.PublicKeyBytes
+    let sk65 : int array = Array.zeroCreate p65.SecretKeyBytes
+    let p8Der : int array = Array.zeroCreate 8192
+    let p8Len =
+        match MlDsa.keygenInternal MlDsa65Param (toRo seed65) (View.ofArray pk65) (View.ofArray sk65) with
+        | Ok () ->
+            match Pkcs8.encodeMlDsaPkcs8DerInto defOpts MlDsa65Param Pkcs8FormatSeedOnly (toRo seed65) (toRo sk65) false (View.ofArray p8Der) with
+            | Ok n -> n
+            | Error _ -> 0
+        | Error _ -> 0
+    let pass = asciiBytes "SafeSSL-EPKI-PQ-2026"
+    let wrongPass = asciiBytes "Wrong-EPKI-Pass"
+    let emptyPass : int array = Array.zeroCreate 0
+    let salt16 = makeDetBytes 172 16
+    let nonce12 = makeDetBytes 173 12
+    let epkiDer : int array = Array.zeroCreate 8192
+    let decDer : int array = Array.zeroCreate 8192
+    let pemBuf : int array = Array.zeroCreate 16384
+    let pemDer : int array = Array.zeroCreate 8192
+
+    let epkiLen =
+        if p8Len <= 0 then 0
+        else
+            match Pkcs12.encryptPkcs8DerIntoWithWipe volatileWipe defOpts (toRo pass) (P12Pbkdf2Sha384 2048) (toRo salt16) (toRo nonce12) (View.slice 0 (p8Len - 1) (toRo p8Der)) (View.ofArray epkiDer) with
+            | Ok n -> n
+            | Error _ -> 0
+    fillPoison decDer
+    let rtOk =
+        epkiLen > 0 &&
+        (match Pkcs12.decryptPkcs8DerIntoWithWipe volatileWipe defOpts (toRo pass) (View.slice 0 (epkiLen - 1) (toRo epkiDer)) (View.ofArray decDer) with
+         | Ok (ptLen, kdfCode, warnTag) ->
+             ptLen = p8Len && kdfCode = 384 && warnTag.Length = 0
+             && Octets.constantTimeEqual (View.slice 0 (ptLen - 1) (toRo decDer)) (View.slice 0 (p8Len - 1) (toRo p8Der))
+         | Error _ -> false)
+    assertTrue "epki.pbkdf2Sha384RoundTrip" rtOk passed failed
+
+    let epki512 : int array = Array.zeroCreate 8192
+    fillPoison decDer
+    let rt512Ok =
+        p8Len > 0 &&
+        (match Pkcs12.encryptPkcs8DerIntoWithWipe volatileWipe defOpts (toRo pass) (P12Pbkdf2Sha512 2048) (toRo salt16) (toRo nonce12) (View.slice 0 (p8Len - 1) (toRo p8Der)) (View.ofArray epki512) with
+         | Ok n512 ->
+             match Pkcs12.decryptPkcs8DerIntoWithWipe volatileWipe defOpts (toRo pass) (View.slice 0 (n512 - 1) (toRo epki512)) (View.ofArray decDer) with
+             | Ok (ptLen, kdfCode, warnTag) ->
+                 ptLen = p8Len && kdfCode = 512 && warnTag.Length = 0
+                 && Octets.constantTimeEqual (View.slice 0 (ptLen - 1) (toRo decDer)) (View.slice 0 (p8Len - 1) (toRo p8Der))
+             | Error _ -> false
+         | Error _ -> false)
+    assertTrue "epki.pbkdf2Sha512RoundTrip" rt512Ok passed failed
+
+    let pemOk =
+        epkiLen > 0 &&
+        (match Pkcs12.encodeEncryptedPkcs8PemFromDerIntoWithWipe volatileWipe (View.slice 0 (epkiLen - 1) (toRo epkiDer)) (View.ofArray pemBuf) with
+         | Ok pemLen ->
+             match Pkcs12.decodeEncryptedPkcs8PemToDerIntoWithWipe volatileWipe (View.slice 0 (pemLen - 1) (toRo pemBuf)) (View.ofArray pemDer) with
+             | Ok dLen -> dLen = epkiLen && Octets.constantTimeEqual (View.slice 0 (dLen - 1) (toRo pemDer)) (View.slice 0 (epkiLen - 1) (toRo epkiDer))
+             | Error _ -> false
+         | Error _ -> false)
+    assertTrue "epki.pemArmorRoundTrip" pemOk passed failed
+
+    let epkiScrypt : int array = Array.zeroCreate 8192
+    fillPoison decDer
+    let scryptOk =
+        p8Len > 0 &&
+        (match Pkcs12.encryptPkcs8DerIntoWithWipe volatileWipe defOpts (toRo pass) (P12Scrypt (16384, 8, 1)) (toRo salt16) (toRo nonce12) (View.slice 0 (p8Len - 1) (toRo p8Der)) (View.ofArray epkiScrypt) with
+         | Ok scLen ->
+             match Pkcs12.decryptPkcs8DerInto defOpts (toRo pass) (View.slice 0 (scLen - 1) (toRo epkiScrypt)) (View.ofArray decDer) with
+             | Ok (ptLen, kdfCode, warnTag) ->
+                 ptLen = p8Len && kdfCode = 7914 && warnTag.Length = 0
+                 && Octets.constantTimeEqual (View.slice 0 (ptLen - 1) (toRo decDer)) (View.slice 0 (p8Len - 1) (toRo p8Der))
+             | Error _ -> false
+         | Error _ -> false)
+    assertTrue "epki.scryptRoundTrip" scryptOk passed failed
+
+    // Non-shadowed CNSA-2.0 control: generate CNSA-admitted ML-DSA-87 key, prove PBKDF2-SHA384 export+decrypt succeeds,
+    // then vary ONLY the KDF to scrypt and assert exact P12PolicyRejected ErrBlockedByProfile + buffer wipe.
+    let seed87 = makeDetBytes 174 32
+    let p87 = mlDsaParamsOf MlDsa87Param
+    let pk87 : int array = Array.zeroCreate p87.PublicKeyBytes
+    let sk87 : int array = Array.zeroCreate p87.SecretKeyBytes
+    let p8Der87 : int array = Array.zeroCreate 8192
+    let p8Len87 =
+        match MlDsa.keygenInternal MlDsa87Param (toRo seed87) (View.ofArray pk87) (View.ofArray sk87) with
+        | Ok () ->
+            match Pkcs8.encodeMlDsaPkcs8DerInto cnsaOpts MlDsa87Param Pkcs8FormatSeedOnly (toRo seed87) (toRo sk87) false (View.ofArray p8Der87) with
+            | Ok n -> n
+            | Error _ -> 0
+        | Error _ -> 0
+    let epki87 : int array = Array.zeroCreate 8192
+    fillPoison decDer
+    let cnsaPbkdf2Ok =
+        p8Len87 > 0 &&
+        (match Pkcs12.encryptPkcs8DerIntoWithWipe volatileWipe cnsaOpts (toRo pass) (P12Pbkdf2Sha384 2048) (toRo salt16) (toRo nonce12) (View.slice 0 (p8Len87 - 1) (toRo p8Der87)) (View.ofArray epki87) with
+         | Ok n87 ->
+             match Pkcs12.decryptPkcs8DerIntoWithWipe volatileWipe cnsaOpts (toRo pass) (View.slice 0 (n87 - 1) (toRo epki87)) (View.ofArray decDer) with
+             | Ok (ptLen, kdfCode, warnTag) ->
+                 ptLen = p8Len87 && kdfCode = 384 && warnTag.Length = 0
+                 && Octets.constantTimeEqual (View.slice 0 (ptLen - 1) (toRo decDer)) (View.slice 0 (p8Len87 - 1) (toRo p8Der87))
+             | Error _ -> false
+         | Error _ -> false)
+    assertTrue "epki.cnsa20MlDsa87Pbkdf2Ok" cnsaPbkdf2Ok passed failed
+
+    let cnsaBuf : int array = Array.zeroCreate 8192
+    fillPoison cnsaBuf
+    let cnsaRefused =
+        p8Len87 > 0 &&
+        (match Pkcs12.encryptPkcs8DerIntoWithWipe volatileWipe cnsaOpts (toRo pass) (P12Scrypt (16384, 8, 1)) (toRo salt16) (toRo nonce12) (View.slice 0 (p8Len87 - 1) (toRo p8Der87)) (View.ofArray cnsaBuf) with
+         | Error (P12PolicyRejected ErrBlockedByProfile) -> isAllZero cnsaBuf
+         | _ -> false)
+    assertTrue "epki.cnsa20ScryptRefused" cnsaRefused passed failed
+
+    // Wrong passphrase fails closed with P12DecryptionFailed and wipes poisoned output buffer
+    fillPoison decDer
+    let wrongPassOk =
+        epkiLen > 0 &&
+        (match Pkcs12.decryptPkcs8DerIntoWithWipe volatileWipe defOpts (toRo wrongPass) (View.slice 0 (epkiLen - 1) (toRo epkiDer)) (View.ofArray decDer) with
+         | Error P12DecryptionFailed -> isAllZero decDer
+         | _ -> false)
+    assertTrue "epki.wrongPassFailsClosedAndWipes" wrongPassOk passed failed
+
+    // Tampered GCM tag fails closed with P12DecryptionFailed and wipes poisoned output buffer
+    let badEpki : int array = Array.zeroCreate epkiLen
+    let mutable bi = 0
+    while bi < epkiLen do badEpki.[bi] <- epkiDer.[bi]; bi <- bi + 1
+    if epkiLen > 0 then badEpki.[epkiLen - 1] <- badEpki.[epkiLen - 1] ^^^ 0xFF
+    fillPoison decDer
+    let tamperOk =
+        epkiLen > 0 &&
+        (match Pkcs12.decryptPkcs8DerIntoWithWipe volatileWipe defOpts (toRo pass) (toRo badEpki) (View.ofArray decDer) with
+         | Error P12DecryptionFailed -> isAllZero decDer
+         | _ -> false)
+    assertTrue "epki.tamperedTagFailsClosedAndWipes" tamperOk passed failed
+
+    // Empty passphrase refused with P12InvalidLength
+    fillPoison cnsaBuf
+    let emptyPassOk =
+        p8Len > 0 &&
+        (match Pkcs12.encryptPkcs8DerIntoWithWipe volatileWipe defOpts (toRo emptyPass) (P12Pbkdf2Sha384 2048) (toRo salt16) (toRo nonce12) (View.slice 0 (p8Len - 1) (toRo p8Der)) (View.ofArray cnsaBuf) with
+         | Error P12InvalidLength -> isAllZero cnsaBuf
+         | _ -> false)
+    assertTrue "epki.emptyPasswordRefused" emptyPassOk passed failed
+
+    // Malformed outer ASN.1 (NULL instead of SEQUENCE) fails closed with exact Asn1UnexpectedTag and wipes poisoned output buffer
+    let badAsn1 : int array = [ 0x05; 0x00 ]
+    fillPoison decDer
+    let badAsn1Ok =
+        match Pkcs12.decryptPkcs8DerIntoWithWipe volatileWipe defOpts (toRo pass) (toRo badAsn1) (View.ofArray decDer) with
+        | Error (P12Asn1Error Asn1UnexpectedTag) -> isAllZero decDer
+        | _ -> false
+    assertTrue "epki.malformedAsn1FailsClosedAndWipes" badAsn1Ok passed failed
+
+    // Recording-wipe control across Pkcs8.encodeMlDsaPkcs8DerIntoWithWipe (B1 DerCodec.writeSequenceWithWipe decoder copy + writers + derSk/pkArr/innerBuf),
+    // encryptPkcs8DerIntoWithWipe (success), decryptPkcs8DerIntoWithWipe (success),
+    // and decryptPkcs8DerIntoWithWipe (wrong-passphrase failure), proving transitive wipe of key32, salt16, iv12, ctBuf, and Symmetric tmpPt!
+    let p8EncWipes : int array = Array.zeroCreate 5
+    let recordP8EncWipe (buf: int array) : unit =
+        p8EncWipes.[0] <- p8EncWipes.[0] + 1
+        if buf.Length = p65.SecretKeyBytes then p8EncWipes.[1] <- p8EncWipes.[1] + 1
+        elif buf.Length = p65.PublicKeyBytes then p8EncWipes.[2] <- p8EncWipes.[2] + 1
+        elif buf.Length = p65.SecretKeyBytes + 96 then p8EncWipes.[3] <- p8EncWipes.[3] + 1
+        elif buf.Length = p8Len - 2 then p8EncWipes.[4] <- p8EncWipes.[4] + 1
+        volatileWipe buf
+    let p8RecBuf : int array = Array.zeroCreate 8192
+    let p8RecLen =
+        match Pkcs8.encodeMlDsaPkcs8DerIntoWithWipe recordP8EncWipe defOpts MlDsa65Param Pkcs8FormatSeedOnly (toRo seed65) (toRo sk65) false (View.ofArray p8RecBuf) with
+        | Ok n -> n
+        | Error _ -> 0
+    // Exact check: derSk (1), pkArr (1), innerBuf (1), AND bodyTmp + DerCodec.writeSequenceWithWipe decoder BoundData (2 -> exact: switching writeSequenceWithWipe back to writeSequence drops p8EncWipes.[4] from 2 to 1!)
+    let p8EncRecOk = p8RecLen = p8Len && p8EncWipes.[1] = 1 && p8EncWipes.[2] = 1 && p8EncWipes.[3] = 1 && p8EncWipes.[4] = 2
+
+    let encWipes : int array = Array.zeroCreate 5
+    let recordEncWipe (buf: int array) : unit =
+        encWipes.[0] <- encWipes.[0] + 1
+        if buf.Length = 32 then encWipes.[1] <- encWipes.[1] + 1
+        elif buf.Length = 16 then encWipes.[2] <- encWipes.[2] + 1
+        elif buf.Length = p8Len + 16 then encWipes.[3] <- encWipes.[3] + 1
+        elif buf.Length > p8Len + 16 then encWipes.[4] <- encWipes.[4] + 1
+        volatileWipe buf
+    let epkiRec : int array = Array.zeroCreate 8192
+    let encRecLen =
+        if p8RecLen <= 0 then 0
+        else
+            match Pkcs12.encryptPkcs8DerIntoWithWipe recordEncWipe defOpts (toRo pass) (P12Pbkdf2Sha384 2048) (toRo salt16) (toRo nonce12) (View.slice 0 (p8RecLen - 1) (toRo p8RecBuf)) (View.ofArray epkiRec) with
+            | Ok n -> n
+            | Error _ -> 0
+    // Exact check: seedArr0 + k.SeedBuf + key32 (3); ctBuf (1); larger buffers (> p8Len+16) = 11
+    let encRecOk = p8EncRecOk && encRecLen > 0 && encWipes.[1] = 3 && encWipes.[3] = 1 && encWipes.[4] = 11
+    Octets.zeroize (View.ofArray p8RecBuf)
+
+    let decOkWipes : int array = Array.zeroCreate 5
+    let recordDecOkWipe (buf: int array) : unit =
+        decOkWipes.[0] <- decOkWipes.[0] + 1
+        if buf.Length = 32 then decOkWipes.[1] <- decOkWipes.[1] + 1
+        elif buf.Length = 16 then decOkWipes.[2] <- decOkWipes.[2] + 1
+        elif buf.Length = 12 then decOkWipes.[3] <- decOkWipes.[3] + 1
+        elif buf.Length = p8Len then decOkWipes.[4] <- decOkWipes.[4] + 1
+        volatileWipe buf
+    fillPoison decDer
+    let decRecOk =
+        encRecLen > 0 &&
+        (match Pkcs12.decryptPkcs8DerIntoWithWipe recordDecOkWipe defOpts (toRo pass) (View.slice 0 (encRecLen - 1) (toRo epkiRec)) (View.ofArray decDer) with
+         | Ok (ptLen, _, _) ->
+             ptLen = p8Len
+             && Octets.constantTimeEqual (View.slice 0 (ptLen - 1) (toRo decDer)) (View.slice 0 (p8Len - 1) (toRo p8Der))
+             // Decrypt wipes: key32 + seedArr0 + k.SeedBuf (3), salt16 (1), iv12 (1), Symmetric.openAes256GcmIntoWithWipe tmpPt + Pkcs8 Asn1 decoder (2)
+             && decOkWipes.[1] = 3 && decOkWipes.[2] = 1 && decOkWipes.[3] = 1 && decOkWipes.[4] = 2
+         | Error _ -> false)
+
+    let decFailWipes : int array = Array.zeroCreate 5
+    let recordDecFailWipe (buf: int array) : unit =
+        decFailWipes.[0] <- decFailWipes.[0] + 1
+        if buf.Length = 32 then decFailWipes.[1] <- decFailWipes.[1] + 1
+        elif buf.Length = 16 then decFailWipes.[2] <- decFailWipes.[2] + 1
+        elif buf.Length = 12 then decFailWipes.[3] <- decFailWipes.[3] + 1
+        elif buf.Length = p8Len then decFailWipes.[4] <- decFailWipes.[4] + 1
+        volatileWipe buf
+    fillPoison decDer
+    let decRecFailOk =
+        encRecLen > 0 &&
+        (match Pkcs12.decryptPkcs8DerIntoWithWipe recordDecFailWipe defOpts (toRo wrongPass) (View.slice 0 (encRecLen - 1) (toRo epkiRec)) (View.ofArray decDer) with
+         | Error P12DecryptionFailed ->
+             isAllZero decDer && decFailWipes.[1] = 1 && decFailWipes.[2] = 1 && decFailWipes.[3] = 1 && decFailWipes.[4] = 1
+         | _ -> false)
+    assertTrue "epki.recordingWipeEncryptAndDecrypt" (encRecOk && decRecOk && decRecFailOk) passed failed
+
+    // Post-decryption PKCS#8 validation failure (e.g. ML-DSA-65 decrypted under CNSA-2.0):
+    // verifies decrypted plaintext stays strictly inside internal ptTmp, is retired via volatile wipe callback,
+    // and is never written to outPkcs8Der (SAFESSL-ADL-08).
+    let postFailWipes : int array = Array.zeroCreate 6
+    let recordPostFailWipe (buf: int array) : unit =
+        postFailWipes.[0] <- postFailWipes.[0] + 1
+        if buf.Length = 32 then postFailWipes.[1] <- postFailWipes.[1] + 1
+        elif buf.Length = 16 then postFailWipes.[2] <- postFailWipes.[2] + 1
+        elif buf.Length = 12 then postFailWipes.[3] <- postFailWipes.[3] + 1
+        elif buf.Length = p8Len then postFailWipes.[4] <- postFailWipes.[4] + 1
+        elif buf.Length = p8Len + 16 then postFailWipes.[5] <- postFailWipes.[5] + 1
+        volatileWipe buf
+    fillPoison decDer
+    let postFailOk =
+        encRecLen > 0 &&
+        (match Pkcs12.decryptPkcs8DerIntoWithWipe recordPostFailWipe Policy.cnsa20Options (toRo pass) (View.slice 0 (encRecLen - 1) (toRo epkiRec)) (View.ofArray decDer) with
+         | Error (P12PolicyRejected ErrBlockedByProfile) ->
+             // key32 (1), salt16 (1), iv12 (1), Symmetric tmpPt + Pkcs8 Asn1 decoder (2), ptTmp + ctBuf (2)
+             isAllZero decDer && postFailWipes.[1] = 1 && postFailWipes.[2] = 1 && postFailWipes.[3] = 1 && postFailWipes.[4] = 2 && postFailWipes.[5] = 2
+         | _ -> false)
+    assertTrue "epki.recordingWipePostDecryptValidationFailure" postFailOk passed failed
+    Octets.zeroize (View.ofArray epkiRec)
+
+    Octets.zeroize (View.ofArray seed65)
+    Octets.zeroize (View.ofArray sk65)
+    Octets.zeroize (View.ofArray p8Der)
+    Octets.zeroize (View.ofArray seed87)
+    Octets.zeroize (View.ofArray sk87)
+    Octets.zeroize (View.ofArray p8Der87)
+    Octets.zeroize (View.ofArray epki87)
+    Octets.zeroize (View.ofArray epki512)
+    Octets.zeroize (View.ofArray decDer)
+    Octets.zeroize (View.ofArray epkiDer)
+    Octets.zeroize (View.ofArray epkiScrypt)
+    Octets.zeroize (View.ofArray badEpki)
+
 // --- Strict CLI option parsers (zero fallbacks) ---
 let parseProfile (s: string) : Option<PolicyOptions> =
     if s = "default" then Some (Policy.defaultOptions)
@@ -2553,9 +2847,10 @@ let main (args: string array) : int =
         runCmsSignedDataTests passed failed
         runCmsKemEnvelopedTests passed failed
         runSafeSsl32DrbgAndHardeningTests passed failed
+        runSafeSsl40EncryptedPkcs8Tests passed failed
         let p = passed.[0]
         let f = failed.[0]
-        let expected = 160
+        let expected = 173
         Console.writeln $"Pkcs12CmsTests: {p} passed, {f} failed, expected={expected}"
         if failed.[0] = 0 && passed.[0] = expected then 0 else 1
     elif args.[0] = "--cms-sign-hex" && args.Length = 8 then

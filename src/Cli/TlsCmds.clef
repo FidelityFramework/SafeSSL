@@ -305,7 +305,7 @@ module TlsCmds : gradeZero =
                     let connectIp = if CliCommon.strEqIgnoreCase sniHost "localhost" then "127.0.0.1" else sniHost
                     Ok (connectIp, sniHost, port)
 
-    let sendAllTcp (sock: LinuxTcpSocket) (data: ReadOnlyView<int>) : Result<unit, string> =
+    let sendAllTcp (sock: LinuxTcpSocket) (data: ReadOnlyView<int>) (timeoutMs: int) : Result<unit, string> =
         let total = View.length data
         let mutable off = 0
         let mutable iters = 0
@@ -317,21 +317,25 @@ module TlsCmds : gradeZero =
             match LinuxAdapter.tcpSendInto sock sliceV with
             | Ok n ->
                 if n > 0 then off <- off + n
-                else iters <- iters + 1
+                else errMsg <- "TCP send returned zero bytes"
             | Error PlatSocketWouldBlock ->
                 iters <- iters + 1
+                match LinuxAdapter.tcpPollWritable sock timeoutMs with
+                | Ok true -> ()
+                | Ok false -> errMsg <- "TCP send timed out waiting for writable socket"
+                | Error _ -> errMsg <- "TCP send poll failed"
             | Error _ ->
                 errMsg <- "TCP send failed"
         if errMsg.Length > 0 then Error errMsg
         elif off < total then Error "TCP send timed out"
         else Ok ()
 
-    let flushPendingAlert (sock: LinuxTcpSocket) (conn: TlsConnection) : unit =
+    let flushPendingAlert (sock: LinuxTcpSocket) (conn: TlsConnection) (timeoutMs: int) : unit =
         if Handshake.connHasPendingAlert conn then
             let alertBuf : int array = Array.zeroCreate 512
             match Handshake.popPendingAlertRecordInto conn (View.ofArray alertBuf) with
             | Ok n when n > 0 ->
-                let _ = sendAllTcp sock (View.asReadOnly (View.slice 0 (n - 1) (View.ofArray alertBuf)))
+                let _ = sendAllTcp sock (View.asReadOnly (View.slice 0 (n - 1) (View.ofArray alertBuf))) timeoutMs
                 ()
             | _ -> ()
 
@@ -382,7 +386,10 @@ module TlsCmds : gradeZero =
                     | Ok false ->
                         polls <- polls + 1
                         if polls >= 1 then
-                            errMsg <- "TCP read timed out"
+                            if rxState.[1] = rxState.[0] then
+                                errMsg <- "TCP read idle timed out"
+                            else
+                                errMsg <- "TCP read timed out mid-TLS-record"
                     | Ok true ->
                         let want = if freeSpace > 4096 then 4096 else freeSpace
                         let dstV = View.slice 0 (want - 1) (View.ofArray tmp)
@@ -413,7 +420,7 @@ module TlsCmds : gradeZero =
         if errMsg.Length > 0 then Error errMsg
         else Ok resultLen
 
-    let loadLocalSigningIdentity (opts: PolicyOptions) (certPath: string) (keyPath: string) : Result<LocalIdentity * int array * int array * int array, int> =
+    let loadLocalSigningIdentity (opts: PolicyOptions) (certPath: string) (keyPath: string) (passSpec: string) : Result<LocalIdentity * int array * int array * int array, int> =
         match CliCommon.readInputBytes certPath 262144 with
         | Error e -> Console.ewriteln $"safessl tls: failed to read cert '{certPath}': {e}"; Error CliCommon.cliExitError
         | Ok certRaw ->
@@ -425,23 +432,14 @@ module TlsCmds : gradeZero =
                 | Error (PkixPolicyRejected pe) -> Error (CliCommon.emitPolicyError "tls -cert" pe)
                 | Error _ -> Console.ewriteln "safessl tls: invalid server/client certificate"; Error CliCommon.cliExitError
                 | Ok _ ->
-                    match CliCommon.readInputBytes keyPath 131072 with
-                    | Error e -> Console.ewriteln $"safessl tls: failed to read key '{keyPath}': {e}"; Error CliCommon.cliExitError
-                    | Ok keyRaw ->
-                        let isPem = keyRaw.Length >= 11 && keyRaw.[0] = 45 && keyRaw.[1] = 45 && keyRaw.[2] = 45 && keyRaw.[3] = 45 && keyRaw.[4] = 45
-                        let decRes =
-                            if isPem then Pkcs8.decodePkcs8Pem opts (View.asReadOnly (View.ofArray keyRaw))
-                            else Pkcs8.decodePkcs8Der opts (View.asReadOnly (View.ofArray keyRaw))
-                        CliCommon.zeroizeBytes keyRaw
-                        match decRes with
-                        | Error (PkcsPolicyRejected pe) -> Error (CliCommon.emitPolicyError "tls -key" pe)
-                        | Error pe -> Console.ewriteln $"safessl tls: invalid private key (code={Pkcs.pkcsErrCode pe})"; Error CliCommon.cliExitError
-                        | Ok dec ->
+                    match CliCommon.loadPrivateKeyWithPass opts keyPath passSpec with
+                    | Error ec -> Error ec
+                    | Ok dec ->
                             let alg = Pkcs8.decodedAlgorithm dec
                             let skLen = Pkcs8.expandedKeyLength dec
                             let skBuf : int array = Array.zeroCreate skLen
                             let copySk = Pkcs8.copyExpandedKeyInto dec (View.ofArray skBuf)
-                            Pkcs8.zeroizePkcs8Key dec
+                            Pkcs8.zeroizePkcs8KeyWith CliCommon.zeroizeBytes dec
                             match copySk with
                             | Error _ -> CliCommon.zeroizeBytes skBuf; Console.ewriteln "safessl tls: failed to extract key"; Error CliCommon.cliExitError
                             | Ok _ ->
@@ -456,6 +454,7 @@ module TlsCmds : gradeZero =
                                     match LinuxAdapter.readOsEntropyInto (View.ofArray rndBuf) with
                                     | Error _ ->
                                         CliCommon.zeroizeBytes skBuf
+                                        CliCommon.zeroizeBytes rndBuf
                                         Console.ewriteln "safessl tls: OS CSPRNG failed"
                                         Error CliCommon.cliExitError
                                     | Ok () ->
@@ -476,8 +475,11 @@ module TlsCmds : gradeZero =
         let mutable caPath = ""
         let mutable certPath = ""
         let mutable keyPath = ""
+        let mutable passInSpec = ""
         let mutable groupsSpec = ""
         let mutable suitesSpec = ""
+        let mutable hasGroupsArg = false
+        let mutable hasSuitesArg = false
         let mutable sendText = ""
         let mutable keyLogPath = ""
         let mutable briefMode = false
@@ -503,8 +505,29 @@ module TlsCmds : gradeZero =
                     elif a = "-CApath" && i + 1 < args.Length then caPath <- args.[i + 1]; i <- i + 2
                     elif low = "-cert" && i + 1 < args.Length then certPath <- args.[i + 1]; i <- i + 2
                     elif low = "-key" && i + 1 < args.Length then keyPath <- args.[i + 1]; i <- i + 2
-                    elif low = "-groups" && i + 1 < args.Length then groupsSpec <- args.[i + 1]; i <- i + 2
-                    elif low = "-ciphersuites" && i + 1 < args.Length then suitesSpec <- args.[i + 1]; i <- i + 2
+                    elif low = "-passin" && i + 1 < args.Length then passInSpec <- args.[i + 1]; i <- i + 2
+                    elif low = "-groups" then
+                        if i + 1 >= args.Length then
+                            Console.ewriteln "safessl s_client: -groups requires a non-empty list"
+                            errCode <- CliCommon.cliExitError
+                        elif args.[i + 1].Length = 0 then
+                            Console.ewriteln "safessl s_client: -groups requires a non-empty list"
+                            errCode <- CliCommon.cliExitError
+                        else
+                            hasGroupsArg <- true
+                            groupsSpec <- args.[i + 1]
+                            i <- i + 2
+                    elif low = "-ciphersuites" then
+                        if i + 1 >= args.Length then
+                            Console.ewriteln "safessl s_client: -ciphersuites requires a non-empty list"
+                            errCode <- CliCommon.cliExitError
+                        elif args.[i + 1].Length = 0 then
+                            Console.ewriteln "safessl s_client: -ciphersuites requires a non-empty list"
+                            errCode <- CliCommon.cliExitError
+                        else
+                            hasSuitesArg <- true
+                            suitesSpec <- args.[i + 1]
+                            i <- i + 2
                     elif low = "-send" && i + 1 < args.Length then sendText <- args.[i + 1]; i <- i + 2
                     elif low = "-keylogfile" then
                         if i + 1 >= args.Length then
@@ -530,7 +553,7 @@ module TlsCmds : gradeZero =
                         errCode <- CliCommon.cliExitError
         if errCode <> 0 then errCode
         elif connectSpec.Length = 0 then
-            Console.ewriteln "Usage: safessl s_client -connect host:port [-servername <sni>] [-alpn <proto>] [-CAfile <file>] [-cert <file> -key <file>] [-groups <list>] [-ciphersuites <list>] [-send <text>] [-brief]"
+            Console.ewriteln "Usage: safessl s_client -connect host:port [-servername <sni>] [-alpn <proto>] [-CAfile <file>] [-cert <file> -key <file> [-passin pass:<secret>|file:<path>]] [-groups <list>] [-ciphersuites <list>] [-keylogfile <path> (overwrites output file per SAFESSL-ADL-18)] [-send <text>] [-timeout <ms>] [-brief]"
             CliCommon.cliExitError
         else
             match parseHostPort connectSpec "127.0.0.1" with
@@ -557,7 +580,7 @@ module TlsCmds : gradeZero =
                             | Ok nowDt ->
                                 let clientIdRes : Result<LocalIdentity * int array * int array * int array, int> =
                                     if certPath.Length > 0 && keyPath.Length > 0 then
-                                        loadLocalSigningIdentity opts certPath keyPath
+                                        loadLocalSigningIdentity opts certPath keyPath passInSpec
                                     elif certPath.Length > 0 || keyPath.Length > 0 then
                                         Console.ewriteln "safessl s_client: -cert and -key must be provided together"
                                         Error CliCommon.cliExitError
@@ -590,6 +613,7 @@ module TlsCmds : gradeZero =
                                         Console.ewriteln $"safessl s_client: handshake init error ({Handshake.hsAutomatonErrTag he})"
                                         CliCommon.cliExitError
                                     | Ok conn ->
+                                        Handshake.setConnectionVolatileWipe conn CliCommon.zeroizeBytes
                                         match LinuxAdapter.tcpConnectIpv4 connectIp port timeoutMs with
                                         | Error _ ->
                                             Handshake.retireConnection conn
@@ -622,7 +646,7 @@ module TlsCmds : gradeZero =
                                                     Console.ewriteln $"safessl s_client: ClientHello build failed ({Handshake.hsAutomatonErrTag he})"
                                                     rc <- CliCommon.cliExitError
                                                 | Ok chLen ->
-                                                    match sendAllTcp sock (View.asReadOnly (View.slice 0 (chLen - 1) (View.ofArray outFlight))) with
+                                                    match sendAllTcp sock (View.asReadOnly (View.slice 0 (chLen - 1) (View.ofArray outFlight))) timeoutMs with
                                                     | Error e -> Console.ewriteln $"safessl s_client: {e}"; rc <- CliCommon.cliExitError
                                                     | Ok () ->
                                                         let keyLogBuf : int array = Array.zeroCreate MAX_KEYLOG_BUF
@@ -646,7 +670,7 @@ module TlsCmds : gradeZero =
                                                                 CliCommon.zeroizeBytes hrrEnt
                                                                 match stepRes with
                                                                 | Error he ->
-                                                                    flushPendingAlert sock conn
+                                                                    flushPendingAlert sock conn timeoutMs
                                                                     Console.ewriteln $"safessl s_client: handshake failed ({Handshake.hsAutomatonErrTag he}, alert={Handshake.hsAutomatonAlertCode he})"
                                                                     rc <- CliCommon.cliExitError
                                                                 | Ok step ->
@@ -668,7 +692,7 @@ module TlsCmds : gradeZero =
                                                                             | Error ke -> Console.ewriteln $"safessl s_client: {ke}"; rc <- CliCommon.cliExitError
                                                                         | Error ke -> Console.ewriteln $"safessl s_client: {ke}"; rc <- CliCommon.cliExitError
                                                                     if rc = CliCommon.cliExitOk && step.OutFlightLength > 0 then
-                                                                        match sendAllTcp sock (View.asReadOnly (View.slice 0 (step.OutFlightLength - 1) (View.ofArray outFlight))) with
+                                                                        match sendAllTcp sock (View.asReadOnly (View.slice 0 (step.OutFlightLength - 1) (View.ofArray outFlight))) timeoutMs with
                                                                         | Error e -> Console.ewriteln $"safessl s_client: {e}"; rc <- CliCommon.cliExitError
                                                                         | Ok () -> ()
                                                                     if step.Phase = PhaseConnected then
@@ -688,12 +712,14 @@ module TlsCmds : gradeZero =
                                                                     Console.writeln $"ALPN protocol: {alpnStr} (matched={Handshake.connAlpnMatched conn})"
                                                             if sendText.Length > 0 then
                                                                 let msgB = CliCommon.strToBytes sendText
-                                                                match Handshake.sendApplicationDataInto conn (View.asReadOnly (View.ofArray msgB)) (View.ofArray outFlight) with
+                                                                let sendRes = Handshake.sendApplicationDataInto conn (View.asReadOnly (View.ofArray msgB)) (View.ofArray outFlight)
+                                                                CliCommon.zeroizeBytes msgB
+                                                                match sendRes with
                                                                 | Error he ->
                                                                     Console.ewriteln $"safessl s_client: app-data send failed ({Handshake.hsAutomatonErrTag he})"
                                                                     rc <- CliCommon.cliExitError
                                                                 | Ok appLen ->
-                                                                    match sendAllTcp sock (View.asReadOnly (View.slice 0 (appLen - 1) (View.ofArray outFlight))) with
+                                                                    match sendAllTcp sock (View.asReadOnly (View.slice 0 (appLen - 1) (View.ofArray outFlight))) timeoutMs with
                                                                     | Error e -> Console.ewriteln $"safessl s_client: {e}"; rc <- CliCommon.cliExitError
                                                                     | Ok () ->
                                                                         // Read peer application-data response (skipping post-handshake NewSessionTicket records)
@@ -702,8 +728,19 @@ module TlsCmds : gradeZero =
                                                                         while not gotReply && rc = CliCommon.cliExitOk && rSteps < 16 do
                                                                             rSteps <- rSteps + 1
                                                                             match recvOneTlsRecord sock rxBuf rxState recBuf 2000 with
-                                                                            | Ok 0 -> gotReply <- true
-                                                                            | Error _ -> gotReply <- true
+                                                                            | Ok 0 ->
+                                                                                Console.ewriteln "safessl s_client: post-handshake receive failed (unexpected unauthenticated TCP EOF before close_notify)"
+                                                                                rc <- CliCommon.cliExitError
+                                                                                gotReply <- true
+                                                                            | Error "TCP read idle timed out" ->
+                                                                                if Handshake.connHasPendingHandshakeFragment conn then
+                                                                                    Console.ewriteln "safessl s_client: post-handshake receive failed (TCP read timed out mid-handshake-message)"
+                                                                                    rc <- CliCommon.cliExitError
+                                                                                gotReply <- true
+                                                                            | Error e ->
+                                                                                Console.ewriteln $"safessl s_client: post-handshake receive failed ({e})"
+                                                                                rc <- CliCommon.cliExitError
+                                                                                gotReply <- true
                                                                             | Ok rLen ->
                                                                                 if not (refreshConnClockMs conn) then
                                                                                     Console.ewriteln "safessl s_client: monotonic clock unavailable"
@@ -711,28 +748,40 @@ module TlsCmds : gradeZero =
                                                                                     gotReply <- true
                                                                                 else
                                                                                 let emptyEnt : int array = Array.zeroCreate 0
-                                                                                match Handshake.processIncomingRecordInto conn (View.asReadOnly (View.slice 0 (rLen - 1) (View.ofArray recBuf))) (View.asReadOnly (View.ofArray dummyRand)) (View.ofArray emptyEnt) (View.ofArray outFlight) (View.ofArray outApp) with
+                                                                                match Handshake.processIncomingRecordHalfCloseInto conn (View.asReadOnly (View.slice 0 (rLen - 1) (View.ofArray recBuf))) (View.asReadOnly (View.ofArray dummyRand)) (View.ofArray emptyEnt) (View.ofArray outFlight) (View.ofArray outApp) with
                                                                                 | Error HsPeerCloseNotify -> gotReply <- true
                                                                                 | Error he ->
-                                                                                    flushPendingAlert sock conn
+                                                                                    flushPendingAlert sock conn timeoutMs
                                                                                     Console.ewriteln $"safessl s_client: post-handshake error ({Handshake.hsAutomatonErrTag he}, alert={Handshake.hsAutomatonAlertCode he})"
                                                                                     rc <- CliCommon.cliExitError
                                                                                     gotReply <- true
                                                                                 | Ok st ->
                                                                                     if st.OutFlightLength > 0 then
-                                                                                        match sendAllTcp sock (View.asReadOnly (View.slice 0 (st.OutFlightLength - 1) (View.ofArray outFlight))) with
+                                                                                        match sendAllTcp sock (View.asReadOnly (View.slice 0 (st.OutFlightLength - 1) (View.ofArray outFlight))) timeoutMs with
                                                                                         | Error e -> Console.ewriteln $"safessl s_client: {e}"; rc <- CliCommon.cliExitError; gotReply <- true
                                                                                         | Ok () -> ()
                                                                                     if rc = CliCommon.cliExitOk && st.OutAppDataLength > 0 then
-                                                                                        let _ = CliCommon.writeOutputBytes "" (View.asReadOnly (View.slice 0 (st.OutAppDataLength - 1) (View.ofArray outApp))) false
+                                                                                        match CliCommon.writeOutputBytes "" (View.asReadOnly (View.slice 0 (st.OutAppDataLength - 1) (View.ofArray outApp))) false with
+                                                                                        | Ok () -> ()
+                                                                                        | Error e -> Console.ewriteln $"safessl s_client: {e}"; rc <- CliCommon.cliExitError
                                                                                         gotReply <- true
-                                                            // Clean close_notify only when connection did not fail closed
+                                                                        if rc = CliCommon.cliExitOk && not gotReply then
+                                                                            Console.ewriteln "safessl s_client: post-handshake record limit exceeded"
+                                                                            rc <- CliCommon.cliExitError
+                                                            // RFC 8446 §6.1 bidirectional close_notify: transmit our own encrypted close_notify
+                                                            // on every clean shutdown (including after receiving peer close_notify; half-close preserves WriteRecOpt).
                                                             if rc = CliCommon.cliExitOk then
-                                                                match Handshake.sendCloseNotifyInto conn (View.ofArray outFlight) with
+                                                                match Handshake.sendHalfCloseNotifyInto conn (View.ofArray outFlight) with
+                                                                | Error he ->
+                                                                    Console.ewriteln $"safessl s_client: close_notify encode failed ({Handshake.hsAutomatonErrTag he})"
+                                                                    rc <- CliCommon.cliExitError
                                                                 | Ok cnLen when cnLen > 0 ->
-                                                                    let _ = sendAllTcp sock (View.asReadOnly (View.slice 0 (cnLen - 1) (View.ofArray outFlight)))
-                                                                    ()
-                                                                | _ -> ()
+                                                                    match sendAllTcp sock (View.asReadOnly (View.slice 0 (cnLen - 1) (View.ofArray outFlight))) timeoutMs with
+                                                                    | Ok () -> ()
+                                                                    | Error e ->
+                                                                        Console.ewriteln $"safessl s_client: close_notify send failed ({e})"
+                                                                        rc <- CliCommon.cliExitError
+                                                                | Ok _ -> ()
                                                         elif rc = CliCommon.cliExitOk then
                                                             Console.ewriteln "safessl s_client: handshake did not reach connected phase"
                                                             rc <- CliCommon.cliExitError
@@ -755,11 +804,14 @@ module TlsCmds : gradeZero =
         let mutable acceptSpec = "127.0.0.1:4433"
         let mutable certPath = ""
         let mutable keyPath = ""
+        let mutable passInSpec = ""
         let mutable caFile = ""
         let mutable requireClientCert = false
         let mutable alpnStr = ""
         let mutable groupsSpec = ""
         let mutable suitesSpec = ""
+        let mutable hasGroupsArg = false
+        let mutable hasSuitesArg = false
         let mutable nAccept = 1
         let mutable replyText = ""
         let mutable keyLogPath = ""
@@ -783,15 +835,32 @@ module TlsCmds : gradeZero =
                     elif low = "-accept" && i + 1 < args.Length then acceptSpec <- args.[i + 1]; i <- i + 2
                     elif low = "-cert" && i + 1 < args.Length then certPath <- args.[i + 1]; i <- i + 2
                     elif low = "-key" && i + 1 < args.Length then keyPath <- args.[i + 1]; i <- i + 2
+                    elif low = "-passin" && i + 1 < args.Length then passInSpec <- args.[i + 1]; i <- i + 2
                     elif a = "-CAfile" && i + 1 < args.Length then caFile <- args.[i + 1]; i <- i + 2
                     elif a = "-Verify" && i + 1 < args.Length then requireClientCert <- true; i <- i + 2
                     elif low = "-alpn" && i + 1 < args.Length then alpnStr <- args.[i + 1]; i <- i + 2
-                    elif low = "-groups" && i + 1 < args.Length then
-                        groupsSpec <- args.[i + 1]
-                        i <- i + 2
-                    elif low = "-ciphersuites" && i + 1 < args.Length then
-                        suitesSpec <- args.[i + 1]
-                        i <- i + 2
+                    elif low = "-groups" then
+                        if i + 1 >= args.Length then
+                            Console.ewriteln "safessl s_server: -groups requires a non-empty list"
+                            errCode <- CliCommon.cliExitError
+                        elif args.[i + 1].Length = 0 then
+                            Console.ewriteln "safessl s_server: -groups requires a non-empty list"
+                            errCode <- CliCommon.cliExitError
+                        else
+                            hasGroupsArg <- true
+                            groupsSpec <- args.[i + 1]
+                            i <- i + 2
+                    elif low = "-ciphersuites" then
+                        if i + 1 >= args.Length then
+                            Console.ewriteln "safessl s_server: -ciphersuites requires a non-empty list"
+                            errCode <- CliCommon.cliExitError
+                        elif args.[i + 1].Length = 0 then
+                            Console.ewriteln "safessl s_server: -ciphersuites requires a non-empty list"
+                            errCode <- CliCommon.cliExitError
+                        else
+                            hasSuitesArg <- true
+                            suitesSpec <- args.[i + 1]
+                            i <- i + 2
                     elif low = "-naccept" && i + 1 < args.Length then
                         match CliCommon.parseDecimalInt args.[i + 1] with
                         | Ok n -> nAccept <- n; i <- i + 2
@@ -822,7 +891,7 @@ module TlsCmds : gradeZero =
                         errCode <- CliCommon.cliExitError
         if errCode <> 0 then errCode
         elif certPath.Length = 0 || keyPath.Length = 0 then
-            Console.ewriteln "Usage: safessl s_server -accept [host:]port -cert <cert.pem> -key <key.pem> [-CAfile <ca.pem> -Verify 1] [-alpn <proto>] [-groups <groups>] [-ciphersuites <suites>] [-keylogfile <path>] [-naccept <n>] [-reply <text>|-www] [-brief]"
+            Console.ewriteln "Usage: safessl s_server -accept [host:]port -cert <cert.pem> -key <key.pem> [-passin pass:<secret>|file:<path>] [-CAfile <ca.pem> -Verify 1] [-alpn <proto>] [-groups <groups>] [-ciphersuites <suites>] [-keylogfile <path> (overwrites per connection per SAFESSL-ADL-18)] [-naccept <n>] [-timeout <ms>] [-reply <text>|-www] [-brief]"
             CliCommon.cliExitError
         else
             let mutable allowedGroups : int array = Array.zeroCreate 0
@@ -849,7 +918,7 @@ module TlsCmds : gradeZero =
             match parseHostPort acceptSpec "127.0.0.1" with
             | Error e -> Console.ewriteln $"safessl s_server: {e}"; CliCommon.cliExitError
             | Ok (bindIp, _sniHost, bindPort) ->
-                match loadLocalSigningIdentity effOpts certPath keyPath with
+                match loadLocalSigningIdentity effOpts certPath keyPath passInSpec with
                 | Error ec -> ec
                 | Ok (serverId, _sCert, sSk, sRnd) ->
                     let clientAuthRes : Result<ClientAuthPolicy * option<PeerAuthMode>, int> =
@@ -886,6 +955,7 @@ module TlsCmds : gradeZero =
                             let emptyCtx : int array = Array.zeroCreate 0
                             let sigAlgs = defaultSigAlgs effOpts
                             let ticketStore = Handshake.createServerTicketStore ()
+                            Handshake.setServerTicketStoreVolatileWipe ticketStore CliCommon.zeroizeBytes
                             let outFlight : int array = Array.zeroCreate MAX_FLIGHT_WIRE
                             let outApp : int array = Array.zeroCreate MAX_TLS_RECORD_WIRE
                             let rxBuf : int array = Array.zeroCreate MAX_RX_RING
@@ -935,6 +1005,7 @@ module TlsCmds : gradeZero =
                                         LinuxAdapter.tcpCloseSocket sock
                                         finalRc <- CliCommon.cliExitError
                                     | Ok conn ->
+                                        Handshake.setConnectionVolatileWipe conn CliCommon.zeroizeBytes
                                         let sRand32 : int array = Array.zeroCreate 32
                                         let kexEnt : int array = Array.zeroCreate 64
                                         let srvKeyLogBuf : int array = Array.zeroCreate MAX_KEYLOG_BUF
@@ -970,7 +1041,7 @@ module TlsCmds : gradeZero =
                                                 else
                                                 match Handshake.processIncomingRecordInto conn (View.asReadOnly (View.slice 0 (recLen - 1) (View.ofArray recBuf))) (View.asReadOnly (View.ofArray sRand32)) (View.ofArray kexEnt) (View.ofArray outFlight) (View.ofArray outApp) with
                                                 | Error he ->
-                                                    flushPendingAlert sock conn
+                                                    flushPendingAlert sock conn timeoutMs
                                                     Console.ewriteln $"safessl s_server: handshake rejected ({Handshake.hsAutomatonErrTag he}, alert={Handshake.hsAutomatonAlertCode he})"
                                                     connRc <- CliCommon.cliExitError
                                                 | Ok step ->
@@ -979,12 +1050,12 @@ module TlsCmds : gradeZero =
                                                     let selSuiteCode = suiteCodeOf (Handshake.connSelectedSuite conn)
                                                     if selGrp <> 0 && groupsSpec.Length > 0 && not (arrayContainsInt allowedGroups selGrp) then
                                                         let fatalAlert : int array = [ 21; 3; 3; 0; 2; 2; 47 ]
-                                                        let _ = sendAllTcp sock (View.asReadOnly (View.ofArray fatalAlert))
+                                                        let _ = sendAllTcp sock (View.asReadOnly (View.ofArray fatalAlert)) timeoutMs
                                                         Console.ewriteln $"safessl s_server: negotiated group {groupNameOf selGrp} disallowed by operator -groups"
                                                         connRc <- CliCommon.cliExitPolicyRefused
                                                     elif selGrp <> 0 && suitesSpec.Length > 0 && not (arrayContainsInt allowedSuites selSuiteCode) then
                                                         let fatalAlert : int array = [ 21; 3; 3; 0; 2; 2; 47 ]
-                                                        let _ = sendAllTcp sock (View.asReadOnly (View.ofArray fatalAlert))
+                                                        let _ = sendAllTcp sock (View.asReadOnly (View.ofArray fatalAlert)) timeoutMs
                                                         Console.ewriteln $"safessl s_server: negotiated ciphersuite {suiteNameOf (Handshake.connSelectedSuite conn)} disallowed by operator -ciphersuites"
                                                         connRc <- CliCommon.cliExitPolicyRefused
                                                     else
@@ -1006,7 +1077,7 @@ module TlsCmds : gradeZero =
                                                                 | Error ke -> Console.ewriteln $"safessl s_server: {ke}"; connRc <- CliCommon.cliExitError; finalRc <- CliCommon.cliExitError
                                                             | Error ke -> Console.ewriteln $"safessl s_server: {ke}"; connRc <- CliCommon.cliExitError; finalRc <- CliCommon.cliExitError
                                                         if connRc = CliCommon.cliExitOk && step.OutFlightLength > 0 then
-                                                            match sendAllTcp sock (View.asReadOnly (View.slice 0 (step.OutFlightLength - 1) (View.ofArray outFlight))) with
+                                                            match sendAllTcp sock (View.asReadOnly (View.slice 0 (step.OutFlightLength - 1) (View.ofArray outFlight))) timeoutMs with
                                                             | Error e -> Console.ewriteln $"safessl s_server: {e}"; connRc <- CliCommon.cliExitError
                                                             | Ok () -> ()
                                                         if step.Phase = PhaseConnected then
@@ -1017,40 +1088,95 @@ module TlsCmds : gradeZero =
                                                 Console.ewriteln $"{sWarn}: Tier Amber cipher suite negotiated on server"
                                             if not briefMode then
                                                 Console.writeln $"SERVER CONNECTED: TLSv1.3 {suiteNameOf (Handshake.connSelectedSuite conn)} {groupNameOf (Handshake.connSelectedGroup conn)}"
-                                            // Wait briefly for client app data (if sent) and respond when -reply or -www is set
-                                            match recvOneTlsRecord sock rxBuf rxState recBuf 2000 with
-                                            | Ok rLen when rLen > 0 ->
-                                                if not (refreshConnClockMs conn) then
-                                                    Console.ewriteln "safessl s_server: monotonic clock unavailable"
+                                            // Process post-handshake records (KeyUpdate, client app data, close_notify, or protocol errors)
+                                            let mutable postDone = false
+                                            let mutable pSteps = 0
+                                            while not postDone && connRc = CliCommon.cliExitOk && pSteps < 16 do
+                                                pSteps <- pSteps + 1
+                                                match recvOneTlsRecord sock rxBuf rxState recBuf 2000 with
+                                                | Ok 0 ->
+                                                    Console.ewriteln "safessl s_server: post-handshake receive failed (unexpected unauthenticated TCP EOF before close_notify)"
                                                     connRc <- CliCommon.cliExitError
-                                                else
-                                                let emptyEnt : int array = Array.zeroCreate 0
-                                                match Handshake.processIncomingRecordInto conn (View.asReadOnly (View.slice 0 (rLen - 1) (View.ofArray recBuf))) (View.asReadOnly (View.ofArray sRand32)) (View.ofArray emptyEnt) (View.ofArray outFlight) (View.ofArray outApp) with
-                                                | Ok st when st.OutAppDataLength > 0 ->
-                                                    let respText =
-                                                        if replyText.Length > 0 then replyText
-                                                        elif wwwMode then "HTTP/1.0 200 ok\r\nContent-type: text/plain\r\n\r\nSafeSSL TLS 1.3 OK\n"
-                                                        else ""
-                                                    if respText.Length > 0 then
-                                                        let rb = CliCommon.strToBytes respText
-                                                        match Handshake.sendApplicationDataInto conn (View.asReadOnly (View.ofArray rb)) (View.ofArray outFlight) with
-                                                        | Ok alen when alen > 0 ->
-                                                            let _ = sendAllTcp sock (View.asReadOnly (View.slice 0 (alen - 1) (View.ofArray outFlight)))
-                                                            ()
-                                                        | _ -> ()
-                                                | _ -> ()
-                                            | _ -> ()
-                                            match Handshake.sendCloseNotifyInto conn (View.ofArray outFlight) with
-                                            | Ok cnLen when cnLen > 0 ->
-                                                let _ = sendAllTcp sock (View.asReadOnly (View.slice 0 (cnLen - 1) (View.ofArray outFlight)))
-                                                ()
-                                            | _ -> ()
+                                                    postDone <- true
+                                                | Error "TCP read idle timed out" ->
+                                                    if Handshake.connHasPendingHandshakeFragment conn then
+                                                        Console.ewriteln "safessl s_server: post-handshake receive failed (TCP read timed out mid-handshake-message)"
+                                                        connRc <- CliCommon.cliExitError
+                                                    postDone <- true
+                                                | Error e ->
+                                                    Console.ewriteln $"safessl s_server: post-handshake receive failed ({e})"
+                                                    connRc <- CliCommon.cliExitError
+                                                    postDone <- true
+                                                | Ok rLen ->
+                                                    if not (refreshConnClockMs conn) then
+                                                        Console.ewriteln "safessl s_server: monotonic clock unavailable"
+                                                        connRc <- CliCommon.cliExitError
+                                                        postDone <- true
+                                                    else
+                                                    let emptyEnt : int array = Array.zeroCreate 0
+                                                    match Handshake.processIncomingRecordHalfCloseInto conn (View.asReadOnly (View.slice 0 (rLen - 1) (View.ofArray recBuf))) (View.asReadOnly (View.ofArray sRand32)) (View.ofArray emptyEnt) (View.ofArray outFlight) (View.ofArray outApp) with
+                                                    | Error HsPeerCloseNotify -> postDone <- true
+                                                    | Error he ->
+                                                        flushPendingAlert sock conn timeoutMs
+                                                        Console.ewriteln $"safessl s_server: post-handshake error ({Handshake.hsAutomatonErrTag he}, alert={Handshake.hsAutomatonAlertCode he})"
+                                                        connRc <- CliCommon.cliExitError
+                                                        postDone <- true
+                                                    | Ok st ->
+                                                        if st.OutFlightLength > 0 then
+                                                            match sendAllTcp sock (View.asReadOnly (View.slice 0 (st.OutFlightLength - 1) (View.ofArray outFlight))) timeoutMs with
+                                                            | Error e ->
+                                                                Console.ewriteln $"safessl s_server: {e}"
+                                                                connRc <- CliCommon.cliExitError
+                                                                postDone <- true
+                                                            | Ok () -> ()
+                                                        if connRc = CliCommon.cliExitOk && st.OutAppDataLength > 0 then
+                                                            let respText =
+                                                                if replyText.Length > 0 then replyText
+                                                                elif wwwMode then "HTTP/1.0 200 ok\r\nContent-type: text/plain\r\n\r\nSafeSSL TLS 1.3 OK\n"
+                                                                else ""
+                                                            if respText.Length > 0 then
+                                                                let rb = CliCommon.strToBytes respText
+                                                                let replyRes = Handshake.sendApplicationDataInto conn (View.asReadOnly (View.ofArray rb)) (View.ofArray outFlight)
+                                                                CliCommon.zeroizeBytes rb
+                                                                match replyRes with
+                                                                | Error he ->
+                                                                    Console.ewriteln $"safessl s_server: app-data reply failed ({Handshake.hsAutomatonErrTag he})"
+                                                                    connRc <- CliCommon.cliExitError
+                                                                | Ok alen when alen > 0 ->
+                                                                    match sendAllTcp sock (View.asReadOnly (View.slice 0 (alen - 1) (View.ofArray outFlight))) timeoutMs with
+                                                                    | Error e ->
+                                                                        Console.ewriteln $"safessl s_server: {e}"
+                                                                        connRc <- CliCommon.cliExitError
+                                                                    | Ok () -> ()
+                                                                | Ok _ -> ()
+                                                            postDone <- true
+                                            if connRc = CliCommon.cliExitOk && not postDone then
+                                                Console.ewriteln "safessl s_server: post-handshake record limit exceeded"
+                                                connRc <- CliCommon.cliExitError
+                                            // RFC 8446 §6.1 bidirectional close_notify: transmit our own encrypted close_notify
+                                            // on every clean shutdown (including after receiving peer close_notify; half-close preserves WriteRecOpt).
+                                            if connRc = CliCommon.cliExitOk then
+                                                match Handshake.sendHalfCloseNotifyInto conn (View.ofArray outFlight) with
+                                                | Error he ->
+                                                    Console.ewriteln $"safessl s_server: close_notify encode failed ({Handshake.hsAutomatonErrTag he})"
+                                                    connRc <- CliCommon.cliExitError
+                                                | Ok cnLen when cnLen > 0 ->
+                                                    match sendAllTcp sock (View.asReadOnly (View.slice 0 (cnLen - 1) (View.ofArray outFlight))) timeoutMs with
+                                                    | Ok () -> ()
+                                                    | Error e ->
+                                                        Console.ewriteln $"safessl s_server: close_notify send failed ({e})"
+                                                        connRc <- CliCommon.cliExitError
+                                                | Ok _ -> ()
+                                        elif connRc = CliCommon.cliExitOk then
+                                            Console.ewriteln "safessl s_server: handshake did not reach connected phase"
+                                            connRc <- CliCommon.cliExitError
                                         Handshake.retireConnection conn
                                         LinuxAdapter.tcpCloseSocket sock
+                                        CliCommon.zeroizeBytes outApp
                                         CliCommon.zeroizeBytes srvKeyLogBuf
                                         CliCommon.zeroizeBytes sRand32
                                         CliCommon.zeroizeBytes kexEnt
-                                        if connRc <> CliCommon.cliExitOk && nAccept = 1 then
+                                        if connRc <> CliCommon.cliExitOk then
                                             finalRc <- connRc
                             Handshake.retireServerTicketStore ticketStore
                             LinuxAdapter.tcpCloseListener listener

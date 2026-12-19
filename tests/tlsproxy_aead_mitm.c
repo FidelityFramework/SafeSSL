@@ -974,15 +974,18 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
-    if (strcmp(mode, "test15") == 0 || strcmp(mode, "test15_req") == 0) {
+    if (strcmp(mode, "test15") == 0 || strcmp(mode, "test15_req") == 0 || strcmp(mode, "test15_stall") == 0) {
         int want_cli_reply = (strcmp(mode, "test15_req") == 0);
+        int stall_fragment = (strcmp(mode, "test15_stall") == 0);
         /*
-         * Test 15 / 15_req: NO_DATA_BETWEEN_KEY_UPDATE — forward client's app data to s_server,
+         * Test 15 / 15_req / 15_stall: NO_DATA_BETWEEN_KEY_UPDATE — forward client's app data to s_server,
          * decrypt s_server's real reply, inject fragmented 1B+4B KeyUpdate (no interleaved
          * app data), ratchet server->client secret via HKDF-Expand-Label("tls13 traffic upd"),
          * re-encrypt s_server's reply under generation-1 key, and forward to s_client.
          * When mode == test15_req (update_requested=1), also verify s_client emits its gen-0
          * KeyUpdate(0) reply and gen-1 close_notify via OutFlightLength.
+         * When mode == test15_stall, send ONLY the 1B KeyUpdate fragment inside a complete TLS record,
+         * then stall without completing the handshake message and verify s_client withholds close_notify!
          */
         TlsRecord cli_app_rec;
         if (recv_record(cli_fd, &cli_app_rec, 5000) <= 0 || !send_record(srv_fd, &cli_app_rec)) {
@@ -1024,6 +1027,28 @@ int main(int argc, char **argv) {
         }
 
         const uint8_t ku_p1[1] = { 0x18 };
+        if (stall_fragment) {
+            TlsRecord f1;
+            if (!encrypt_tls13_record(&cli_s2c_app_ks, cli_s2c_app_ks.seq++, 22, ku_p1, 1, &f1) ||
+                !send_record(cli_fd, &f1)) {
+                goto cleanup;
+            }
+            /* Wait for s_client to hit 2000ms idle timeout with HsReasmFilled > 0 and verify 0 bytes sent! */
+            struct pollfd pfd;
+            pfd.fd = cli_fd;
+            pfd.events = POLLIN;
+            ssize_t c2s_after_stall = 0;
+            uint8_t drain[256];
+            int pr = poll(&pfd, 1, 3500);
+            if (pr > 0 && (pfd.revents & POLLIN)) {
+                ssize_t n = recv(cli_fd, drain, sizeof(drain), 0);
+                if (n > 0) c2s_after_stall += n;
+            }
+            printf("C2S_AFTER_STALL=%zd\nPROXY_OK=1\n", c2s_after_stall);
+            fflush(stdout);
+            rc = 0;
+            goto cleanup;
+        }
         const uint8_t ku_p2[4] = { 0x00, 0x00, 0x01, (uint8_t)(want_cli_reply ? 0x01 : 0x00) };
         TlsRecord f1, f2, rekeyed_reply;
         if (!encrypt_tls13_record(&cli_s2c_app_ks, cli_s2c_app_ks.seq++, 22, ku_p1, 1, &f1) ||
@@ -1075,6 +1100,103 @@ int main(int argc, char **argv) {
             if (recv_record(cli_fd, &cn, 3000) > 0) {
                 (void)send_record(srv_fd, &cn);
             }
+        }
+        printf("PROXY_OK=1\n");
+        fflush(stdout);
+        rc = 0;
+        goto cleanup;
+    }
+
+    if (strcmp(mode, "bidir_cn_srv") == 0) {
+        /*
+         * RFC 8446 §6.1 authenticated server reciprocal close_notify:
+         * Proxy synthesizes and sends an authenticated client close_notify (inner_type=21, level=1, desc=0)
+         * to safessl s_server, then decrypts s_server's response with OpenSSL 4.1.1 libcrypto AES-256-GCM
+         * and proves s_server emits an authenticated reciprocal close_notify (level=1, desc=0, encrypted=1).
+         */
+        const uint8_t cn_pt[2] = { 1, 0 };
+        TlsRecord cli_cn_rec;
+        if (!encrypt_tls13_record(&cli_app_ks, cli_app_ks.seq++, 21, cn_pt, 2, &cli_cn_rec) ||
+            !send_record(srv_fd, &cli_cn_rec)) {
+            fprintf(stderr, "proxy: bidir_cn_srv failed sending client close_notify\n");
+            goto cleanup;
+        }
+        int saw_srv_cn = 0;
+        TlsRecord srv_rec;
+        uint8_t pt[MAX_REC_BODY];
+        size_t pt_len = 0;
+        uint8_t inner_t = 0;
+        for (int tries = 0; tries < 8; tries++) {
+            int rr = recv_record(srv_fd, &srv_rec, 3000);
+            if (rr <= 0) break;
+            if (srv_rec.type != 23) continue;
+            if (!decrypt_tls13_record(&srv_app_ks, srv_app_ks.seq++, &srv_rec, pt, &pt_len, &inner_t)) {
+                fprintf(stderr, "proxy: bidir_cn_srv AEAD decrypt failed\n");
+                goto cleanup;
+            }
+            if (inner_t == 21 && pt_len == 2) {
+                printf("SERVER_RECIPROCAL_CLOSE_NOTIFY level=%u desc=%u encrypted=1\n",
+                       (unsigned)pt[0], (unsigned)pt[1]);
+                fflush(stdout);
+                if (pt[0] == 1 && pt[1] == 0) saw_srv_cn = 1;
+                break;
+            }
+        }
+        /* Send clean close_notify to s_client so s_client also closes cleanly */
+        TlsRecord s2c_cn;
+        if (encrypt_tls13_record(&cli_s2c_app_ks, cli_s2c_app_ks.seq++, 21, cn_pt, 2, &s2c_cn)) {
+            (void)send_record(cli_fd, &s2c_cn);
+        }
+        if (!saw_srv_cn) {
+            printf("SERVER_RECIPROCAL_CLOSE_NOTIFY level=0 desc=0 encrypted=0\n");
+        }
+        printf("PROXY_OK=1\n");
+        fflush(stdout);
+        rc = 0;
+        goto cleanup;
+    }
+
+    if (strcmp(mode, "bidir_cn_cli") == 0) {
+        /*
+         * RFC 8446 §6.1 authenticated client reciprocal close_notify:
+         * Consume client's app-data record (verifying inner_type=23 via OpenSSL 4.1.1 AEAD decrypt),
+         * send an authenticated server close_notify (inner_type=21, level=1, desc=0) to safessl s_client,
+         * then decrypt s_client's reciprocal close_notify with OpenSSL 4.1.1 libcrypto AES-256-GCM
+         * and prove s_client emits an authenticated close_notify (level=1, desc=0, encrypted=1).
+         */
+        TlsRecord cli_rec;
+        uint8_t pt[MAX_REC_BODY];
+        size_t pt_len = 0;
+        uint8_t inner_t = 0;
+        if (recv_record(cli_fd, &cli_rec, 3000) <= 0 ||
+            !decrypt_tls13_record(&cli_app_ks, cli_app_ks.seq++, &cli_rec, pt, &pt_len, &inner_t) ||
+            inner_t != 23) {
+            fprintf(stderr, "proxy: bidir_cn_cli failed reading/decrypting client app data\n");
+            goto cleanup;
+        }
+        const uint8_t cn_pt[2] = { 1, 0 };
+        TlsRecord srv_cn_rec;
+        if (!encrypt_tls13_record(&cli_s2c_app_ks, cli_s2c_app_ks.seq++, 21, cn_pt, 2, &srv_cn_rec) ||
+            !send_record(cli_fd, &srv_cn_rec)) {
+            fprintf(stderr, "proxy: bidir_cn_cli failed sending server close_notify\n");
+            goto cleanup;
+        }
+        int saw_cli_cn = 0;
+        if (recv_record(cli_fd, &cli_rec, 3000) > 0 && cli_rec.type == 23 &&
+            decrypt_tls13_record(&cli_app_ks, cli_app_ks.seq++, &cli_rec, pt, &pt_len, &inner_t) &&
+            inner_t == 21 && pt_len == 2) {
+            printf("CLIENT_RECIPROCAL_CLOSE_NOTIFY level=%u desc=%u encrypted=1\n",
+                   (unsigned)pt[0], (unsigned)pt[1]);
+            fflush(stdout);
+            if (pt[0] == 1 && pt[1] == 0) saw_cli_cn = 1;
+        }
+        if (!saw_cli_cn) {
+            printf("CLIENT_RECIPROCAL_CLOSE_NOTIFY level=0 desc=0 encrypted=0\n");
+        }
+        /* Forward authenticated client close_notify to s_server so s_server exits cleanly */
+        TlsRecord c2s_cn;
+        if (encrypt_tls13_record(&cli_app_ks, 0, 21, cn_pt, 2, &c2s_cn)) {
+            (void)send_record(srv_fd, &c2s_cn);
         }
         printf("PROXY_OK=1\n");
         fflush(stdout);
