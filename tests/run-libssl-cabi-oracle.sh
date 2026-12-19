@@ -79,7 +79,14 @@ clef compile --no-cache \
     --static \
     --export-bare exports/libcrypto.fbare \
     src/CAbi/SafeSSL.LibCrypto.fidproj \
-    -o build/libcrypto.a
+    -o "$WORK/libcrypto_raw.a"
+mkdir -p "$WORK/seal_crypto"
+(cd "$WORK/seal_crypto" && llvm-ar x "$WORK/libcrypto_raw.a")
+ld.lld -r "$WORK/seal_crypto"/*.o -o "$WORK/libcrypto_merged.o"
+grep -E '^        [A-Za-z0-9_]+;$' exports/libcrypto.ver | sed 's/^        //; s/;$//' > "$WORK/keep_crypto_syms.txt"
+llvm-objcopy --keep-global-symbols="$WORK/keep_crypto_syms.txt" "$WORK/libcrypto_merged.o" "$WORK/libcrypto_sealed.o"
+rm -f build/libcrypto.a
+llvm-ar rcsD build/libcrypto.a "$WORK/libcrypto_sealed.o"
 ln -sf libcrypto.so.3 build/libcrypto.so
 
 clef compile --no-cache --analysis \
@@ -108,10 +115,20 @@ echo "=== 3. Symbol presence, ELF hardening, Zone-A hygiene & OpenSSL 3.5 header
 EXP_CNT="$(nm -D --defined-only build/libssl.so.3 | grep -c ' T ')"
 VER_300="$(nm -D --defined-only build/libssl.so.3 | grep ' T ' | grep -c '@@OPENSSL_3\.0\.0$' || true)"
 VER_320="$(nm -D --defined-only build/libssl.so.3 | grep ' T ' | grep -c 'SSL_is_quic@@OPENSSL_3\.2\.0$' || true)"
-NON_VER="$(nm -D --defined-only build/libssl.so.3 | grep ' T ' | grep -vcE '@@OPENSSL_3\.(0|2)\.0$' || true)"
+VER_SAFE="$(nm -D --defined-only build/libssl.so.3 | grep ' T ' | grep -c '@@SAFESSL_1\.0\.0$' || true)"
+NON_VER="$(nm -D --defined-only build/libssl.so.3 | grep ' T ' | grep -vcE '@@(OPENSSL_3\.(0|2)\.0|SAFESSL_1\.0\.0)$' || true)"
 INTERNAL_LEAK="$(nm -D --defined-only build/libssl.so.3 | grep -cE 'clef_|__phg_' || true)"
 STATIC_EXP_CNT="$(nm --defined-only -g build/libssl.a | grep -c ' T ')"
+STATIC_ALL_CNT="$(nm --defined-only -g build/libssl.a | awk 'NF>=3' | wc -l)"
 STATIC_LEAK="$(nm --defined-only -g build/libssl.a | grep -cE 'clef_|__phg_' || true)"
+CRYPTO_STATIC_EXP_CNT="$(nm --defined-only -g build/libcrypto.a | grep -c ' T ')"
+CRYPTO_STATIC_ALL_CNT="$(nm --defined-only -g build/libcrypto.a | awk 'NF>=3' | wc -l)"
+CRYPTO_STATIC_LEAK="$(nm --defined-only -g build/libcrypto.a | grep -cE 'clef_|__phg_' || true)"
+nm -D --defined-only build/libssl.so.3 | awk '$2=="T" && $3 ~ /@@SAFESSL_1\.0\.0$/ { sub(/@@SAFESSL_1\.0\.0$/, "", $3); print $3 }' | sort > "$WORK/syms_ssl_safe.txt"
+awk '/^SAFESSL_1\.0\.0 \{/{in_s=1; next} in_s && /^\}/{in_s=0} in_s && /^        [A-Za-z0-9_]+;$/{gsub(/^        |;$/, ""); print}' exports/libssl.ver | sort > "$WORK/syms_ssl_ver_safe.txt"
+SSL_SAFE_VER_EQ="$(cmp -s "$WORK/syms_ssl_safe.txt" "$WORK/syms_ssl_ver_safe.txt" && echo 1 || echo 0)"
+SSL_VERNEED_SAFE="$(readelf -V build/libssl.so.3 | awk '/Version needs section/{in_vn=1} in_vn && /Name: SAFESSL_1\.0\.0/{c++} END{print c+0}')"
+SSL_IMP_SAFE="$(nm -D -u build/libssl.so.3 | grep -c '@SAFESSL_1\.0\.0$' || true)"
 SONAME_OK="$(readelf -d build/libssl.so.3 | grep -c 'Library soname: \[libssl.so.3\]' || true)"
 NEEDED_CNT="$(readelf -d build/libssl.so.3 | grep -c '(NEEDED)' || true)"
 NEEDED_CRYPTO="$(readelf -d build/libssl.so.3 | grep -c 'Shared library: \[libcrypto.so.3\]' || true)"
@@ -123,9 +140,10 @@ DEF_CNT="$(grep -cE '^    [A-Za-z0-9_]+$' exports/libssl.def)"
 MACHO_CNT="$(wc -l < exports/libssl.exports)"
 
 check "$([[ "$EXP_CNT" -eq 74 ]] && echo 1 || echo 0)" "libssl.so.3: exact 74 exported T symbols ($EXP_CNT)"
-check "$([[ "$NON_VER" -eq 0 && "$VER_300" -eq 73 && "$VER_320" -eq 1 ]] && echo 1 || echo 0)" "libssl.so.3: exact OpenSSL 3.5 ELF versions (73 OPENSSL_3.0.0 + SSL_is_quic@@OPENSSL_3.2.0, unversioned=$NON_VER)"
+check "$([[ "$NON_VER" -eq 0 && "$VER_300" -eq 59 && "$VER_320" -eq 1 && "$VER_SAFE" -eq 14 && "$SSL_SAFE_VER_EQ" -eq 1 && "$SSL_VERNEED_SAFE" -ge 1 && "$SSL_IMP_SAFE" -ge 1 ]] && echo 1 || echo 0)" "libssl.so.3: exact ELF versions (59 OPENSSL_3.0.0 + SSL_is_quic@@OPENSSL_3.2.0 + 14 SAFESSL_1.0.0, set_eq=$SSL_SAFE_VER_EQ, verneed_safe=$SSL_VERNEED_SAFE, imp_safe=$SSL_IMP_SAFE, unversioned=$NON_VER)"
 check "$([[ "$INTERNAL_LEAK" -eq 0 ]] && echo 1 || echo 0)" "libssl.so.3: zero leaked clef_/__phg_ symbols ($INTERNAL_LEAK)"
-check "$([[ "$STATIC_EXP_CNT" -eq 74 && "$STATIC_LEAK" -eq 0 ]] && echo 1 || echo 0)" "libssl.a: sealed static archive exposes exact 74 globals & 0 leaks ($STATIC_EXP_CNT / $STATIC_LEAK)"
+check "$([[ "$STATIC_EXP_CNT" -eq 74 && "$STATIC_ALL_CNT" -eq 74 && "$STATIC_LEAK" -eq 0 ]] && echo 1 || echo 0)" "libssl.a: sealed static archive exposes exact 74 globals (T=$STATIC_EXP_CNT, all=$STATIC_ALL_CNT) & 0 leaks ($STATIC_LEAK)"
+check "$([[ "$CRYPTO_STATIC_EXP_CNT" -eq 191 && "$CRYPTO_STATIC_ALL_CNT" -eq 191 && "$CRYPTO_STATIC_LEAK" -eq 0 ]] && echo 1 || echo 0)" "libcrypto.a: sealed static archive exposes exact 191 globals (T=$CRYPTO_STATIC_EXP_CNT, all=$CRYPTO_STATIC_ALL_CNT) & 0 leaks ($CRYPTO_STATIC_LEAK)"
 check "$([[ "$SONAME_OK" -eq 1 ]] && echo 1 || echo 0)" "libssl.so.3: SONAME == libssl.so.3"
 check "$([[ "$NEEDED_CNT" -eq 2 && "$NEEDED_CRYPTO" -eq 1 && "$NEEDED_LIBC" -eq 1 ]] && echo 1 || echo 0)" "libssl.so.3: exact NEEDED=[libcrypto.so.3, libc.so.6]"
 check "$([[ "$BIND_NOW_OK" -ge 1 ]] && echo 1 || echo 0)" "libssl.so.3: ELF hardened with BIND_NOW ($BIND_NOW_OK)"

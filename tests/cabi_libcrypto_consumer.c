@@ -473,11 +473,16 @@ int main(int argc, char **argv) {
         unsigned char rdig1[64], rdig2[64];
         unsigned int rlen1 = 0, rlen2 = 0;
         char rhex[130];
-        /* Fresh context rejects NULL md with ERR_R_PASSED_NULL_PARAMETER */
+        /* Fresh context rejects NULL md with OpenSSL EVP_R_NO_DIGEST_SET (139, "no digest set") */
         ERR_clear_error();
-        check(rctx != NULL && EVP_DigestInit_ex(rctx, NULL, NULL) == 0 &&
-              ERR_GET_REASON(ERR_get_error()) == ERR_R_PASSED_NULL_PARAMETER,
-              "Negative: EVP_DigestInit_ex(fresh_ctx, NULL, NULL) rejected with ERR_R_PASSED_NULL_PARAMETER");
+        {
+            int r_fresh = (rctx != NULL) ? EVP_DigestInit_ex(rctx, NULL, NULL) : -1;
+            unsigned long e_fresh = ERR_get_error();
+            const char *s_fresh = ERR_reason_error_string(e_fresh);
+            check(rctx != NULL && r_fresh == 0 && ERR_GET_REASON(e_fresh) == EVP_R_NO_DIGEST_SET &&
+                  s_fresh != NULL && strcmp(s_fresh, "no digest set") == 0,
+                  "Negative: EVP_DigestInit_ex(fresh_ctx, NULL, NULL) rejected with EVP_R_NO_DIGEST_SET");
+        }
         /* Establish SHA-256, then re-initialize with NULL md via EVP_DigestInit_ex and EVP_DigestInit_ex2 */
         int re1_ok = (EVP_DigestInit_ex(rctx, EVP_sha256(), NULL) == 1 &&
                       EVP_DigestUpdate(rctx, "discard", 7) == 1 &&
@@ -493,12 +498,17 @@ int main(int argc, char **argv) {
         to_hex(rdig2, 32, rhex);
         check(re2_ok && strcmp(rhex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0,
               "EVP_DigestInit_ex2(ctx, NULL, NULL) reuses established SHA-256");
-        /* Reset context clears established algorithm so NULL md is rejected again */
+        /* Reset context clears established algorithm so NULL md is rejected again with EVP_R_NO_DIGEST_SET */
         ERR_clear_error();
-        check(EVP_MD_CTX_reset(rctx) == 1 &&
-              EVP_DigestInit_ex2(rctx, NULL, NULL) == 0 &&
-              ERR_GET_REASON(ERR_get_error()) == ERR_R_PASSED_NULL_PARAMETER,
-              "Negative: EVP_DigestInit_ex2(reset_ctx, NULL, NULL) rejected with ERR_R_PASSED_NULL_PARAMETER");
+        {
+            int r_rst = EVP_MD_CTX_reset(rctx);
+            int r_init = EVP_DigestInit_ex2(rctx, NULL, NULL);
+            unsigned long e_rst = ERR_get_error();
+            const char *s_rst = ERR_reason_error_string(e_rst);
+            check(r_rst == 1 && r_init == 0 && ERR_GET_REASON(e_rst) == EVP_R_NO_DIGEST_SET &&
+                  s_rst != NULL && strcmp(s_rst, "no digest set") == 0,
+                  "Negative: EVP_DigestInit_ex2(reset_ctx, NULL, NULL) rejected with EVP_R_NO_DIGEST_SET");
+        }
         EVP_MD_CTX_free(rctx);
     }
 
@@ -1993,6 +2003,70 @@ int main(int argc, char **argv) {
                 check(out_x == NULL &&
                       ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_STALE,
                       "Layer-2 indirect handle cell: d2i_X509 rejects stale *px BEFORE Zone A (SAFESSL_ERR_R_HANDLE_STALE)");
+            }
+
+            /* SafeSSL#54: Library-qualified reason 139 formatting + 64x ASan/LSan zero-leak verification on fallback reason(N) */
+            {
+                char ebuf[160];
+                unsigned long e_evp = (((unsigned long)ERR_LIB_EVP & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | 139UL;
+                unsigned long e_x509 = (((unsigned long)ERR_LIB_X509 & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | 139UL;
+                unsigned long e_bio = (((unsigned long)ERR_LIB_BIO & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | 139UL;
+                unsigned long e_crypto = (((unsigned long)ERR_LIB_CRYPTO & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | 139UL;
+                const char *s_evp = ERR_reason_error_string(e_evp);
+                const char *s_x509 = ERR_reason_error_string(e_x509);
+                const char *s_bio = ERR_reason_error_string(e_bio);
+                const char *s_crypto = ERR_reason_error_string(e_crypto);
+                check(s_evp != NULL && strcmp(s_evp, "no digest set") == 0,
+                      "SafeSSL#54: ERR_reason_error_string qualifies EVP reason 139 -> no digest set");
+                check(s_x509 != NULL && strcmp(s_x509, "certificate verification failed") == 0 &&
+                      s_bio != NULL && strcmp(s_bio, "unable to reuseaddr") == 0,
+                      "SafeSSL#54: ERR_reason_error_string qualifies X509/BIO reason 139 distinctly");
+                check(s_crypto == NULL,
+                      "SafeSSL#54: ERR_reason_error_string(ERR_LIB_CRYPTO, 139) returns NULL");
+                int crypto_fmt_ok = 1;
+                for (int fi = 0; fi < 64; fi++) {
+                    memset(ebuf, 0, sizeof(ebuf));
+                    ERR_error_string_n(e_crypto, ebuf, sizeof(ebuf));
+                    if (strcmp(ebuf, "error:0780008B:common libcrypto routines::reason(139)") != 0)
+                        crypto_fmt_ok = 0;
+                }
+                check(crypto_fmt_ok == 1,
+                      "SafeSSL#54: 64x ERR_error_string_n(ERR_LIB_CRYPTO, 139) formats reason(139) with 0 leaked bytes under ASan+LSan");
+                char short32_evp[32], short32_crypto[32];
+                ERR_error_string_n(e_evp, short32_evp, sizeof(short32_evp));
+                ERR_error_string_n(e_crypto, short32_crypto, sizeof(short32_crypto));
+                check(strcmp(short32_evp, "err:300008b:6:0:8b") == 0 &&
+                      strcmp(short32_crypto, "err:780008b:f:0:8b") == 0,
+                      "SafeSSL#54: short-buffer (32B) ERR_error_string_n matches OpenSSL compact format err:lx:x:0:x");
+                char fit56_evp[56], fit57_evp[57], fit54_crypto[54], fit55_crypto[55];
+                ERR_error_string_n(e_evp, fit56_evp, sizeof(fit56_evp));
+                ERR_error_string_n(e_evp, fit57_evp, sizeof(fit57_evp));
+                ERR_error_string_n(e_crypto, fit54_crypto, sizeof(fit54_crypto));
+                ERR_error_string_n(e_crypto, fit55_crypto, sizeof(fit55_crypto));
+                check(strcmp(fit56_evp, "err:300008b:6:0:8b") == 0 &&
+                      strcmp(fit57_evp, "error:0300008B:digital envelope routines::no digest set") == 0 &&
+                      strcmp(fit54_crypto, "err:780008b:f:0:8b") == 0 &&
+                      strcmp(fit55_crypto, "error:0780008B:common libcrypto routines::reason(139)") == 0,
+                      "SafeSSL#54: exact-fit OpenSSL 3.5 boundary (56/57B EVP, 54/55B CRYPTO) matches byte-exact");
+                unsigned long e_rand = (((unsigned long)ERR_LIB_RAND & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | 139UL;
+                unsigned long e_cms = (((unsigned long)ERR_LIB_CMS & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | 139UL;
+                const char *s_rand = ERR_reason_error_string(e_rand);
+                const char *s_cms = ERR_reason_error_string(e_cms);
+                char rand67[67], cms45[45];
+                ERR_error_string_n(e_rand, rand67, sizeof(rand67));
+                ERR_error_string_n(e_cms, cms45, sizeof(cms45));
+                check(s_rand != NULL && strcmp(s_rand, "insufficient drbg strength") == 0 &&
+                      s_cms != NULL && strcmp(s_cms, "signfinal error") == 0 &&
+                      strcmp(rand67, "err:1200008b:24:0:8b") == 0 &&
+                      strcmp(cms45, "err:1700008b:2e:0:8b") == 0,
+                      "SafeSSL#54: RAND/CMS reason 139 qualification and exact-fit 67B/45B boundaries match OpenSSL 3.5");
+                unsigned long e_cflag = e_crypto | (unsigned long)ERR_RFLAG_FATAL;
+                char cf54[54], cf55[55];
+                ERR_error_string_n(e_cflag, cf54, sizeof(cf54));
+                ERR_error_string_n(e_cflag, cf55, sizeof(cf55));
+                check(strcmp(cf54, "err:784008b:f:0:4008b") == 0 &&
+                      strcmp(cf55, "error:0784008B:common libcrypto routines::reason(139)") == 0,
+                      "SafeSSL#54: flagged CRYPTO 0x0784008B strips ERR_RFLAGS in decimal reason(139) while keeping 4008b in compact hex");
             }
         }
     }

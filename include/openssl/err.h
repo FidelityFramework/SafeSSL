@@ -46,6 +46,7 @@ extern "C" {
 #define ERR_R_NESTED_ASN1_ERROR           (266 | ERR_RFLAG_COMMON)
 #define ERR_R_MISSING_ASN1_EOS            (267 | ERR_RFLAG_COMMON)
 #define ERR_R_UNSUPPORTED                 (268 | ERR_RFLAG_COMMON)
+#define EVP_R_NO_DIGEST_SET               139
 
 /* SafeSSL structured policy & handle reason codes (non-colliding 0x1000+ range) */
 #define SAFESSL_ERR_R_TIER_RED_EXCLUDED      4096
