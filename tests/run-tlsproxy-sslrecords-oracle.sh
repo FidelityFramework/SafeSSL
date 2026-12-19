@@ -151,4 +151,4 @@ SAFESSL_CERT_PEM="$WORKDIR/leaf.pem" \
 SAFESSL_KEY_PEM="$WORKDIR/leaf.key" \
 prove -v "$REPO_ROOT/tests/run-70-test-sslrecords-cli.t"
 
-echo "PASS: SafeSSL#38 70-test_sslrecords.t live TCP CLI AEAD proxy oracle (36/36 TAP assertions: 28 executed + 8 ADL-04 skipped)"
+echo "PASS: SafeSSL#38 70-test_sslrecords.t live TCP CLI AEAD proxy oracle (37/37 TAP assertions: 29 executed + 8 ADL-04 skipped)"

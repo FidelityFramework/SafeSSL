@@ -12,7 +12,7 @@
 
 use strict;
 use warnings;
-use Test::More tests => 36;
+use Test::More tests => 37;
 use File::Temp qw(tempdir);
 use POSIX qw(:sys_wait_h);
 use Time::HiRes qw(usleep);
@@ -726,13 +726,14 @@ sub run_cli_expect_fail {
     # Control: RFC 8446 §6.1 authenticated server reciprocal close_notify (OpenSSL 4.1.1 libcrypto AEAD decrypt proves level=1 desc=0 encrypted=1)
     my $r = run_proxy_case(tag => 'bidir_cn_srv', mode => 'bidir_cn_srv');
     my $ok_srv_cn = (
+        $r->{cli_rc} == 0 &&
         $r->{srv_rc} == 0 &&
         $r->{prx_rc} == 0 &&
         $r->{prx_out} =~ /PROXY_OK=1/ &&
         $r->{prx_out} =~ /^SERVER_RECIPROCAL_CLOSE_NOTIFY level=1 desc=0 encrypted=1$/m
     );
     ok($ok_srv_cn, "Control: RFC 8446 §6.1 s_server emits AEAD-verified reciprocal close_notify (level=1, desc=0, encrypted=1)")
-        or diag("cli_rc=$r->{cli_rc} prx_rc=$r->{prx_rc} srv_rc=$r->{srv_rc}\nprx_out=$r->{prx_out}\nprx_err=$r->{prx_err}\nsrv_err=$r->{srv_err}");
+        or diag("cli_rc=$r->{cli_rc} prx_rc=$r->{prx_rc} srv_rc=$r->{srv_rc}\ncli_err=$r->{cli_err}\nprx_out=$r->{prx_out}\nprx_err=$r->{prx_err}\nsrv_err=$r->{srv_err}");
 }
 {
     # Control: RFC 8446 §6.1 authenticated client reciprocal close_notify (OpenSSL 4.1.1 libcrypto AEAD decrypt proves level=1 desc=0 encrypted=1)
@@ -746,4 +747,18 @@ sub run_cli_expect_fail {
     );
     ok($ok_cli_cn, "Control: RFC 8446 §6.1 s_client emits AEAD-verified reciprocal close_notify (level=1, desc=0, encrypted=1)")
         or diag("cli_rc=$r->{cli_rc} prx_rc=$r->{prx_rc} srv_rc=$r->{srv_rc}\ncli_err=$r->{cli_err}\nprx_out=$r->{prx_out}\nprx_err=$r->{prx_err}\nsrv_err=$r->{srv_err}");
+}
+{
+    # Control: server-side pending encrypted KeyUpdate handshake fragment across a complete TLS 1.3 record stalls until idle timeout -> s_server fails closed without close_notify (SafeSSL#53)
+    my $r = run_proxy_case(tag => 'test15_stall_srv', mode => 'test15_stall_srv');
+    my $ok_stall_srv = (
+        $r->{cli_rc} == 0 &&
+        $r->{srv_rc} == 1 &&
+        $r->{prx_rc} == 0 &&
+        $r->{prx_out} =~ /PROXY_OK=1/ &&
+        $r->{prx_out} =~ /^S2C_AFTER_STALL=0$/m &&
+        $r->{srv_err} =~ /post-handshake receive failed \(TCP read timed out mid-handshake-message\)/
+    );
+    ok($ok_stall_srv, "Control: s_server pending handshake-fragment timeout fails closed without close_notify (exit 1)")
+        or diag("cli_rc=$r->{cli_rc} prx_rc=$r->{prx_rc} srv_rc=$r->{srv_rc}\nsrv_err=$r->{srv_err}\nprx_out=$r->{prx_out}\nprx_err=$r->{prx_err}\ncli_err=$r->{cli_err}");
 }

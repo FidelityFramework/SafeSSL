@@ -1110,22 +1110,30 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "bidir_cn_srv") == 0) {
         /*
          * RFC 8446 §6.1 authenticated server reciprocal close_notify:
-         * Proxy synthesizes and sends an authenticated client close_notify (inner_type=21, level=1, desc=0)
-         * to safessl s_server, then decrypts s_server's response with OpenSSL 4.1.1 libcrypto AES-256-GCM
-         * and proves s_server emits an authenticated reciprocal close_notify (level=1, desc=0, encrypted=1).
+         * Consume client's app-data record, synthesize and send an authenticated client close_notify
+         * (inner_type=21, level=1, desc=0) to safessl s_server, decrypt s_server's response with
+         * OpenSSL 4.1.1 libcrypto AES-256-GCM to prove level=1 desc=0 encrypted=1, then exchange
+         * clean close_notify with s_client so all three processes exit 0.
          */
+        TlsRecord cli_app_rec;
+        uint8_t pt[MAX_REC_BODY];
+        size_t pt_len = 0;
+        uint8_t inner_t = 0;
+        if (recv_record(cli_fd, &cli_app_rec, 3000) <= 0 ||
+            !decrypt_tls13_record(&cli_app_ks, 0, &cli_app_rec, pt, &pt_len, &inner_t) ||
+            inner_t != 23) {
+            fprintf(stderr, "proxy: bidir_cn_srv failed reading client app data\n");
+            goto cleanup;
+        }
         const uint8_t cn_pt[2] = { 1, 0 };
         TlsRecord cli_cn_rec;
-        if (!encrypt_tls13_record(&cli_app_ks, cli_app_ks.seq++, 21, cn_pt, 2, &cli_cn_rec) ||
+        if (!encrypt_tls13_record(&cli_app_ks, 0, 21, cn_pt, 2, &cli_cn_rec) ||
             !send_record(srv_fd, &cli_cn_rec)) {
             fprintf(stderr, "proxy: bidir_cn_srv failed sending client close_notify\n");
             goto cleanup;
         }
         int saw_srv_cn = 0;
         TlsRecord srv_rec;
-        uint8_t pt[MAX_REC_BODY];
-        size_t pt_len = 0;
-        uint8_t inner_t = 0;
         for (int tries = 0; tries < 8; tries++) {
             int rr = recv_record(srv_fd, &srv_rec, 3000);
             if (rr <= 0) break;
@@ -1142,15 +1150,69 @@ int main(int argc, char **argv) {
                 break;
             }
         }
-        /* Send clean close_notify to s_client so s_client also closes cleanly */
+        /* Send clean close_notify to s_client and drain s_client's reciprocal close_notify so cli_rc == 0 */
         TlsRecord s2c_cn;
-        if (encrypt_tls13_record(&cli_s2c_app_ks, cli_s2c_app_ks.seq++, 21, cn_pt, 2, &s2c_cn)) {
-            (void)send_record(cli_fd, &s2c_cn);
+        if (encrypt_tls13_record(&cli_s2c_app_ks, cli_s2c_app_ks.seq++, 21, cn_pt, 2, &s2c_cn) &&
+            send_record(cli_fd, &s2c_cn)) {
+            TlsRecord cli_cn_reply;
+            (void)recv_record(cli_fd, &cli_cn_reply, 3000);
         }
         if (!saw_srv_cn) {
             printf("SERVER_RECIPROCAL_CLOSE_NOTIFY level=0 desc=0 encrypted=0\n");
         }
         printf("PROXY_OK=1\n");
+        fflush(stdout);
+        rc = 0;
+        goto cleanup;
+    }
+
+    if (strcmp(mode, "test15_stall_srv") == 0) {
+        /*
+         * Server-side pending handshake-fragment timeout control (SafeSSL#53):
+         * Send ONLY a 1-byte encrypted KeyUpdate handshake header fragment inside a complete TLS 1.3 record
+         * to safessl s_server, then stall without completing the 5-byte KeyUpdate message. Verify s_server
+         * times out mid-handshake-message, fails closed (exit 1), and transmits 0 bytes (withholds close_notify).
+         */
+        TlsRecord cli_app_rec;
+        if (recv_record(cli_fd, &cli_app_rec, 3000) <= 0) {
+            fprintf(stderr, "proxy: test15_stall_srv failed reading client app data\n");
+            goto cleanup;
+        }
+        const uint8_t ku_p1[1] = { 0x18 };
+        TlsRecord f1;
+        if (!encrypt_tls13_record(&cli_app_ks, cli_app_ks.seq++, 22, ku_p1, 1, &f1) ||
+            !send_record(srv_fd, &f1)) {
+            fprintf(stderr, "proxy: test15_stall_srv failed sending 1B KeyUpdate fragment\n");
+            goto cleanup;
+        }
+        /* Wait for s_server to hit 2000ms idle timeout with HsReasmFilled > 0 and count any bytes sent! */
+        struct pollfd pfd;
+        pfd.fd = srv_fd;
+        pfd.events = POLLIN;
+        ssize_t s2c_after_stall = 0;
+        uint8_t drain[256];
+        int pr = poll(&pfd, 1, 3500);
+        if (pr < 0) {
+            fprintf(stderr, "proxy: test15_stall_srv poll failed\n");
+            goto cleanup;
+        }
+        if (pr > 0 && (pfd.revents & POLLIN)) {
+            ssize_t n = recv(srv_fd, drain, sizeof(drain), 0);
+            if (n < 0) {
+                fprintf(stderr, "proxy: test15_stall_srv recv failed\n");
+                goto cleanup;
+            }
+            if (n > 0) s2c_after_stall += n;
+        }
+        /* Close client cleanly so s_client does not hang */
+        const uint8_t cn_pt[2] = { 1, 0 };
+        TlsRecord s2c_cn;
+        if (encrypt_tls13_record(&cli_s2c_app_ks, cli_s2c_app_ks.seq++, 21, cn_pt, 2, &s2c_cn) &&
+            send_record(cli_fd, &s2c_cn)) {
+            TlsRecord cli_cn_reply;
+            (void)recv_record(cli_fd, &cli_cn_reply, 3000);
+        }
+        printf("S2C_AFTER_STALL=%zd\nPROXY_OK=1\n", s2c_after_stall);
         fflush(stdout);
         rc = 0;
         goto cleanup;

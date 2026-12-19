@@ -471,9 +471,58 @@ done
 "$SAFESSL_BIN" genpkey -algorithm ML-DSA-65 -aes-256-gcm -pass "pass:SafeSSL-PQ-Key-2026" -out "$WORKDIR/enc65.pem" -outpubkey "$WORKDIR/enc65.pub"
 [ "$(stat -c '%a' "$WORKDIR/enc65.pem")" = "600" ] || fail "7b. enc65.pem mode 0600"
 head -n 1 "$WORKDIR/enc65.pem" | grep -qxF -- "-----BEGIN ENCRYPTED PRIVATE KEY-----" || fail "7b. missing ENCRYPTED PRIVATE KEY PEM header"
-"$OPENSSL_BIN" asn1parse -in "$WORKDIR/enc65.pem" > "$WORKDIR/enc65.asn1"
-grep -q "PBES2" "$WORKDIR/enc65.asn1" && grep -q "PBKDF2" "$WORKDIR/enc65.asn1" && grep -q "hmacWithSHA384" "$WORKDIR/enc65.asn1" && grep -q "aes-256-gcm" "$WORKDIR/enc65.asn1" || fail "7b. OpenSSL asn1parse missing PBES2/PBKDF2/hmacWithSHA384/aes-256-gcm"
-pass "7b1. genpkey -aes-256-gcm emits RFC 5958 PBES2/PBKDF2-SHA384/AES-256-GCM EncryptedPrivateKeyInfo verified by OpenSSL asn1parse (mode 0600)"
+"$OPENSSL_BIN" asn1parse -i -in "$WORKDIR/enc65.pem" > "$WORKDIR/enc65.asn1"
+# Verify exact RFC 5958 / RFC 8018 / RFC 5084 EncryptedPrivateKeyInfo ASN.1 nesting structure (SafeSSL#53)
+echo "=== 7b1 OpenSSL asn1parse EncryptedPrivateKeyInfo structure ==="
+sed 's/\[HEX DUMP\]:[0-9A-Fa-f]*/[HEX DUMP:<redacted>]/g' "$WORKDIR/enc65.asn1"
+perl -e '
+  local $/;
+  my $t = <>;
+  my @lines = grep { /\S/ } split(/\n/, $t);
+  my @got;
+  for my $l (@lines) {
+    if ($l =~ /^\s*(\d+):d=(\d+)\s+hl=(\d+)\s+l=\s*(\d+)\s+(cons|prim):\s*(.+?)\s*$/) {
+      push @got, [int($1), int($2), int($4), $5, $6];
+    } else {
+      die "Unexpected asn1parse line: $l\n";
+    }
+  }
+  my @spec = (
+    [0, "cons", qr/^SEQUENCE$/, -1],
+    [1, "cons", qr/^SEQUENCE$/, -1],
+    [2, "prim", qr/^OBJECT\s+:PBES2$/, -1],
+    [2, "cons", qr/^SEQUENCE$/, -1],
+    [3, "cons", qr/^SEQUENCE$/, -1],
+    [4, "prim", qr/^OBJECT\s+:PBKDF2$/, -1],
+    [4, "cons", qr/^SEQUENCE$/, -1],
+    [5, "prim", qr/^OCTET STRING\b/, 16],
+    [5, "prim", qr/^INTEGER\s+:033450$/, -1],
+    [5, "prim", qr/^INTEGER\s+:20$/, -1],
+    [5, "cons", qr/^SEQUENCE$/, -1],
+    [6, "prim", qr/^OBJECT\s+:hmacWithSHA384$/, -1],
+    [6, "prim", qr/^NULL$/, -1],
+    [3, "cons", qr/^SEQUENCE$/, -1],
+    [4, "prim", qr/^OBJECT\s+:aes-256-gcm$/, -1],
+    [4, "cons", qr/^SEQUENCE$/, -1],
+    [5, "prim", qr/^OCTET STRING\b/, 12],
+    [5, "prim", qr/^INTEGER\s+:10$/, -1],
+    [1, "prim", qr/^OCTET STRING\b/, -2],
+  );
+  die "Expected " . scalar(@spec) . " ASN.1 nodes, got " . scalar(@got) . "\n" unless @got == @spec;
+  for my $idx (0 .. $#spec) {
+    my ($off, $d, $len, $kind, $desc) = @{$got[$idx]};
+    my ($ed, $ekind, $ere, $elen) = @{$spec[$idx]};
+    die "Node $idx depth=$d expected=$ed ($desc)\n" unless $d == $ed;
+    die "Node $idx kind=$kind expected=$ekind ($desc)\n" unless $kind eq $ekind;
+    die "Node $idx desc=[$desc] did not match $ere\n" unless $desc =~ $ere;
+    if ($elen >= 0) {
+      die "Node $idx len=$len expected=$elen ($desc)\n" unless $len == $elen;
+    } elsif ($elen == -2) {
+      die "Node $idx encryptedData len=$len too small\n" unless $len >= 64;
+    }
+  }
+' "$WORKDIR/enc65.asn1" || fail "7b1. OpenSSL asn1parse EncryptedPrivateKeyInfo structure check failed"
+pass "7b1. genpkey -aes-256-gcm emits RFC 5958 PBES2/PBKDF2-SHA384/AES-256-GCM EncryptedPrivateKeyInfo verified structurally by OpenSSL asn1parse (mode 0600)"
 
 printf 'SafeSSL-PQ-Key-2026\n' > "$WORKDIR/pass.txt"
 chmod 600 "$WORKDIR/pass.txt"
@@ -625,6 +674,49 @@ EOF
 "$OPENSSL_BIN" req -x509 -new -key "$WORKDIR/ca65.key" -config "$WORKDIR/ca.cnf" -not_before 20260101000000Z -not_after 20301231235959Z -out "$WORKDIR/ca65.pem"
 "$OPENSSL_BIN" req -new -key "$WORKDIR/ML-DSA-65.key" -config "$WORKDIR/leaf.cnf" -out "$WORKDIR/leaf65.csr"
 "$OPENSSL_BIN" x509 -req -in "$WORKDIR/leaf65.csr" -CA "$WORKDIR/ca65.pem" -CAkey "$WORKDIR/ca65.key" -CAcreateserial -extfile "$WORKDIR/leaf.cnf" -extensions v3_leaf -not_before 20260101000000Z -not_after 20301231235959Z -out "$WORKDIR/leaf65.pem"
+
+# 7b4c. Explicitly empty -passin "" fails closed across ALL 5 CLI consumers on BOTH unencrypted and encrypted keys (SafeSSL#53)
+passin_fails=""
+for kkind in unenc enc; do
+    if [ "$kkind" = "unenc" ]; then
+        kfile="$WORKDIR/ML-DSA-65.key"
+    else
+        kfile="$WORKDIR/enc65.pem"
+    fi
+    set +e
+    "$SAFESSL_BIN" pkeyutl -sign -inkey "$kfile" -passin "" -in "$WORKDIR/msg.txt" -out "$WORKDIR/emp_pi_${kkind}_1.sig" > "$WORKDIR/emp_pi_${kkind}_1.err" 2>&1; rc_epi1=$?
+    "$SAFESSL_BIN" req -new -key "$kfile" -passin "" -subj "/CN=emp.safessl.local" -out "$WORKDIR/emp_pi_${kkind}_2.csr" > "$WORKDIR/emp_pi_${kkind}_2.err" 2>&1; rc_epi2=$?
+    "$SAFESSL_BIN" cms -sign -signer "$WORKDIR/leaf65.pem" -inkey "$kfile" -passin "" -in "$WORKDIR/msg.txt" -out "$WORKDIR/emp_pi_${kkind}_3.cms" > "$WORKDIR/emp_pi_${kkind}_3.err" 2>&1; rc_epi3=$?
+    "$SAFESSL_BIN" s_client -connect 127.0.0.1:1 -servername safessl.local -CAfile "$WORKDIR/ca65.pem" -cert "$WORKDIR/leaf65.pem" -key "$kfile" -passin "" > "$WORKDIR/emp_pi_${kkind}_4.err" 2>&1; rc_epi4=$?
+    "$SAFESSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORKDIR/leaf65.pem" -key "$kfile" -passin "" > "$WORKDIR/emp_pi_${kkind}_5.err" 2>&1; rc_epi5=$?
+    set -e
+    if [ "$rc_epi1" -eq 1 ] && grep -qF "safessl pkeyutl: -passin requires a non-empty" "$WORKDIR/emp_pi_${kkind}_1.err" && [ ! -e "$WORKDIR/emp_pi_${kkind}_1.sig" ]; then
+        pass "7b4c1_${kkind}. pkeyutl rejects explicitly empty -passin \"\" on ${kkind} key (exit 1)"
+    else
+        passin_fails="${passin_fails} [7b4c1_${kkind}: rc=$rc_epi1 err=$(tr '\n' ' ' < "$WORKDIR/emp_pi_${kkind}_1.err")]"
+    fi
+    if [ "$rc_epi2" -eq 1 ] && grep -qF "safessl req: -passin requires a non-empty" "$WORKDIR/emp_pi_${kkind}_2.err" && [ ! -e "$WORKDIR/emp_pi_${kkind}_2.csr" ]; then
+        pass "7b4c2_${kkind}. req rejects explicitly empty -passin \"\" on ${kkind} key (exit 1)"
+    else
+        passin_fails="${passin_fails} [7b4c2_${kkind}: rc=$rc_epi2 err=$(tr '\n' ' ' < "$WORKDIR/emp_pi_${kkind}_2.err")]"
+    fi
+    if [ "$rc_epi3" -eq 1 ] && grep -qF "safessl cms: -passin requires a non-empty" "$WORKDIR/emp_pi_${kkind}_3.err" && [ ! -e "$WORKDIR/emp_pi_${kkind}_3.cms" ]; then
+        pass "7b4c3_${kkind}. cms rejects explicitly empty -passin \"\" on ${kkind} key (exit 1)"
+    else
+        passin_fails="${passin_fails} [7b4c3_${kkind}: rc=$rc_epi3 err=$(tr '\n' ' ' < "$WORKDIR/emp_pi_${kkind}_3.err")]"
+    fi
+    if [ "$rc_epi4" -eq 1 ] && grep -qF "safessl s_client: -passin requires a non-empty" "$WORKDIR/emp_pi_${kkind}_4.err"; then
+        pass "7b4c4_${kkind}. s_client rejects explicitly empty -passin \"\" on ${kkind} key (exit 1)"
+    else
+        passin_fails="${passin_fails} [7b4c4_${kkind}: rc=$rc_epi4 err=$(tr '\n' ' ' < "$WORKDIR/emp_pi_${kkind}_4.err")]"
+    fi
+    if [ "$rc_epi5" -eq 1 ] && grep -qF "safessl s_server: -passin requires a non-empty" "$WORKDIR/emp_pi_${kkind}_5.err"; then
+        pass "7b4c5_${kkind}. s_server rejects explicitly empty -passin \"\" on ${kkind} key (exit 1)"
+    else
+        passin_fails="${passin_fails} [7b4c5_${kkind}: rc=$rc_epi5 err=$(tr '\n' ' ' < "$WORKDIR/emp_pi_${kkind}_5.err")]"
+    fi
+done
+[ -z "$passin_fails" ] || fail "7b4c. empty -passin \"\" matrix failures:${passin_fails}"
 
 # ML-DSA-87 CA + Leaf (CNSA-2.0)
 "$SAFESSL_BIN" genpkey -algorithm ML-DSA-87 -out "$WORKDIR/ca87.key"
@@ -2024,6 +2116,6 @@ for redcmd in rsa ecparam dsa dhparam engine; do
     grep -q "SAFESSL_POLICY_ERROR \[TIER_RED\]" "$WORKDIR/redcmd_$redcmd.err" || fail "12. missing rubric diagnostic for $redcmd"
 done
 
-EXPECTED_PASS=211
+EXPECTED_PASS=221
 echo "=== SafeSSL#13 CLI Oracle Summary: $PASS passed, $FAIL failed (expected=$EXPECTED_PASS) ==="
 [ "$FAIL" -eq 0 ] && [ "$PASS" -eq "$EXPECTED_PASS" ]
