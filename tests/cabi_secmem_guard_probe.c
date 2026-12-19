@@ -33,7 +33,32 @@ static void check(int cond, const char *desc) {
     }
 }
 
-/* Separate READ-only fault probe: a PROT_READ page will NOT fault here (only PROT_NONE faults). */
+static void *g_expected_fault_addr = NULL;
+
+static void guard_sigsegv_handler(int sig, siginfo_t *info, void *ucontext) {
+    (void)ucontext;
+    if (sig == SIGSEGV && info != NULL &&
+        info->si_code == SEGV_ACCERR &&
+        info->si_addr == g_expected_fault_addr) {
+        _exit(77);
+    }
+    _exit(78);
+}
+
+static void install_guard_sigsegv_handler(void *expected_addr) {
+    g_expected_fault_addr = expected_addr;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = guard_sigsegv_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGSEGV, &sa, NULL) != 0) {
+        _exit(79);
+    }
+}
+
+/* Separate READ-only fault probe: a PROT_READ page will NOT fault here (only PROT_NONE faults).
+ * Uses SA_SIGINFO handler verifying exact si_addr & SEGV_ACCERR -> _exit(77) with zero core dumps. */
 static int probe_read_fault(unsigned char *base, ptrdiff_t offset) {
     fflush(stdout);
     fflush(stderr);
@@ -41,15 +66,16 @@ static int probe_read_fault(unsigned char *base, ptrdiff_t offset) {
     if (pid < 0) return -1;
     if (pid == 0) {
         volatile const unsigned char *p = (volatile const unsigned char *)(base + offset);
+        install_guard_sigsegv_handler((void *)(base + offset));
         unsigned char v = *p;
         _exit((int)(v & 0x3FU));
     }
     int st = 0;
     if (waitpid(pid, &st, 0) < 0) return -1;
-    return (WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV) ? 1 : 0;
+    return (WIFEXITED(st) && WEXITSTATUS(st) == 77) ? 1 : 0;
 }
 
-/* Separate WRITE-only fault probe. */
+/* Separate WRITE-only fault probe with exact si_addr & SEGV_ACCERR verification (zero core dumps). */
 static int probe_write_fault(unsigned char *base, ptrdiff_t offset) {
     fflush(stdout);
     fflush(stderr);
@@ -57,12 +83,13 @@ static int probe_write_fault(unsigned char *base, ptrdiff_t offset) {
     if (pid < 0) return -1;
     if (pid == 0) {
         volatile unsigned char *p = (volatile unsigned char *)(base + offset);
+        install_guard_sigsegv_handler((void *)(base + offset));
         *p = 0x5AU;
         _exit(0);
     }
     int st = 0;
     if (waitpid(pid, &st, 0) < 0) return -1;
-    return (WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV) ? 1 : 0;
+    return (WIFEXITED(st) && WEXITSTATUS(st) == 77) ? 1 : 0;
 }
 
 /* Check exact /proc/self/maps protection string covering [addr, addr + len) (e.g., "---p" or "rw-p"). */
