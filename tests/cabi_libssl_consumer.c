@@ -895,6 +895,56 @@ static void test_fatal_alert_and_truncation(const char *ca_pem, const char *srv_
     SSL_free(srv2);
     SSL_free(cli2);
 
+    /* 4c. SafeSSL#58: RecInvalidRecordVersion -> ERR_R_UNSUPPORTED & RecRecordOverflow -> ERR_R_OPERATION_FAIL */
+    {
+        const unsigned char ch_ssl3[] = {
+            0x16, 0x03, 0x00, 0x00, 0x2d,
+            0x01, 0x00, 0x00, 0x29,
+            0x03, 0x00,
+            0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
+            16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,
+            0x00,
+            0x00, 0x02, 0xc0, 0x2f,
+            0x01, 0x00,
+            0x00, 0x00
+        };
+        SSL *srv3 = SSL_new(sctx);
+        BIO *sr3 = BIO_new(BIO_s_mem()), *sw3 = BIO_new(BIO_s_mem());
+        SSL_set_bio(srv3, sr3, sw3);
+        BIO_write(sr3, ch_ssl3, (int)sizeof(ch_ssl3));
+        drain_errors();
+        int r3 = SSL_accept(srv3);
+        unsigned long e3 = ERR_get_error();
+        unsigned char al3[32];
+        int al3_len = BIO_read(sw3, al3, (int)sizeof(al3));
+        check(r3 <= 0 && SSL_get_error(srv3, r3) == SSL_ERROR_SSL &&
+              ERR_GET_LIB(e3) == ERR_LIB_SSL && ERR_GET_REASON(e3) == ERR_R_UNSUPPORTED,
+              "SafeSSL#58: SSLv3 0x0300 ClientHello (RecInvalidRecordVersion) pushes ERR_LIB_SSL/ERR_R_UNSUPPORTED");
+        check(al3_len == 7 && al3[0] == 0x15 && al3[5] == 0x02 && al3[6] == 0x46,
+              "SafeSSL#58: SSLv3 0x0300 ClientHello emits fatal protocol_version alert (0x46)");
+        drain_errors();
+        int r3b = SSL_accept(srv3);
+        check(r3b <= 0 && SSL_get_error(srv3, r3b) == SSL_ERROR_SSL &&
+              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_RETIRED,
+              "SafeSSL#58: post-SSLv3 handle permanently retired (SAFESSL_ERR_R_HANDLE_RETIRED)");
+        SSL_free(srv3);
+
+        /* Non-MAC / non-version RecordError (Heartbeat content type 0x18 -> RecUnexpectedMessage)
+         * MUST map to ERR_LIB_SSL/ERR_R_OPERATION_FAIL, never SAFESSL_ERR_R_AUTH_TAG_FAILED */
+        const unsigned char hb_rec[6] = { 0x18, 0x03, 0x03, 0x00, 0x01, 0x00 };
+        SSL *srv4 = SSL_new(sctx);
+        BIO *sr4 = BIO_new(BIO_s_mem()), *sw4 = BIO_new(BIO_s_mem());
+        SSL_set_bio(srv4, sr4, sw4);
+        BIO_write(sr4, hb_rec, 6);
+        drain_errors();
+        int r4 = SSL_accept(srv4);
+        unsigned long e4 = ERR_get_error();
+        check(r4 <= 0 && SSL_get_error(srv4, r4) == SSL_ERROR_SSL &&
+              ERR_GET_LIB(e4) == ERR_LIB_SSL && ERR_GET_REASON(e4) == ERR_R_OPERATION_FAIL,
+              "SafeSSL#58: RecUnexpectedMessage maps to ERR_LIB_SSL/ERR_R_OPERATION_FAIL (not SAFESSL_ERR_R_AUTH_TAG_FAILED)");
+        SSL_free(srv4);
+    }
+
     SSL_CTX_free(sctx);
     SSL_CTX_free(cctx);
 }

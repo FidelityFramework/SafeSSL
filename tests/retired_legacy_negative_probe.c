@@ -326,10 +326,10 @@ int main(int argc, char **argv) {
     memcpy(ch_ssl3, ch_tls12, sizeof(ch_tls12));
     ch_ssl3[2] = 0x00;
     ch_ssl3[10] = 0x00;
-    /* Note: exact SSLv3 record-layer ERR_R_UNSUPPORTED mapping tracked in SafeSSL#58 (RecTagMismatch pattern typo);
-     * alert 0x46 (protocol_version) and permanent handle retirement are verified exact here. */
-    check(wire_server_reject_check(ch_ssl3, sizeof(ch_ssl3), 0x46, 0, srv_cert, srv_key) == 1,
-          "Wire-level SSLv3 ClientHello (70-test_sslv3): emits fatal protocol_version (0x46) & permanently retires handle (SAFESSL_ERR_R_HANDLE_RETIRED)");
+    /* SafeSSL#58: exact SSLv3 record-layer RecInvalidRecordVersion -> ERR_R_UNSUPPORTED,
+     * fatal alert 0x46 (protocol_version), and permanent handle retirement verified exact. */
+    check(wire_server_reject_check(ch_ssl3, sizeof(ch_ssl3), 0x46, ERR_R_UNSUPPORTED, srv_cert, srv_key) == 1,
+          "Wire-level SSLv3 ClientHello (70-test_sslv3): emits fatal protocol_version (0x46), pushes ERR_R_UNSUPPORTED & permanently retires handle (SAFESSL_ERR_R_HANDLE_RETIRED)");
 
     /* 8. Wire-level non-null TLS compression method (70-test_comp) -> exact fatal illegal_parameter (0x2f) + permanent retirement */
     const unsigned char ch_comp[] = {
