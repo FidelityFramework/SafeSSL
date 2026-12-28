@@ -82,14 +82,99 @@ signature
         (landmarkConsistencyProofFlat: ReadOnlyView<int>)
         (primarySig: ReadOnlyView<int>)
         (cosignerSigOpt: Option<ReadOnlyView<int>>) : Result<unit, PkixError>
+    val trustStateSnapshot (state: SafeMtcTrustState) : WalletTrustSnapshot
+    val trustStateAnchorAlg (state: SafeMtcTrustState) : WalletAnchorAlgorithm
+    val trustStateHasCosigner (state: SafeMtcTrustState) : bool
+    val primaryAnchorPkLength (state: SafeMtcTrustState) : int
+    val copyPrimaryAnchorPkInto (state: SafeMtcTrustState) (dst: View<int>) : Result<int, PkixError>
+    val cosignerParamTag (state: SafeMtcTrustState) : int
+    val cosignerPkLength (state: SafeMtcTrustState) : int
+    val copyCosignerPkInto (state: SafeMtcTrustState) (dst: View<int>) : Result<int, PkixError>
+    val copyTrustStateLogIdInto (state: SafeMtcTrustState) (outLogId32: View<int>) : Result<unit, PkixError>
+    val copyTrustStateLandmarkRootInto (state: SafeMtcTrustState) (outRoot32: View<int>) : Result<unit, PkixError>
+    val retainedLandmarkCount (state: SafeMtcTrustState) : int
+    val copyRetainedLandmarkAtInto (state: SafeMtcTrustState) (idx: int) (outRoot32: View<int>) : Result<int * int * int, PkixError>
+    val copyRetainedLandmarkForIdInto (state: SafeMtcTrustState) (landmarkId: int) (outRoot32: View<int>) : Result<int * int * int, PkixError>
 end
 module PlantsMtc : gradeZero =
+    let literal MAX_RETAINED_LANDMARKS = 8
+    let literal HASH_LEN = 32
+    let emptyPkBuf : int array = Array.zeroCreate 0
+
     type SafeMtcTrustState = {
         Inner: WalletTrustState
         BoundSuite: MerkleHashSuite
         BoundAnchorAlg: WalletAnchorAlgorithm
         HasBoundCosigner: bool
+        BoundPrimaryAnchorPk: int array
+        BoundCosignerParamTag: int
+        BoundCosignerPk: int array
+        BoundLogId32: int array
+        RetainedLandmarkIds: int array
+        RetainedLandmarkStarts: int array
+        RetainedLandmarkEnds: int array
+        RetainedLandmarkRootsFlat: int array
+        mutable RetainedLandmarkCount: int
     }
+
+    let slhDsaParamSetTag (p: SlhDsaParameterSet) : int =
+        match p with
+        | SlhDsaSha2_128s -> 1
+        | SlhDsaSha2_128f -> 2
+        | SlhDsaSha2_192s -> 3
+        | SlhDsaSha2_192f -> 4
+        | SlhDsaSha2_256s -> 5
+        | SlhDsaSha2_256f -> 6
+        | SlhDsaShake_128s -> 7
+        | SlhDsaShake_128f -> 8
+        | SlhDsaShake_192s -> 9
+        | SlhDsaShake_192f -> 10
+        | SlhDsaShake_256s -> 11
+        | SlhDsaShake_256f -> 12
+
+    let cloneRoToArr (src: ReadOnlyView<int>) : int array =
+        let n = View.length src
+        let dst : int array = Array.zeroCreate n
+        let mutable i = 0
+        while i < n do
+            dst.[i] <- src.[i] &&& 255
+            i <- i + 1
+        dst
+
+    let copyArrToViewExact (src: int array) (dst: View<int>) : Result<int, PkixError> =
+        let n = src.Length
+        if View.length dst < n then
+            Octets.zeroize dst
+            Error PkixCapacityExceeded
+        else
+            let mutable i = 0
+            while i < n do
+                dst.[i] <- src.[i] &&& 255
+                i <- i + 1
+            Ok n
+
+    let copyRo32ToArr (dst: int array) (dstOff: int) (src: ReadOnlyView<int>) : unit =
+        let mutable i = 0
+        while i < HASH_LEN do
+            dst.[dstOff + i] <- src.[i] &&& 255
+            i <- i + 1
+
+    let copyArr32ToArr (dst: int array) (dstOff: int) (src: int array) (srcOff: int) : unit =
+        let mutable i = 0
+        while i < HASH_LEN do
+            dst.[dstOff + i] <- src.[srcOff + i] &&& 255
+            i <- i + 1
+
+    let copyArr32ToView (src: int array) (srcOff: int) (dst: View<int>) : Result<unit, PkixError> =
+        if View.length dst < HASH_LEN then
+            Octets.zeroize dst
+            Error PkixCapacityExceeded
+        else
+            let mutable i = 0
+            while i < HASH_LEN do
+                dst.[i] <- src.[srcOff + i] &&& 255
+                i <- i + 1
+            Ok ()
 
     let anchorCorePrimitive (alg: WalletAnchorAlgorithm) : CorePrimitive =
         match alg with
@@ -182,7 +267,40 @@ module PlantsMtc : gradeZero =
                     | Error _ -> Error PkixMtcVerificationFailed
                     | Ok inner ->
                         let hasCos = match cosignerOpt with | Some _ -> true | None -> false
-                        Ok { Inner = inner; BoundSuite = suite; BoundAnchorAlg = anchorAlg; HasBoundCosigner = hasCos }
+                        let cosParamTag =
+                            match cosignerOpt with
+                            | Some (p, _) -> slhDsaParamSetTag p
+                            | None -> 0
+                        let cosPkArr =
+                            match cosignerOpt with
+                            | Some (_, cpk) -> cloneRoToArr cpk
+                            | None -> emptyPkBuf
+                        let primPkArr = cloneRoToArr primaryAnchorPk
+                        let logIdArr : int array = Array.zeroCreate HASH_LEN
+                        copyRo32ToArr logIdArr 0 logId32
+                        let retIds : int array = Array.zeroCreate MAX_RETAINED_LANDMARKS
+                        let retStarts : int array = Array.zeroCreate MAX_RETAINED_LANDMARKS
+                        let retEnds : int array = Array.zeroCreate MAX_RETAINED_LANDMARKS
+                        let retRoots : int array = Array.zeroCreate (MAX_RETAINED_LANDMARKS * HASH_LEN)
+                        retIds.[0] <- initialLandmarkId
+                        retStarts.[0] <- landmarkStart
+                        retEnds.[0] <- landmarkEnd
+                        copyRo32ToArr retRoots 0 landmarkRoot32
+                        Ok {
+                            Inner = inner
+                            BoundSuite = suite
+                            BoundAnchorAlg = anchorAlg
+                            HasBoundCosigner = hasCos
+                            BoundPrimaryAnchorPk = primPkArr
+                            BoundCosignerParamTag = cosParamTag
+                            BoundCosignerPk = cosPkArr
+                            BoundLogId32 = logIdArr
+                            RetainedLandmarkIds = retIds
+                            RetainedLandmarkStarts = retStarts
+                            RetainedLandmarkEnds = retEnds
+                            RetainedLandmarkRootsFlat = retRoots
+                            RetainedLandmarkCount = 1
+                        }
 
     let verifyStandaloneMtc
         (opts: PolicyOptions)
@@ -286,5 +404,104 @@ module PlantsMtc : gradeZero =
                       landmarkConsistencyProofFlat
                       primarySig
                       cosignerSigOpt with
-            | Ok () -> Ok ()
+            | Ok () ->
+                let mutable writeIdx = 0
+                let mutable readIdx = 0
+                let mutable alreadyPresent = false
+                while readIdx < state.RetainedLandmarkCount do
+                    let lid = state.RetainedLandmarkIds.[readIdx]
+                    if lid >= newMinAcceptedLandmarkId then
+                        if lid = newLandmarkId then alreadyPresent <- true
+                        if writeIdx <> readIdx then
+                            state.RetainedLandmarkIds.[writeIdx] <- lid
+                            state.RetainedLandmarkStarts.[writeIdx] <- state.RetainedLandmarkStarts.[readIdx]
+                            state.RetainedLandmarkEnds.[writeIdx] <- state.RetainedLandmarkEnds.[readIdx]
+                            copyArr32ToArr state.RetainedLandmarkRootsFlat (writeIdx <<< 5) state.RetainedLandmarkRootsFlat (readIdx <<< 5)
+                        writeIdx <- writeIdx + 1
+                    readIdx <- readIdx + 1
+                if not alreadyPresent then
+                    if writeIdx = MAX_RETAINED_LANDMARKS then
+                        let mutable sh = 1
+                        while sh < MAX_RETAINED_LANDMARKS do
+                            state.RetainedLandmarkIds.[sh - 1] <- state.RetainedLandmarkIds.[sh]
+                            state.RetainedLandmarkStarts.[sh - 1] <- state.RetainedLandmarkStarts.[sh]
+                            state.RetainedLandmarkEnds.[sh - 1] <- state.RetainedLandmarkEnds.[sh]
+                            copyArr32ToArr state.RetainedLandmarkRootsFlat ((sh - 1) <<< 5) state.RetainedLandmarkRootsFlat (sh <<< 5)
+                            sh <- sh + 1
+                        writeIdx <- MAX_RETAINED_LANDMARKS - 1
+                    state.RetainedLandmarkIds.[writeIdx] <- newLandmarkId
+                    state.RetainedLandmarkStarts.[writeIdx] <- newLandmarkStart
+                    state.RetainedLandmarkEnds.[writeIdx] <- newLandmarkEnd
+                    copyRo32ToArr state.RetainedLandmarkRootsFlat (writeIdx <<< 5) newLandmarkRoot32
+                    writeIdx <- writeIdx + 1
+                state.RetainedLandmarkCount <- writeIdx
+                Ok ()
             | Error _ -> Error PkixMtcVerificationFailed
+
+    let trustStateSnapshot (state: SafeMtcTrustState) : WalletTrustSnapshot =
+        MerkleTree.snapshotWalletTrustState state.Inner
+
+    let trustStateAnchorAlg (state: SafeMtcTrustState) : WalletAnchorAlgorithm =
+        state.BoundAnchorAlg
+
+    let trustStateHasCosigner (state: SafeMtcTrustState) : bool =
+        state.HasBoundCosigner
+
+    let primaryAnchorPkLength (state: SafeMtcTrustState) : int =
+        state.BoundPrimaryAnchorPk.Length
+
+    let copyPrimaryAnchorPkInto (state: SafeMtcTrustState) (dst: View<int>) : Result<int, PkixError> =
+        copyArrToViewExact state.BoundPrimaryAnchorPk dst
+
+    let cosignerParamTag (state: SafeMtcTrustState) : int =
+        state.BoundCosignerParamTag
+
+    let cosignerPkLength (state: SafeMtcTrustState) : int =
+        state.BoundCosignerPk.Length
+
+    let copyCosignerPkInto (state: SafeMtcTrustState) (dst: View<int>) : Result<int, PkixError> =
+        copyArrToViewExact state.BoundCosignerPk dst
+
+    let copyTrustStateLogIdInto (state: SafeMtcTrustState) (outLogId32: View<int>) : Result<unit, PkixError> =
+        copyArr32ToView state.BoundLogId32 0 outLogId32
+
+    let copyTrustStateLandmarkRootInto (state: SafeMtcTrustState) (outRoot32: View<int>) : Result<unit, PkixError> =
+        match MerkleTree.readWalletLandmarkRootInto state.Inner outRoot32 with
+        | Ok () -> Ok ()
+        | Error _ -> Error PkixCapacityExceeded
+
+    let retainedLandmarkCount (state: SafeMtcTrustState) : int =
+        state.RetainedLandmarkCount
+
+    let copyRetainedLandmarkAtInto (state: SafeMtcTrustState) (idx: int) (outRoot32: View<int>) : Result<int * int * int, PkixError> =
+        if idx < 0 || idx >= state.RetainedLandmarkCount || View.length outRoot32 < HASH_LEN then
+            Octets.zeroize outRoot32
+            Error PkixCapacityExceeded
+        else
+            match copyArr32ToView state.RetainedLandmarkRootsFlat (idx <<< 5) outRoot32 with
+            | Error pe -> Error pe
+            | Ok () -> Ok (state.RetainedLandmarkIds.[idx], state.RetainedLandmarkStarts.[idx], state.RetainedLandmarkEnds.[idx])
+
+    let copyRetainedLandmarkForIdInto (state: SafeMtcTrustState) (landmarkId: int) (outRoot32: View<int>) : Result<int * int * int, PkixError> =
+        if View.length outRoot32 < HASH_LEN then
+            Octets.zeroize outRoot32
+            Error PkixCapacityExceeded
+        else
+            let snap = MerkleTree.snapshotWalletTrustState state.Inner
+            if landmarkId < snap.MinAcceptedLandmarkId || landmarkId > snap.ActiveLandmarkId then
+                Octets.zeroize outRoot32
+                Ok (0, 0, 0)
+            else
+                let mutable foundIdx = -1
+                let mutable li = 0
+                while li < state.RetainedLandmarkCount && foundIdx = -1 do
+                    if state.RetainedLandmarkIds.[li] = landmarkId then
+                        foundIdx <- li
+                    li <- li + 1
+                if foundIdx = -1 then
+                    Octets.zeroize outRoot32
+                    Ok (0, 0, 0)
+                else
+                    match copyArr32ToView state.RetainedLandmarkRootsFlat (foundIdx <<< 5) outRoot32 with
+                    | Error pe -> Error pe
+                    | Ok () -> Ok (1, state.RetainedLandmarkStarts.[foundIdx], state.RetainedLandmarkEnds.[foundIdx])

@@ -112,7 +112,7 @@ RC_TRAN="$(grep -Ec "callq?[[:space:]].*<${ZERO_TRAN_FN}>" "$WORKDIR/ret_conn.tx
 RC_MALLOC="$(grep -Ec "callq?[[:space:]].*<malloc@plt>" "$WORKDIR/ret_conn.txt" || true)"
 assert_exact "elf_retireConnection_exact_erasure" \
     "w=$RC_WIPE tick=$RC_TICK rec=$RC_REC ks=$RC_KS ts=$RC_TS kex=$RC_KEX tran=$RC_TRAN m=$RC_MALLOC" \
-    "w=7 tick=2 rec=2 ks=2 ts=1 kex=1 tran=1 m=0"
+    "w=10 tick=2 rec=2 ks=2 ts=1 kex=1 tran=1 m=0"
 
 llvm-objdump -d --disassemble-symbols="$ZERO_TRAN_FN" "$BIN" > "$WORKDIR/zero_tran.txt"
 ZT_WIPE="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/zero_tran.txt" || true)"
@@ -124,7 +124,7 @@ llvm-objdump -d --disassemble-symbols="$RET_TICK_WITH_FN" "$BIN" > "$WORKDIR/ret
 RTW_WIPE="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/ret_tick_w.txt" || true)"
 llvm-objdump -d --disassemble-symbols="$RET_STORE_FN" "$BIN" > "$WORKDIR/ret_store.txt"
 RS_WIPE="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/ret_store.txt" || true)"
-assert_exact "elf_retireTicketAndStore_exact" "t=$RT_DEL tw=$RTW_WIPE s=$RS_WIPE" "t=1 tw=2 s=2"
+assert_exact "elf_retireTicketAndStore_exact" "t=$RT_DEL tw=$RTW_WIPE s=$RS_WIPE" "t=1 tw=2 s=4"
 
 llvm-objdump -d --disassemble-symbols="$CLI_START_FN" "$BIN" > "$WORKDIR/cli_start.txt"
 CS_ZERO="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/cli_start.txt" || true)"

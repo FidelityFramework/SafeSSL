@@ -18,6 +18,7 @@ module SafeSSL.Tls13HandshakeTests
 
 open Fidelity.Cryptography.Core.Octets
 open Fidelity.Cryptography.Hash.Sha256
+open Fidelity.Cryptography.Hash.Sha384
 open Fidelity.Cryptography.Random.Drbg
 open Fidelity.Cryptography.Signature.VerifyContracts
 open Fidelity.Cryptography.Signature.SignContracts
@@ -2751,6 +2752,1445 @@ let runKeyLogExportControls38
         expect tc "keylog.exportAfterRetireFailsClosedAndZeroizes" false
         expect tc "keylog.exportUndersizedBufferPreservesExactNestedErrorAndZeroizes" false
 
+// =========================================================================
+// SafeSSL#61: mTLS ServerTicketStore Client-Auth Provenance & Trust Context
+// =========================================================================
+
+let s61Suites : int array = [ 0x1302 ]
+let s61Groups : int array = [ Tls13.groupX25519MlKem768 ]
+let s61Sigs : int array = [ 0x0905 ]
+let s61RndC : int array = Array.zeroCreate 32
+let s61RndS : int array = Array.zeroCreate 32
+let s61EntC : int array = Array.zeroCreate 96
+let s61EntS : int array = Array.zeroCreate 64
+let s61Nonce : int array = Array.zeroCreate 8
+let s61Tid : int array = Array.zeroCreate 16
+let s61FpExp : int array = Array.zeroCreate 48
+let s61Fp1 : int array = Array.zeroCreate 48
+let s61Fp2 : int array = Array.zeroCreate 48
+let s61Fp3 : int array = Array.zeroCreate 48
+let s61FpSmall : int array = Array.zeroCreate 16
+let s61Flight1 : int array = Array.zeroCreate 65536
+let s61Flight2 : int array = Array.zeroCreate 65536
+let s61Flight3 : int array = Array.zeroCreate 65536
+let s61App : int array = Array.zeroCreate 4096
+let s61Alert : int array = Array.zeroCreate 128
+
+let zeroizeS61Scratch () : unit =
+    Octets.zeroize (View.ofArray s61RndC)
+    Octets.zeroize (View.ofArray s61RndS)
+    Octets.zeroize (View.ofArray s61EntC)
+    Octets.zeroize (View.ofArray s61EntS)
+    Octets.zeroize (View.ofArray s61Nonce)
+    Octets.zeroize (View.ofArray s61Tid)
+    Octets.zeroize (View.ofArray s61FpExp)
+    Octets.zeroize (View.ofArray s61Fp1)
+    Octets.zeroize (View.ofArray s61Fp2)
+    Octets.zeroize (View.ofArray s61Fp3)
+    Octets.zeroize (View.ofArray s61FpSmall)
+    Octets.zeroize (View.ofArray s61Alert)
+
+let issueTicketOnConnectedPair61
+    (c: TlsConnection)
+    (s: TlsConnection)
+    (seed: int) : option<PskResumptionTicket> =
+    fillPatternInto seed s61Nonce 8
+    fillPatternInto (seed + 1) s61Tid 16
+    match Handshake.serverIssueNewSessionTicketInto s 3600 0x10203040 (toRo s61Nonce) (toRo s61Tid) (View.ofArray s61Flight1) with
+    | Error _ -> None
+    | Ok nstLen ->
+        match feedAllRecords c s61Flight1 nstLen s61RndS emptyMutArr s61Flight2 s61App with
+        | Ok (_, _, _, _, true) -> Handshake.connTakeReceivedTicket c
+        | _ -> None
+
+let completeHandshakePair61 (c: TlsConnection) (s: TlsConnection) (seed: int) : bool =
+    fillPatternInto seed s61RndC 32
+    fillPatternInto (seed + 1) s61EntC 96
+    fillPatternInto (seed + 2) s61RndS 32
+    fillPatternInto (seed + 3) s61EntS 64
+    match Handshake.clientStartHandshakeInto c (toRo s61RndC) (toRo emptyArr) (View.ofArray s61EntC) (View.ofArray s61Flight1) with
+    | Error _ -> false
+    | Ok l1 ->
+        match feedAllRecords s s61Flight1 l1 s61RndS s61EntS s61Flight2 s61App with
+        | Error _ -> false
+        | Ok (l2, _, _, _, _) ->
+            match feedAllRecords c s61Flight2 l2 s61RndS emptyMutArr s61Flight3 s61App with
+            | Error _ -> false
+            | Ok (l3, _, cd, _, _) when cd ->
+                match feedAllRecords s s61Flight3 l3 s61RndS emptyMutArr s61Flight1 s61App with
+                | Ok (_, _, sd, _, _) -> sd
+                | Error _ -> false
+            | _ -> false
+
+let testMtlsPskPositiveAndChained61
+    (anchorsA: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (cli65Id: LocalIdentity)
+    (sniPq: int array)
+    (cli65Der: int array) : bool =
+    let defOpts = Policy.defaultOptions
+    let store = Handshake.createServerTicketStore ()
+    let expFpOk =
+        match Sha384.sha384Into (toRo cli65Der) (View.ofArray s61FpExp) with
+        | Ok () -> not (isAllZero s61FpExp)
+        | Error _ -> false
+    let ok =
+        if not expFpOk then false
+        else
+            match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) cli65Id None,
+                  Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some (AuthX509AllowEmptyHost (anchorsA, tNow))) (toRo emptyArr) (Some store) with
+            | Ok c1, Ok s1 ->
+                Handshake.setConnectionNowMs c1 1000
+                Handshake.setConnectionNowMs s1 1000
+                let r =
+                    if not (completeHandshakePair61 c1 s1 610) then false
+                    elif not (Handshake.connPeerCertValidated s1 && Handshake.connHasPeerLeafFingerprint s1) then false
+                    else
+                        let fp1Ok =
+                            match Handshake.connCopyPeerLeafFingerprintInto s1 (View.ofArray s61Fp1),
+                                  Handshake.connCopyPeerLeafFingerprintInto s1 (View.ofArray s61FpSmall) with
+                            | Ok 48, Error HsOutputBufferTooSmall -> arraysEqual s61Fp1 s61FpExp 48
+                            | _ -> false
+                        if not fp1Ok then false
+                        else
+                            match issueTicketOnConnectedPair61 c1 s1 615 with
+                            | None -> false
+                            | Some t1 ->
+                                // Resume with NoIdentity on client to prove PSK resumption succeeds without sending Certificate/CV
+                                let r2 =
+                                    match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity (Some t1),
+                                          Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some (AuthX509AllowEmptyHost (anchorsA, tNow))) (toRo emptyArr) (Some store) with
+                                    | Ok c2, Ok s2 ->
+                                        Handshake.setConnectionNowMs c2 2000
+                                        Handshake.setConnectionNowMs s2 2000
+                                        let inner2 =
+                                            if not (completeHandshakePair61 c2 s2 620) then false
+                                            elif not (Handshake.connIsPskResumed c2 && Handshake.connIsPskResumed s2 && Handshake.connPeerCertValidated s2 && Handshake.connHasPeerLeafFingerprint s2) then false
+                                            else
+                                                let fp2Ok =
+                                                    match Handshake.connCopyPeerLeafFingerprintInto s2 (View.ofArray s61Fp2) with
+                                                    | Ok 48 -> arraysEqual s61Fp2 s61FpExp 48
+                                                    | _ -> false
+                                                if not fp2Ok then false
+                                                else
+                                                    // Chained mTLS ticket re-issuance preserves restored provenance and fingerprint
+                                                    match issueTicketOnConnectedPair61 c2 s2 625 with
+                                                    | None -> false
+                                                    | Some t2 ->
+                                                        let r3 =
+                                                            match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity (Some t2),
+                                                                  Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some (AuthX509AllowEmptyHost (anchorsA, tNow))) (toRo emptyArr) (Some store) with
+                                                            | Ok c3, Ok s3 ->
+                                                                Handshake.setConnectionNowMs c3 3000
+                                                                Handshake.setConnectionNowMs s3 3000
+                                                                let inner3 =
+                                                                    completeHandshakePair61 c3 s3 630
+                                                                    && Handshake.connIsPskResumed c3
+                                                                    && Handshake.connIsPskResumed s3
+                                                                    && Handshake.connPeerCertValidated s3
+                                                                    && Handshake.connHasPeerLeafFingerprint s3
+                                                                    && (match Handshake.connCopyPeerLeafFingerprintInto s3 (View.ofArray s61Fp3) with
+                                                                        | Ok 48 -> arraysEqual s61Fp3 s61FpExp 48
+                                                                        | _ -> false)
+                                                                Handshake.retireConnection c3
+                                                                Handshake.retireConnection s3
+                                                                inner3 && Handshake.connSecretsZeroed s3
+                                                            | _ -> false
+                                                        Handshake.retirePskTicket t2
+                                                        r3
+                                        Handshake.retireConnection c2
+                                        Handshake.retireConnection s2
+                                        inner2 && Handshake.connSecretsZeroed s2 && not (Handshake.connHasPeerLeafFingerprint s2)
+                                    | _ -> false
+                                Handshake.retirePskTicket t1
+                                r2
+                Handshake.retireConnection c1
+                Handshake.retireConnection s1
+                r && Handshake.connSecretsZeroed s1
+            | _ -> false
+    Handshake.retireServerTicketStore store
+    ok && Handshake.serverTicketStoreAllZeroed store
+
+let testMtlsPskDeclinedRejectsUnauth61
+    (anchorsA: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (sniPq: int array)
+    (issuePolicy: ClientAuthPolicy)
+    (seed: int) : bool =
+    let defOpts = Policy.defaultOptions
+    let store = Handshake.createServerTicketStore ()
+    let issuePeerAuth =
+        match issuePolicy with
+        | ClientAuthNone -> None
+        | _ -> Some (AuthX509AllowEmptyHost (anchorsA, tNow))
+    let issueSigs =
+        match issuePolicy with
+        | ClientAuthNone -> emptyArr
+        | _ -> s61Sigs
+    let ok =
+        match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity None,
+              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id issuePolicy (toRo emptyArr) (toRo issueSigs) issuePeerAuth (toRo emptyArr) (Some store) with
+        | Ok c1, Ok s1 ->
+            Handshake.setConnectionNowMs c1 1000
+            Handshake.setConnectionNowMs s1 1000
+            let r =
+                if not (completeHandshakePair61 c1 s1 seed) || Handshake.connPeerCertValidated s1 then false
+                else
+                    match issueTicketOnConnectedPair61 c1 s1 (seed + 5) with
+                    | None -> false
+                    | Some t1 ->
+                        let r2 =
+                            match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity (Some t1),
+                                  Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some (AuthX509AllowEmptyHost (anchorsA, tNow))) (toRo emptyArr) (Some store) with
+                            | Ok c2, Ok s2 ->
+                                Handshake.setConnectionNowMs c2 2000
+                                Handshake.setConnectionNowMs s2 2000
+                                fillPatternInto (seed + 10) s61RndC 32
+                                fillPatternInto (seed + 11) s61EntC 96
+                                fillPatternInto (seed + 12) s61RndS 32
+                                fillPatternInto (seed + 13) s61EntS 64
+                                let inner2 =
+                                    match Handshake.clientStartHandshakeInto c2 (toRo s61RndC) (toRo emptyArr) (View.ofArray s61EntC) (View.ofArray s61Flight1) with
+                                    | Error _ -> false
+                                    | Ok l1 ->
+                                        match feedAllRecords s2 s61Flight1 l1 s61RndS s61EntS s61Flight2 s61App with
+                                        | Error _ -> false
+                                        | Ok (l2, _, _, _, _) when not (Handshake.connIsPskResumed s2) ->
+                                            match feedAllRecords c2 s61Flight2 l2 s61RndS emptyMutArr s61Flight3 s61App with
+                                            | Error _ -> false
+                                            | Ok (l3, _, _, _, _) ->
+                                                match feedAllRecords s2 s61Flight3 l3 s61RndS emptyMutArr s61Flight1 s61App with
+                                                | Error HsCertificateRequired ->
+                                                    let gotAlert =
+                                                        match Handshake.popPendingAlertRecordInto s2 (View.ofArray s61Alert) with
+                                                        | Ok n -> n > 0
+                                                        | Error _ -> false
+                                                    not (Handshake.connIsPskResumed s2)
+                                                    && not (Handshake.connPeerCertValidated s2)
+                                                    && Handshake.connIsRetired s2
+                                                    && Handshake.connTerminalAlertCode s2 = 116
+                                                    && Handshake.connSecretsZeroed s2
+                                                    && gotAlert
+                                                | _ -> false
+                                        | _ -> false
+                                Handshake.retireConnection c2
+                                Handshake.retireConnection s2
+                                inner2
+                            | _ -> false
+                        Handshake.retirePskTicket t1
+                        r2
+            Handshake.retireConnection c1
+            Handshake.retireConnection s1
+            r
+        | _ -> false
+    Handshake.retireServerTicketStore store
+    ok && Handshake.serverTicketStoreAllZeroed store
+
+let testMtlsPskCrossTrustStore61
+    (anchorsA: ParsedCertificate array)
+    (anchorsB: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (cliAId: LocalIdentity)
+    (cliBId: LocalIdentity)
+    (sniPq: int array)
+    (cliBDer: int array) : bool =
+    let defOpts = Policy.defaultOptions
+    let store = Handshake.createServerTicketStore ()
+    let expFpBOk =
+        match Sha384.sha384Into (toRo cliBDer) (View.ofArray s61FpExp) with
+        | Ok () -> not (isAllZero s61FpExp)
+        | Error _ -> false
+    // Part (a): Ticket from Store A presented to Store B with CA-A client cert -> decline PSK, force full mTLS, reject PkixUntrustedRoot (alert 48)
+    let partAOk =
+        if not expFpBOk then false
+        else
+            match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) cliAId None,
+                  Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some (AuthX509AllowEmptyHost (anchorsA, tNow))) (toRo emptyArr) (Some store) with
+            | Ok c1, Ok s1 ->
+                Handshake.setConnectionNowMs c1 1000
+                Handshake.setConnectionNowMs s1 1000
+                let r =
+                    if not (completeHandshakePair61 c1 s1 660) || not (Handshake.connPeerCertValidated s1) then false
+                    else
+                        match issueTicketOnConnectedPair61 c1 s1 665 with
+                        | None -> false
+                        | Some t1 ->
+                            let r2 =
+                                match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) cliAId (Some t1),
+                                      Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some (AuthX509AllowEmptyHost (anchorsB, tNow))) (toRo emptyArr) (Some store) with
+                                | Ok c2, Ok s2 ->
+                                    Handshake.setConnectionNowMs c2 2000
+                                    Handshake.setConnectionNowMs s2 2000
+                                    fillPatternInto 670 s61RndC 32
+                                    fillPatternInto 671 s61EntC 96
+                                    fillPatternInto 672 s61RndS 32
+                                    fillPatternInto 673 s61EntS 64
+                                    let inner2 =
+                                        match Handshake.clientStartHandshakeInto c2 (toRo s61RndC) (toRo emptyArr) (View.ofArray s61EntC) (View.ofArray s61Flight1) with
+                                        | Error _ -> false
+                                        | Ok l1 ->
+                                            match feedAllRecords s2 s61Flight1 l1 s61RndS s61EntS s61Flight2 s61App with
+                                            | Error _ -> false
+                                            | Ok (l2, _, _, _, _) when not (Handshake.connIsPskResumed s2) ->
+                                                match feedAllRecords c2 s61Flight2 l2 s61RndS emptyMutArr s61Flight3 s61App with
+                                                | Error _ -> false
+                                                | Ok (l3, _, _, _, _) ->
+                                                    match feedAllRecords s2 s61Flight3 l3 s61RndS emptyMutArr s61Flight1 s61App with
+                                                    | Error (HsPkixErr PkixUntrustedRoot) ->
+                                                        not (Handshake.connIsPskResumed s2)
+                                                        && not (Handshake.connPeerCertValidated s2)
+                                                        && Handshake.connIsRetired s2
+                                                        && Handshake.connTerminalAlertCode s2 = 48
+                                                        && Handshake.connSecretsZeroed s2
+                                                    | _ -> false
+                                            | _ -> false
+                                    Handshake.retireConnection c2
+                                    Handshake.retireConnection s2
+                                    inner2
+                                | _ -> false
+                            Handshake.retirePskTicket t1
+                            r2
+                Handshake.retireConnection c1
+                Handshake.retireConnection s1
+                r
+            | _ -> false
+    // Part (b): Ticket from Store A presented to Store B with CA-B client cert -> decline PSK, complete full mTLS against Store B with CA-B fingerprint
+    let partBOk =
+        if not partAOk then false
+        else
+            match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) cliAId None,
+                  Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some (AuthX509AllowEmptyHost (anchorsA, tNow))) (toRo emptyArr) (Some store) with
+            | Ok c1, Ok s1 ->
+                Handshake.setConnectionNowMs c1 1000
+                Handshake.setConnectionNowMs s1 1000
+                let r =
+                    if not (completeHandshakePair61 c1 s1 680) then false
+                    else
+                        match issueTicketOnConnectedPair61 c1 s1 685 with
+                        | None -> false
+                        | Some t1 ->
+                            let r2 =
+                                match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) cliBId (Some t1),
+                                      Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some (AuthX509AllowEmptyHost (anchorsB, tNow))) (toRo emptyArr) (Some store) with
+                                | Ok c2, Ok s2 ->
+                                    Handshake.setConnectionNowMs c2 2000
+                                    Handshake.setConnectionNowMs s2 2000
+                                    let inner2 =
+                                        completeHandshakePair61 c2 s2 690
+                                        && not (Handshake.connIsPskResumed c2)
+                                        && not (Handshake.connIsPskResumed s2)
+                                        && Handshake.connPeerCertValidated s2
+                                        && Handshake.connHasPeerLeafFingerprint s2
+                                        && (match Handshake.connCopyPeerLeafFingerprintInto s2 (View.ofArray s61Fp2) with
+                                            | Ok 48 -> arraysEqual s61Fp2 s61FpExp 48
+                                            | _ -> false)
+                                    Handshake.retireConnection c2
+                                    Handshake.retireConnection s2
+                                    inner2
+                                | _ -> false
+                            Handshake.retirePskTicket t1
+                            r2
+                Handshake.retireConnection c1
+                Handshake.retireConnection s1
+                r
+            | _ -> false
+    Handshake.retireServerTicketStore store
+    partAOk && partBOk && Handshake.serverTicketStoreAllZeroed store
+
+let testMtlsPskOptionalCrossTrustStore61
+    (anchorsA: ParsedCertificate array)
+    (anchorsB: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (cliAId: LocalIdentity)
+    (sniPq: int array) : bool =
+    let defOpts = Policy.defaultOptions
+    let store = Handshake.createServerTicketStore ()
+    let ok =
+        match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) cliAId None,
+              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthOptional (toRo emptyArr) (toRo s61Sigs) (Some (AuthX509AllowEmptyHost (anchorsA, tNow))) (toRo emptyArr) (Some store) with
+        | Ok c1, Ok s1 ->
+            Handshake.setConnectionNowMs c1 1000
+            Handshake.setConnectionNowMs s1 1000
+            let r =
+                if not (completeHandshakePair61 c1 s1 700) || not (Handshake.connPeerCertValidated s1) then false
+                else
+                    match issueTicketOnConnectedPair61 c1 s1 705 with
+                    | None -> false
+                    | Some t1 ->
+                        let r2 =
+                            match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) cliAId (Some t1),
+                                  Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthOptional (toRo emptyArr) (toRo s61Sigs) (Some (AuthX509AllowEmptyHost (anchorsB, tNow))) (toRo emptyArr) (Some store) with
+                            | Ok c2, Ok s2 ->
+                                Handshake.setConnectionNowMs c2 2000
+                                Handshake.setConnectionNowMs s2 2000
+                                fillPatternInto 710 s61RndC 32
+                                fillPatternInto 711 s61EntC 96
+                                fillPatternInto 712 s61RndS 32
+                                fillPatternInto 713 s61EntS 64
+                                let inner2 =
+                                    match Handshake.clientStartHandshakeInto c2 (toRo s61RndC) (toRo emptyArr) (View.ofArray s61EntC) (View.ofArray s61Flight1) with
+                                    | Error _ -> false
+                                    | Ok l1 ->
+                                        match feedAllRecords s2 s61Flight1 l1 s61RndS s61EntS s61Flight2 s61App with
+                                        | Error _ -> false
+                                        | Ok (l2, _, _, _, _) when not (Handshake.connIsPskResumed s2) ->
+                                            match feedAllRecords c2 s61Flight2 l2 s61RndS emptyMutArr s61Flight3 s61App with
+                                            | Error _ -> false
+                                            | Ok (l3, _, _, _, _) ->
+                                                match feedAllRecords s2 s61Flight3 l3 s61RndS emptyMutArr s61Flight1 s61App with
+                                                | Error (HsPkixErr PkixUntrustedRoot) ->
+                                                    not (Handshake.connIsPskResumed s2)
+                                                    && Handshake.connIsRetired s2
+                                                    && Handshake.connTerminalAlertCode s2 = 48
+                                                | _ -> false
+                                        | _ -> false
+                                Handshake.retireConnection c2
+                                Handshake.retireConnection s2
+                                inner2
+                            | _ -> false
+                        Handshake.retirePskTicket t1
+                        r2
+            Handshake.retireConnection c1
+            Handshake.retireConnection s1
+            r
+        | _ -> false
+    Handshake.retireServerTicketStore store
+    ok && Handshake.serverTicketStoreAllZeroed store
+
+let testMtlsPskPreDecryptFlightCapacity61
+    (anchorsA: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (sniPq: int array) : bool =
+    let defOpts = Policy.defaultOptions
+    let store = Handshake.createServerTicketStore ()
+    let ok =
+        match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity None,
+              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) (Some store) with
+        | Ok c1, Ok s1 ->
+            Handshake.setConnectionNowMs c1 1000
+            Handshake.setConnectionNowMs s1 1000
+            let r =
+                if not (completeHandshakePair61 c1 s1 720) then false
+                else
+                    match issueTicketOnConnectedPair61 c1 s1 725 with
+                    | None -> false
+                    | Some t1 ->
+                        let r2 =
+                            match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity (Some t1),
+                                  Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some (AuthX509AllowEmptyHost (anchorsA, tNow))) (toRo emptyArr) (Some store) with
+                            | Ok c2, Ok s2 ->
+                                Handshake.setConnectionNowMs c2 2000
+                                Handshake.setConnectionNowMs s2 2000
+                                fillPatternInto 730 s61RndC 32
+                                fillPatternInto 731 s61EntC 96
+                                fillPatternInto 732 s61RndS 32
+                                fillPatternInto 733 s61EntS 64
+                                let inner2 =
+                                    match Handshake.clientStartHandshakeInto c2 (toRo s61RndC) (toRo emptyArr) (View.ofArray s61EntC) (View.ofArray s61Flight1) with
+                                    | Error _ -> false
+                                    | Ok l1 ->
+                                        // 1500B fits a PSK-resumed flight (~1250B) but is strictly smaller than full ServerHello+EE+CR+Cert+CV+Finished (>5000B).
+                                        // serverExactFlightBytesForCh MUST see serverTicketAdmissibleForClientAuth = false and return Error HsOutputBufferTooSmall
+                                        // BEFORE advancing state or retiring s2!
+                                        let chRo = View.slice 0 (l1 - 1) (toRo s61Flight1)
+                                        let resumedSizedOut : int array = Array.zeroCreate 1500
+                                        match Handshake.processIncomingRecordInto s2 chRo (toRo s61RndS) (View.ofArray s61EntS) (View.ofArray resumedSizedOut) (View.ofArray s61App) with
+                                        | Error HsOutputBufferTooSmall when not (Handshake.connIsRetired s2) ->
+                                            fillPatternInto 734 s61EntS 64
+                                            match Handshake.processIncomingRecordInto s2 chRo (toRo s61RndS) (View.ofArray s61EntS) (View.ofArray s61Flight2) (View.ofArray s61App) with
+                                            | Ok st when st.OutFlightLength > 1500 && not (Handshake.connIsPskResumed s2) && not (Handshake.connIsRetired s2) ->
+                                                match feedAllRecords c2 s61Flight2 st.OutFlightLength s61RndS emptyMutArr s61Flight3 s61App with
+                                                | Ok (l3, _, _, _, _) ->
+                                                    match feedAllRecords s2 s61Flight3 l3 s61RndS emptyMutArr s61Flight1 s61App with
+                                                    | Error HsCertificateRequired -> Handshake.connIsRetired s2 && Handshake.connTerminalAlertCode s2 = 116
+                                                    | _ -> false
+                                                | Error _ -> false
+                                            | _ -> false
+                                        | _ -> false
+                                Handshake.retireConnection c2
+                                Handshake.retireConnection s2
+                                inner2
+                            | _ -> false
+                        Handshake.retirePskTicket t1
+                        r2
+            Handshake.retireConnection c1
+            Handshake.retireConnection s1
+            r
+        | _ -> false
+    Handshake.retireServerTicketStore store
+    ok && Handshake.serverTicketStoreAllZeroed store
+
+let buildPlantsTwoLandmarkState61
+    (logId32: int array)
+    (budget: MerkleProofBudget)
+    (anchorPk: int array)
+    (anchorSk: int array)
+    (leaf0: int array)
+    (leaf1: int array)
+    (sub24: int array)
+    (sigSeed: int)
+    (outH1: int array) : option<SafeMtcTrustState> =
+    let defOpts = Policy.defaultOptions
+    let p65 = mlDsaParamsOf MlDsa65Param
+    let h0 : int array = Array.zeroCreate 32
+    let root01 : int array = Array.zeroCreate 32
+    let newRoot4 : int array = Array.zeroCreate 32
+    let tr154 : int array = Array.zeroCreate 154
+    let updSig : int array = Array.zeroCreate p65.SignatureBytes
+    let tuCtx = asciiBytes "fidelity.merkle.trust-update.v1"
+    let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget (toRo leaf0) (View.ofArray h0)
+    let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget (toRo leaf1) (View.ofArray outH1)
+    let _ = MerkleTree.hashDomainNodeInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) (toRo h0) (toRo outH1) (View.ofArray root01)
+    let _ = MerkleTree.hashDomainNodeInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) (toRo root01) (toRo sub24) (View.ofArray newRoot4)
+    match PlantsMtc.createTrustState defOpts PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget AnchorMlDsa65 (toRo anchorPk) None 1 2 (toRo root01) 1 1 0 2 (toRo root01) (toRo emptyArr) with
+    | Error _ -> None
+    | Ok st ->
+        // Advance to landmark 2 [2,4) -> sub24 while retaining landmark 1 [0,2) -> root01 (minAcceptedLandmarkId = 1)
+        let _ = MerkleTree.encodeCheckpointTranscriptInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) 2 4 2 1 2 4 (toRo newRoot4) (toRo sub24) (View.ofArray tr154)
+        let _ = MlDsa.signPureInternal MlDsa65Param (toRo anchorSk) (toRo tr154) (toRo tuCtx) (toRo (makePattern sigSeed 32)) (View.ofArray updSig)
+        match PlantsMtc.applyCosignedTrustUpdate defOpts st budget 2 4 (toRo newRoot4) 2 1 2 4 (toRo sub24) (toRo sub24) (toRo root01) (toRo updSig) None with
+        | Ok () -> Some st
+        | Error _ -> None
+
+let testMtlsPskPlantsLandmarkRetained61
+    (anchorsA: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (cli65Pk: int array)
+    (cli65Sk: int array)
+    (sniPq: int array) : bool =
+    let defOpts = Policy.defaultOptions
+    let p65 = mlDsaParamsOf MlDsa65Param
+    let budget = MerkleTree.defaultProofBudget ()
+    let logId32 = makePattern 190 32
+    let anchorPk : int array = Array.zeroCreate p65.PublicKeyBytes
+    let anchorSk : int array = Array.zeroCreate p65.SecretKeyBytes
+    let _ = MlDsa.keygenInternal MlDsa65Param (toRo (makePattern 191 32)) (View.ofArray anchorPk) (View.ofArray anchorSk)
+    let mtcHdr : int array = [ 0x09; 0x05; (cli65Pk.Length >>> 8) &&& 255; cli65Pk.Length &&& 255 ]
+    let leafA0 = concatTwo mtcHdr cli65Pk
+    let leafA1 = asciiBytes "plants-mtls-retained-A1"
+    let leafB0 = asciiBytes "plants-mtls-retained-B0"
+    let leafB1 = asciiBytes "plants-mtls-retained-B1"
+    let leafS2 = asciiBytes "plants-mtls-shared-active-2"
+    let leafS3 = asciiBytes "plants-mtls-shared-active-3"
+    let hS2 : int array = Array.zeroCreate 32
+    let hS3 : int array = Array.zeroCreate 32
+    let sub24 : int array = Array.zeroCreate 32
+    let hA1 : int array = Array.zeroCreate 32
+    let hB1 : int array = Array.zeroCreate 32
+    let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget (toRo leafS2) (View.ofArray hS2)
+    let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget (toRo leafS3) (View.ofArray hS3)
+    let _ = MerkleTree.hashDomainNodeInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) (toRo hS2) (toRo hS3) (View.ofArray sub24)
+    let expFpOk =
+        match Sha384.sha384Into (toRo leafA0) (View.ofArray s61FpExp) with
+        | Ok () -> not (isAllZero s61FpExp)
+        | Error _ -> false
+    let cliMtcId = PlantsMtcIdentity (AlgMlDsa65, toRo leafA0, toRo cli65Sk, toRo (makePattern 192 32))
+    let store = Handshake.createServerTicketStore ()
+    let ok =
+        if not expFpOk then false
+        else
+            match buildPlantsTwoLandmarkState61 logId32 budget anchorPk anchorSk leafA0 leafA1 sub24 193 hA1,
+                  buildPlantsTwoLandmarkState61 logId32 budget anchorPk anchorSk leafB0 leafB1 sub24 194 hB1 with
+            | Some stA, Some stB ->
+                let authA = AuthPlantsLandmark (stA, budget, MerkleSha256, toRo logId32, 1, 0, toRo hA1)
+                let authB = AuthPlantsLandmark (stB, budget, MerkleSha256, toRo logId32, 1, 0, toRo hA1)
+                // (1) Full PLANTS landmark mTLS on stA + positive resumption on stA restores PeerCertValidated + exact leafA0 fingerprint
+                let posOk =
+                    match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) cliMtcId None,
+                          Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some authA) (toRo emptyArr) (Some store) with
+                    | Ok c1, Ok s1 ->
+                        Handshake.setConnectionNowMs c1 1000
+                        Handshake.setConnectionNowMs s1 1000
+                        let r =
+                            if not (completeHandshakePair61 c1 s1 740) || not (Handshake.connPeerCertValidated s1) then false
+                            else
+                                match issueTicketOnConnectedPair61 c1 s1 745 with
+                                | None -> false
+                                | Some t1 ->
+                                    let r2 =
+                                        match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity (Some t1),
+                                              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some authA) (toRo emptyArr) (Some store) with
+                                        | Ok c2, Ok s2 ->
+                                            Handshake.setConnectionNowMs c2 2000
+                                            Handshake.setConnectionNowMs s2 2000
+                                            let inner2 =
+                                                completeHandshakePair61 c2 s2 750
+                                                && Handshake.connIsPskResumed c2
+                                                && Handshake.connIsPskResumed s2
+                                                && Handshake.connPeerCertValidated s2
+                                                && Handshake.connHasPeerLeafFingerprint s2
+                                                && (match Handshake.connCopyPeerLeafFingerprintInto s2 (View.ofArray s61Fp2) with
+                                                    | Ok 48 -> arraysEqual s61Fp2 s61FpExp 48
+                                                    | _ -> false)
+                                            Handshake.retireConnection c2
+                                            Handshake.retireConnection s2
+                                            inner2
+                                        | _ -> false
+                                    Handshake.retirePskTicket t1
+                                    r2
+                        Handshake.retireConnection c1
+                        Handshake.retireConnection s1
+                        r
+                    | _ -> false
+                // (2) stA and stB share IDENTICAL active landmark 2 [2,4)->sub24, differing ONLY in retained landmark 1 root!
+                // Presenting a ticket from stA (landmark 1) to stB (landmark 1) MUST decline PSK and reject leafA0 with PkixMtcVerificationFailed!
+                let negOk =
+                    if not posOk then false
+                    else
+                        match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) cliMtcId None,
+                              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some authA) (toRo emptyArr) (Some store) with
+                        | Ok c1, Ok s1 ->
+                            Handshake.setConnectionNowMs c1 1000
+                            Handshake.setConnectionNowMs s1 1000
+                            let r =
+                                if not (completeHandshakePair61 c1 s1 755) then false
+                                else
+                                    match issueTicketOnConnectedPair61 c1 s1 760 with
+                                    | None -> false
+                                    | Some t1 ->
+                                        let r2 =
+                                            match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) cliMtcId (Some t1),
+                                                  Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some authB) (toRo emptyArr) (Some store) with
+                                            | Ok c2, Ok s2 ->
+                                                Handshake.setConnectionNowMs c2 2000
+                                                Handshake.setConnectionNowMs s2 2000
+                                                fillPatternInto 765 s61RndC 32
+                                                fillPatternInto 766 s61EntC 96
+                                                fillPatternInto 767 s61RndS 32
+                                                fillPatternInto 768 s61EntS 64
+                                                let inner2 =
+                                                    match Handshake.clientStartHandshakeInto c2 (toRo s61RndC) (toRo emptyArr) (View.ofArray s61EntC) (View.ofArray s61Flight1) with
+                                                    | Error _ -> false
+                                                    | Ok l1 ->
+                                                        match feedAllRecords s2 s61Flight1 l1 s61RndS s61EntS s61Flight2 s61App with
+                                                        | Error _ -> false
+                                                        | Ok (l2, _, _, _, _) when not (Handshake.connIsPskResumed s2) ->
+                                                            match feedAllRecords c2 s61Flight2 l2 s61RndS emptyMutArr s61Flight3 s61App with
+                                                            | Error _ -> false
+                                                            | Ok (l3, _, _, _, _) ->
+                                                                match feedAllRecords s2 s61Flight3 l3 s61RndS emptyMutArr s61Flight1 s61App with
+                                                                | Error (HsPkixErr PkixMtcVerificationFailed) ->
+                                                                    not (Handshake.connIsPskResumed s2)
+                                                                    && not (Handshake.connPeerCertValidated s2)
+                                                                    && Handshake.connIsRetired s2
+                                                                | _ -> false
+                                                        | _ -> false
+                                                Handshake.retireConnection c2
+                                                Handshake.retireConnection s2
+                                                inner2
+                                            | _ -> false
+                                        Handshake.retirePskTicket t1
+                                        r2
+                            Handshake.retireConnection c1
+                            Handshake.retireConnection s1
+                            r
+                        | _ -> false
+                posOk && negOk
+            | _ -> false
+    Octets.zeroize (View.ofArray anchorSk)
+    Handshake.retireServerTicketStore store
+    ok && Handshake.serverTicketStoreAllZeroed store
+
+let testMtlsPskPlantsWide64Bit61
+    (anchorsA: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (cli65Pk: int array)
+    (cli65Sk: int array)
+    (sniPq: int array) : bool =
+    let defOpts = Policy.defaultOptions
+    let p65 = mlDsaParamsOf MlDsa65Param
+    let budget = MerkleTree.defaultProofBudget ()
+    let cosigPk : int array = Array.zeroCreate p65.PublicKeyBytes
+    let cosigSk : int array = Array.zeroCreate p65.SecretKeyBytes
+    let _ = MlDsa.keygenInternal MlDsa65Param (toRo (makePattern 195 32)) (View.ofArray cosigPk) (View.ofArray cosigSk)
+    let mtcHdr : int array = [ 0x09; 0x05; (cli65Pk.Length >>> 8) &&& 255; cli65Pk.Length &&& 255 ]
+    let leaf0 = concatTwo mtcHdr cli65Pk
+    let leaf1 = asciiBytes "plants-mtls-wide64-sibling-1"
+    let h0 : int array = Array.zeroCreate 32
+    let h1 : int array = Array.zeroCreate 32
+    let root01 : int array = Array.zeroCreate 32
+    let _ = MerkleTree.hashRawLeafInto MerkleSha256 (toRo leaf0) (View.ofArray h0)
+    let _ = MerkleTree.hashRawLeafInto MerkleSha256 (toRo leaf1) (View.ofArray h1)
+    let _ = MerkleTree.hashRawNodeInto MerkleSha256 (toRo h0) (toRo h1) (View.ofArray root01)
+    let cosigName = asciiBytes "safessl-wide64-cosigner"
+    let logOrigin = asciiBytes "plants.wide64.safessl.example"
+    let cosigSig : int array = Array.zeroCreate p65.SignatureBytes
+    let cliMtcId = PlantsMtcIdentity (AlgMlDsa65, toRo leaf0, toRo cli65Sk, toRo (makePattern 196 32))
+    let store = Handshake.createServerTicketStore ()
+    let ok =
+        match MerkleTree.plantsCosignedMessageLength cosigName.Length logOrigin.Length with
+        | Error _ -> false
+        | Ok msgLen ->
+            let cosigMsg : int array = Array.zeroCreate msgLen
+            let _ = MerkleTree.encodePlantsCosignedMessageInto (toRo cosigName) 0 (toRo logOrigin) 0 2 (toRo root01) (View.ofArray cosigMsg)
+            let _ = MlDsa.signPureInternal MlDsa65Param (toRo cosigSk) (toRo cosigMsg) (toRo emptyArr) (toRo (makePattern 197 32)) (View.ofArray cosigSig)
+            let authLow = AuthPlantsStandalone (MerkleSha256, budget, toRo cosigName, toRo logOrigin, AnchorMlDsa65, toRo cosigPk, 0, 2, 0, toRo h1, toRo cosigMsg, toRo cosigSig)
+            // Identical low 32 bits (0 and 2) with high 32-bit word = 1 (4294967296 and 4294967298)!
+            // 4-byte truncation would collide with authLow; 8-byte lossless encoding MUST distinguish and decline PSK.
+            let authHigh = AuthPlantsStandalone (MerkleSha256, budget, toRo cosigName, toRo logOrigin, AnchorMlDsa65, toRo cosigPk, 4294967296, 4294967298, 0, toRo h1, toRo cosigMsg, toRo cosigSig)
+            match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) cliMtcId None,
+                  Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some authLow) (toRo emptyArr) (Some store) with
+            | Ok c1, Ok s1 ->
+                Handshake.setConnectionNowMs c1 1000
+                Handshake.setConnectionNowMs s1 1000
+                let r =
+                    if not (completeHandshakePair61 c1 s1 770) || not (Handshake.connPeerCertValidated s1) then false
+                    else
+                        match issueTicketOnConnectedPair61 c1 s1 775 with
+                        | None -> false
+                        | Some t1 ->
+                            let r2 =
+                                match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity (Some t1),
+                                      Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some authHigh) (toRo emptyArr) (Some store) with
+                                | Ok c2, Ok s2 ->
+                                    Handshake.setConnectionNowMs c2 2000
+                                    Handshake.setConnectionNowMs s2 2000
+                                    fillPatternInto 780 s61RndC 32
+                                    fillPatternInto 781 s61EntC 96
+                                    fillPatternInto 782 s61RndS 32
+                                    fillPatternInto 783 s61EntS 64
+                                    let inner2 =
+                                        match Handshake.clientStartHandshakeInto c2 (toRo s61RndC) (toRo emptyArr) (View.ofArray s61EntC) (View.ofArray s61Flight1) with
+                                        | Error _ -> false
+                                        | Ok l1 ->
+                                            match feedAllRecords s2 s61Flight1 l1 s61RndS s61EntS s61Flight2 s61App with
+                                            | Error _ -> false
+                                            | Ok (l2, _, _, _, _) when not (Handshake.connIsPskResumed s2) ->
+                                                match feedAllRecords c2 s61Flight2 l2 s61RndS emptyMutArr s61Flight3 s61App with
+                                                | Error _ -> false
+                                                | Ok (l3, _, _, _, _) ->
+                                                    match feedAllRecords s2 s61Flight3 l3 s61RndS emptyMutArr s61Flight1 s61App with
+                                                    | Error HsCertificateRequired ->
+                                                        not (Handshake.connIsPskResumed s2)
+                                                        && Handshake.connIsRetired s2
+                                                        && Handshake.connTerminalAlertCode s2 = 116
+                                                    | _ -> false
+                                            | _ -> false
+                                    Handshake.retireConnection c2
+                                    Handshake.retireConnection s2
+                                    inner2
+                                | _ -> false
+                            Handshake.retirePskTicket t1
+                            r2
+                Handshake.retireConnection c1
+                Handshake.retireConnection s1
+                r
+            | _ -> false
+    Octets.zeroize (View.ofArray cosigSk)
+    Handshake.retireServerTicketStore store
+    ok && Handshake.serverTicketStoreAllZeroed store
+
+let testMtlsPskPlantsTrustUpdateAfterCreate61
+    (anchorsA: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (cli65Pk: int array)
+    (cli65Sk: int array)
+    (sniPq: int array) : bool =
+    let defOpts = Policy.defaultOptions
+    let p65 = mlDsaParamsOf MlDsa65Param
+    let budget = MerkleTree.defaultProofBudget ()
+    let logId32 = makePattern 201 32
+    let anchorPk : int array = Array.zeroCreate p65.PublicKeyBytes
+    let anchorSk : int array = Array.zeroCreate p65.SecretKeyBytes
+    let _ = MlDsa.keygenInternal MlDsa65Param (toRo (makePattern 202 32)) (View.ofArray anchorPk) (View.ofArray anchorSk)
+    let mtcHdr : int array = [ 0x09; 0x05; (cli65Pk.Length >>> 8) &&& 255; cli65Pk.Length &&& 255 ]
+    let leaf0 = concatTwo mtcHdr cli65Pk
+    let leaf1 = asciiBytes "plants-mtls-liveupd-leaf-1"
+    let leaf2 = asciiBytes "plants-mtls-liveupd-leaf-2"
+    let leaf3 = asciiBytes "plants-mtls-liveupd-leaf-3"
+    let h0 : int array = Array.zeroCreate 32
+    let h1 : int array = Array.zeroCreate 32
+    let h2 : int array = Array.zeroCreate 32
+    let h3 : int array = Array.zeroCreate 32
+    let root01 : int array = Array.zeroCreate 32
+    let sub24 : int array = Array.zeroCreate 32
+    let newRoot4 : int array = Array.zeroCreate 32
+    let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget (toRo leaf0) (View.ofArray h0)
+    let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget (toRo leaf1) (View.ofArray h1)
+    let _ = MerkleTree.hashDomainNodeInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) (toRo h0) (toRo h1) (View.ofArray root01)
+    let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget (toRo leaf2) (View.ofArray h2)
+    let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget (toRo leaf3) (View.ofArray h3)
+    let _ = MerkleTree.hashDomainNodeInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) (toRo h2) (toRo h3) (View.ofArray sub24)
+    let _ = MerkleTree.hashDomainNodeInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) (toRo root01) (toRo sub24) (View.ofArray newRoot4)
+    let cliMtcId = PlantsMtcIdentity (AlgMlDsa65, toRo leaf0, toRo cli65Sk, toRo (makePattern 203 32))
+    let store = Handshake.createServerTicketStore ()
+    let ok =
+        match PlantsMtc.createTrustState defOpts PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget AnchorMlDsa65 (toRo anchorPk) None 1 2 (toRo root01) 1 1 0 2 (toRo root01) (toRo emptyArr) with
+        | Error _ -> false
+        | Ok stLive ->
+            let authLive = AuthPlantsLandmark (stLive, budget, MerkleSha256, toRo logId32, 1, 0, toRo h1)
+            match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) cliMtcId None,
+                  Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some authLive) (toRo emptyArr) (Some store) with
+            | Ok c1, Ok s1 ->
+                Handshake.setConnectionNowMs c1 1000
+                Handshake.setConnectionNowMs s1 1000
+                let r =
+                    if not (completeHandshakePair61 c1 s1 790) || not (Handshake.connPeerCertValidated s1) then false
+                    else
+                        match issueTicketOnConnectedPair61 c1 s1 795 with
+                        | None -> false
+                        | Some t1 ->
+                            // Create resuming server s2 BEFORE the trust update so s2's construction-time digest matches landmark 1!
+                            let r2 =
+                                match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) cliMtcId (Some t1),
+                                      Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some authLive) (toRo emptyArr) (Some store) with
+                                | Ok c2, Ok s2 ->
+                                    Handshake.setConnectionNowMs c2 2000
+                                    Handshake.setConnectionNowMs s2 2000
+                                    // Authorized trust update AFTER createServerConnection advances minAcceptedLandmarkId to 2, retiring landmark 1!
+                                    let tr154 : int array = Array.zeroCreate 154
+                                    let updSig : int array = Array.zeroCreate p65.SignatureBytes
+                                    let tuCtx = asciiBytes "fidelity.merkle.trust-update.v1"
+                                    let _ = MerkleTree.encodeCheckpointTranscriptInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) 2 4 2 2 2 4 (toRo newRoot4) (toRo sub24) (View.ofArray tr154)
+                                    let _ = MlDsa.signPureInternal MlDsa65Param (toRo anchorSk) (toRo tr154) (toRo tuCtx) (toRo (makePattern 204 32)) (View.ofArray updSig)
+                                    let updOk =
+                                        match PlantsMtc.applyCosignedTrustUpdate defOpts stLive budget 2 4 (toRo newRoot4) 2 2 2 4 (toRo sub24) (toRo sub24) (toRo root01) (toRo updSig) None with
+                                        | Ok () -> true
+                                        | Error _ -> false
+                                    fillPatternInto 800 s61RndC 32
+                                    fillPatternInto 801 s61EntC 96
+                                    fillPatternInto 802 s61RndS 32
+                                    fillPatternInto 803 s61EntS 64
+                                    let inner2 =
+                                        if not updOk then false
+                                        else
+                                            match Handshake.clientStartHandshakeInto c2 (toRo s61RndC) (toRo emptyArr) (View.ofArray s61EntC) (View.ofArray s61Flight1) with
+                                            | Error _ -> false
+                                            | Ok l1 ->
+                                                let chRo = View.slice 0 (l1 - 1) (toRo s61Flight1)
+                                                let resumedSizedOut : int array = Array.zeroCreate 1500
+                                                // Pre-decrypt serverExactFlightBytesForCh MUST see live trust update -> HsOutputBufferTooSmall without retiring s2
+                                                match Handshake.processIncomingRecordInto s2 chRo (toRo s61RndS) (View.ofArray s61EntS) (View.ofArray resumedSizedOut) (View.ofArray s61App) with
+                                                | Error HsOutputBufferTooSmall when not (Handshake.connIsRetired s2) ->
+                                                    fillPatternInto 804 s61EntS 64
+                                                    match Handshake.processIncomingRecordInto s2 chRo (toRo s61RndS) (View.ofArray s61EntS) (View.ofArray s61Flight2) (View.ofArray s61App) with
+                                                    | Ok st when st.OutFlightLength > 1500 && not (Handshake.connIsPskResumed s2) ->
+                                                        match feedAllRecords c2 s61Flight2 st.OutFlightLength s61RndS emptyMutArr s61Flight3 s61App with
+                                                        | Ok (l3, _, _, _, _) ->
+                                                            match feedAllRecords s2 s61Flight3 l3 s61RndS emptyMutArr s61Flight1 s61App with
+                                                            | Error (HsPkixErr PkixMtcVerificationFailed) ->
+                                                                not (Handshake.connIsPskResumed s2) && Handshake.connIsRetired s2
+                                                            | _ -> false
+                                                        | Error _ -> false
+                                                    | _ -> false
+                                                | _ -> false
+                                    Handshake.retireConnection c2
+                                    Handshake.retireConnection s2
+                                    inner2
+                                | _ -> false
+                            Handshake.retirePskTicket t1
+                            r2
+                Handshake.retireConnection c1
+                Handshake.retireConnection s1
+                r
+            | _ -> false
+    Octets.zeroize (View.ofArray anchorSk)
+    Handshake.retireServerTicketStore store
+    ok && Handshake.serverTicketStoreAllZeroed store
+
+let testMtlsPskPlantsDistinctAnchorKeysPair61
+    (anchorsA: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (cliMtcId: LocalIdentity)
+    (sniPq: int array)
+    (auth1: PeerAuthMode)
+    (auth2: PeerAuthMode)
+    (seed: int) : bool =
+    let defOpts = Policy.defaultOptions
+    let store = Handshake.createServerTicketStore ()
+    let ok =
+        match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) cliMtcId None,
+              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some auth1) (toRo emptyArr) (Some store) with
+        | Ok c1, Ok s1 ->
+            Handshake.setConnectionNowMs c1 1000
+            Handshake.setConnectionNowMs s1 1000
+            let r =
+                if not (completeHandshakePair61 c1 s1 seed) || not (Handshake.connPeerCertValidated s1) then false
+                else
+                    match issueTicketOnConnectedPair61 c1 s1 (seed + 5) with
+                    | None -> false
+                    | Some t1 ->
+                        let r2 =
+                            match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity (Some t1),
+                                  Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some auth2) (toRo emptyArr) (Some store) with
+                            | Ok c2, Ok s2 ->
+                                Handshake.setConnectionNowMs c2 2000
+                                Handshake.setConnectionNowMs s2 2000
+                                fillPatternInto (seed + 10) s61RndC 32
+                                fillPatternInto (seed + 11) s61EntC 96
+                                fillPatternInto (seed + 12) s61RndS 32
+                                fillPatternInto (seed + 13) s61EntS 64
+                                let inner2 =
+                                    match Handshake.clientStartHandshakeInto c2 (toRo s61RndC) (toRo emptyArr) (View.ofArray s61EntC) (View.ofArray s61Flight1) with
+                                    | Error _ -> false
+                                    | Ok l1 ->
+                                        match feedAllRecords s2 s61Flight1 l1 s61RndS s61EntS s61Flight2 s61App with
+                                        | Error _ -> false
+                                        | Ok (l2, _, _, _, _) when not (Handshake.connIsPskResumed s2) ->
+                                            match feedAllRecords c2 s61Flight2 l2 s61RndS emptyMutArr s61Flight3 s61App with
+                                            | Error _ -> false
+                                            | Ok (l3, _, _, _, _) ->
+                                                match feedAllRecords s2 s61Flight3 l3 s61RndS emptyMutArr s61Flight1 s61App with
+                                                | Error HsCertificateRequired ->
+                                                    not (Handshake.connIsPskResumed s2)
+                                                    && Handshake.connIsRetired s2
+                                                    && Handshake.connTerminalAlertCode s2 = 116
+                                                | _ -> false
+                                        | _ -> false
+                                Handshake.retireConnection c2
+                                Handshake.retireConnection s2
+                                inner2
+                            | _ -> false
+                        Handshake.retirePskTicket t1
+                        r2
+            Handshake.retireConnection c1
+            Handshake.retireConnection s1
+            r
+        | _ -> false
+    Handshake.retireServerTicketStore store
+    ok && Handshake.serverTicketStoreAllZeroed store
+
+let testMtlsPskPlantsDistinctAnchorKeys61
+    (anchorsA: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (cli65Pk: int array)
+    (cli65Sk: int array)
+    (sniPq: int array) : bool =
+    let defOpts = Policy.defaultOptions
+    let p65 = mlDsaParamsOf MlDsa65Param
+    let slh128f = slhDsaParamsOf SlhDsaSha2_128f
+    let budget = MerkleTree.defaultProofBudget ()
+    let logId32 = makePattern 210 32
+    let anchorPk1 : int array = Array.zeroCreate p65.PublicKeyBytes
+    let anchorSk1 : int array = Array.zeroCreate p65.SecretKeyBytes
+    let anchorPk2 : int array = Array.zeroCreate p65.PublicKeyBytes
+    let anchorSk2 : int array = Array.zeroCreate p65.SecretKeyBytes
+    let _ = MlDsa.keygenInternal MlDsa65Param (toRo (makePattern 211 32)) (View.ofArray anchorPk1) (View.ofArray anchorSk1)
+    let _ = MlDsa.keygenInternal MlDsa65Param (toRo (makePattern 212 32)) (View.ofArray anchorPk2) (View.ofArray anchorSk2)
+    let slhPk1 : int array = Array.zeroCreate slh128f.PublicKeyBytes
+    let slhSk1 : int array = Array.zeroCreate slh128f.SecretKeyBytes
+    let slhPk2 : int array = Array.zeroCreate slh128f.PublicKeyBytes
+    let slhSk2 : int array = Array.zeroCreate slh128f.SecretKeyBytes
+    let _ = SlhDsa.keygenInternal SlhDsaSha2_128f (toRo (makePattern 213 slh128f.N)) (toRo (makePattern 214 slh128f.N)) (toRo (makePattern 215 slh128f.N)) (View.ofArray slhPk1) (View.ofArray slhSk1)
+    let _ = SlhDsa.keygenInternal SlhDsaSha2_128f (toRo (makePattern 216 slh128f.N)) (toRo (makePattern 217 slh128f.N)) (toRo (makePattern 218 slh128f.N)) (View.ofArray slhPk2) (View.ofArray slhSk2)
+    let mtcHdr : int array = [ 0x09; 0x05; (cli65Pk.Length >>> 8) &&& 255; cli65Pk.Length &&& 255 ]
+    let leaf0 = concatTwo mtcHdr cli65Pk
+    let leaf1 = asciiBytes "plants-mtls-anchorkey-leaf-1"
+    let h0 : int array = Array.zeroCreate 32
+    let h1 : int array = Array.zeroCreate 32
+    let root01 : int array = Array.zeroCreate 32
+    let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget (toRo leaf0) (View.ofArray h0)
+    let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget (toRo leaf1) (View.ofArray h1)
+    let _ = MerkleTree.hashDomainNodeInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) (toRo h0) (toRo h1) (View.ofArray root01)
+    let cliMtcId = PlantsMtcIdentity (AlgMlDsa65, toRo leaf0, toRo cli65Sk, toRo (makePattern 219 32))
+    // Four trust states sharing IDENTICAL logId32, epoch, treeSize, root01, landmarkId=1, anchorAlg=ML-DSA-65, HasBoundCosigner=true:
+    //   stBase vs stDiffPrimPk: differs ONLY in primaryAnchorPk
+    //   stBase vs stDiffCosPk:  differs ONLY in cosignerPk
+    //   stBase vs stDiffCosSet: differs ONLY in cosigner SlhDsaParameterSet (128f vs 128s, same 32B PK)
+    let ok =
+        match PlantsMtc.createTrustState defOpts PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget AnchorMlDsa65 (toRo anchorPk1) (Some (SlhDsaSha2_128f, toRo slhPk1)) 1 2 (toRo root01) 1 1 0 2 (toRo root01) (toRo emptyArr),
+              PlantsMtc.createTrustState defOpts PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget AnchorMlDsa65 (toRo anchorPk2) (Some (SlhDsaSha2_128f, toRo slhPk1)) 1 2 (toRo root01) 1 1 0 2 (toRo root01) (toRo emptyArr),
+              PlantsMtc.createTrustState defOpts PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget AnchorMlDsa65 (toRo anchorPk1) (Some (SlhDsaSha2_128f, toRo slhPk2)) 1 2 (toRo root01) 1 1 0 2 (toRo root01) (toRo emptyArr),
+              PlantsMtc.createTrustState defOpts PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget AnchorMlDsa65 (toRo anchorPk1) (Some (SlhDsaSha2_128s, toRo slhPk1)) 1 2 (toRo root01) 1 1 0 2 (toRo root01) (toRo emptyArr) with
+        | Ok stBase, Ok stDiffPrimPk, Ok stDiffCosPk, Ok stDiffCosSet ->
+            let aBase = AuthPlantsLandmark (stBase, budget, MerkleSha256, toRo logId32, 1, 0, toRo h1)
+            let aPrim = AuthPlantsLandmark (stDiffPrimPk, budget, MerkleSha256, toRo logId32, 1, 0, toRo h1)
+            let aCosPk = AuthPlantsLandmark (stDiffCosPk, budget, MerkleSha256, toRo logId32, 1, 0, toRo h1)
+            let aCosSet = AuthPlantsLandmark (stDiffCosSet, budget, MerkleSha256, toRo logId32, 1, 0, toRo h1)
+            testMtlsPskPlantsDistinctAnchorKeysPair61 anchorsA srv65Id cliMtcId sniPq aBase aPrim 810
+            && testMtlsPskPlantsDistinctAnchorKeysPair61 anchorsA srv65Id cliMtcId sniPq aBase aCosPk 825
+            && testMtlsPskPlantsDistinctAnchorKeysPair61 anchorsA srv65Id cliMtcId sniPq aBase aCosSet 840
+        | _ -> false
+    Octets.zeroize (View.ofArray anchorSk1)
+    Octets.zeroize (View.ofArray anchorSk2)
+    Octets.zeroize (View.ofArray slhSk1)
+    Octets.zeroize (View.ofArray slhSk2)
+    ok
+
+let testMtlsPskPlantsChainedResumeAfterUpdate61
+    (anchorsA: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (cli65Pk: int array)
+    (cli65Sk: int array)
+    (sniPq: int array) : bool =
+    let defOpts = Policy.defaultOptions
+    let p65 = mlDsaParamsOf MlDsa65Param
+    let budget = MerkleTree.defaultProofBudget ()
+    let logId32 = makePattern 221 32
+    let anchorPk : int array = Array.zeroCreate p65.PublicKeyBytes
+    let anchorSk : int array = Array.zeroCreate p65.SecretKeyBytes
+    let _ = MlDsa.keygenInternal MlDsa65Param (toRo (makePattern 222 32)) (View.ofArray anchorPk) (View.ofArray anchorSk)
+    let mtcHdr : int array = [ 0x09; 0x05; (cli65Pk.Length >>> 8) &&& 255; cli65Pk.Length &&& 255 ]
+    let leaf0 = concatTwo mtcHdr cli65Pk
+    let leaf1 = asciiBytes "plants-mtls-chained-upd-1"
+    let leaf2 = asciiBytes "plants-mtls-chained-upd-2"
+    let leaf3 = asciiBytes "plants-mtls-chained-upd-3"
+    let h0 : int array = Array.zeroCreate 32
+    let h1 : int array = Array.zeroCreate 32
+    let h2 : int array = Array.zeroCreate 32
+    let h3 : int array = Array.zeroCreate 32
+    let root01 : int array = Array.zeroCreate 32
+    let sub24 : int array = Array.zeroCreate 32
+    let newRoot4 : int array = Array.zeroCreate 32
+    let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget (toRo leaf0) (View.ofArray h0)
+    let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget (toRo leaf1) (View.ofArray h1)
+    let _ = MerkleTree.hashDomainNodeInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) (toRo h0) (toRo h1) (View.ofArray root01)
+    let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget (toRo leaf2) (View.ofArray h2)
+    let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget (toRo leaf3) (View.ofArray h3)
+    let _ = MerkleTree.hashDomainNodeInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) (toRo h2) (toRo h3) (View.ofArray sub24)
+    let _ = MerkleTree.hashDomainNodeInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) (toRo root01) (toRo sub24) (View.ofArray newRoot4)
+    let expFpOk =
+        match Sha384.sha384Into (toRo leaf0) (View.ofArray s61FpExp) with
+        | Ok () -> not (isAllZero s61FpExp)
+        | Error _ -> false
+    let cliMtcId = PlantsMtcIdentity (AlgMlDsa65, toRo leaf0, toRo cli65Sk, toRo (makePattern 223 32))
+    let store = Handshake.createServerTicketStore ()
+    let ok =
+        if not expFpOk then false
+        else
+            match PlantsMtc.createTrustState defOpts PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget AnchorMlDsa65 (toRo anchorPk) None 1 2 (toRo root01) 1 1 0 2 (toRo root01) (toRo emptyArr),
+                  PlantsMtc.createTrustState defOpts PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget AnchorMlDsa65 (toRo anchorPk) None 1 2 (toRo root01) 1 1 0 2 (toRo root01) (toRo emptyArr) with
+            | Ok stLive, Ok stEpoch1Only ->
+                let authLive = AuthPlantsLandmark (stLive, budget, MerkleSha256, toRo logId32, 1, 0, toRo h1)
+                let authEpoch1 = AuthPlantsLandmark (stEpoch1Only, budget, MerkleSha256, toRo logId32, 1, 0, toRo h1)
+                // Create s2 BEFORE the trust update so s2 caches epoch-1 digest D1 at construction time!
+                match Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some authLive) (toRo emptyArr) (Some store) with
+                | Error _ -> false
+                | Ok s2 ->
+                    Handshake.setConnectionNowMs s2 2000
+                    // Advance stLive to epoch 2, landmark 2 [2,4) while retaining landmark 1 (minAcceptedLandmarkId = 1 -> live digest D2)
+                    let tr154 : int array = Array.zeroCreate 154
+                    let updSig : int array = Array.zeroCreate p65.SignatureBytes
+                    let tuCtx = asciiBytes "fidelity.merkle.trust-update.v1"
+                    let _ = MerkleTree.encodeCheckpointTranscriptInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) 2 4 2 1 2 4 (toRo newRoot4) (toRo sub24) (View.ofArray tr154)
+                    let _ = MlDsa.signPureInternal MlDsa65Param (toRo anchorSk) (toRo tr154) (toRo tuCtx) (toRo (makePattern 224 32)) (View.ofArray updSig)
+                    let updOk =
+                        match PlantsMtc.applyCosignedTrustUpdate defOpts stLive budget 2 4 (toRo newRoot4) 2 1 2 4 (toRo sub24) (toRo sub24) (toRo root01) (toRo updSig) None with
+                        | Ok () -> true
+                        | Error _ -> false
+                    let r =
+                        if not updOk then false
+                        else
+                            // Full mTLS on s1 under updated stLive (D2) -> issues ticket t1 bound to D2
+                            match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) cliMtcId None,
+                                  Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some authLive) (toRo emptyArr) (Some store) with
+                            | Ok c1, Ok s1 ->
+                                Handshake.setConnectionNowMs c1 1000
+                                Handshake.setConnectionNowMs s1 1000
+                                let r1 =
+                                    if not (completeHandshakePair61 c1 s1 850) || not (Handshake.connPeerCertValidated s1) then false
+                                    else
+                                        match issueTicketOnConnectedPair61 c1 s1 855 with
+                                        | None -> false
+                                        | Some t1 ->
+                                            // Resume t1 (D2) on pre-created s2 (constructed at D1, live D2): MUST admit AND sync s2's digest to D2!
+                                            let r2 =
+                                                match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity (Some t1) with
+                                                | Error _ -> false
+                                                | Ok c2 ->
+                                                    Handshake.setConnectionNowMs c2 2000
+                                                    let inner2 =
+                                                        if not (completeHandshakePair61 c2 s2 860) then false
+                                                        elif not (Handshake.connIsPskResumed c2 && Handshake.connIsPskResumed s2 && Handshake.connPeerCertValidated s2 && Handshake.connHasPeerLeafFingerprint s2) then false
+                                                        else
+                                                            // Issue chained tickets t2 and t3 from resumed s2: BOTH MUST carry updated D2, never stale D1!
+                                                            match issueTicketOnConnectedPair61 c2 s2 865,
+                                                                  issueTicketOnConnectedPair61 c2 s2 870 with
+                                                            | Some t2, Some t3 ->
+                                                                // Positive: t2 resumes on s3 (live D2) and restores PeerCertValidated + exact leaf0 fingerprint
+                                                                let pos3 =
+                                                                    match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity (Some t2),
+                                                                          Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some authLive) (toRo emptyArr) (Some store) with
+                                                                    | Ok c3, Ok s3 ->
+                                                                        Handshake.setConnectionNowMs c3 3000
+                                                                        Handshake.setConnectionNowMs s3 3000
+                                                                        let ok3 =
+                                                                            completeHandshakePair61 c3 s3 875
+                                                                            && Handshake.connIsPskResumed c3
+                                                                            && Handshake.connIsPskResumed s3
+                                                                            && Handshake.connPeerCertValidated s3
+                                                                            && Handshake.connHasPeerLeafFingerprint s3
+                                                                            && (match Handshake.connCopyPeerLeafFingerprintInto s3 (View.ofArray s61Fp3) with
+                                                                                | Ok 48 -> arraysEqual s61Fp3 s61FpExp 48
+                                                                                | _ -> false)
+                                                                        Handshake.retireConnection c3
+                                                                        Handshake.retireConnection s3
+                                                                        ok3
+                                                                    | _ -> false
+                                                                // Negative contrast: t3 (bound to D2) MUST be declined on an epoch-1-only server (D1)
+                                                                let neg4 =
+                                                                    if not pos3 then false
+                                                                    else
+                                                                        match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity (Some t3),
+                                                                              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some authEpoch1) (toRo emptyArr) (Some store) with
+                                                                        | Ok c4, Ok s4 ->
+                                                                            Handshake.setConnectionNowMs c4 3000
+                                                                            Handshake.setConnectionNowMs s4 3000
+                                                                            fillPatternInto 880 s61RndC 32
+                                                                            fillPatternInto 881 s61EntC 96
+                                                                            fillPatternInto 882 s61RndS 32
+                                                                            fillPatternInto 883 s61EntS 64
+                                                                            let ok4 =
+                                                                                match Handshake.clientStartHandshakeInto c4 (toRo s61RndC) (toRo emptyArr) (View.ofArray s61EntC) (View.ofArray s61Flight1) with
+                                                                                | Ok l1 ->
+                                                                                    match feedAllRecords s4 s61Flight1 l1 s61RndS s61EntS s61Flight2 s61App with
+                                                                                    | Ok (l2, _, _, _, _) when not (Handshake.connIsPskResumed s4) ->
+                                                                                        match feedAllRecords c4 s61Flight2 l2 s61RndS emptyMutArr s61Flight3 s61App with
+                                                                                        | Ok (l3, _, _, _, _) ->
+                                                                                            match feedAllRecords s4 s61Flight3 l3 s61RndS emptyMutArr s61Flight1 s61App with
+                                                                                            | Error HsCertificateRequired -> Handshake.connIsRetired s4 && Handshake.connTerminalAlertCode s4 = 116
+                                                                                            | _ -> false
+                                                                                        | Error _ -> false
+                                                                                    | _ -> false
+                                                                                | Error _ -> false
+                                                                            Handshake.retireConnection c4
+                                                                            Handshake.retireConnection s4
+                                                                            ok4
+                                                                        | _ -> false
+                                                                Handshake.retirePskTicket t2
+                                                                Handshake.retirePskTicket t3
+                                                                pos3 && neg4
+                                                            | Some t2, None -> Handshake.retirePskTicket t2; false
+                                                            | None, Some t3 -> Handshake.retirePskTicket t3; false
+                                                            | None, None -> false
+                                                    Handshake.retireConnection c2
+                                                    inner2
+                                            Handshake.retirePskTicket t1
+                                            r2
+                                Handshake.retireConnection c1
+                                Handshake.retireConnection s1
+                                r1
+                            | _ -> false
+                    Handshake.retireConnection s2
+                    r
+            | _ -> false
+    Octets.zeroize (View.ofArray anchorSk)
+    Handshake.retireServerTicketStore store
+    ok && Handshake.serverTicketStoreAllZeroed store
+
+let testMtlsPskPlantsOptionalEmptyCertUpdate61
+    (anchorsA: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (cli65Pk: int array)
+    (sniPq: int array) : bool =
+    let defOpts = Policy.defaultOptions
+    let p65 = mlDsaParamsOf MlDsa65Param
+    let budget = MerkleTree.defaultProofBudget ()
+    let logId32 = makePattern 231 32
+    let anchorPk : int array = Array.zeroCreate p65.PublicKeyBytes
+    let anchorSk : int array = Array.zeroCreate p65.SecretKeyBytes
+    let _ = MlDsa.keygenInternal MlDsa65Param (toRo (makePattern 232 32)) (View.ofArray anchorPk) (View.ofArray anchorSk)
+    let mtcHdr : int array = [ 0x09; 0x05; (cli65Pk.Length >>> 8) &&& 255; cli65Pk.Length &&& 255 ]
+    let leaf0 = concatTwo mtcHdr cli65Pk
+    let leaf1 = asciiBytes "plants-mtls-opt-upd-1"
+    let leaf2 = asciiBytes "plants-mtls-opt-upd-2"
+    let leaf3 = asciiBytes "plants-mtls-opt-upd-3"
+    let h0 : int array = Array.zeroCreate 32
+    let h1 : int array = Array.zeroCreate 32
+    let h2 : int array = Array.zeroCreate 32
+    let h3 : int array = Array.zeroCreate 32
+    let root01 : int array = Array.zeroCreate 32
+    let sub24 : int array = Array.zeroCreate 32
+    let newRoot4 : int array = Array.zeroCreate 32
+    let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget (toRo leaf0) (View.ofArray h0)
+    let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget (toRo leaf1) (View.ofArray h1)
+    let _ = MerkleTree.hashDomainNodeInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) (toRo h0) (toRo h1) (View.ofArray root01)
+    let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget (toRo leaf2) (View.ofArray h2)
+    let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget (toRo leaf3) (View.ofArray h3)
+    let _ = MerkleTree.hashDomainNodeInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) (toRo h2) (toRo h3) (View.ofArray sub24)
+    let _ = MerkleTree.hashDomainNodeInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) (toRo root01) (toRo sub24) (View.ofArray newRoot4)
+    let store = Handshake.createServerTicketStore ()
+    let ok =
+        match PlantsMtc.createTrustState defOpts PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget AnchorMlDsa65 (toRo anchorPk) None 1 2 (toRo root01) 1 1 0 2 (toRo root01) (toRo emptyArr),
+              PlantsMtc.createTrustState defOpts PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget AnchorMlDsa65 (toRo anchorPk) None 1 2 (toRo root01) 1 1 0 2 (toRo root01) (toRo emptyArr) with
+        | Ok stLive, Ok stEpoch1Only ->
+            let authLive = AuthPlantsLandmark (stLive, budget, MerkleSha256, toRo logId32, 1, 0, toRo h1)
+            let authEpoch1 = AuthPlantsLandmark (stEpoch1Only, budget, MerkleSha256, toRo logId32, 1, 0, toRo h1)
+            // Create ClientAuthOptional server s1 BEFORE trust update so s1 caches epoch-1 digest D1 at construction!
+            match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity None,
+                  Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthOptional (toRo emptyArr) (toRo s61Sigs) (Some authLive) (toRo emptyArr) (Some store) with
+            | Ok c1, Ok s1 ->
+                Handshake.setConnectionNowMs c1 1000
+                Handshake.setConnectionNowMs s1 1000
+                // Advance stLive to epoch 2, landmark 2 [2,4) retaining landmark 1 -> live digest D2
+                let tr154 : int array = Array.zeroCreate 154
+                let updSig : int array = Array.zeroCreate p65.SignatureBytes
+                let tuCtx = asciiBytes "fidelity.merkle.trust-update.v1"
+                let _ = MerkleTree.encodeCheckpointTranscriptInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) 2 4 2 1 2 4 (toRo newRoot4) (toRo sub24) (View.ofArray tr154)
+                let _ = MlDsa.signPureInternal MlDsa65Param (toRo anchorSk) (toRo tr154) (toRo tuCtx) (toRo (makePattern 233 32)) (View.ofArray updSig)
+                let updOk =
+                    match PlantsMtc.applyCosignedTrustUpdate defOpts stLive budget 2 4 (toRo newRoot4) 2 1 2 4 (toRo sub24) (toRo sub24) (toRo root01) (toRo updSig) None with
+                    | Ok () -> true
+                    | Error _ -> false
+                let r =
+                    if not updOk then false
+                    elif not (completeHandshakePair61 c1 s1 890) || Handshake.connPeerCertValidated s1 then false
+                    else
+                        // Empty-cert ClientAuthOptional handshake refreshed s1's digest from D1 -> D2 before ticket issuance
+                        match issueTicketOnConnectedPair61 c1 s1 895,
+                              issueTicketOnConnectedPair61 c1 s1 900 with
+                        | Some t1, Some t2 ->
+                            // Positive: t1 (bound to D2, unauthenticated) resumes on ClientAuthOptional with live D2 without authenticated identity
+                            let posOk =
+                                match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity (Some t1),
+                                      Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthOptional (toRo emptyArr) (toRo s61Sigs) (Some authLive) (toRo emptyArr) (Some store) with
+                                | Ok c2, Ok s2 ->
+                                    Handshake.setConnectionNowMs c2 2000
+                                    Handshake.setConnectionNowMs s2 2000
+                                    let ok2 =
+                                        completeHandshakePair61 c2 s2 905
+                                        && Handshake.connIsPskResumed c2
+                                        && Handshake.connIsPskResumed s2
+                                        && not (Handshake.connPeerCertValidated s2)
+                                        && not (Handshake.connHasPeerLeafFingerprint s2)
+                                    Handshake.retireConnection c2
+                                    Handshake.retireConnection s2
+                                    ok2
+                                | _ -> false
+                            // Negative contrast: t2 (bound to D2) presented to epoch-1-only ClientAuthOptional (D1) MUST decline PSK and run full handshake
+                            let negOk =
+                                if not posOk then false
+                                else
+                                    match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity (Some t2),
+                                          Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthOptional (toRo emptyArr) (toRo s61Sigs) (Some authEpoch1) (toRo emptyArr) (Some store) with
+                                    | Ok c3, Ok s3 ->
+                                        Handshake.setConnectionNowMs c3 2000
+                                        Handshake.setConnectionNowMs s3 2000
+                                        let ok3 =
+                                            completeHandshakePair61 c3 s3 910
+                                            && not (Handshake.connIsPskResumed c3)
+                                            && not (Handshake.connIsPskResumed s3)
+                                            && not (Handshake.connPeerCertValidated s3)
+                                            && not (Handshake.connHasPeerLeafFingerprint s3)
+                                        Handshake.retireConnection c3
+                                        Handshake.retireConnection s3
+                                        ok3
+                                    | _ -> false
+                            Handshake.retirePskTicket t1
+                            Handshake.retirePskTicket t2
+                            posOk && negOk
+                        | Some t1, None -> Handshake.retirePskTicket t1; false
+                        | None, Some t2 -> Handshake.retirePskTicket t2; false
+                        | None, None -> false
+                Handshake.retireConnection c1
+                Handshake.retireConnection s1
+                r
+            | _ -> false
+        | _ -> false
+    Octets.zeroize (View.ofArray anchorSk)
+    Handshake.retireServerTicketStore store
+    ok && Handshake.serverTicketStoreAllZeroed store
+
+let testMtlsPskX509AnchorRotationSnapshot61
+    (anchorsA: ParsedCertificate array)
+    (anchorsB: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (cliAId: LocalIdentity)
+    (cliBId: LocalIdentity)
+    (sniPq: int array) : bool =
+    let defOpts = Policy.defaultOptions
+    let store = Handshake.createServerTicketStore ()
+    // Caller-owned mutable trust-anchor array: initially CA A, mutated to CA B AFTER createServerConnection!
+    let anchorsMut : ParsedCertificate array = Array.create 1 anchorsA.[0]
+    let rejectMutatedBOk =
+        match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) cliBId None,
+              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some (AuthX509AllowEmptyHost (anchorsMut, tNow))) (toRo emptyArr) (Some store) with
+        | Ok cB, Ok s1 ->
+            Handshake.setConnectionNowMs cB 1000
+            Handshake.setConnectionNowMs s1 1000
+            // Mutate caller's anchor array from CA A -> CA B AFTER createServerConnection!
+            anchorsMut.[0] <- anchorsB.[0]
+            fillPatternInto 920 s61RndC 32
+            fillPatternInto 921 s61EntC 96
+            fillPatternInto 922 s61RndS 32
+            fillPatternInto 923 s61EntS 64
+            let r =
+                match Handshake.clientStartHandshakeInto cB (toRo s61RndC) (toRo emptyArr) (View.ofArray s61EntC) (View.ofArray s61Flight1) with
+                | Ok l1 ->
+                    match feedAllRecords s1 s61Flight1 l1 s61RndS s61EntS s61Flight2 s61App with
+                    | Ok (l2, _, _, _, _) ->
+                        match feedAllRecords cB s61Flight2 l2 s61RndS emptyMutArr s61Flight3 s61App with
+                        | Ok (l3, _, _, _, _) ->
+                            // s1 MUST reject cliBId against its snapshotted CA A with PkixUntrustedRoot (alert 48)!
+                            match feedAllRecords s1 s61Flight3 l3 s61RndS emptyMutArr s61Flight1 s61App with
+                            | Error (HsPkixErr PkixUntrustedRoot) ->
+                                Handshake.connIsRetired s1 && Handshake.connTerminalAlertCode s1 = 48
+                            | _ -> false
+                        | Error _ -> false
+                    | Error _ -> false
+                | Error _ -> false
+            Handshake.retireConnection cB
+            Handshake.retireConnection s1
+            r
+        | _ -> false
+    // Also verify AuthX509 targetHost snapshot & CA A authentication/resumption remain consistent after mutating caller array to CA B
+    anchorsMut.[0] <- anchorsA.[0]
+    let hostMut = asciiBytes "client.safessl.example"
+    let acceptSnapAOk =
+        if not rejectMutatedBOk then false
+        else
+            match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) cliAId None,
+                  Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some (AuthX509 (anchorsMut, tNow, toRo hostMut))) (toRo emptyArr) (Some store) with
+            | Ok cA, Ok sA ->
+                Handshake.setConnectionNowMs cA 1000
+                Handshake.setConnectionNowMs sA 1000
+                // Mutate BOTH caller's anchor array (CA A -> CA B) and caller's targetHost buffer AFTER createServerConnection!
+                anchorsMut.[0] <- anchorsB.[0]
+                hostMut.[0] <- 0x78
+                let r =
+                    if not (completeHandshakePair61 cA sA 930) || not (Handshake.connPeerCertValidated sA) then false
+                    else
+                        match issueTicketOnConnectedPair61 cA sA 935 with
+                        | None -> false
+                        | Some tA ->
+                            let hostOrig = asciiBytes "client.safessl.example"
+                            let resA =
+                                match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity (Some tA),
+                                      Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some (AuthX509 (anchorsA, tNow, toRo hostOrig))) (toRo emptyArr) (Some store) with
+                                | Ok c2, Ok s2 ->
+                                    Handshake.setConnectionNowMs c2 2000
+                                    Handshake.setConnectionNowMs s2 2000
+                                    let ok2 =
+                                        completeHandshakePair61 c2 s2 940
+                                        && Handshake.connIsPskResumed c2
+                                        && Handshake.connIsPskResumed s2
+                                        && Handshake.connPeerCertValidated s2
+                                    Handshake.retireConnection c2
+                                    Handshake.retireConnection s2
+                                    ok2
+                                | _ -> false
+                            Handshake.retirePskTicket tA
+                            resA
+                Handshake.retireConnection cA
+                Handshake.retireConnection sA
+                r
+            | _ -> false
+    Handshake.retireServerTicketStore store
+    rejectMutatedBOk && acceptSnapAOk && Handshake.serverTicketStoreAllZeroed store
+
+let testMtlsPskInvalidOctetPeerAuthRejected61
+    (anchorsA: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (cli65Pk: int array) : bool =
+    let defOpts = Policy.defaultOptions
+    let p65 = mlDsaParamsOf MlDsa65Param
+    let budget = MerkleTree.defaultProofBudget ()
+    // 1. AuthX509 targetHost with out-of-range octet 0x163 (256 + 'c') that &&& 255 would silently mask to 'c'
+    let badHost = asciiBytes "client.safessl.example"
+    badHost.[0] <- badHost.[0] + 256
+    let x509BadOk =
+        match Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some (AuthX509 (anchorsA, tNow, toRo badHost))) (toRo emptyArr) None with
+        | Error HsInvalidConfig -> true
+        | Ok s -> Handshake.retireConnection s; false
+        | Error _ -> false
+    // 2. AuthPlantsStandalone with out-of-range octet (+256) in expected cosigner name
+    let badName = asciiBytes "safessl-bad-octet"
+    badName.[0] <- badName.[0] + 256
+    let okOrigin = asciiBytes "plants.bad.safessl.example"
+    let dummyPk : int array = Array.zeroCreate p65.PublicKeyBytes
+    let dummy32 = makePattern 240 32
+    let standaloneBadOk =
+        match Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some (AuthPlantsStandalone (MerkleSha256, budget, toRo badName, toRo okOrigin, AnchorMlDsa65, toRo dummyPk, 0, 2, 0, toRo dummy32, toRo dummy32, toRo dummy32))) (toRo emptyArr) None with
+        | Error HsInvalidConfig -> true
+        | Ok s -> Handshake.retireConnection s; false
+        | Error _ -> false
+    // 3. AuthPlantsLandmark with negative octet (-1) in logId32
+    let anchorPk : int array = Array.zeroCreate p65.PublicKeyBytes
+    let anchorSk : int array = Array.zeroCreate p65.SecretKeyBytes
+    let _ = MlDsa.keygenInternal MlDsa65Param (toRo (makePattern 241 32)) (View.ofArray anchorPk) (View.ofArray anchorSk)
+    let logId32 = makePattern 242 32
+    let mtcHdr : int array = [ 0x09; 0x05; (cli65Pk.Length >>> 8) &&& 255; cli65Pk.Length &&& 255 ]
+    let leaf0 = concatTwo mtcHdr cli65Pk
+    let leaf1 = asciiBytes "plants-mtls-badoctet-1"
+    let h0 : int array = Array.zeroCreate 32
+    let h1 : int array = Array.zeroCreate 32
+    let root01 : int array = Array.zeroCreate 32
+    let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget (toRo leaf0) (View.ofArray h0)
+    let _ = MerkleTree.hashDomainLeafInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget (toRo leaf1) (View.ofArray h1)
+    let _ = MerkleTree.hashDomainNodeInto PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) (toRo h0) (toRo h1) (View.ofArray root01)
+    let badLogId = makePattern 242 32
+    badLogId.[0] <- -1
+    let landmarkBadOk =
+        match PlantsMtc.createTrustState defOpts PlantsMtcLandmarkRelative MerkleSha256 (toRo logId32) budget AnchorMlDsa65 (toRo anchorPk) None 1 2 (toRo root01) 1 1 0 2 (toRo root01) (toRo emptyArr) with
+        | Error _ -> false
+        | Ok st ->
+            match Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some (AuthPlantsLandmark (st, budget, MerkleSha256, toRo badLogId, 1, 0, toRo h1))) (toRo emptyArr) None with
+            | Error HsInvalidConfig -> true
+            | Ok s -> Handshake.retireConnection s; false
+            | Error _ -> false
+    // 4. Positive contrast: valid octets in AuthX509 succeed cleanly
+    let goodHost = asciiBytes "client.safessl.example"
+    let x509GoodOk =
+        match Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some (AuthX509 (anchorsA, tNow, toRo goodHost))) (toRo emptyArr) None with
+        | Ok s -> Handshake.retireConnection s; true
+        | Error _ -> false
+    Octets.zeroize (View.ofArray anchorSk)
+    x509BadOk && standaloneBadOk && landmarkBadOk && x509GoodOk
+
+let runMtlsTicketProvenanceControls61
+    (tc: TestCounts)
+    (anchorsA: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (cli65Id: LocalIdentity)
+    (cli65Pk: int array)
+    (cli65Sk: int array)
+    (sniPq: int array)
+    (cli65Der: int array) : unit =
+    let p87 = mlDsaParamsOf MlDsa87Param
+    let caBPk : int array = Array.zeroCreate p87.PublicKeyBytes
+    let caBSk : int array = Array.zeroCreate p87.SecretKeyBytes
+    let _ = MlDsa.keygenInternal MlDsa87Param (toRo (makePattern 81 32)) (View.ofArray caBPk) (View.ofArray caBSk)
+    let caBDer = signCertMlDsa MlDsa87Param oidMlDsa87 caBSk 91 "SafeSSL Root CA B" "SafeSSL Root CA B" oidMlDsa87 caBPk (buildCaExts ())
+
+    let p65 = mlDsaParamsOf MlDsa65Param
+    let cliBPk : int array = Array.zeroCreate p65.PublicKeyBytes
+    let cliBSk : int array = Array.zeroCreate p65.SecretKeyBytes
+    let _ = MlDsa.keygenInternal MlDsa65Param (toRo (makePattern 82 32)) (View.ofArray cliBPk) (View.ofArray cliBSk)
+    let cliBDer = signCertMlDsa MlDsa87Param oidMlDsa87 caBSk 92 "SafeSSL Root CA B" "client-b.safessl.example" oidMlDsa65 cliBPk (buildLeafExts "client-b.safessl.example" true)
+
+    match X509Parser.parseCertificate (toRo caBDer) with
+    | Error _ ->
+        expect tc "mtlsPsk.requiredTicketResumesRestoresPeerCertAndFingerprint" false
+        expect tc "mtlsPsk.clientAuthNoneTicketDeclinedOnRequiredForcesCertReqAndRejectsUnauth" false
+        expect tc "mtlsPsk.clientAuthOptionalEmptyCertTicketDeclinedOnRequiredForcesFullMtls" false
+        expect tc "mtlsPsk.crossTrustStoreTicketDeclinedForcesFullMtlsAgainstStoreB" false
+        expect tc "mtlsPsk.optionalCrossTrustStoreTicketDeclined" false
+        expect tc "mtlsPsk.preDecryptFlightCapacityExactWhenPskDeclinedByAuthGuard" false
+    | Ok caBParsed ->
+        let anchorsB : ParsedCertificate array = [ caBParsed ]
+        let cliBId = PqSigningIdentity (AlgMlDsa65, [ toRo cliBDer ], toRo cliBSk, toRo (makePattern 83 32))
+        expect tc "mtlsPsk.requiredTicketResumesRestoresPeerCertAndFingerprint"
+            (testMtlsPskPositiveAndChained61 anchorsA srv65Id cli65Id sniPq cli65Der)
+        expect tc "mtlsPsk.clientAuthNoneTicketDeclinedOnRequiredForcesCertReqAndRejectsUnauth"
+            (testMtlsPskDeclinedRejectsUnauth61 anchorsA srv65Id sniPq ClientAuthNone 640)
+        expect tc "mtlsPsk.clientAuthOptionalEmptyCertTicketDeclinedOnRequiredForcesFullMtls"
+            (testMtlsPskDeclinedRejectsUnauth61 anchorsA srv65Id sniPq ClientAuthOptional 650)
+        expect tc "mtlsPsk.crossTrustStoreTicketDeclinedForcesFullMtlsAgainstStoreB"
+            (testMtlsPskCrossTrustStore61 anchorsA anchorsB srv65Id cli65Id cliBId sniPq cliBDer)
+        expect tc "mtlsPsk.optionalCrossTrustStoreTicketDeclined"
+            (testMtlsPskOptionalCrossTrustStore61 anchorsA anchorsB srv65Id cli65Id sniPq)
+        expect tc "mtlsPsk.preDecryptFlightCapacityExactWhenPskDeclinedByAuthGuard"
+            (testMtlsPskPreDecryptFlightCapacity61 anchorsA srv65Id sniPq)
+        expect tc "mtlsPsk.plantsLandmarkRetainedRootMismatchDeclinesPsk"
+            (testMtlsPskPlantsLandmarkRetained61 anchorsA srv65Id cli65Pk cli65Sk sniPq)
+        expect tc "mtlsPsk.plantsWide64BitIndexDistinctTrustContextDeclinesPsk"
+            (testMtlsPskPlantsWide64Bit61 anchorsA srv65Id cli65Pk cli65Sk sniPq)
+        expect tc "mtlsPsk.plantsLandmarkTrustUpdateAfterCreateInvalidatesPskResumption"
+            (testMtlsPskPlantsTrustUpdateAfterCreate61 anchorsA srv65Id cli65Pk cli65Sk sniPq)
+        expect tc "mtlsPsk.plantsLandmarkDistinctAnchorKeysDeclinesPsk"
+            (testMtlsPskPlantsDistinctAnchorKeys61 anchorsA srv65Id cli65Pk cli65Sk sniPq)
+        expect tc "mtlsPsk.plantsLandmarkChainedResumePreservesUpdatedTrustDigest"
+            (testMtlsPskPlantsChainedResumeAfterUpdate61 anchorsA srv65Id cli65Pk cli65Sk sniPq)
+        expect tc "mtlsPsk.plantsLandmarkOptionalEmptyCertRefreshesUpdatedTrustDigest"
+            (testMtlsPskPlantsOptionalEmptyCertUpdate61 anchorsA srv65Id cli65Pk sniPq)
+        expect tc "mtlsPsk.x509TrustAnchorMutationAfterCreateDoesNotDesyncDigest"
+            (testMtlsPskX509AnchorRotationSnapshot61 anchorsA anchorsB srv65Id cli65Id cliBId sniPq)
+        expect tc "mtlsPsk.invalidOctetPeerAuthRejectedFailClosed"
+            (testMtlsPskInvalidOctetPeerAuthRejected61 anchorsA srv65Id cli65Pk)
+    Octets.zeroize (View.ofArray caBSk)
+    Octets.zeroize (View.ofArray cliBSk)
+    zeroizeS61Scratch ()
+
 let runLoopbackSuite (tc: TestCounts) : unit =
     let defOpts = Policy.defaultOptions
     let cnsaOpts = Policy.cnsa20Options
@@ -4262,6 +5702,7 @@ let runLoopbackSuite (tc: TestCounts) : unit =
         runHardeningControls39A tc anchors srv65Id sniPq
         runHardeningControls39B tc anchors srv65Id cli65Id sniPq srv65Der
         runKeyLogExportControls38 tc anchors srv65Id sniPq
+        runMtlsTicketProvenanceControls61 tc anchors srv65Id cli65Id cli65Pk cli65Sk sniPq cli65Der
 
 // =========================================================================
 // Deterministic CLI Bridge for Live OpenSSL 4.1.1 Bidirectional Cross-Interop
@@ -5026,7 +6467,7 @@ let main (args: string array) : int =
         let tc = { Passed = 0; Failed = 0 }
         runLoopbackSuite tc
         expect tc "capacity.fragKeyUpdateRequestedPreDecryptRetryOk" (runSslRecordsEncryptedFaultMode "test15_cap" = 0 && runSslRecordsEncryptedFaultMode "test15_short_nst" = 0 && runSslRecordsEncryptedFaultMode "test15_short_nst_hc" = 0 && runSslRecordsEncryptedFaultMode "test15_short_nst_flat" = 0)
-        let expected = 77
+        let expected = 91
         let p = tc.Passed
         let f = tc.Failed
         Console.writeln $"Tls13HandshakeTests: {p} passed, {f} failed, expected={expected}"

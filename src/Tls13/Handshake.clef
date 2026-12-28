@@ -25,6 +25,7 @@ module SafeSSL.Tls13.Handshake
 
 open Fidelity.Cryptography.Core.Contracts
 open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Sha384
 open Fidelity.Cryptography.Random.Drbg
 open Fidelity.Cryptography.Signature.SignContracts
 open Fidelity.Cryptography.Signature.FnDsaFixedPoint
@@ -323,6 +324,8 @@ signature
     val connCopyAlpnInto (conn: TlsConnection) (outBuf: View<int>) : Result<int, HandshakeError>
     val connCopySniInto (conn: TlsConnection) (outBuf: View<int>) : Result<int, HandshakeError>
     val connCopyPeerLeafDerInto (conn: TlsConnection) (outBuf: View<int>) : Result<int, HandshakeError>
+    val connHasPeerLeafFingerprint (conn: TlsConnection) : bool
+    val connCopyPeerLeafFingerprintInto (conn: TlsConnection) (outBuf: View<int>) : Result<int, HandshakeError>
 end
 
 module Handshake : gradeZero =
@@ -345,6 +348,7 @@ module Handshake : gradeZero =
     let emptyOctetBuf : int array = Array.zeroCreate 0
     let emptyOctets () : ReadOnlyView<int> = View.asReadOnly (View.ofArray emptyOctetBuf)
     let emptyEntryViews : ReadOnlyView<int> array = Array.zeroCreate 0
+    let emptyParsedCerts : ParsedCertificate array = [ ]
     let hsErrDefault : HandshakeError = HsUnexpectedMessage
     let hsErrNone : option<HandshakeError> = None
     let pkixErrNone : option<PkixError> = None
@@ -389,6 +393,11 @@ module Handshake : gradeZero =
         mutable TicketIdLen: int
         Psk: int array
         mutable PskLen: int
+        mutable PeerCertValidated: bool
+        mutable HasClientTrustCtx: bool
+        ClientTrustCtxDigest: int array
+        mutable HasPeerLeafFingerprint: bool
+        PeerLeafFingerprint: int array
     }
 
     type ServerTicketStore = {
@@ -437,6 +446,8 @@ module Handshake : gradeZero =
         PeerAuthOpt: option<PeerAuthMode>
         LocalId: LocalIdentity
         ClientAuthPol: ClientAuthPolicy
+        mutable HasClientTrustCtx: bool
+        ClientTrustCtxDigest: int array
         CrCtxBuf: int array
         mutable CrCtxLen: int
         CrSigs: int array
@@ -471,6 +482,8 @@ module Handshake : gradeZero =
         mutable PeerLeafPkLen: int
         PeerLeafDerBuf: int array
         mutable PeerLeafDerLen: int
+        mutable HasPeerLeafFingerprint: bool
+        PeerLeafFingerprintBuf: int array
         // Snapshotted transcript hash CH..ServerFinished (needed by server after verifying ClientFinished!)
         SfHashBuf: int array
         mutable SfHashLen: int
@@ -535,6 +548,314 @@ module Handshake : gradeZero =
                 diff <- diff ||| ((a.[i] &&& 255) ^^^ (b.[bOff + i] &&& 255))
                 i <- i + 1
             diff = 0
+
+    let copyArrFixed48 (src: int array) (dst: int array) : unit =
+        let mutable i = 0
+        while i < MAX_HASH_LEN do
+            dst.[i] <- src.[i] &&& 255
+            i <- i + 1
+
+    let sha384UpdateI64 (st: Sha384State) (v: int) : Result<unit, HandshakeError> =
+        let b8 : int array = [
+            (v >>> 56) &&& 255
+            (v >>> 48) &&& 255
+            (v >>> 40) &&& 255
+            (v >>> 32) &&& 255
+            (v >>> 24) &&& 255
+            (v >>> 16) &&& 255
+            (v >>> 8) &&& 255
+            v &&& 255
+        ]
+        match Sha384.updateState st (View.asReadOnly (View.ofArray b8)) with
+        | Ok () -> Ok ()
+        | Error _ -> Error HsInvalidConfig
+
+    let sha384UpdateLenPrefixedRo (st: Sha384State) (v: ReadOnlyView<int>) : Result<unit, HandshakeError> =
+        let n = View.length v
+        match sha384UpdateI64 st n with
+        | Error e -> Error e
+        | Ok () ->
+            if n <= 0 then Ok ()
+            else
+                match Sha384.updateState st v with
+                | Ok () -> Ok ()
+                | Error _ -> Error HsInvalidConfig
+
+    let policyProfileTag (p: SecurityProfile) : int =
+        match p with
+        | ProfileDefaultPq -> 1
+        | ProfilePurePq -> 2
+        | ProfilePqStrict -> 3
+        | ProfileCnsa20 -> 4
+        | ProfileNistGeneralInterop -> 5
+
+    let merkleHashSuiteTag (s: MerkleHashSuite) : int =
+        match s with
+        | MerkleSha256 -> 1
+        | MerkleShake256 -> 2
+
+    let walletAnchorAlgTag (a: WalletAnchorAlgorithm) : int =
+        match a with
+        | AnchorMlDsa44 -> 1
+        | AnchorMlDsa65 -> 2
+        | AnchorFnDsa512Ipd -> 3
+
+    let sha384UpdateX509Anchors
+        (st: Sha384State)
+        (anchors: ParsedCertificate array)
+        (workBuf: int array) : Result<unit, HandshakeError> =
+        match sha384UpdateI64 st anchors.Length with
+        | Error e -> Error e
+        | Ok () ->
+            let mutable i = 0
+            let mutable errOpt : option<HandshakeError> = hsErrNone
+            while i < anchors.Length && (match errOpt with | None -> true | Some _ -> false) do
+                let a = anchors.[i]
+                let rawLen = X509Parser.rawDerLength a
+                if rawLen <= 0 || rawLen > workBuf.Length then
+                    errOpt <- Some HsInvalidConfig
+                else
+                    match X509Parser.copyRawDerInto a (View.ofArray workBuf) with
+                    | Error _ -> errOpt <- Some HsInvalidConfig
+                    | Ok copiedLen ->
+                        if copiedLen <> rawLen then
+                            errOpt <- Some HsInvalidConfig
+                        else
+                            let rawRo = View.slice 0 (copiedLen - 1) (View.asReadOnly (View.ofArray workBuf))
+                            match sha384UpdateLenPrefixedRo st rawRo with
+                            | Error e -> errOpt <- Some e
+                            | Ok () -> ()
+                i <- i + 1
+            match errOpt with
+            | Some e -> Error e
+            | None -> Ok ()
+
+    let sha384UpdateI64Into (st: Sha384State) (v: int) (ok: bool) : bool =
+        if not ok then false
+        else
+            match sha384UpdateI64 st v with
+            | Ok () -> true
+            | Error _ -> false
+
+    let sha384UpdateLenRoInto (st: Sha384State) (v: ReadOnlyView<int>) (ok: bool) : bool =
+        if not ok then false
+        else
+            match sha384UpdateLenPrefixedRo st v with
+            | Ok () -> true
+            | Error _ -> false
+
+    let sha384UpdatePlantsStandalone
+        (st: Sha384State)
+        (suite: MerkleHashSuite)
+        (budget: MerkleProofBudget)
+        (expName: ReadOnlyView<int>)
+        (expOrigin: ReadOnlyView<int>)
+        (cosignerAlg: WalletAnchorAlgorithm)
+        (cosignerPk: ReadOnlyView<int>)
+        (startIdx: int)
+        (endIdx: int) : Result<unit, HandshakeError> =
+        let mutable ok = sha384UpdateI64Into st 3 true
+        ok <- sha384UpdateI64Into st (merkleHashSuiteTag suite) ok
+        ok <- sha384UpdateI64Into st budget.MaxProofNodes ok
+        ok <- sha384UpdateI64Into st budget.MaxLeafPayloadBytes ok
+        ok <- sha384UpdateLenRoInto st expName ok
+        ok <- sha384UpdateLenRoInto st expOrigin ok
+        ok <- sha384UpdateI64Into st (walletAnchorAlgTag cosignerAlg) ok
+        ok <- sha384UpdateLenRoInto st cosignerPk ok
+        ok <- sha384UpdateI64Into st startIdx ok
+        ok <- sha384UpdateI64Into st endIdx ok
+        if ok then Ok () else Error HsInvalidConfig
+
+    let sha384UpdatePlantsLandmark
+        (st: Sha384State)
+        (trustSt: SafeMtcTrustState)
+        (budget: MerkleProofBudget)
+        (suite: MerkleHashSuite)
+        (logId32: ReadOnlyView<int>)
+        (landmarkId: int) : Result<unit, HandshakeError> =
+        let snap = PlantsMtc.trustStateSnapshot trustSt
+        let root32 : int array = Array.zeroCreate 32
+        let selRoot32 : int array = Array.zeroCreate 32
+        let stateLogId32 : int array = Array.zeroCreate 32
+        let primPkBuf : int array = Array.zeroCreate MAX_PK_LEN
+        let cosPkBuf : int array = Array.zeroCreate 64
+        let res : Result<unit, HandshakeError> =
+            match PlantsMtc.copyTrustStateLandmarkRootInto trustSt (View.ofArray root32),
+                  PlantsMtc.copyTrustStateLogIdInto trustSt (View.ofArray stateLogId32),
+                  PlantsMtc.copyRetainedLandmarkForIdInto trustSt landmarkId (View.ofArray selRoot32),
+                  PlantsMtc.copyPrimaryAnchorPkInto trustSt (View.ofArray primPkBuf),
+                  PlantsMtc.copyCosignerPkInto trustSt (View.ofArray cosPkBuf) with
+            | Ok (), Ok (), Ok (selFound, selStart, selEnd), Ok primPkLen, Ok cosPkLen ->
+                let mutable ok = sha384UpdateI64Into st 4 true
+                ok <- sha384UpdateI64Into st (merkleHashSuiteTag suite) ok
+                ok <- sha384UpdateI64Into st budget.MaxProofNodes ok
+                ok <- sha384UpdateI64Into st budget.MaxLeafPayloadBytes ok
+                ok <- sha384UpdateLenRoInto st logId32 ok
+                ok <- sha384UpdateLenRoInto st (View.asReadOnly (View.ofArray stateLogId32)) ok
+                ok <- sha384UpdateI64Into st landmarkId ok
+                ok <- sha384UpdateI64Into st (MerkleTree.domainFormatId snap.Domain) ok
+                ok <- sha384UpdateI64Into st (merkleHashSuiteTag snap.HashSuite) ok
+                ok <- sha384UpdateI64Into st (walletAnchorAlgTag (PlantsMtc.trustStateAnchorAlg trustSt)) ok
+                let primPkRo =
+                    if primPkLen > 0 then View.slice 0 (primPkLen - 1) (View.asReadOnly (View.ofArray primPkBuf))
+                    else emptyOctets ()
+                ok <- sha384UpdateLenRoInto st primPkRo ok
+                ok <- sha384UpdateI64Into st (if PlantsMtc.trustStateHasCosigner trustSt then 1 else 0) ok
+                ok <- sha384UpdateI64Into st (PlantsMtc.cosignerParamTag trustSt) ok
+                let cosPkRo =
+                    if cosPkLen > 0 then View.slice 0 (cosPkLen - 1) (View.asReadOnly (View.ofArray cosPkBuf))
+                    else emptyOctets ()
+                ok <- sha384UpdateLenRoInto st cosPkRo ok
+                ok <- sha384UpdateI64Into st snap.Epoch ok
+                ok <- sha384UpdateI64Into st snap.TreeSize ok
+                ok <- sha384UpdateI64Into st snap.ActiveLandmarkId ok
+                ok <- sha384UpdateI64Into st snap.MinAcceptedLandmarkId ok
+                ok <- sha384UpdateI64Into st snap.LandmarkStart ok
+                ok <- sha384UpdateI64Into st snap.LandmarkEnd ok
+                ok <- sha384UpdateLenRoInto st (View.asReadOnly (View.ofArray root32)) ok
+                // Bind the exact retained landmark entry selected by verifyLandmarkRelativePresentation
+                ok <- sha384UpdateI64Into st selFound ok
+                ok <- sha384UpdateI64Into st selStart ok
+                ok <- sha384UpdateI64Into st selEnd ok
+                ok <- sha384UpdateLenRoInto st (View.asReadOnly (View.ofArray selRoot32)) ok
+                // Also bind all retained landmarks in [MinAcceptedLandmarkId, ActiveLandmarkId]
+                let retCnt = PlantsMtc.retainedLandmarkCount trustSt
+                ok <- sha384UpdateI64Into st retCnt ok
+                let mutable ri = 0
+                while ri < retCnt && ok do
+                    match PlantsMtc.copyRetainedLandmarkAtInto trustSt ri (View.ofArray selRoot32) with
+                    | Ok (rlid, rstart, rend) ->
+                        ok <- sha384UpdateI64Into st rlid ok
+                        ok <- sha384UpdateI64Into st rstart ok
+                        ok <- sha384UpdateI64Into st rend ok
+                        ok <- sha384UpdateLenRoInto st (View.asReadOnly (View.ofArray selRoot32)) ok
+                    | Error _ -> ok <- false
+                    ri <- ri + 1
+                if ok then Ok () else Error HsInvalidConfig
+            | _ -> Error HsInvalidConfig
+        Octets.zeroize (View.ofArray root32)
+        Octets.zeroize (View.ofArray selRoot32)
+        Octets.zeroize (View.ofArray stateLogId32)
+        Octets.zeroize (View.ofArray primPkBuf)
+        Octets.zeroize (View.ofArray cosPkBuf)
+        res
+
+    let computeClientTrustCtxDigestInto
+        (opts: PolicyOptions)
+        (clientSigAlgs: ReadOnlyView<int>)
+        (peerAuth: PeerAuthMode)
+        (workBuf: int array)
+        (outDigest48: int array) : Result<unit, HandshakeError> =
+        let st = Sha384.createState ()
+        let domTag : int array = [
+            0x53; 0x61; 0x66; 0x65; 0x53; 0x53; 0x4C; 0x2D
+            0x54; 0x4C; 0x53; 0x31; 0x33; 0x2D; 0x43; 0x6C
+            0x69; 0x65; 0x6E; 0x74; 0x54; 0x72; 0x75; 0x73
+            0x74; 0x43; 0x74; 0x78; 0x2D; 0x76; 0x31; 0x00
+        ]
+        let polFlags =
+            (if opts.AllowAes128 then 1 else 0)
+            ||| (if opts.AllowUnauthenticatedModes then 2 else 0)
+            ||| (if opts.AllowLegacyCbcDecrypt then 4 else 0)
+            ||| (if opts.AllowNonCryptoChecksums then 8 else 0)
+        let res : Result<unit, HandshakeError> =
+            match Sha384.updateState st (View.asReadOnly (View.ofArray domTag)) with
+            | Error _ -> Error HsInvalidConfig
+            | Ok () ->
+                match sha384UpdateI64 st (policyProfileTag opts.Profile), sha384UpdateI64 st polFlags with
+                | Ok (), Ok () ->
+                    let sigCount = View.length clientSigAlgs
+                    match sha384UpdateI64 st sigCount with
+                    | Error e -> Error e
+                    | Ok () ->
+                        let mutable si = 0
+                        let mutable sigErr : option<HandshakeError> = hsErrNone
+                        while si < sigCount && (match sigErr with | None -> true | Some _ -> false) do
+                            match sha384UpdateI64 st clientSigAlgs.[si] with
+                            | Error e -> sigErr <- Some e
+                            | Ok () -> ()
+                            si <- si + 1
+                        match sigErr with
+                        | Some e -> Error e
+                        | None ->
+                            let modeRes : Result<unit, HandshakeError> =
+                                match peerAuth with
+                                | AuthX509 (anchors, _, targetHost) ->
+                                    match sha384UpdateI64 st 1 with
+                                    | Error e -> Error e
+                                    | Ok () ->
+                                        match sha384UpdateLenPrefixedRo st targetHost with
+                                        | Error e -> Error e
+                                        | Ok () -> sha384UpdateX509Anchors st anchors workBuf
+                                | AuthX509AllowEmptyHost (anchors, _) ->
+                                    match sha384UpdateI64 st 2 with
+                                    | Error e -> Error e
+                                    | Ok () -> sha384UpdateX509Anchors st anchors workBuf
+                                | AuthPlantsStandalone (suite, budget, expName, expOrigin, cosignerAlg, cosignerPk, startIdx, endIdx, _, _, _, _) ->
+                                    sha384UpdatePlantsStandalone st suite budget expName expOrigin cosignerAlg cosignerPk startIdx endIdx
+                                | AuthPlantsLandmark (trustSt, budget, suite, logId32, landmarkId, _, _) ->
+                                    sha384UpdatePlantsLandmark st trustSt budget suite logId32 landmarkId
+                            match modeRes with
+                            | Error e -> Error e
+                            | Ok () ->
+                                match Sha384.snapshotDigestInto st (View.ofArray outDigest48) with
+                                | Ok () -> Ok ()
+                                | Error _ -> Error HsInvalidConfig
+                | _ -> Error HsInvalidConfig
+        Sha384.zeroizeState st
+        Octets.zeroize (View.ofArray workBuf)
+        match res with
+        | Ok () -> Ok ()
+        | Error e ->
+            Octets.zeroize (View.ofArray outDigest48)
+            Error e
+
+    let computeLivePlantsLandmarkDigestInto (conn: TlsConnection) (outDigest48: int array) : bool =
+        match conn.PeerAuthOpt with
+        | Some pa ->
+            match pa with
+            | AuthPlantsLandmark _ ->
+                let crSigsRo =
+                    if conn.CrSigsLen > 0 then View.slice 0 (conn.CrSigsLen - 1) (View.asReadOnly (View.ofArray conn.CrSigs))
+                    else emptyOctets ()
+                match computeClientTrustCtxDigestInto conn.Opts crSigsRo pa emptyOctetBuf outDigest48 with
+                | Ok () -> true
+                | Error _ -> false
+            | _ -> false
+        | None -> false
+
+    let serverTicketAdmissibleForClientAuth (conn: TlsConnection) (slot: TicketStoreSlot) : bool =
+        let digestMatches =
+            if not (slot.HasClientTrustCtx && conn.HasClientTrustCtx)
+               || slot.ClientTrustCtxDigest.Length <> MAX_HASH_LEN
+               || conn.ClientTrustCtxDigest.Length <> MAX_HASH_LEN then
+                false
+            else
+                match conn.PeerAuthOpt with
+                | Some (AuthPlantsLandmark _) ->
+                    let liveDigest : int array = Array.zeroCreate MAX_HASH_LEN
+                    let eq =
+                        if computeLivePlantsLandmarkDigestInto conn liveDigest then
+                            Octets.constantTimeEqual
+                                (View.asReadOnly (View.ofArray slot.ClientTrustCtxDigest))
+                                (View.asReadOnly (View.ofArray liveDigest))
+                        else false
+                    Octets.zeroize (View.ofArray liveDigest)
+                    eq
+                | _ ->
+                    Octets.constantTimeEqual
+                        (View.asReadOnly (View.ofArray slot.ClientTrustCtxDigest))
+                        (View.asReadOnly (View.ofArray conn.ClientTrustCtxDigest))
+        match conn.ClientAuthPol with
+        | ClientAuthNone ->
+            not slot.HasClientTrustCtx && not slot.PeerCertValidated
+        | ClientAuthOptional ->
+            digestMatches
+            && (not slot.PeerCertValidated || slot.HasPeerLeafFingerprint)
+        | ClientAuthRequired ->
+            slot.PeerCertValidated
+            && slot.HasPeerLeafFingerprint
+            && digestMatches
 
     let readU24Arr (arr: int array) (off: int) : int =
         ((arr.[off] &&& 255) <<< 16) ||| ((arr.[off + 1] &&& 255) <<< 8) ||| (arr.[off + 2] &&& 255)
@@ -675,6 +996,11 @@ module Handshake : gradeZero =
         TicketIdLen = 0
         Psk = Array.zeroCreate MAX_HASH_LEN
         PskLen = 0
+        PeerCertValidated = false
+        HasClientTrustCtx = false
+        ClientTrustCtxDigest = Array.zeroCreate MAX_HASH_LEN
+        HasPeerLeafFingerprint = false
+        PeerLeafFingerprint = Array.zeroCreate MAX_HASH_LEN
     }
 
     let createServerTicketStore () : ServerTicketStore =
@@ -695,8 +1021,13 @@ module Handshake : gradeZero =
             s.Consumed <- true
             s.TicketIdLen <- 0
             s.PskLen <- 0
+            s.PeerCertValidated <- false
+            s.HasClientTrustCtx <- false
+            s.HasPeerLeafFingerprint <- false
             wipe s.Psk
             wipe s.TicketId
+            wipe s.ClientTrustCtxDigest
+            wipe s.PeerLeafFingerprint
             i <- i + 1
         store.ActiveCount <- 0
 
@@ -708,8 +1039,13 @@ module Handshake : gradeZero =
             s.Consumed <- true
             s.TicketIdLen <- 0
             s.PskLen <- 0
+            s.PeerCertValidated <- false
+            s.HasClientTrustCtx <- false
+            s.HasPeerLeafFingerprint <- false
             store.WipeBuf s.Psk
             store.WipeBuf s.TicketId
+            store.WipeBuf s.ClientTrustCtxDigest
+            store.WipeBuf s.PeerLeafFingerprint
             i <- i + 1
         store.ActiveCount <- 0
 
@@ -717,7 +1053,12 @@ module Handshake : gradeZero =
         let mutable ok = true
         let mutable i = 0
         while i < MAX_TICKET_STORE && ok do
-            if not (arrayAllZero store.Slots.[i].Psk) then ok <- false
+            let s = store.Slots.[i]
+            if not (arrayAllZero s.Psk)
+               || not (arrayAllZero s.TicketId)
+               || not (arrayAllZero s.ClientTrustCtxDigest)
+               || not (arrayAllZero s.PeerLeafFingerprint) then
+                ok <- false
             i <- i + 1
         ok
 
@@ -730,17 +1071,30 @@ module Handshake : gradeZero =
         (ageAdd: int)
         (issuedAtMs: int)
         (ticketId: ReadOnlyView<int>)
-        (psk: ReadOnlyView<int>) : Result<unit, HandshakeError> =
+        (psk: ReadOnlyView<int>)
+        (peerCertValidated: bool)
+        (hasClientTrustCtx: bool)
+        (clientTrustCtxDigest: int array)
+        (hasPeerLeafFingerprint: bool)
+        (peerLeafFingerprint: int array) : Result<unit, HandshakeError> =
         let tidLen = View.length ticketId
         let pskLen = View.length psk
         if tidLen <= 0 || tidLen > MAX_TICKET_ID_LEN || (pskLen <> 32 && pskLen <> 48) then
             Error HsInvalidConfig
+        elif (hasClientTrustCtx && clientTrustCtxDigest.Length < MAX_HASH_LEN)
+             || (hasPeerLeafFingerprint && peerLeafFingerprint.Length < MAX_HASH_LEN) then
+            Error HsInvalidConfig
         else
             let idx = store.NextSlot % MAX_TICKET_STORE
             let s = store.Slots.[idx]
-            // Erase any evicted slot before overwriting
+            // Erase any evicted slot before overwriting (SAFESSL-ADL-08)
             store.WipeBuf s.Psk
             store.WipeBuf s.TicketId
+            store.WipeBuf s.ClientTrustCtxDigest
+            store.WipeBuf s.PeerLeafFingerprint
+            s.PeerCertValidated <- false
+            s.HasClientTrustCtx <- false
+            s.HasPeerLeafFingerprint <- false
             if not s.Occupied then store.ActiveCount <- store.ActiveCount + 1
             s.Occupied <- true
             s.Consumed <- false
@@ -752,6 +1106,13 @@ module Handshake : gradeZero =
             copyRoToArr ticketId s.TicketId tidLen
             s.PskLen <- pskLen
             copyRoToArr psk s.Psk pskLen
+            s.PeerCertValidated <- peerCertValidated
+            s.HasClientTrustCtx <- hasClientTrustCtx
+            if hasClientTrustCtx then
+                copyArrFixed48 clientTrustCtxDigest s.ClientTrustCtxDigest
+            s.HasPeerLeafFingerprint <- peerCertValidated && hasPeerLeafFingerprint
+            if peerCertValidated && hasPeerLeafFingerprint then
+                copyArrFixed48 peerLeafFingerprint s.PeerLeafFingerprint
             store.NextSlot <- (idx + 1) % MAX_TICKET_STORE
             Ok ()
 
@@ -814,6 +1175,10 @@ module Handshake : gradeZero =
         conn.HsReasmFilled <- 0
         conn.HasPeerLeafKey <- false
         conn.PeerLeafPkLen <- 0
+        conn.PeerLeafDerLen <- 0
+        conn.PeerCertValidated <- false
+        conn.HasPeerLeafFingerprint <- false
+        conn.HasClientTrustCtx <- false
         conn.SfHashLen <- 0
         match conn.KeyScheduleOpt with
         | Some ks -> KeySchedule.retireKeySchedule ks
@@ -845,6 +1210,9 @@ module Handshake : gradeZero =
         conn.WipeBuf conn.SigBuf
         conn.WipeBuf conn.SfHashBuf
         conn.WipeBuf conn.PeerLeafPkBuf
+        conn.WipeBuf conn.PeerLeafDerBuf
+        conn.WipeBuf conn.PeerLeafFingerprintBuf
+        conn.WipeBuf conn.ClientTrustCtxDigest
         conn.WipeBuf conn.Ch1Buf
         conn.Ch1Len <- 0
         zeroizeTransientSecrets conn
@@ -857,6 +1225,10 @@ module Handshake : gradeZero =
         conn.HsReasmFilled <- 0
         conn.HasPeerLeafKey <- false
         conn.PeerLeafPkLen <- 0
+        conn.PeerLeafDerLen <- 0
+        conn.PeerCertValidated <- false
+        conn.HasPeerLeafFingerprint <- false
+        conn.HasClientTrustCtx <- false
         conn.SfHashLen <- 0
         match conn.KeyScheduleOpt with
         | Some ks -> KeySchedule.retireKeyScheduleWith wipe ks
@@ -888,6 +1260,9 @@ module Handshake : gradeZero =
         wipe conn.SigBuf
         wipe conn.SfHashBuf
         wipe conn.PeerLeafPkBuf
+        wipe conn.PeerLeafDerBuf
+        wipe conn.PeerLeafFingerprintBuf
+        wipe conn.ClientTrustCtxDigest
         wipe conn.Ch1Buf
         conn.Ch1Len <- 0
         wipe conn.KeyScratch
@@ -1016,6 +1391,16 @@ module Handshake : gradeZero =
             copyArrRangeToView conn.PeerLeafDerBuf 0 outBuf 0 conn.PeerLeafDerLen
             Ok conn.PeerLeafDerLen
 
+    let connHasPeerLeafFingerprint (conn: TlsConnection) : bool =
+        conn.PeerCertValidated && conn.HasPeerLeafFingerprint
+
+    let connCopyPeerLeafFingerprintInto (conn: TlsConnection) (outBuf: View<int>) : Result<int, HandshakeError> =
+        if not (conn.PeerCertValidated && conn.HasPeerLeafFingerprint) then Ok 0
+        elif View.length outBuf < MAX_HASH_LEN then Error HsOutputBufferTooSmall
+        else
+            copyArrRangeToView conn.PeerLeafFingerprintBuf 0 outBuf 0 MAX_HASH_LEN
+            Ok MAX_HASH_LEN
+
     let connSecretsZeroed (conn: TlsConnection) : bool =
         let ksZero = match conn.KeyScheduleOpt with | Some ks -> KeySchedule.ksAllSecretsZeroed ks | None -> true
         let pskKsZero = match conn.OfferedPskKsOpt with | Some ks -> KeySchedule.ksAllSecretsZeroed ks | None -> true
@@ -1032,6 +1417,8 @@ module Handshake : gradeZero =
         && arrayAllZero conn.WorkBuf
         && arrayAllZero conn.DecBuf
         && arrayAllZero conn.Ch1Buf
+        && arrayAllZero conn.PeerLeafFingerprintBuf
+        && arrayAllZero conn.ClientTrustCtxDigest
 
     let popPendingAlertRecordInto (conn: TlsConnection) (outRecord: View<int>) : Result<int, HandshakeError> =
         if conn.PendingAlertLen <= 0 then
@@ -1096,6 +1483,8 @@ module Handshake : gradeZero =
             PeerAuthOpt = peerAuthOpt
             LocalId = localId
             ClientAuthPol = clientAuthPol
+            HasClientTrustCtx = false
+            ClientTrustCtxDigest = Array.zeroCreate MAX_HASH_LEN
             CrCtxBuf = Array.zeroCreate 255
             CrCtxLen = 0
             CrSigs = Array.zeroCreate MAX_SIG_OFFER
@@ -1127,6 +1516,8 @@ module Handshake : gradeZero =
             PeerLeafPkLen = 0
             PeerLeafDerBuf = Array.zeroCreate MAX_PEER_CERT_DER
             PeerLeafDerLen = 0
+            HasPeerLeafFingerprint = false
+            PeerLeafFingerprintBuf = Array.zeroCreate MAX_HASH_LEN
             SfHashBuf = Array.zeroCreate MAX_HASH_LEN
             SfHashLen = 0
             LocalQuicTpBuf = Array.zeroCreate MAX_QUIC_TP_LEN
@@ -1154,6 +1545,50 @@ module Handshake : gradeZero =
         match m with
         | AuthX509 (_, _, targetHost) -> View.length targetHost > 0
         | _ -> true
+
+    let snapshotRoView (src: ReadOnlyView<int>) : Result<ReadOnlyView<int>, HandshakeError> =
+        if not (Octets.allOctetsValid src) then
+            Error HsInvalidConfig
+        else
+            let n = View.length src
+            if n <= 0 then Ok (emptyOctets ())
+            else
+                let dst : int array = Array.zeroCreate n
+                match Octets.copyOctets src (View.ofArray dst) with
+                | Ok () -> Ok (View.asReadOnly (View.ofArray dst))
+                | Error _ ->
+                    Octets.zeroize (View.ofArray dst)
+                    Error HsInvalidConfig
+
+    let snapshotCertArray (src: ParsedCertificate array) : ParsedCertificate array =
+        let n = src.Length
+        if n <= 0 then emptyParsedCerts
+        else
+            let dst : ParsedCertificate array = Array.create n src.[0]
+            let mutable i = 1
+            while i < n do
+                dst.[i] <- src.[i]
+                i <- i + 1
+            dst
+
+    let snapshotPeerAuthMode (pa: PeerAuthMode) : Result<PeerAuthMode, HandshakeError> =
+        match pa with
+        | AuthX509 (anchors, now, targetHost) ->
+            match snapshotRoView targetHost with
+            | Error e -> Error e
+            | Ok hostSnap -> Ok (AuthX509 (snapshotCertArray anchors, now, hostSnap))
+        | AuthX509AllowEmptyHost (anchors, now) ->
+            Ok (AuthX509AllowEmptyHost (snapshotCertArray anchors, now))
+        | AuthPlantsStandalone (suite, budget, expName, expOrigin, cosignerAlg, cosignerPk, startIdx, endIdx, entryIdx, inclProof, cosignedMsg, cosignerSig) ->
+            match snapshotRoView expName, snapshotRoView expOrigin, snapshotRoView cosignerPk, snapshotRoView inclProof, snapshotRoView cosignedMsg, snapshotRoView cosignerSig with
+            | Ok nSnap, Ok oSnap, Ok pkSnap, Ok prSnap, Ok mSnap, Ok sSnap ->
+                Ok (AuthPlantsStandalone (suite, budget, nSnap, oSnap, cosignerAlg, pkSnap, startIdx, endIdx, entryIdx, prSnap, mSnap, sSnap))
+            | _ -> Error HsInvalidConfig
+        | AuthPlantsLandmark (trustSt, budget, suite, logId32, landmarkId, entryIdx, inclProof) ->
+            match snapshotRoView logId32, snapshotRoView inclProof with
+            | Ok lidSnap, Ok prSnap ->
+                Ok (AuthPlantsLandmark (trustSt, budget, suite, lidSnap, landmarkId, entryIdx, prSnap))
+            | _ -> Error HsInvalidConfig
 
     let createClientConnection
         (opts: PolicyOptions)
@@ -1252,19 +1687,39 @@ module Handshake : gradeZero =
         elif not (Octets.allOctetsValid alpnProtocol) || not (Octets.allOctetsValid clientCertRequestContext) || not (Octets.allOctetsValid hrrCookie) then
             Error HsInvalidConfig
         else
-            let baseConn = allocateBlankConnection TlsServer isQuic opts clientPeerAuthOpt serverIdentity clientAuthPolicy ackServerName ticketStoreOpt
-            copyRoToArr alpnProtocol baseConn.AlpnBuf alpnLen
-            baseConn.AlpnLen <- alpnLen
-            copyRoToArr clientCertRequestContext baseConn.CrCtxBuf crCtxLen
-            baseConn.CrCtxLen <- crCtxLen
-            copyRoToArr hrrCookie baseConn.ServerHrrCookieBuf ckLen
-            baseConn.ServerHrrCookieLen <- ckLen
-            let mutable i = 0
-            while i < crSigsLen do
-                baseConn.CrSigs.[i] <- clientSigAlgs.[i]
-                i <- i + 1
-            baseConn.CrSigsLen <- crSigsLen
-            Ok baseConn
+            let snappedRes : Result<option<PeerAuthMode>, HandshakeError> =
+                match clientPeerAuthOpt with
+                | None -> Ok None
+                | Some pa ->
+                    match snapshotPeerAuthMode pa with
+                    | Error e -> Error e
+                    | Ok sp -> Ok (Some sp)
+            match snappedRes with
+            | Error e -> Error e
+            | Ok snappedPeerAuthOpt ->
+                let baseConn = allocateBlankConnection TlsServer isQuic opts snappedPeerAuthOpt serverIdentity clientAuthPolicy ackServerName ticketStoreOpt
+                copyRoToArr alpnProtocol baseConn.AlpnBuf alpnLen
+                baseConn.AlpnLen <- alpnLen
+                copyRoToArr clientCertRequestContext baseConn.CrCtxBuf crCtxLen
+                baseConn.CrCtxLen <- crCtxLen
+                copyRoToArr hrrCookie baseConn.ServerHrrCookieBuf ckLen
+                baseConn.ServerHrrCookieLen <- ckLen
+                let mutable i = 0
+                while i < crSigsLen do
+                    baseConn.CrSigs.[i] <- clientSigAlgs.[i]
+                    i <- i + 1
+                baseConn.CrSigsLen <- crSigsLen
+                if needClientAuth then
+                    match snappedPeerAuthOpt with
+                    | None -> Error HsInvalidConfig
+                    | Some pa ->
+                        match computeClientTrustCtxDigestInto opts clientSigAlgs pa baseConn.WorkBuf baseConn.ClientTrustCtxDigest with
+                        | Error e -> Error e
+                        | Ok () ->
+                            baseConn.HasClientTrustCtx <- true
+                            Ok baseConn
+                else
+                    Ok baseConn
 
     // =========================================================================
     // Internal Helpers: Traffic Key Installation, Framing, Signing, Peer Auth
@@ -1613,9 +2068,12 @@ module Handshake : gradeZero =
                             if leafLen <= 0 || leafLen > MAX_PEER_CERT_DER then
                                 Error HsOutputBufferTooSmall
                             else
-                                copyRoRangeToArr msgRo leafOff conn.PeerLeafDerBuf 0 leafLen
-                                conn.PeerLeafDerLen <- leafLen
-                                Ok ()
+                                match Sha384.sha384Into leafDer (View.ofArray conn.PeerLeafFingerprintBuf) with
+                                | Error _ -> Error HsInvalidConfig
+                                | Ok () ->
+                                    copyRoRangeToArr msgRo leafOff conn.PeerLeafDerBuf 0 leafLen
+                                    conn.PeerLeafDerLen <- leafLen
+                                    Ok ()
 
     let validatePeerCertificateMessage
         (conn: TlsConnection)
@@ -1641,10 +2099,13 @@ module Handshake : gradeZero =
                 match extractPlantsLeafKey conn.Opts leafPayload conn.PeerLeafPkBuf with
                 | Error e -> Error e
                 | Ok (alg, pkLen) ->
-                    conn.PeerLeafAlg <- alg
-                    conn.PeerLeafPkLen <- pkLen
-                    conn.HasPeerLeafKey <- true
-                    Ok ()
+                    match Sha384.sha384Into leafPayload (View.ofArray conn.PeerLeafFingerprintBuf) with
+                    | Error _ -> Error HsInvalidConfig
+                    | Ok () ->
+                        conn.PeerLeafAlg <- alg
+                        conn.PeerLeafPkLen <- pkLen
+                        conn.HasPeerLeafKey <- true
+                        Ok ()
         | Some (AuthPlantsLandmark (trustSt, budget, suite, logId32, landmarkId, entryIdx, inclProof)) ->
             let leafOff = pcm.EntryOffsets.[0]
             let leafLen = pcm.EntryLengths.[0]
@@ -1655,10 +2116,18 @@ module Handshake : gradeZero =
                 match extractPlantsLeafKey conn.Opts leafPayload conn.PeerLeafPkBuf with
                 | Error e -> Error e
                 | Ok (alg, pkLen) ->
-                    conn.PeerLeafAlg <- alg
-                    conn.PeerLeafPkLen <- pkLen
-                    conn.HasPeerLeafKey <- true
-                    Ok ()
+                    match Sha384.sha384Into leafPayload (View.ofArray conn.PeerLeafFingerprintBuf) with
+                    | Error _ -> Error HsInvalidConfig
+                    | Ok () ->
+                        let digestSynced =
+                            if conn.HasClientTrustCtx then computeLivePlantsLandmarkDigestInto conn conn.ClientTrustCtxDigest
+                            else true
+                        if not digestSynced then Error HsInvalidConfig
+                        else
+                            conn.PeerLeafAlg <- alg
+                            conn.PeerLeafPkLen <- pkLen
+                            conn.HasPeerLeafKey <- true
+                            Ok ()
 
     // =========================================================================
     // ClientHello Builder (used for both CH1 and post-HRR CH2, with optional PSK binder!)
@@ -2334,6 +2803,7 @@ module Handshake : gradeZero =
                     | Error e -> Error e
                     | Ok () ->
                         conn.PeerCertValidated <- true
+                        conn.HasPeerLeafFingerprint <- true
                         conn.Phase <- PhaseWaitFinished
                         Ok ()
 
@@ -2559,9 +3029,16 @@ module Handshake : gradeZero =
                     let slotExpired = isTicketExpiredAt conn.CurrentTimeMs slot.IssuedAtMs slot.LifetimeSeconds
                     if slotExpired then
                         slot.Consumed <- true
-                        conn.WipeBuf slot.Psk
+                        slot.PeerCertValidated <- false
+                        slot.HasClientTrustCtx <- false
+                        slot.HasPeerLeafFingerprint <- false
+                        store.WipeBuf slot.Psk
+                        store.WipeBuf slot.ClientTrustCtxDigest
+                        store.WipeBuf slot.PeerLeafFingerprint
                         initEmptyEarlyKs conn pch.SelectedSuite
-                    elif slot.Suite <> pch.SelectedSuite || pch.PskBinderLength <> hlen then
+                    elif slot.Suite <> pch.SelectedSuite
+                         || pch.PskBinderLength <> hlen
+                         || not (serverTicketAdmissibleForClientAuth conn slot) then
                         initEmptyEarlyKs conn pch.SelectedSuite
                     else
                         match createKsWithWipe conn pch.SelectedSuite with
@@ -2617,8 +3094,23 @@ module Handshake : gradeZero =
                                         Error HsPskBinderMismatch
                                     | Ok () ->
                                         Octets.zeroize (View.ofArray partialHashBuf)
+                                        if slot.HasClientTrustCtx && conn.HasClientTrustCtx then
+                                            copyArrFixed48 slot.ClientTrustCtxDigest conn.ClientTrustCtxDigest
+                                        let restoreClientAuth =
+                                            slot.PeerCertValidated
+                                            && (match conn.ClientAuthPol with | ClientAuthNone -> false | _ -> true)
+                                        if restoreClientAuth then
+                                            conn.PeerCertValidated <- true
+                                            if slot.HasPeerLeafFingerprint then
+                                                copyArrFixed48 slot.PeerLeafFingerprint conn.PeerLeafFingerprintBuf
+                                                conn.HasPeerLeafFingerprint <- true
                                         slot.Consumed <- true
-                                        conn.WipeBuf slot.Psk
+                                        slot.PeerCertValidated <- false
+                                        slot.HasClientTrustCtx <- false
+                                        slot.HasPeerLeafFingerprint <- false
+                                        store.WipeBuf slot.Psk
+                                        store.WipeBuf slot.ClientTrustCtxDigest
+                                        store.WipeBuf slot.PeerLeafFingerprint
                                         conn.PskResumed <- true
                                         Ok ks
                 else
@@ -2915,11 +3407,18 @@ module Handshake : gradeZero =
                     match conn.ClientAuthPol with
                     | ClientAuthRequired -> Error HsCertificateRequired
                     | _ ->
-                        match KeySchedule.transcriptUpdate ts msgRo with
-                        | Error ke -> Error (HsKeyScheduleErr ke)
-                        | Ok () ->
-                            conn.Phase <- PhaseWaitClientFinished
-                            Ok ()
+                        let optDigestOk =
+                            match conn.PeerAuthOpt with
+                            | Some (AuthPlantsLandmark _) when conn.HasClientTrustCtx ->
+                                computeLivePlantsLandmarkDigestInto conn conn.ClientTrustCtxDigest
+                            | _ -> true
+                        if not optDigestOk then Error HsInvalidConfig
+                        else
+                            match KeySchedule.transcriptUpdate ts msgRo with
+                            | Error ke -> Error (HsKeyScheduleErr ke)
+                            | Ok () ->
+                                conn.Phase <- PhaseWaitClientFinished
+                                Ok ()
                 else
                     match validatePeerCertificateMessage conn PurposeClientAuth msgRo pcm with
                     | Error e -> Error e
@@ -2964,6 +3463,7 @@ module Handshake : gradeZero =
                     | Error e -> Error e
                     | Ok () ->
                         conn.PeerCertValidated <- true
+                        conn.HasPeerLeafFingerprint <- true
                         conn.Phase <- PhaseWaitClientFinished
                         Ok ()
 
@@ -3473,7 +3973,10 @@ module Handshake : gradeZero =
                                 elif st = 1 then
                                     let slot = store.Slots.[slotIdx]
                                     let slotExpired = isTicketExpiredAt conn.CurrentTimeMs slot.IssuedAtMs slot.LifetimeSeconds
-                                    if not slotExpired && slot.Suite = pch.SelectedSuite && pch.PskBinderLength = hlen then 1
+                                    if not slotExpired
+                                       && slot.Suite = pch.SelectedSuite
+                                       && pch.PskBinderLength = hlen
+                                       && serverTicketAdmissibleForClientAuth conn slot then 1
                                     else 0
                                 else 0
                     if pskLookupStatus = 2 then 0
@@ -3942,7 +4445,19 @@ module Handshake : gradeZero =
                                 | Ok emittedLen ->
                                     let pskRo = View.slice 0 (hlen - 1) (View.asReadOnly (View.ofArray conn.SecScratch))
                                     let encodedTicketRo = View.slice (15 + nonceLen) (15 + nonceLen + tidLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
-                                    match storeRegisterTicket store conn.SelectedSuite lifetimeSeconds ageAdd conn.CurrentTimeMs encodedTicketRo pskRo with
+                                    match storeRegisterTicket
+                                              store
+                                              conn.SelectedSuite
+                                              lifetimeSeconds
+                                              ageAdd
+                                              conn.CurrentTimeMs
+                                              encodedTicketRo
+                                              pskRo
+                                              conn.PeerCertValidated
+                                              conn.HasClientTrustCtx
+                                              conn.ClientTrustCtxDigest
+                                              (conn.PeerCertValidated && conn.HasPeerLeafFingerprint)
+                                              conn.PeerLeafFingerprintBuf with
                                     | Error e -> Error e
                                     | Ok () -> Ok emittedLen
                 conn.WipeBuf conn.SecScratch
