@@ -213,20 +213,24 @@ cc -std=c11 -Wall -Wextra -Werror -I"$ROOT_DIR/include" \
     -o "$WORK/consumer_static"
 check "$([[ -x "$WORK/consumer_static" ]] && echo 1 || echo 0)" "ISO C11 consumer compiled cleanly statically against libcrypto.a"
 
-DYN_OUT="$("$WORK/consumer_dyn" "$WORK")"
-echo "  dynamic: $DYN_OUT"
-check "$([[ "$DYN_OUT" == "cabi_libcrypto_consumer: passed=278, failed=0" ]] && echo 1 || echo 0)" "Dynamic libcrypto.so.3 consumer suite passed exact count ($DYN_OUT)"
+cat > "$WORK/consumer.expected" <<'EOF'
+[PASS] 61-test_bio_socketsigpipe: MSG_NOSIGNAL returns -1/EPIPE under SIG_DFL
+cabi_libcrypto_consumer: passed=281, failed=0
+EOF
+"$WORK/consumer_dyn" "$WORK" > "$WORK/consumer_dyn.log"
+cat "$WORK/consumer_dyn.log"
+check "$(cmp -s "$WORK/consumer.expected" "$WORK/consumer_dyn.log" && echo 1 || echo 0)" "Dynamic libcrypto.so.3 consumer suite passed exact count and socket control"
 
 # Cross-verify SafeSSL's ML-DSA-65 public key & signature with LIVE OpenSSL 4.1.1!
 printf 'abc' > "$WORK/abc.bin"
 OSSL_VER_OK="$("$OSSL_BIN" pkeyutl -verify -pubin -inkey "$WORK/safessl_mldsa65_pub.pem" -rawin -in "$WORK/abc.bin" -sigfile "$WORK/safessl_mldsa65.sig" 2>&1 | grep -c 'Signature Verified Successfully' || true)"
 check "$([[ "$OSSL_VER_OK" -eq 1 ]] && echo 1 || echo 0)" "Live OpenSSL 4.1.1 pkeyutl -verify accepts SafeSSL libcrypto.so.3 ML-DSA-65 signature"
 
-STAT_OUT="$("$WORK/consumer_static" "$WORK")"
-echo "  static:  $STAT_OUT"
-check "$([[ "$STAT_OUT" == "cabi_libcrypto_consumer: passed=278, failed=0" ]] && echo 1 || echo 0)" "Static libcrypto.a consumer suite passed exact count ($STAT_OUT)"
+"$WORK/consumer_static" "$WORK" > "$WORK/consumer_static.log"
+echo "  static:  $(tail -n 1 "$WORK/consumer_static.log")"
+check "$(cmp -s "$WORK/consumer.expected" "$WORK/consumer_static.log" && echo 1 || echo 0)" "Static libcrypto.a consumer suite passed exact count and socket control"
 
-# SafeSSL#44 + Composer#221: ASan + LSan zero-error / zero-leak gate on cabi_libcrypto_consumer (262/262)
+# SafeSSL#44 + Composer#221: ASan + LSan zero-error / zero-leak gate on cabi_libcrypto_consumer
 cc -std=c11 -Wall -Wextra -Werror -g -O1 -fsanitize=address,leak -fno-omit-frame-pointer -I"$ROOT_DIR/include" \
     tests/cabi_libcrypto_consumer.c \
     "$ROOT_DIR/build/libcrypto.a" -lpthread \
@@ -242,8 +246,8 @@ fi
 LC_ASAN_SUM="$(tail -n 1 "$WORK/libcrypto_asan_lsan.log" || true)"
 LC_ASAN_LEAKS="$(grep -cE '^(Direct|Indirect) leak' "$WORK/libcrypto_asan_lsan.log" || true)"
 echo "  asan+lsan: $LC_ASAN_SUM (rc=$LC_ASAN_RC, leak_groups=$LC_ASAN_LEAKS)"
-check "$([[ "$LC_ASAN_RC" -eq 0 && "$LC_ASAN_LEAKS" -eq 0 && "$LC_ASAN_SUM" == "cabi_libcrypto_consumer: passed=278, failed=0" ]] && echo 1 || echo 0)" \
-    "ASan+LSan libcrypto.a consumer passed exact 278/0 with 0 memory errors and EXACT 0 bytes leaked (rc=$LC_ASAN_RC, leak_groups=$LC_ASAN_LEAKS, Composer#221 + SafeSSL#44 + SafeSSL#54 + SafeSSL#55)"
+check "$([[ "$LC_ASAN_RC" -eq 0 && "$LC_ASAN_LEAKS" -eq 0 ]] && cmp -s "$WORK/consumer.expected" "$WORK/libcrypto_asan_lsan.log" && echo 1 || echo 0)" \
+    "ASan+LSan libcrypto.a consumer passed exact 281/0 with 0 memory errors and EXACT 0 bytes leaked (rc=$LC_ASAN_RC, leak_groups=$LC_ASAN_LEAKS, Composer#221 + SafeSSL#44 + SafeSSL#54 + SafeSSL#55)"
 
 echo "=== 6. True binary drop-in (compiled & linked against stock OpenSSL 3.5 /usr/lib/libcrypto.so.3, swapped via LD_LIBRARY_PATH) ==="
 cc -std=c11 -Wall -Wextra -Werror \

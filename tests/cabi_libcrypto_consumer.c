@@ -6,12 +6,18 @@
  *         90-test_bio_base64, 90-test_bio_memleak, 90-test_secmem, 90-test_threads (8 pthreads),
  *         active caller-buffer snapshotting under concurrent mutation, and opaque-handle safety.
  */
+#define _POSIX_C_SOURCE 200809L
 #include <openssl/safessl.h>
+#include <errno.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -23,6 +29,64 @@ static void check(int cond, const char *name) {
         g_fail++;
         fprintf(stderr, "  [FAIL] %s\n", name);
     }
+}
+
+static void check_socket_bio(void) {
+    /* Keep the reader open so a fallback to write(2) would succeed. */
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        check(0, "BIO_s_socket pipe setup");
+        return;
+    }
+    BIO *pipe_bio = BIO_new_socket(pfd[1], BIO_CLOSE);
+    errno = 0;
+    int refused = pipe_bio && BIO_write(pipe_bio, "x", 1) == -1 && errno == ENOTSOCK;
+    check(refused, "BIO_s_socket pipe write returns -1/ENOTSOCK without write fallback");
+    if (pipe_bio) BIO_free(pipe_bio);
+    else close(pfd[1]);
+    close(pfd[0]);
+
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        check(0, "BIO_s_socket socketpair setup");
+        return;
+    }
+    BIO *writer = BIO_new_socket(sv[0], BIO_CLOSE);
+    BIO *reader = BIO_new_socket(sv[1], BIO_NOCLOSE);
+    char buf[3];
+    check(writer && reader && BIO_write(writer, "BIO", 3) == 3 &&
+          BIO_read(reader, buf, 3) == 3 && memcmp(buf, "BIO", 3) == 0,
+          "BIO_s_socket socketpair write/read round-trip");
+    if (reader) BIO_free(reader);
+
+    /* Isolate SIG_DFL so a regression becomes a controlled consumer failure. */
+    int survived = 0;
+    if (close(sv[1]) == 0 && writer) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            sigset_t mask;
+            if (signal(SIGPIPE, SIG_DFL) == SIG_ERR || sigemptyset(&mask) ||
+                sigaddset(&mask, SIGPIPE) || sigprocmask(SIG_UNBLOCK, &mask, NULL))
+                _exit(2);
+            errno = 0;
+            _exit(BIO_write(writer, "x", 1) == -1 && errno == EPIPE ? 0 : 1);
+        }
+        int status;
+        pid_t waited = -1;
+        if (pid > 0) {
+            do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+        }
+        if (waited > 0) {
+            survived = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+            if (WIFSIGNALED(status))
+                fprintf(stderr, "BIO_s_socket peer-closed write killed by signal %d\n", WTERMSIG(status));
+        }
+    }
+    check(survived, "61-test_bio_socketsigpipe: MSG_NOSIGNAL returns -1/EPIPE under SIG_DFL");
+    if (writer) BIO_free(writer);
+    else close(sv[0]);
+    if (survived)
+        puts("[PASS] 61-test_bio_socketsigpipe: MSG_NOSIGNAL returns -1/EPIPE under SIG_DFL");
 }
 
 static void to_hex(const unsigned char *in, size_t len, char *out) {
@@ -368,6 +432,9 @@ static void *x509_store_race_worker(void *arg) {
 
 int main(int argc, char **argv) {
     const char *work_dir = (argc >= 2) ? argv[1] : NULL;
+
+    check_socket_bio();
+    if (g_fail) return 1;
 
     /* ========== 1. Version, CRYPTO_memcmp, OPENSSL_cleanse ========== */
     check(OpenSSL_version_num() == 0x30500000UL, "OpenSSL_version_num == 0x30500000");
