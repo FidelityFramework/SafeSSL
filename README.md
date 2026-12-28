@@ -1,6 +1,6 @@
 # SafeSSL
 
-SafeSSL is a clean-room, post-quantum replacement for OpenSSL (`libcrypto`, `libssl`, and the `safessl` CLI), written in Pure-NTU [Clef](https://clef-lang.com/) over [`Fidelity.Cryptography`](https://github.com/FidelityFramework/Fidelity.Cryptography) and compiled natively for Linux, Windows, and macOS for free community distribution.
+SafeSSL is a clean-room, post-quantum replacement for OpenSSL (`libcrypto`, `libssl`, and the `safessl` CLI), written in Pure-NTU [Clef](https://clef-lang.com/) over [`Fidelity.Cryptography`](https://github.com/FidelityFramework/Fidelity.Cryptography) and compiled natively for Linux, Windows, macOS, and embedded targets. SafeSSL is dual-licensed under **GNU AGPLv3 (`AGPL-3.0-only`)** and the **Braidpoint Commercial License**.
 
 ## Why SafeSSL Exists
 
@@ -27,6 +27,15 @@ SafeSSL refuses to carry broken or Shor-vulnerable public-key and legacy protoco
 - **Weakened & Classical Public-Key Primitives:** RSA, DSA, finite-field DH, and classical elliptic-curve key generation, signing, or classical-only key exchange (including NIST P-256, P-384, P-521, and Ed25519). `X25519` exists strictly inside hybrid wire slots paired with `ML-KEM-768` and can never negotiate a classical-only handshake.
 - **Broken Ciphers, Unsafe Modes & Weak Key Generation:** DES, 3DES, RC4, RC2, Blowfish, IDEA, AES-ECB, unauthenticated TLS CBC modes, arbitrary weak key-length generation, and any use of MD5 or SHA-1 in digital signatures, certificates, CSRs, or TLS transcripts.
 - **Dynamic Engine & Parser Bloat:** runtime `dlopen` cryptographic engine loading, permissive non-canonical BER/DER decoding, and unbounded heap-linked parser structures.
+
+## Licensing
+
+SafeSSL is a commercial software product built with the Fidelity Framework and is dual-licensed (`SAFESSL-ADL-19`):
+
+- **Open Source:** [GNU Affero General Public License v3.0 (`AGPL-3.0-only`)](LICENSE) for open-source projects, evaluation, research, and AGPL-compatible deployments.
+- **Commercial:** [Braidpoint Commercial License](LICENSE-COMMERCIAL.md) for proprietary software, OEM/embedded devices, commercial SaaS/cloud deployments, enterprise warranty/indemnification, multi-year LTS security branches, SLAs, FIPS 140-3 / CNSA 2.0 compliance builds, and **KeyStation** / **Post-Quantum Credential** ensemble deployments.
+- **Framework Boundary:** The underlying Fidelity Framework core (`clef`, `Composer`, `Alex`, `Farscape`, `Fidelity.Platform`, `Fidelity.Cryptography` primitives, and `clef.dossier.v1` verification tooling) remains permissively licensed under **Apache-2.0**.
+- **Contributions (CLA):** External contributions require an executed Braidpoint Contributor License Agreement (CLA) prior to merge.
 
 ## Background & References
 
