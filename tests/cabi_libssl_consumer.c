@@ -1060,6 +1060,7 @@ static void test_tcp_fd_loopback_and_truncation(const char *ca_pem, const char *
     int sp[2];
     check(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0, "socketpair for transport failure propagation test");
     SSL_CTX *b_sctx = SSL_CTX_new(TLS_server_method());
+    SSL_CTX_set_options(b_sctx, SSL_OP_NO_TICKET);
     SSL_CTX_use_certificate_file(b_sctx, srv_cert, SSL_FILETYPE_PEM);
     SSL_CTX_use_PrivateKey_file(b_sctx, srv_key, SSL_FILETYPE_PEM);
     SSL *bcli = SSL_new(cctx);

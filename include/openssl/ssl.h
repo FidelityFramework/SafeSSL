@@ -63,6 +63,9 @@ extern "C" {
 
 /* SSL_CTX_set_options() protocol-disable bitmask (exact OpenSSL 3.5+ bits) */
 #define SSL_OP_BIT(n)            ((uint64_t)1 << (uint64_t)(n))
+#ifndef SSL_OP_NO_TICKET
+#define SSL_OP_NO_TICKET         0x00004000U
+#endif
 #define SSL_OP_NO_SSLv3          SSL_OP_BIT(25)
 #define SSL_OP_NO_TLSv1          SSL_OP_BIT(26)
 #define SSL_OP_NO_TLSv1_2        SSL_OP_BIT(27)

@@ -153,6 +153,12 @@ signature
     val ticketIsConsumed (t: PskResumptionTicket) : bool
     val ticketSecretsZeroed (t: PskResumptionTicket) : bool
     val retirePskTicket (t: PskResumptionTicket) : unit
+    val retirePskTicketWith (wipe: int array -> unit) (t: PskResumptionTicket) : unit
+    val setClientDiscardReceivedTickets (conn: TlsConnection) (discard: bool) : bool
+    val serverLastIssuedTicketSlot (conn: TlsConnection) : int
+    val serverLastIssuedTicketGen (conn: TlsConnection) : int
+    val serverRetireTicketSlotWith (wipe: int array -> unit) (store: ServerTicketStore) (slotIdx: int) (gen: int) : bool
+    val serverRetireLastIssuedTicketWith (wipe: int array -> unit) (conn: TlsConnection) : bool
 
     // Connection constructors (TLS 1.3 record-framed & RFC 9001 QUIC)
     val createClientConnection
@@ -315,7 +321,9 @@ signature
     val connAlpnMatched (conn: TlsConnection) : bool
     val connClientAppGeneration (conn: TlsConnection) : int
     val connServerAppGeneration (conn: TlsConnection) : int
+    val connKeyUpdateReplyCount (conn: TlsConnection) : int
     val connTakeReceivedTicket (conn: TlsConnection) : option<PskResumptionTicket>
+    val connLastDroppedTicketLen (conn: TlsConnection) : int
     val exportKeyingMaterialInto
         (conn: TlsConnection)
         (label: ReadOnlyView<int>)
@@ -333,6 +341,7 @@ module Handshake : gradeZero =
     let literal MAX_WORK_BYTES = 262144
     let literal MAX_TICKET_STORE = 8
     let literal MAX_TICKET_ID_LEN = 128
+    let literal MAX_CLIENT_TICKET_ID_LEN = 32768
     let literal MAX_HASH_LEN = 48
     let literal MAX_PK_LEN = 4096
     let literal MAX_SIG_LEN = 50000
@@ -371,20 +380,21 @@ module Handshake : gradeZero =
     let literal ALERT_NO_APPLICATION_PROTOCOL = 120
 
     type PskResumptionTicket = {
-        Suite: TlsCipherSuite
-        LifetimeSeconds: int
-        AgeAdd: int
+        mutable Suite: TlsCipherSuite
+        mutable LifetimeSeconds: int
+        mutable AgeAdd: int
         mutable IssuedAtMs: int
         TicketId: int array
-        TicketIdLen: int
+        mutable TicketIdLen: int
         ResumptionPsk: int array
-        PskLen: int
+        mutable PskLen: int
         mutable Consumed: bool
     }
 
     type TicketStoreSlot = {
         mutable Occupied: bool
         mutable Consumed: bool
+        mutable Gen: int
         mutable Suite: TlsCipherSuite
         mutable LifetimeSeconds: int
         mutable AgeAdd: int
@@ -404,6 +414,7 @@ module Handshake : gradeZero =
         Slots: TicketStoreSlot array
         mutable NextSlot: int
         mutable ActiveCount: int
+        mutable NextGen: int
         mutable WipeBuf: int array -> unit
     }
 
@@ -425,6 +436,7 @@ module Handshake : gradeZero =
         mutable ReadClosed: bool
         mutable WriteClosed: bool
         mutable KeyUpdateReplyPending: bool
+        mutable KeyUpdateReplyCount: int
         mutable CurrentTimeMs: int
         PeerSigAlgs: int array
         mutable PeerSigAlgsLen: int
@@ -456,7 +468,12 @@ module Handshake : gradeZero =
         mutable ServerHrrCookieLen: int
         TicketStoreOpt: option<ServerTicketStore>
         mutable OfferedTicketOpt: option<PskResumptionTicket>
-        mutable ReceivedTicketOpt: option<PskResumptionTicket>
+        mutable HasReceivedTicket: bool
+        mutable DiscardReceivedTickets: bool
+        mutable ReceivedTicket: PskResumptionTicket
+        mutable DroppedTicketLen: int
+        mutable LastIssuedTicketSlot: int
+        mutable LastIssuedTicketGen: int
         // Session & HRR correlation buffers
         ClientRandBuf: int array
         SessionIdBuf: int array
@@ -976,11 +993,36 @@ module Handshake : gradeZero =
 
     let retirePskTicketWith (wipe: int array -> unit) (t: PskResumptionTicket) : unit =
         t.Consumed <- true
+        t.TicketIdLen <- 0
+        t.PskLen <- 0
         wipe t.ResumptionPsk
         wipe t.TicketId
 
     let retirePskTicket (t: PskResumptionTicket) : unit =
         retirePskTicketWith defaultConnWipe t
+
+    let emptyClientTicketValue : PskResumptionTicket =
+        {
+            Suite = SuiteAes256GcmSha384
+            LifetimeSeconds = 0
+            AgeAdd = 0
+            IssuedAtMs = -1
+            TicketId = emptyOctetBuf
+            TicketIdLen = 0
+            ResumptionPsk = emptyOctetBuf
+            PskLen = 0
+            Consumed = true
+        }
+
+    let setClientDiscardReceivedTickets (conn: TlsConnection) (discard: bool) : bool =
+        if connIsRetired conn
+           || (match conn.Role with | TlsClient -> false | TlsServer -> true)
+           || (match conn.Phase with | PhaseStart -> false | _ -> true)
+           || conn.HasReceivedTicket then
+            false
+        else
+            conn.DiscardReceivedTickets <- discard
+            true
 
     let ticketSuite (t: PskResumptionTicket) : TlsCipherSuite = t.Suite
     let ticketLifetimeSeconds (t: PskResumptionTicket) : int = t.LifetimeSeconds
@@ -994,6 +1036,7 @@ module Handshake : gradeZero =
     let makeEmptySlot () : TicketStoreSlot = {
         Occupied = false
         Consumed = false
+        Gen = 0
         Suite = SuiteAes256GcmSha384
         LifetimeSeconds = 0
         AgeAdd = 0
@@ -1014,7 +1057,7 @@ module Handshake : gradeZero =
             makeEmptySlot (); makeEmptySlot (); makeEmptySlot (); makeEmptySlot ()
             makeEmptySlot (); makeEmptySlot (); makeEmptySlot (); makeEmptySlot ()
         ]
-        { Slots = slots; NextSlot = 0; ActiveCount = 0; WipeBuf = defaultConnWipe }
+        { Slots = slots; NextSlot = 0; ActiveCount = 0; NextGen = 1; WipeBuf = defaultConnWipe }
 
     let setServerTicketStoreVolatileWipe (store: ServerTicketStore) (wipe: int array -> unit) : unit =
         store.WipeBuf <- wipe
@@ -1025,6 +1068,10 @@ module Handshake : gradeZero =
             let s = store.Slots.[i]
             s.Occupied <- false
             s.Consumed <- true
+            s.Gen <- 0
+            s.LifetimeSeconds <- 0
+            s.AgeAdd <- 0
+            s.IssuedAtMs <- -1
             s.TicketIdLen <- 0
             s.PskLen <- 0
             s.PeerCertValidated <- false
@@ -1035,6 +1082,7 @@ module Handshake : gradeZero =
             wipe s.ClientTrustCtxDigest
             wipe s.PeerLeafFingerprint
             i <- i + 1
+        store.NextSlot <- 0
         store.ActiveCount <- 0
 
     let retireServerTicketStore (store: ServerTicketStore) : unit =
@@ -1043,6 +1091,10 @@ module Handshake : gradeZero =
             let s = store.Slots.[i]
             s.Occupied <- false
             s.Consumed <- true
+            s.Gen <- 0
+            s.LifetimeSeconds <- 0
+            s.AgeAdd <- 0
+            s.IssuedAtMs <- -1
             s.TicketIdLen <- 0
             s.PskLen <- 0
             s.PeerCertValidated <- false
@@ -1053,6 +1105,7 @@ module Handshake : gradeZero =
             store.WipeBuf s.ClientTrustCtxDigest
             store.WipeBuf s.PeerLeafFingerprint
             i <- i + 1
+        store.NextSlot <- 0
         store.ActiveCount <- 0
 
     let serverTicketStoreAllZeroed (store: ServerTicketStore) : bool =
@@ -1082,7 +1135,7 @@ module Handshake : gradeZero =
         (hasClientTrustCtx: bool)
         (clientTrustCtxDigest: int array)
         (hasPeerLeafFingerprint: bool)
-        (peerLeafFingerprint: int array) : Result<unit, HandshakeError> =
+        (peerLeafFingerprint: int array) : Result<int, HandshakeError> =
         let tidLen = View.length ticketId
         let pskLen = View.length psk
         if tidLen <= 0 || tidLen > MAX_TICKET_ID_LEN || (pskLen <> 32 && pskLen <> 48) then
@@ -1093,6 +1146,8 @@ module Handshake : gradeZero =
         else
             let idx = store.NextSlot % MAX_TICKET_STORE
             let s = store.Slots.[idx]
+            let gen = store.NextGen
+            store.NextGen <- if gen >= 1000000000 then 1 else gen + 1
             // Erase any evicted slot before overwriting (SAFESSL-ADL-08)
             store.WipeBuf s.Psk
             store.WipeBuf s.TicketId
@@ -1104,6 +1159,7 @@ module Handshake : gradeZero =
             if not s.Occupied then store.ActiveCount <- store.ActiveCount + 1
             s.Occupied <- true
             s.Consumed <- false
+            s.Gen <- gen
             s.Suite <- suite
             s.LifetimeSeconds <- lifetime
             s.AgeAdd <- ageAdd
@@ -1120,20 +1176,58 @@ module Handshake : gradeZero =
             if peerCertValidated && hasPeerLeafFingerprint then
                 copyArrFixed48 peerLeafFingerprint s.PeerLeafFingerprint
             store.NextSlot <- (idx + 1) % MAX_TICKET_STORE
-            Ok ()
+            Ok idx
 
-    // Lookup ticket: returns 0=NotFound, 1=FoundActive(slotIdx), 2=FoundConsumed(replay!)
-    let storeLookupTicket (store: ServerTicketStore) (ticketId: ReadOnlyView<int>) (tidOff: int) (tidLen: int) : int * int =
+    let serverLastIssuedTicketSlot (conn: TlsConnection) : int = conn.LastIssuedTicketSlot
+    let serverLastIssuedTicketGen (conn: TlsConnection) : int = conn.LastIssuedTicketGen
+
+    let serverRetireTicketSlotWith (wipe: int array -> unit) (store: ServerTicketStore) (slotIdx: int) (gen: int) : bool =
+        if slotIdx < 0 || slotIdx >= MAX_TICKET_STORE || gen <= 0 then
+            false
+        elif slotIdx < store.Slots.Length then
+            let s = store.Slots.[slotIdx]
+            if s.Occupied && s.Gen = gen then
+                s.Occupied <- false
+                s.Consumed <- true
+                s.Gen <- 0
+                s.LifetimeSeconds <- 0
+                s.AgeAdd <- 0
+                s.IssuedAtMs <- -1
+                s.TicketIdLen <- 0
+                s.PskLen <- 0
+                s.PeerCertValidated <- false
+                s.HasClientTrustCtx <- false
+                s.HasPeerLeafFingerprint <- false
+                wipe s.Psk
+                wipe s.TicketId
+                wipe s.ClientTrustCtxDigest
+                wipe s.PeerLeafFingerprint
+                if store.ActiveCount > 0 then store.ActiveCount <- store.ActiveCount - 1
+                true
+            else
+                false
+        else
+            false
+
+    let serverRetireLastIssuedTicketWith (wipe: int array -> unit) (conn: TlsConnection) : bool =
+        let slotIdx = conn.LastIssuedTicketSlot
+        let gen = conn.LastIssuedTicketGen
+        conn.LastIssuedTicketSlot <- -1
+        conn.LastIssuedTicketGen <- 0
+        match conn.TicketStoreOpt with
+        | None -> false
+        | Some store -> serverRetireTicketSlotWith wipe store slotIdx gen
+
+    // Lookup ticket: returns -1=NotFound, -2=FoundConsumed(replay!), >=0=FoundActive(slotIdx)
+    let storeLookupTicket (store: ServerTicketStore) (ticketId: ReadOnlyView<int>) (tidOff: int) (tidLen: int) : int =
         let mutable i = 0
-        let mutable foundStatus = 0
-        let mutable foundIdx = -1
-        while i < MAX_TICKET_STORE && i < store.Slots.Length && foundStatus = 0 do
+        let mutable foundCode = -1
+        while i < MAX_TICKET_STORE && i < store.Slots.Length && foundCode = -1 do
             let s = store.Slots.[i]
             if s.Occupied && ctEqualArrAndRo s.TicketId s.TicketIdLen ticketId tidOff tidLen then
-                foundIdx <- i
-                foundStatus <- if s.Consumed then 2 else 1
+                foundCode <- if s.Consumed then -2 else i
             i <- i + 1
-        (foundStatus, foundIdx)
+        foundCode
 
     // RFC 8446 §4.6.1: exact boundary elapsedMs == lifetime * 1000 is admitted; > lifetime * 1000 is expired.
     let isTicketExpiredAt (nowMs: int) (issuedAtMs: int) (lifetimeSeconds: int) : bool =
@@ -1151,7 +1245,7 @@ module Handshake : gradeZero =
         match conn.ReadRecOpt with | Some rr -> RecordLayer.setRecordVolatileWipe rr wipe | None -> ()
         match conn.WriteRecOpt with | Some wr -> RecordLayer.setRecordVolatileWipe wr wipe | None -> ()
         match conn.ActiveClientKsSecOpt with | Some ksSec -> HandshakeCodec.setKeyShareVolatileWipe ksSec wipe | None -> ()
-        match conn.TicketStoreOpt with | Some st -> setServerTicketStoreVolatileWipe st wipe | None -> ()
+        // ServerTicketStore is shared across connections owned by the SSL_CTX; its wipe hook is bound exclusively during store/ctx creation.
 
     let createKsWithWipe (conn: TlsConnection) (suite: TlsCipherSuite) : Result<KeyScheduleState, KeyScheduleError> =
         match KeySchedule.createKeySchedule conn.Opts suite with
@@ -1207,9 +1301,12 @@ module Handshake : gradeZero =
         match conn.OfferedTicketOpt with
         | Some t -> retirePskTicketWith conn.WipeBuf t
         | None -> ()
-        match conn.ReceivedTicketOpt with
-        | Some t -> retirePskTicketWith conn.WipeBuf t
-        | None -> ()
+        if conn.HasReceivedTicket then
+            retirePskTicketWith conn.WipeBuf conn.ReceivedTicket
+            conn.HasReceivedTicket <- false
+        conn.DroppedTicketLen <- 0
+        conn.LastIssuedTicketSlot <- -1
+        conn.LastIssuedTicketGen <- 0
         conn.WipeBuf conn.HsReasmBuf
         conn.WipeBuf conn.WorkBuf
         conn.WipeBuf conn.DecBuf
@@ -1257,9 +1354,12 @@ module Handshake : gradeZero =
         match conn.OfferedTicketOpt with
         | Some t -> retirePskTicketWith wipe t
         | None -> ()
-        match conn.ReceivedTicketOpt with
-        | Some t -> retirePskTicketWith wipe t
-        | None -> ()
+        if conn.HasReceivedTicket then
+            retirePskTicketWith wipe conn.ReceivedTicket
+            conn.HasReceivedTicket <- false
+        conn.DroppedTicketLen <- 0
+        conn.LastIssuedTicketSlot <- -1
+        conn.LastIssuedTicketGen <- 0
         wipe conn.HsReasmBuf
         wipe conn.WorkBuf
         wipe conn.DecBuf
@@ -1343,10 +1443,19 @@ module Handshake : gradeZero =
         | Some ks -> KeySchedule.ksServerAppGeneration ks
         | None -> 0
 
+    let connKeyUpdateReplyCount (conn: TlsConnection) : int =
+        conn.KeyUpdateReplyCount
+
     let connTakeReceivedTicket (conn: TlsConnection) : option<PskResumptionTicket> =
-        let t = conn.ReceivedTicketOpt
-        conn.ReceivedTicketOpt <- None
-        t
+        if not conn.HasReceivedTicket then None
+        else
+            let t = conn.ReceivedTicket
+            conn.HasReceivedTicket <- false
+            conn.ReceivedTicket <- emptyClientTicketValue
+            Some t
+
+    let connLastDroppedTicketLen (conn: TlsConnection) : int =
+        conn.DroppedTicketLen
 
     let exportKeyingMaterialInto
         (conn: TlsConnection)
@@ -1472,6 +1581,7 @@ module Handshake : gradeZero =
             ReadClosed = false
             WriteClosed = false
             KeyUpdateReplyPending = false
+            KeyUpdateReplyCount = 0
             CurrentTimeMs = -1
             PeerSigAlgs = Array.zeroCreate 256
             PeerSigAlgsLen = 0
@@ -1502,7 +1612,12 @@ module Handshake : gradeZero =
             ServerHrrCookieLen = 0
             TicketStoreOpt = ticketStoreOpt
             OfferedTicketOpt = None
-            ReceivedTicketOpt = None
+            HasReceivedTicket = false
+            DiscardReceivedTickets = false
+            ReceivedTicket = emptyClientTicketValue
+            DroppedTicketLen = 0
+            LastIssuedTicketSlot = -1
+            LastIssuedTicketGen = 0
             ClientRandBuf = Array.zeroCreate 32
             SessionIdBuf = Array.zeroCreate 32
             SessionIdLen = 0
@@ -2022,6 +2137,46 @@ module Handshake : gradeZero =
                         copyRoRangeToArr leafPayload 4 outPkBuf 0 pkLen
                         Ok (alg, pkLen)
 
+    let verifyPeerChainWithCount
+        (opts: PolicyOptions)
+        (leafCert: ParsedCertificate)
+        (interCount: int)
+        (c0: ParsedCertificate)
+        (c1: ParsedCertificate)
+        (c2: ParsedCertificate)
+        (c3: ParsedCertificate)
+        (c4: ParsedCertificate)
+        (c5: ParsedCertificate)
+        (c6: ParsedCertificate)
+        (anchors: ParsedCertificate array)
+        (now: DerTime)
+        (purpose: ChainPurpose)
+        (target: ChainTarget) : Result<ValidatedChain, PkixError> =
+        if interCount <= 0 then
+            let emptyInters : ParsedCertificate array = [ ]
+            ChainValidator.verifyCertificateChain opts leafCert emptyInters anchors now purpose target
+        elif interCount = 1 then
+            let i1 : ParsedCertificate array = [ c0 ]
+            ChainValidator.verifyCertificateChain opts leafCert i1 anchors now purpose target
+        elif interCount = 2 then
+            let i2 : ParsedCertificate array = [ c0; c1 ]
+            ChainValidator.verifyCertificateChain opts leafCert i2 anchors now purpose target
+        elif interCount = 3 then
+            let i3 : ParsedCertificate array = [ c0; c1; c2 ]
+            ChainValidator.verifyCertificateChain opts leafCert i3 anchors now purpose target
+        elif interCount = 4 then
+            let i4 : ParsedCertificate array = [ c0; c1; c2; c3 ]
+            ChainValidator.verifyCertificateChain opts leafCert i4 anchors now purpose target
+        elif interCount = 5 then
+            let i5 : ParsedCertificate array = [ c0; c1; c2; c3; c4 ]
+            ChainValidator.verifyCertificateChain opts leafCert i5 anchors now purpose target
+        elif interCount = 6 then
+            let i6 : ParsedCertificate array = [ c0; c1; c2; c3; c4; c5 ]
+            ChainValidator.verifyCertificateChain opts leafCert i6 anchors now purpose target
+        else
+            let i7 : ParsedCertificate array = [ c0; c1; c2; c3; c4; c5; c6 ]
+            ChainValidator.verifyCertificateChain opts leafCert i7 anchors now purpose target
+
     let validateX509PeerChain
         (conn: TlsConnection)
         (purpose: ChainPurpose)
@@ -2070,19 +2225,10 @@ module Handshake : gradeZero =
                         elif idx = 6 then c6 <- ic
                     | Error pe -> parseErr <- Some pe
                     idx <- idx + 1
-                let inters : ParsedCertificate array =
-                    if interCount <= 0 then [ ]
-                    elif interCount = 1 then [ c0 ]
-                    elif interCount = 2 then [ c0; c1 ]
-                    elif interCount = 3 then [ c0; c1; c2 ]
-                    elif interCount = 4 then [ c0; c1; c2; c3 ]
-                    elif interCount = 5 then [ c0; c1; c2; c3; c4 ]
-                    elif interCount = 6 then [ c0; c1; c2; c3; c4; c5 ]
-                    else [ c0; c1; c2; c3; c4; c5; c6 ]
                 match parseErr with
                 | Some pe -> Error (HsPkixErr pe)
                 | None ->
-                    match ChainValidator.verifyCertificateChain conn.Opts leafCert inters anchors now purpose target with
+                    match verifyPeerChainWithCount conn.Opts leafCert interCount c0 c1 c2 c3 c4 c5 c6 anchors now purpose target with
                     | Error pe -> Error (HsPkixErr pe)
                     | Ok _ ->
                         let leafAlg = X509Parser.publicKeyAlgorithm leafCert
@@ -2257,12 +2403,14 @@ module Handshake : gradeZero =
                                 pskErr <- true
                                 pskErrVal <- HsKeyScheduleErr ke
                             | Ok pks ->
-                                if t.PskLen <= 0 || t.PskLen > t.ResumptionPsk.Length || t.TicketIdLen <= 0 || t.TicketIdLen > t.TicketId.Length then
+                                let pskLen = t.PskLen
+                                let tidLen = t.TicketIdLen
+                                if pskLen <= 0 || pskLen > t.ResumptionPsk.Length || tidLen <= 0 || tidLen > t.TicketId.Length then
                                     KeySchedule.retireKeySchedule pks
                                     pskErr <- true
                                     pskErrVal <- HsInvalidConfig
                                 else
-                                let pskRo = View.slice 0 (t.PskLen - 1) (View.asReadOnly (View.ofArray t.ResumptionPsk))
+                                let pskRo = View.slice 0 (pskLen - 1) (View.asReadOnly (View.ofArray t.ResumptionPsk))
                                 match KeySchedule.advanceToEarlySecret pks pskRo with
                                 | Error ke ->
                                     KeySchedule.retireKeySchedule pks
@@ -2275,8 +2423,8 @@ module Handshake : gradeZero =
                                     hasPsk <- true
                                     // RFC 8446 §4.2.11.1: obfuscated_ticket_age = (ticket_age_ms + ticket_age_add) mod 2^32
                                     pskAge <- (elapsedMs + t.AgeAdd) &&& 0xFFFFFFFF
-                                    pskBindLen <- t.PskLen
-                                    pskIdRo <- View.slice 0 (t.TicketIdLen - 1) (View.asReadOnly (View.ofArray t.TicketId))
+                                    pskBindLen <- pskLen
+                                    pskIdRo <- View.slice 0 (tidLen - 1) (View.asReadOnly (View.ofArray t.TicketId))
                     else
                         match conn.OfferedPskKsOpt with
                         | Some pks ->
@@ -2286,14 +2434,15 @@ module Handshake : gradeZero =
                                 KeySchedule.retireKeySchedule pks
                                 conn.OfferedPskKsOpt <- None
                             else
-                                if t.TicketIdLen <= 0 || t.TicketIdLen > t.TicketId.Length then
+                                let tidLen = t.TicketIdLen
+                                if tidLen <= 0 || tidLen > t.TicketId.Length then
                                     KeySchedule.retireKeySchedule pks
                                     conn.OfferedPskKsOpt <- None
                                 else
                                 hasPsk <- true
                                 pskAge <- (elapsedMs + t.AgeAdd) &&& 0xFFFFFFFF
                                 pskBindLen <- t.PskLen
-                                pskIdRo <- View.slice 0 (t.TicketIdLen - 1) (View.asReadOnly (View.ofArray t.TicketId))
+                                pskIdRo <- View.slice 0 (tidLen - 1) (View.asReadOnly (View.ofArray t.TicketId))
                         | None -> ()
 
                 if pskErr then Error pskErrVal
@@ -3000,34 +3149,69 @@ module Handshake : gradeZero =
             match conn.KeyScheduleOpt with
             | None -> Error HsUnexpectedMessage
             | Some ks ->
-                if conn.CurrentTimeMs < 0 || pnst.LifetimeSeconds = 0 || pnst.TicketLength > MAX_TICKET_ID_LEN then
+                if conn.CurrentTimeMs < 0 || pnst.LifetimeSeconds = 0 || pnst.TicketLength <= 0 then
                     Ok false
+                elif pnst.TicketLength > MAX_CLIENT_TICKET_ID_LEN then
+                    conn.DroppedTicketLen <- pnst.TicketLength
+                    Ok false
+                elif MAX_HASH_LEN > conn.SecScratch.Length then
+                    Error HsInvalidConfig
                 else
-                    let pskBuf : int array = Array.zeroCreate MAX_HASH_LEN
+                    let pskScratchView = View.slice 0 (MAX_HASH_LEN - 1) (View.ofArray conn.SecScratch)
                     let nonceRo =
                         if pnst.NonceOffset >= 0 && pnst.NonceLength > 0 && pnst.NonceOffset + pnst.NonceLength <= View.length msgRo then View.slice pnst.NonceOffset (pnst.NonceOffset + pnst.NonceLength - 1) msgRo
                         else emptyOctets ()
-                    match KeySchedule.deriveResumptionPskInto ks nonceRo (View.ofArray pskBuf) with
+                    match KeySchedule.deriveResumptionPskInto ks nonceRo pskScratchView with
                     | Error ke ->
-                        conn.WipeBuf pskBuf
+                        conn.WipeBuf conn.SecScratch
                         Error (HsKeyScheduleErr ke)
                     | Ok pskLen ->
-                        match conn.ReceivedTicketOpt with
-                        | Some oldT -> retirePskTicketWith conn.WipeBuf oldT
-                        | None -> ()
-                        let tidBuf : int array = Array.zeroCreate MAX_TICKET_ID_LEN
-                        copyRoRangeToArr msgRo pnst.TicketOffset tidBuf 0 pnst.TicketLength
-                        conn.ReceivedTicketOpt <- Some {
-                            Suite = conn.SelectedSuite
-                            LifetimeSeconds = pnst.LifetimeSeconds
-                            AgeAdd = pnst.AgeAdd
-                            IssuedAtMs = conn.CurrentTimeMs
-                            TicketId = tidBuf
-                            TicketIdLen = pnst.TicketLength
-                            ResumptionPsk = pskBuf
-                            PskLen = pskLen
-                            Consumed = false
-                        }
+                        if pskLen <= 0 || pskLen > MAX_HASH_LEN then
+                            conn.WipeBuf conn.SecScratch
+                            Error HsInvalidConfig
+                        else
+                        if conn.DiscardReceivedTickets then
+                            conn.WipeBuf conn.SecScratch
+                        elif conn.HasReceivedTicket && conn.ReceivedTicket.TicketId.Length >= pnst.TicketLength && conn.ReceivedTicket.ResumptionPsk.Length >= pskLen then
+                            let existing = conn.ReceivedTicket
+                            retirePskTicketWith conn.WipeBuf existing
+                            copyRoRangeToArr msgRo pnst.TicketOffset existing.TicketId 0 pnst.TicketLength
+                            let mutable pi = 0
+                            while pi < pskLen && pi < existing.ResumptionPsk.Length && pi < conn.SecScratch.Length do
+                                existing.ResumptionPsk.[pi] <- conn.SecScratch.[pi] &&& 255
+                                pi <- pi + 1
+                            conn.WipeBuf conn.SecScratch
+                            existing.Suite <- conn.SelectedSuite
+                            existing.LifetimeSeconds <- pnst.LifetimeSeconds
+                            existing.AgeAdd <- pnst.AgeAdd
+                            existing.IssuedAtMs <- conn.CurrentTimeMs
+                            existing.TicketIdLen <- pnst.TicketLength
+                            existing.PskLen <- pskLen
+                            existing.Consumed <- false
+                        else
+                            if conn.HasReceivedTicket then
+                                retirePskTicketWith conn.WipeBuf conn.ReceivedTicket
+                            let pskBuf : int array = Array.zeroCreate MAX_HASH_LEN
+                            let mutable pi = 0
+                            while pi < pskLen && pi < pskBuf.Length && pi < conn.SecScratch.Length do
+                                pskBuf.[pi] <- conn.SecScratch.[pi] &&& 255
+                                pi <- pi + 1
+                            conn.WipeBuf conn.SecScratch
+                            let tidBuf : int array = Array.zeroCreate MAX_CLIENT_TICKET_ID_LEN
+                            copyRoRangeToArr msgRo pnst.TicketOffset tidBuf 0 pnst.TicketLength
+                            conn.HasReceivedTicket <- true
+                            conn.ReceivedTicket <- {
+                                Suite = conn.SelectedSuite
+                                LifetimeSeconds = pnst.LifetimeSeconds
+                                AgeAdd = pnst.AgeAdd
+                                IssuedAtMs = conn.CurrentTimeMs
+                                TicketId = tidBuf
+                                TicketIdLen = pnst.TicketLength
+                                ResumptionPsk = pskBuf
+                                PskLen = pskLen
+                                Consumed = false
+                            }
+                        conn.DroppedTicketLen <- 0
                         Ok true
 
     // =========================================================================
@@ -3110,10 +3294,10 @@ module Handshake : gradeZero =
             match conn.TicketStoreOpt with
             | None -> initEmptyEarlyKs conn pch.SelectedSuite
             | Some store ->
-                let (st, slotIdx) = storeLookupTicket store msgRo pch.PskIdentityOffset pch.PskIdentityLength
-                if st = 2 then
+                let slotIdx = storeLookupTicket store msgRo pch.PskIdentityOffset pch.PskIdentityLength
+                if slotIdx = -2 then
                     Error HsTicketReplayRejected
-                elif st = 1 && slotIdx >= 0 && slotIdx < store.Slots.Length then
+                elif slotIdx >= 0 && slotIdx < store.Slots.Length then
                     let slot = store.Slots.[slotIdx]
                     let slotExpired = isTicketExpiredAt conn.CurrentTimeMs slot.IssuedAtMs slot.LifetimeSeconds
                     if slotExpired then
@@ -3148,43 +3332,42 @@ module Handshake : gradeZero =
                             | Ok () ->
                                 let truncChRo = View.slice 0 (pch.PskTruncatedChLength - 1) msgRo
                                 let partialHashBuf : int array = Array.zeroCreate hlen
-                                let pHashRes : Result<unit, HandshakeError> =
-                                    if isCh2 then
-                                        match conn.TranscriptOpt with
-                                        | None -> Error HsUnexpectedMessage
-                                        | Some ts ->
-                                            match KeySchedule.transcriptUpdate ts truncChRo with
-                                            | Error ke -> Error (HsKeyScheduleErr ke)
-                                            | Ok () ->
-                                                match KeySchedule.transcriptSnapshotInto ts (View.ofArray partialHashBuf) with
-                                                | Error ke -> Error (HsKeyScheduleErr ke)
-                                                | Ok _ ->
-                                                    if pch.PskTruncatedChLength < 0 || pch.PskTruncatedChLength >= View.length msgRo then
-                                                        Error HsUnexpectedMessage
-                                                    else
+                                let mutable pHashOk = false
+                                let mutable pHashErr : HandshakeError = hsErrDefault
+                                if isCh2 then
+                                    match conn.TranscriptOpt with
+                                    | None ->
+                                        pHashErr <- HsUnexpectedMessage
+                                    | Some ts ->
+                                        match KeySchedule.transcriptUpdate ts truncChRo with
+                                        | Error ke -> pHashErr <- HsKeyScheduleErr ke
+                                        | Ok () ->
+                                            match KeySchedule.transcriptSnapshotInto ts (View.ofArray partialHashBuf) with
+                                            | Error ke -> pHashErr <- HsKeyScheduleErr ke
+                                            | Ok _ ->
+                                                if pch.PskTruncatedChLength < 0 || pch.PskTruncatedChLength >= View.length msgRo then
+                                                    pHashErr <- HsUnexpectedMessage
+                                                else
                                                     let tailRo = View.slice pch.PskTruncatedChLength (View.length msgRo - 1) msgRo
                                                     match KeySchedule.transcriptUpdate ts tailRo with
-                                                    | Error ke -> Error (HsKeyScheduleErr ke)
-                                                    | Ok () -> Ok ()
-                                    else
-                                        match KeySchedule.createTranscript conn.Opts pch.SelectedSuite with
-                                        | Error ke -> Error (HsKeyScheduleErr ke)
-                                        | Ok pts ->
-                                            let r : Result<unit, HandshakeError> =
-                                                match KeySchedule.transcriptUpdate pts truncChRo with
-                                                | Error ke -> Error (HsKeyScheduleErr ke)
-                                                | Ok () ->
-                                                    match KeySchedule.transcriptSnapshotInto pts (View.ofArray partialHashBuf) with
-                                                    | Error ke -> Error (HsKeyScheduleErr ke)
-                                                    | Ok _ -> Ok ()
-                                            KeySchedule.retireTranscript pts
-                                            r
-                                match pHashRes with
-                                | Error e ->
+                                                    | Error ke -> pHashErr <- HsKeyScheduleErr ke
+                                                    | Ok () -> pHashOk <- true
+                                else
+                                    match KeySchedule.createTranscript conn.Opts pch.SelectedSuite with
+                                    | Error ke -> pHashErr <- HsKeyScheduleErr ke
+                                    | Ok pts ->
+                                        match KeySchedule.transcriptUpdate pts truncChRo with
+                                        | Error ke -> pHashErr <- HsKeyScheduleErr ke
+                                        | Ok () ->
+                                            match KeySchedule.transcriptSnapshotInto pts (View.ofArray partialHashBuf) with
+                                            | Error ke -> pHashErr <- HsKeyScheduleErr ke
+                                            | Ok _ -> pHashOk <- true
+                                        KeySchedule.retireTranscript pts
+                                if not pHashOk then
                                     Octets.zeroize (View.ofArray partialHashBuf)
                                     KeySchedule.retireKeySchedule ks
-                                    Error e
-                                | Ok () ->
+                                    Error pHashErr
+                                else
                                     if pch.PskBinderOffset < 0 || pch.PskBinderLength <= 0 || pch.PskBinderOffset + pch.PskBinderLength > View.length msgRo then
                                         Octets.zeroize (View.ofArray partialHashBuf)
                                         KeySchedule.retireKeySchedule ks
@@ -3670,7 +3853,9 @@ module Handshake : gradeZero =
                         | Error e -> Error e
                         | Ok () ->
                             match kuMode with
-                            | KeyUpdateNotRequested -> Ok outOff
+                            | KeyUpdateNotRequested ->
+                                conn.KeyUpdateReplyCount <- conn.KeyUpdateReplyCount + 1
+                                Ok outOff
                             | KeyUpdateRequested ->
                                 match HandshakeCodec.encodeKeyUpdateInto KeyUpdateNotRequested (View.ofArray conn.WorkBuf) with
                                 | Error ce -> Error (HsCodecErr ce)
@@ -4103,9 +4288,9 @@ module Handshake : gradeZero =
                             match conn.TicketStoreOpt with
                             | None -> 0
                             | Some store ->
-                                let (st, slotIdx) = storeLookupTicket store msgRo pch.PskIdentityOffset pch.PskIdentityLength
-                                if st = 2 then 2
-                                elif st = 1 && slotIdx >= 0 && slotIdx < store.Slots.Length then
+                                let slotIdx = storeLookupTicket store msgRo pch.PskIdentityOffset pch.PskIdentityLength
+                                if slotIdx = -2 then 2
+                                elif slotIdx >= 0 && slotIdx < store.Slots.Length then
                                     let slot = store.Slots.[slotIdx]
                                     let slotExpired = isTicketExpiredAt conn.CurrentTimeMs slot.IssuedAtMs slot.LifetimeSeconds
                                     if not slotExpired
@@ -4548,6 +4733,8 @@ module Handshake : gradeZero =
         (nonce: ReadOnlyView<int>)
         (ticketId: ReadOnlyView<int>)
         (outRecord: View<int>) : Result<int, HandshakeError> =
+        conn.LastIssuedTicketSlot <- -1
+        conn.LastIssuedTicketGen <- 0
         if connIsRetired conn then
             Octets.zeroize outRecord
             Error HsConnectionRetired
@@ -4604,7 +4791,11 @@ module Handshake : gradeZero =
                                                   (conn.PeerCertValidated && conn.HasPeerLeafFingerprint)
                                                   conn.PeerLeafFingerprintBuf with
                                         | Error e -> Error e
-                                        | Ok () -> Ok emittedLen
+                                        | Ok regIdx ->
+                                            if regIdx >= 0 && regIdx < store.Slots.Length then
+                                                conn.LastIssuedTicketSlot <- regIdx
+                                                conn.LastIssuedTicketGen <- store.Slots.[regIdx].Gen
+                                            Ok emittedLen
                     conn.WipeBuf conn.SecScratch
                     conn.WipeBuf conn.WorkBuf
                     match res with

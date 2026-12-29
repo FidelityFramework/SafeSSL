@@ -142,6 +142,7 @@ module SslCore : gradeZero =
     let literal SSL_KEY_UPDATE_NOT_REQUESTED    = 0
     let literal SSL_KEY_UPDATE_REQUESTED        = 1
 
+    let literal SSL_OP_NO_TICKET                = 16384      // 1 <<< 14 (0x00004000)
     let literal SSL_OP_NO_SSLv3                 = 33554432   // 1 <<< 25
     let literal SSL_OP_NO_TLSv1                 = 67108864   // 1 <<< 26
     let literal SSL_OP_NO_TLSv1_2               = 134217728  // 1 <<< 27
@@ -185,6 +186,7 @@ module SslCore : gradeZero =
     let emptyOctetArr : int array = Array.zeroCreate 0
     let emptyAnchors : ParsedCertificate array = [ ]
     let tlsConnNone : option<TlsConnection> = None
+    let ticketStoreNone : option<ServerTicketStore> = None
     let certPemLabel : int array = [ 67; 69; 82; 84; 73; 70; 73; 67; 65; 84; 69 ]
     let beginCertLine : int array =
         [ 45; 45; 45; 45; 45; 66; 69; 71; 73; 78; 32; 67; 69; 82; 84; 73; 70; 73; 67; 65; 84; 69; 45; 45; 45; 45; 45 ]
@@ -517,6 +519,7 @@ module SslCore : gradeZero =
     // =========================================================================
 
     type SslCtxState = {
+        SlotIdx: int
         Lock: int array
         mutable InUse: bool
         mutable RefCount: int
@@ -540,6 +543,9 @@ module SslCore : gradeZero =
         mutable HasPrivKey: bool
         mutable PrivKeyRaw: int array
         mutable IsQuic: bool
+        TicketLock: int array
+        mutable HasTicketStore: bool
+        mutable CachedTicketStoreOpt: option<ServerTicketStore>
         ScratchRnd32: int array
     }
 
@@ -572,6 +578,9 @@ module SslCore : gradeZero =
         mutable RBio: int
         mutable WBio: int
         mutable TlsConnOpt: option<TlsConnection>
+        mutable TicketStoreCtxIdx: int
+        mutable PendingNstSlot: int
+        mutable PendingNstGen: int
         mutable ClientStarted: bool
         mutable HandshakeDone: bool
         mutable PermanentlyRetired: bool
@@ -617,8 +626,9 @@ module SslCore : gradeZero =
         mutable SigningRandScratch: int array
     }
 
-    let mkEmptyCtxSlot () : SslCtxState =
+    let mkEmptyCtxSlot (slotIdx: int) : SslCtxState =
         {
+            SlotIdx = slotIdx
             Lock = Array.zeroCreate 1
             InUse = false
             RefCount = 0
@@ -642,6 +652,9 @@ module SslCore : gradeZero =
             HasPrivKey = false
             PrivKeyRaw = emptyOctetArr
             IsQuic = false
+            TicketLock = Array.zeroCreate 1
+            HasTicketStore = false
+            CachedTicketStoreOpt = ticketStoreNone
             ScratchRnd32 = Array.zeroCreate 32
         }
 
@@ -675,6 +688,9 @@ module SslCore : gradeZero =
             RBio = 0
             WBio = 0
             TlsConnOpt = tlsConnNone
+            TicketStoreCtxIdx = -1
+            PendingNstSlot = -1
+            PendingNstGen = 0
             ClientStarted = false
             HandshakeDone = false
             PermanentlyRetired = false
@@ -723,7 +739,7 @@ module SslCore : gradeZero =
     let ctxTableLock : int array = Array.zeroCreate 1
     let ctxTableInit : int array = Array.zeroCreate 1
     let ctxTableCell : option<HandleTable> array = Array.create 1 None
-    let ctxSlots : SslCtxState array = Array.create MAX_SSL_CTX_SLOTS (mkEmptyCtxSlot ())
+    let ctxSlots : SslCtxState array = Array.create MAX_SSL_CTX_SLOTS (mkEmptyCtxSlot 0)
 
     let sslTableLock : int array = Array.zeroCreate 1
     let sslTableInit : int array = Array.zeroCreate 1
@@ -737,7 +753,7 @@ module SslCore : gradeZero =
             if Atomic.Acquire.loadAt ctxTableInit 0 <> 2 then
                 let mutable i = 0
                 while i < MAX_SSL_CTX_SLOTS do
-                    ctxSlots.[i] <- mkEmptyCtxSlot ()
+                    ctxSlots.[i] <- mkEmptyCtxSlot i
                     i <- i + 1
                 match CAbi.createTable MAX_SSL_CTX_SLOTS with
                 | Ok tbl ->
@@ -820,8 +836,30 @@ module SslCore : gradeZero =
         c.UseDefaultPaths <- false
         c.AlpnWire <- emptyOctetArr
         c.VerifyCallbackPoisoned <- false
+        if c.HasTicketStore then
+            match c.CachedTicketStoreOpt with
+            | Some store -> Handshake.retireServerTicketStoreWith zeroizeIntBuf store
+            | None -> ()
+            c.HasTicketStore <- false
         c.RefCount <- 0
         c.InUse <- false
+
+    let getConnTicketStoreOpt (s: SslConnState) : option<ServerTicketStore> =
+        let ci = s.TicketStoreCtxIdx
+        if ci >= 0 && ci < MAX_SSL_CTX_SLOTS then ctxSlots.[ci].CachedTicketStoreOpt
+        else ticketStoreNone
+
+    let acquireConnTicketLock (s: SslConnState) : bool =
+        let ci = s.TicketStoreCtxIdx
+        if ci >= 0 && ci < MAX_SSL_CTX_SLOTS then
+            sslSpinAcquire ctxSlots.[ci].TicketLock
+            true
+        else false
+
+    let releaseConnTicketLock (s: SslConnState) : unit =
+        let ci = s.TicketStoreCtxIdx
+        if ci >= 0 && ci < MAX_SSL_CTX_SLOTS then
+            sslSpinRelease ctxSlots.[ci].TicketLock
 
     let ensureSlotBuffers (s: SslConnState) : unit =
         if not s.BuffersReady then
@@ -970,8 +1008,38 @@ module SslCore : gradeZero =
                 | _ -> ()
                 zeroizeIntBuf outRec
 
+    let clearPendingNst (s: SslConnState) : unit =
+        s.PendingNstSlot <- -1
+        s.PendingNstGen <- 0
+
+    let rollbackPendingNstLocked (s: SslConnState) : unit =
+        let slotIdx = s.PendingNstSlot
+        let gen = s.PendingNstGen
+        s.PendingNstSlot <- -1
+        s.PendingNstGen <- 0
+        if slotIdx >= 0 && gen > 0 then
+            if acquireConnTicketLock s then
+                match getConnTicketStoreOpt s with
+                | Some store ->
+                    let _ = Handshake.serverRetireTicketSlotWith zeroizeIntBuf store slotIdx gen
+                    ()
+                | None -> ()
+                releaseConnTicketLock s
+
+    let flushTxWireTrackNst (s: SslConnState) : int =
+        let fl = flushTxWire s
+        if fl = 0 then
+            clearPendingNst s
+            0
+        elif fl = SSL_ERROR_WANT_WRITE then
+            fl
+        else
+            rollbackPendingNstLocked s
+            fl
+
     let retireSlotWithoutPush (s: SslConnState) : unit =
         bestEffortFlushPendingAlert s
+        rollbackPendingNstLocked s
         wipeSslSecrets s
         zeroizeIntBuf s.TxWireBuf
         s.TxWireHead <- 0
@@ -984,6 +1052,7 @@ module SslCore : gradeZero =
         sslPushError reason
 
     let retireSlotOnTransportSyscall (s: SslConnState) : unit =
+        rollbackPendingNstLocked s
         wipeSslSecrets s
         zeroizeIntBuf s.TxWireBuf
         s.TxWireHead <- 0
@@ -1201,9 +1270,12 @@ module SslCore : gradeZero =
                                         None with
                                     | Error he -> Error (mapHandshakeErrToReason he)
                                     | Ok conn ->
-                                        // Bind volatile explicit_bzero wipe hook and live monotonic clock immediately (SAFESSL-ADL-16 §5)
+                                        // Bind volatile explicit_bzero wipe hook, zero-alloc discard-ticket mode, and live monotonic clock (SAFESSL-ADL-16 §5)
                                         Handshake.setConnectionVolatileWipe conn zeroizeIntBuf
-                                        if not (refreshConnClockMs s conn) then
+                                        if not (Handshake.setClientDiscardReceivedTickets conn true) then
+                                            Handshake.retireConnection conn
+                                            Error ERR_R_INTERNAL_ERROR
+                                        elif not (refreshConnClockMs s conn) then
                                             Handshake.retireConnection conn
                                             Error ERR_R_INTERNAL_ERROR
                                         else
@@ -1243,6 +1315,9 @@ module SslCore : gradeZero =
                                     | Error r -> Error r
                                     | Ok clientPeerAuthOpt ->
                                         let sigAlgs = defaultSigAlgsForOpts s.Opts
+                                        let srvTicketStoreOpt =
+                                            if not s.IsQuic && (s.OptionsMask &&& SSL_OP_NO_TICKET) = 0 then getConnTicketStoreOpt s
+                                            else ticketStoreNone
                                         match Handshake.createServerConnection
                                             s.Opts
                                             s.IsQuic
@@ -1254,7 +1329,7 @@ module SslCore : gradeZero =
                                             (View.asReadOnly (View.ofArray sigAlgs))
                                             clientPeerAuthOpt
                                             emptyRo
-                                            None with
+                                            srvTicketStoreOpt with
                                         | Error he -> Error (mapHandshakeErrToReason he)
                                         | Ok conn ->
                                             // Bind volatile explicit_bzero wipe hook and live monotonic clock immediately (SAFESSL-ADL-16 §5)
@@ -1300,6 +1375,74 @@ module SslCore : gradeZero =
         | _ -> ()
         zeroizeIntBuf tmp
 
+    let issueServerPostHandshakeTicketLocked (s: SslConnState) (conn: TlsConnection) (outFlight: int array) : int =
+        let ageBuf4 : int array = Array.zeroCreate 4
+        let nonce8 : int array = Array.zeroCreate 8
+        let tid32 : int array = Array.zeroCreate 32
+        let res =
+            if not (fillOsEntropy ageBuf4 && fillOsEntropy nonce8 && fillOsEntropy tid32 && refreshConnClockMs s conn) then
+                retireSlotOnFatal s ERR_R_INTERNAL_ERROR
+                -1
+            else
+                let ageAdd =
+                    ((ageBuf4.[0] &&& 255) <<< 24)
+                    ||| ((ageBuf4.[1] &&& 255) <<< 16)
+                    ||| ((ageBuf4.[2] &&& 255) <<< 8)
+                    ||| (ageBuf4.[3] &&& 255)
+                let heldTicketLock = acquireConnTicketLock s
+                let tRes =
+                    Handshake.serverIssueNewSessionTicketInto
+                        conn
+                        3600
+                        ageAdd
+                        (View.asReadOnly (View.ofArray nonce8))
+                        (View.asReadOnly (View.ofArray tid32))
+                        (View.ofArray outFlight)
+                if heldTicketLock then releaseConnTicketLock s
+                match tRes with
+                | Error he ->
+                    retireSlotOnFatal s (mapHandshakeErrToReason he)
+                    -1
+                | Ok tLen when tLen > 0 && tLen <= outFlight.Length ->
+                    let issuedSlot = Handshake.serverLastIssuedTicketSlot conn
+                    let issuedGen = Handshake.serverLastIssuedTicketGen conn
+                    if not (appendTxWire s outFlight 0 tLen) then
+                        if acquireConnTicketLock s then
+                            let _ = Handshake.serverRetireLastIssuedTicketWith zeroizeIntBuf conn
+                            releaseConnTicketLock s
+                        clearPendingNst s
+                        retireSlotOnFatal s ERR_R_INTERNAL_ERROR
+                        -1
+                    else
+                        let fl = flushTxWire s
+                        if fl = 0 then
+                            clearPendingNst s
+                            0
+                        elif fl = SSL_ERROR_SYSCALL then
+                            if acquireConnTicketLock s then
+                                let _ = Handshake.serverRetireLastIssuedTicketWith zeroizeIntBuf conn
+                                releaseConnTicketLock s
+                            clearPendingNst s
+                            retireSlotOnTransportSyscall s
+                            -1
+                        else
+                            if fl = SSL_ERROR_WANT_WRITE && issuedSlot >= 0 && issuedGen > 0 then
+                                s.PendingNstSlot <- issuedSlot
+                                s.PendingNstGen <- issuedGen
+                            s.LastError <- fl
+                            fl
+                | Ok _ ->
+                    if acquireConnTicketLock s then
+                        let _ = Handshake.serverRetireLastIssuedTicketWith zeroizeIntBuf conn
+                        releaseConnTicketLock s
+                    clearPendingNst s
+                    retireSlotOnFatal s ERR_R_INTERNAL_ERROR
+                    -1
+        zeroizeIntBuf ageBuf4
+        zeroizeIntBuf nonce8
+        zeroizeIntBuf tid32
+        res
+
     let driveHandshakeLocked (s: SslConnState) (roleHint: int) : int =
         if s.PermanentlyRetired then
             s.LastError <- SSL_ERROR_SSL
@@ -1313,8 +1456,14 @@ module SslCore : gradeZero =
             sslPushError ERR_R_UNSUPPORTED
             -1
         elif s.HandshakeDone then
-            s.LastError <- SSL_ERROR_NONE
-            1
+            let flDone = flushTxWireTrackNst s
+            if flDone <> 0 then
+                if flDone = SSL_ERROR_SYSCALL then retireSlotOnTransportSyscall s
+                else s.LastError <- flDone
+                -1
+            else
+                s.LastError <- SSL_ERROR_NONE
+                1
         else
             match ensureTlsConnection s roleHint with
             | Error r ->
@@ -1322,7 +1471,7 @@ module SslCore : gradeZero =
                 sslPushError r
                 -1
             | Ok conn ->
-                let fl0 = flushTxWire s
+                let fl0 = flushTxWireTrackNst s
                 if fl0 <> 0 then
                     if fl0 = SSL_ERROR_SYSCALL then retireSlotOnTransportSyscall s
                     else s.LastError <- fl0
@@ -1357,7 +1506,7 @@ module SslCore : gradeZero =
                         retireSlotOnFatal s startErr
                         -1
                     else
-                        let fl1 = flushTxWire s
+                        let fl1 = flushTxWireTrackNst s
                         if fl1 <> 0 then
                             if fl1 = SSL_ERROR_SYSCALL then retireSlotOnTransportSyscall s
                             else s.LastError <- fl1
@@ -1409,22 +1558,27 @@ module SslCore : gradeZero =
                                                 keepGoing <- false
                                             else
                                             let recRo = View.slice 0 (recLen - 1) (View.asReadOnly (View.ofArray recBuf))
+                                            let hasTicketLock = acquireConnTicketLock s
                                             match Handshake.processIncomingRecordHalfCloseInto conn recRo (View.asReadOnly (View.ofArray srvRand32)) (View.ofArray kexEnt) (View.ofArray outFlight) (View.ofArray outApp) with
                                             | Error (HsPkixErr pe) ->
+                                                if hasTicketLock then releaseConnTicketLock s
                                                 s.VerifyResult <- mapPkixErrToX509Verify pe
                                                 retireSlotOnFatal s (mapHandshakeErrToReason (HsPkixErr pe))
                                                 retVal <- -1
                                                 keepGoing <- false
                                             | Error HsPeerCloseNotify ->
+                                                if hasTicketLock then releaseConnTicketLock s
                                                 s.ShutdownFlags <- s.ShutdownFlags ||| SSL_RECEIVED_SHUTDOWN
                                                 s.LastError <- SSL_ERROR_ZERO_RETURN
                                                 retVal <- 0
                                                 keepGoing <- false
                                             | Error he ->
+                                                if hasTicketLock then releaseConnTicketLock s
                                                 retireSlotOnFatal s (mapHandshakeErrToReason he)
                                                 retVal <- -1
                                                 keepGoing <- false
                                             | Ok outcome ->
+                                                if hasTicketLock then releaseConnTicketLock s
                                                 syncServerSniSlot s conn
                                                 if outcome.OutAppDataLength > 0 then
                                                     if not (appendAppPlain s outApp outcome.OutAppDataLength) then
@@ -1437,17 +1591,38 @@ module SslCore : gradeZero =
                                                         retVal <- -1
                                                         keepGoing <- false
                                                     else
-                                                        let fl2 = flushTxWire s
+                                                        let fl2 = flushTxWireTrackNst s
                                                         if fl2 <> 0 then
                                                             if fl2 = SSL_ERROR_SYSCALL then retireSlotOnTransportSyscall s
                                                             else s.LastError <- fl2
                                                             retVal <- -1
                                                             keepGoing <- false
                                                 if keepGoing && (match outcome.Phase with | PhaseConnected -> true | _ -> false) then
-                                                    s.HandshakeDone <- true
-                                                    s.VerifyResult <- X509_V_OK
-                                                    s.LastError <- SSL_ERROR_NONE
-                                                    retVal <- 1
+                                                    let isSrv = match Handshake.connRole conn with | TlsServer -> true | TlsClient -> false
+                                                    let canTicket =
+                                                        isSrv
+                                                        && not s.IsQuic
+                                                        && (s.OptionsMask &&& SSL_OP_NO_TICKET) = 0
+                                                        && s.TicketStoreCtxIdx >= 0
+                                                    if canTicket then
+                                                        let nstRc = issueServerPostHandshakeTicketLocked s conn outFlight
+                                                        if nstRc = 0 then
+                                                            s.HandshakeDone <- true
+                                                            s.VerifyResult <- X509_V_OK
+                                                            s.LastError <- SSL_ERROR_NONE
+                                                            retVal <- 1
+                                                        elif nstRc = SSL_ERROR_WANT_WRITE then
+                                                            s.HandshakeDone <- true
+                                                            s.VerifyResult <- X509_V_OK
+                                                            s.LastError <- SSL_ERROR_WANT_WRITE
+                                                            retVal <- -1
+                                                        else
+                                                            retVal <- -1
+                                                    else
+                                                        s.HandshakeDone <- true
+                                                        s.VerifyResult <- X509_V_OK
+                                                        s.LastError <- SSL_ERROR_NONE
+                                                        retVal <- 1
                                                     keepGoing <- false
                             if keepGoing then
                                 // Internal iteration budget reached without terminal outcome: remain resumable (never return 0)
@@ -1509,6 +1684,16 @@ module SslCore : gradeZero =
                             c.VerifyMode <- SSL_VERIFY_NONE
                             c.VerifyCallbackPoisoned <- false
                             c.IsQuic <- false
+                            if roleHint <> 1 then
+                                match c.CachedTicketStoreOpt with
+                                | Some _ -> ()
+                                | None ->
+                                    let created = Handshake.createServerTicketStore ()
+                                    Handshake.setServerTicketStoreVolatileWipe created zeroizeIntBuf
+                                    c.CachedTicketStoreOpt <- Some created
+                                c.HasTicketStore <- true
+                            else
+                                c.HasTicketStore <- false
                             sslSpinRelease c.Lock
                             sslLoadErrStrings ()
                             h
@@ -1970,6 +2155,9 @@ module SslCore : gradeZero =
                             s.HasPrivKey <- c.HasPrivKey
                             s.PrivKeyRaw <- copyIntArray c.PrivKeyRaw
                             s.IsQuic <- c.IsQuic
+                            s.TicketStoreCtxIdx <- if c.HasTicketStore then c.SlotIdx else -1
+                            s.PendingNstSlot <- -1
+                            s.PendingNstGen <- 0
                             s.RBio <- 0
                             s.WBio <- 0
                             s.TlsConnOpt <- tlsConnNone
@@ -2019,11 +2207,13 @@ module SslCore : gradeZero =
                     s.RBio <- 0
                     s.WBio <- 0
                     s.ParentCtxHandle <- 0
+                    rollbackPendingNstLocked s
                     wipeSslSecrets s
                     zeroizeIntBuf s.TxWireBuf
                     s.TxWireHead <- 0
                     s.TxWireTail <- 0
                     s.TlsConnOpt <- tlsConnNone
+                    s.TicketStoreCtxIdx <- -1
                     s.InUse <- false
                     sslClearSlotStrings s.SlotIdx
                     let _ = sslFreeHandle tbl ssl TAG_SSL
@@ -2290,7 +2480,7 @@ module SslCore : gradeZero =
                             retVal <- take
                             doneRead <- true
                         else
-                            let fl = flushTxWire s
+                            let fl = flushTxWireTrackNst s
                             if fl <> 0 then
                                 if fl = SSL_ERROR_SYSCALL then retireSlotOnTransportSyscall s
                                 else s.LastError <- fl
@@ -2329,7 +2519,10 @@ module SslCore : gradeZero =
                                         doneRead <- true
                                     else
                                     let recRo = View.slice 0 (recLen - 1) (View.asReadOnly (View.ofArray recBuf))
-                                    match Handshake.processIncomingRecordHalfCloseFlatInto conn recRo (View.asReadOnly (View.ofArray dummy32)) (View.ofArray dummyKex) (View.ofArray outFlight) (View.ofArray outApp) s.ScratchStepMeta4 with
+                                    let hasTicketLock = acquireConnTicketLock s
+                                    let stepRes = Handshake.processIncomingRecordHalfCloseFlatInto conn recRo (View.asReadOnly (View.ofArray dummy32)) (View.ofArray dummyKex) (View.ofArray outFlight) (View.ofArray outApp) s.ScratchStepMeta4
+                                    if hasTicketLock then releaseConnTicketLock s
+                                    match stepRes with
                                     | Error HsPeerCloseNotify ->
                                         s.ShutdownFlags <- s.ShutdownFlags ||| SSL_RECEIVED_SHUTDOWN
                                         s.LastError <- SSL_ERROR_ZERO_RETURN
@@ -2348,7 +2541,7 @@ module SslCore : gradeZero =
                                                 retVal <- -1
                                                 doneRead <- true
                                             else
-                                                let flKu = flushTxWire s
+                                                let flKu = flushTxWireTrackNst s
                                                 if flKu = SSL_ERROR_SYSCALL then
                                                     retireSlotOnTransportSyscall s
                                                     retVal <- -1
@@ -2401,7 +2594,7 @@ module SslCore : gradeZero =
                         retireSlotOnFatal s ERR_R_PASSED_INVALID_ARGUMENT
                         -1
                     else
-                        let fl0 = flushTxWire s
+                        let fl0 = flushTxWireTrackNst s
                         if fl0 <> 0 then
                             if fl0 = SSL_ERROR_SYSCALL then retireSlotOnTransportSyscall s
                             else s.LastError <- fl0
@@ -2431,7 +2624,7 @@ module SslCore : gradeZero =
                                     else
                                         // Record is now encrypted and queued in TxWireBuf; keep PendingWriteDone + PendingWriteQueued == encrypted bytes
                                         s.PendingWriteQueued <- take
-                                        let fl = flushTxWire s
+                                        let fl = flushTxWireTrackNst s
                                         if fl = 0 then
                                             s.PendingWriteDone <- s.PendingWriteDone + take
                                             s.PendingWriteQueued <- 0
@@ -2515,7 +2708,7 @@ module SslCore : gradeZero =
                     1
                 elif (s.ShutdownFlags &&& SSL_SENT_SHUTDOWN) <> 0 && s.ShutdownAlertFlushed then
                     // Second SSL_shutdown (close_notify already sent and flushed): wait for peer close_notify record
-                    let fl = flushTxWire s
+                    let fl = flushTxWireTrackNst s
                     if fl <> 0 then
                         if fl = SSL_ERROR_SYSCALL then retireSlotOnTransportSyscall s
                         else s.LastError <- fl
@@ -2566,7 +2759,10 @@ module SslCore : gradeZero =
                                         doneWait <- true
                                     else
                                     let recRo = View.slice 0 (recLen - 1) (View.asReadOnly (View.ofArray recBuf))
-                                    match Handshake.processIncomingRecordHalfCloseInto conn recRo (View.asReadOnly (View.ofArray dummy32)) (View.ofArray dummyKex) (View.ofArray outFlight) (View.ofArray outApp) with
+                                    let hasTicketLock = acquireConnTicketLock s
+                                    let sdStepRes = Handshake.processIncomingRecordHalfCloseInto conn recRo (View.asReadOnly (View.ofArray dummy32)) (View.ofArray dummyKex) (View.ofArray outFlight) (View.ofArray outApp)
+                                    if hasTicketLock then releaseConnTicketLock s
+                                    match sdStepRes with
                                     | Error HsPeerCloseNotify ->
                                         s.ShutdownFlags <- s.ShutdownFlags ||| SSL_RECEIVED_SHUTDOWN
                                         s.LastError <- SSL_ERROR_NONE
@@ -2625,7 +2821,7 @@ module SslCore : gradeZero =
                                 zeroizeIntBuf outRec
                             if not queueOk then -1
                             else
-                                let fl = flushTxWire s
+                                let fl = flushTxWireTrackNst s
                                 if fl <> 0 then
                                     if fl = SSL_ERROR_SYSCALL then retireSlotOnTransportSyscall s
                                     else s.LastError <- fl
@@ -2701,7 +2897,7 @@ module SslCore : gradeZero =
                                     retireSlotOnFatal s ERR_R_INTERNAL_ERROR
                                     0
                                 else
-                                    let fl = flushTxWire s
+                                    let fl = flushTxWireTrackNst s
                                     if fl = SSL_ERROR_SYSCALL then
                                         retireSlotOnTransportSyscall s
                                         0
