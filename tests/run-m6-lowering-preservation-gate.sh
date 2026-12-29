@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SafrSSL#19 Tranche 1 (M6): Linux x86_64 ELF LLVM lowering preservation gate,
 # offline dossier bundle/portal integrity verifier, live PQ-signed dossier verify,
-# 2 gate negative controls, and 5 discriminating controlled fault-injection mutants.
+# 6 gate negative controls, and 10 discriminating controlled fault-injection mutants.
 # - Scratch directory lives strictly under repo-local build/.tmp-m6-lowering.XXXXXX.
 # - Zero Python anywhere in this harness.
 set -euo pipefail
@@ -10,7 +10,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="$ROOT_DIR/build"
 cd "$ROOT_DIR"
 
-for tool in llvm-objdump readelf nm jq clef sha256sum; do
+for tool in llvm-objdump readelf nm jq clef sha256sum cc; do
     command -v "$tool" >/dev/null || { echo "FAIL: missing required tool '$tool'" >&2; exit 1; }
 done
 
@@ -221,7 +221,7 @@ for elf in "$ELF_LIBSSL" "$ELF_CLI" "$ELF_HS"; do
 done
 
 for elf in "$ELF_LIBSSL" "$ELF_CLI"; do
-    pfx="$(nm "$elf" | awk '/_aes256EncryptBlockWithRks$/{sub(/_aes256EncryptBlockWithRks$/,"",$3); print $3; exit}')"
+    pfx="$(nm "$elf" | awk '/_aes256EncryptBlockWithRks$/{if (r == "") {sub(/_aes256EncryptBlockWithRks$/,"",$3); r=$3}} END {print r}')"
     test -n "$pfx" || { echo "FAIL: missing AES-256 prefix in $elf" >&2; exit 1; }
     check_sbox_branchless "$elf" "${pfx}_bitsliceSboxInPlace"
     check_ghash_loop_only "$elf" "${pfx}_ghashMulInPlace"
@@ -383,6 +383,20 @@ for neg in $(jq -r '.vulnerabilityClasses[].negativeControls[]?, .dossierIntegri
 done
 echo "MANIFEST_NEG_CONTROLS_VERIFIED=OK"
 
+# Dossier cross-file consistency check for #77 mutants, whole-binary taint audit, and #81 deferral
+for tok in M_LWR_RECORD_EXTENT M_LWR_WOLF01_CLIENT_CA_PROMOTE M_LWR_WOLF02_SERVER_CHAIN_AS_CLIENT_ANCHOR M_LWR_WOLF03_BYPASS_TRUST_DIGEST M_LWR_SECRET_INDEXED_LOAD whole_binary_elf_taint_audit SafrSSL#81; do
+    grep -qF "$tok" "$MANIFEST" || { echo "FAIL: missing $tok in $MANIFEST" >&2; exit 1; }
+    grep -qF "$tok" "$APPENDIX" || { echo "FAIL: missing $tok in $APPENDIX" >&2; exit 1; }
+    grep -qF "$tok" "$PORTAL" || { echo "FAIL: missing $tok in $PORTAL" >&2; exit 1; }
+done
+for stale in "Dedicated record-extent" "Dedicated TLS 1.3 record-extent" "Dedicated WOLF-01/02/03" "Dedicated server-side mutation controls" "Whole-binary taint-tracked secret-indexed" "crypto_indexed_load_audit_9syms" "M_LWR_WOLF01_NO_RETIRE_ERR" "M_LWR_WOLF02_SKIP_EMPTY_CERT_REQ" "SafrSSL#15"; do
+    if grep -qF "$stale" "$MANIFEST" "$APPENDIX" "$PORTAL"; then
+        echo "FAIL: stale dossier text '$stale' still present" >&2
+        exit 1
+    fi
+done
+echo "DOSSIER_CROSS_FILE_CONSISTENCY=OK"
+
 for cid in OSSL-01 OSSL-02 OSSL-03 OSSL-04 OSSL-05 OSSL-06 OSSL-07 OSSL-08 WOLF-01 WOLF-02 WOLF-03; do
     jq -e --arg id "$cid" '.vulnerabilityClasses[] | select(.id == $id)' "$MANIFEST" >/dev/null || { echo "FAIL: missing $cid in $MANIFEST" >&2; exit 1; }
     grep -qF "$cid" "$APPENDIX" || { echo "FAIL: missing $cid in $APPENDIX" >&2; exit 1; }
@@ -434,6 +448,145 @@ if [[ "$neg3a_rc" -ne 1 || "$neg3a_out" != *"INDEXED_MEMORY_OPERAND_DETECTED"* |
 fi
 echo "NEG_LWR_BASELESS_INDEXED_LOAD=OK"
 
+# Compile whole-binary x86-64 static dataflow taint analyzer (ISO C11, zero Python)
+TAINT_BIN="$WORK/cabi_elf_taint_audit"
+cc -std=c11 -O2 -Wall -Wextra -Werror tests/cabi_elf_taint_audit.c -o "$TAINT_BIN"
+
+# Raw Gate Negative Control 4: direct tainted indexed load (%rsi,%rax,8)
+cat > "$WORK/syn_taint_direct.asm" <<'EOF'
+0000000000001000 <syn_direct>:
+    1000: 48 8b 07    	movq	(%rdi), %rax
+    1003: 48 8b 0c c6 	movq	(%rsi,%rax,8), %rcx
+    1007: c3          	retq
+EOF
+set +e
+neg4_out="$("$TAINT_BIN" --label=syn_direct --mode=synthetic "$WORK/syn_taint_direct.asm" 2>&1)"
+neg4_rc=$?
+set -e
+if [[ "$neg4_rc" -ne 1 || "$neg4_out" != *"SECRET_INDEXED_LOAD_DETECTED"* ]]; then
+    echo "FAIL: NEG_LWR_TAINT_DIRECT_IDX rc=$neg4_rc out=$neg4_out" >&2
+    exit 1
+fi
+echo "NEG_LWR_TAINT_DIRECT_IDX=OK"
+
+# Raw Gate Negative Control 5: tainted shift+add pointer arithmetic load (%rax)
+cat > "$WORK/syn_taint_ptradd.asm" <<'EOF'
+0000000000001010 <syn_ptradd>:
+    1010: 48 8b 07    	movq	(%rdi), %rax
+    1013: 48 c1 e0 03 	shlq	$0x3, %rax
+    1017: 48 01 f0    	addq	%rsi, %rax
+    101a: 48 8b 08    	movq	(%rax), %rcx
+    101d: c3          	retq
+EOF
+set +e
+neg5_out="$("$TAINT_BIN" --label=syn_ptradd --mode=synthetic "$WORK/syn_taint_ptradd.asm" 2>&1)"
+neg5_rc=$?
+set -e
+if [[ "$neg5_rc" -ne 1 || "$neg5_out" != *"SECRET_INDEXED_LOAD_DETECTED"* ]]; then
+    echo "FAIL: NEG_LWR_TAINT_PTR_ADD rc=$neg5_rc out=$neg5_out" >&2
+    exit 1
+fi
+echo "NEG_LWR_TAINT_PTR_ADD=OK"
+
+# Raw Gate Negative Control 6: tainted lea-derived base pointer load (%rcx)
+cat > "$WORK/syn_taint_leabase.asm" <<'EOF'
+0000000000001020 <syn_leabase>:
+    1020: 48 8b 07    	movq	(%rdi), %rax
+    1023: 48 8d 0c c6 	leaq	(%rsi,%rax,8), %rcx
+    1027: 48 8b 11    	movq	(%rcx), %rdx
+    102a: c3          	retq
+EOF
+set +e
+neg6_out="$("$TAINT_BIN" --label=syn_leabase --mode=synthetic "$WORK/syn_taint_leabase.asm" 2>&1)"
+neg6_rc=$?
+set -e
+if [[ "$neg6_rc" -ne 1 || "$neg6_out" != *"SECRET_INDEXED_LOAD_DETECTED"* ]]; then
+    echo "FAIL: NEG_LWR_TAINT_LEA_BASE rc=$neg6_rc out=$neg6_out" >&2
+    exit 1
+fi
+echo "NEG_LWR_TAINT_LEA_BASE=OK"
+
+# Whole-binary static dataflow taint audit (SAFRSSL-ADL-09 / SafrSSL#77 Item 4)
+# Scans 100% of ALL functions (--mode=all) in BOTH build/libcrypto.so.3 and build/libssl.so.3 (no substring filter).
+# Fails closed on objdump errors, analyzer errors (rc=2), incomplete function coverage (< min_funcs), or missing KeySchedule.
+# Enforces 0 tainted loads in ALL 76/76 KeySchedule (m72), bitsliceSboxInPlace, bitsliceInvSboxInPlace, and every
+# symmetric/AEAD/MAC/KDF/CT/signing routine; permits only the audited public-index, constant-table, memory-hard,
+# parser, TLS padding-scan, and C-ABI table symbol sets.
+echo "=== 3b. WHOLE-BINARY ELF DATAFLOW TAINT AUDIT (libcrypto.so.3 + libssl.so.3, --mode=all) ==="
+ALLOW_LIBSSL_RE='^(clef_m36_sampleInBall|clef_m36_unpackHints|clef_m38_hashMessageInto|clef_m40_fillTwiddles|clef_m45_ensureFftRootsInitialized|clef_m45_prngNextU64|clef_m45_prngNextU8|clef_m47_verifyPlantsCosignedMessageBytes|clef_m51_stepTlv|clef_m56_parseAtv|clef_m56_parseVersionAndSerial|clef_m58_getChainCertAt|clef_m58_isCertOnActivePath|clef_m58_matchDnsSubtree|clef_m58_verifyCertificateChain|clef_m62_recoverAndVerifyFnDsaKeyWith|clef_m62_verifyMlKemExpandedAndExtractEkWith|clef_m71_decryptRecordFlatInto|clef_m73_isValidAlpnWireList|clef_m73_parseAlpnListExt|clef_m73_parseClientHelloWithFilter|clef_m73_parseClientPskExt|clef_m73_parseEncryptedExtensions|clef_m73_parseServerHello|clef_m74_clientAlpnOfferedMatch|clef_m74_clientHandleServerHello|clef_m74_clientRequiredEncryptedHsFlightBytes|clef_m74_hsAutomatonAlertCode|clef_m74_peekPlainHsByte|clef_m74_serverExactFlightBytesForCh|clef_m74_serverFindMatchingAlpn|clef_m74_serverHandleClientHello|clef_m74_serverInitEarlyKeySchedule|clef_m74_serverIssueNewSessionTicketInto|clef_m74_serverMatchAlpn|clef_m74_setAlpnProtocolList|clef_m74_storeRegisterTicket|clef_m76_acquireConnTicketLock|clef_m76_appendAppPlain|clef_m76_appendTxWire|clef_m76_buildLocalIdentity|clef_m76_flushTxWire|clef_m76_getConnTicketStoreOpt|clef_m76_impl_SSL_CTX_check_private_key|clef_m76_readOneTlsRecordFromTransport|clef_m76_releaseConnTicketLock|clef_m76_sslReadLocked|clef_m76_trimAsciiStr|clef_m76_validateAlpnWireList)$'
+ALLOW_LIBCRYPTO_RE='^(clef_b64EncodeBytes|clef_bioAppendBytes|clef_bioRead|clef_bioSnapshotContents|clef_errGetError|clef_errPeekError|clef_errPeekLastError|clef_m20_roMix|clef_m36_sampleInBall|clef_m36_unpackHints|clef_m38_hashMessageInto|clef_m40_fillTwiddles|clef_m45_ensureFftRootsInitialized|clef_m51_stepTlv|clef_m53_pemEncodeIntoWithWipe|clef_m56_parseAtv|clef_m56_parseVersionAndSerial|clef_m58_getChainCertAt|clef_m58_isCertOnActivePath|clef_m58_matchDnsSubtree|clef_m58_verifyCertificateChain|clef_m62_recoverAndVerifyFnDsaKeyWith|clef_m62_verifyMlKemExpandedAndExtractEkWith|clef_m6_compress|clef_m7_compress|clef_m7_compressWs|clef_m8_compressCore|clef_m8_updateView|clef_m9_updateValidated|clef_mapSymErrToReason|clef_pushError|clef_secmemActualSize|clef_secmemClearFree|clef_secmemFree)$'
+
+verify_taint_elf() {
+    local elf="$1"
+    local label="$2"
+    local allow_re="$3"
+    local disasm="$WORK/disasm_${label}.asm"
+    local out_log="$WORK/taint_${label}.log"
+    local exp_funcs
+    exp_funcs="$(llvm-objdump -t "$elf" | awk '$3=="F" && $4==".text" {n++} END {print n+0}')"
+    test "$exp_funcs" -gt 1000 || { echo "FAIL: unexpected function count $exp_funcs in $label" >&2; exit 1; }
+    llvm-objdump -d --section=.text "$elf" > "$disasm"
+    set +e
+    "$TAINT_BIN" --label="$label" --mode=all --min-funcs="$exp_funcs" "$disasm" > "$out_log" 2>&1
+    local taint_rc=$?
+    set -e
+    if [[ "$taint_rc" -ne 0 && "$taint_rc" -ne 1 ]]; then
+        echo "FAIL: TAINT_ANALYZER_ERROR elf=$label rc=$taint_rc" >&2
+        tail -n 10 "$out_log" >&2
+        exit 1
+    fi
+    local summary scanned
+    summary="$(grep '^ELF_TAINT_AUDIT_SUMMARY ' "$out_log")"
+    test -n "$summary" || { echo "FAIL: missing taint summary for $label" >&2; exit 1; }
+    scanned="$(printf '%s\n' "$summary" | sed -n 's/.*funcs_scanned=\([0-9]*\).*/\1/p')"
+    test -n "$scanned" && test "$scanned" -eq "$exp_funcs" || { echo "FAIL: incomplete/mismatched scan $label scanned=$scanned expected=$exp_funcs" >&2; exit 1; }
+    echo "$summary expected_text_funcs=$exp_funcs"
+    local syms_raw="$WORK/taint_${label}.syms_raw"
+    local syms_uniq="$WORK/taint_${label}.syms_uniq"
+    set +e
+    grep '^SECRET_INDEXED_LOAD_DETECTED ' "$out_log" > "$syms_raw"
+    local grep_rc=$?
+    set -e
+    if [[ "$grep_rc" -eq 0 ]]; then
+        sed -n 's/.*sym=\([^ ]*\).*/\1/p' "$syms_raw" | sort -u > "$syms_uniq"
+    elif [[ "$grep_rc" -eq 1 ]]; then
+        : > "$syms_uniq"
+    else
+        echo "FAIL: grep error extracting tainted-load symbols for $label rc=$grep_rc" >&2
+        exit 1
+    fi
+    local bad=0
+    while IFS= read -r sym; do
+        [[ -z "$sym" ]] && continue
+        if ! [[ "$sym" =~ $allow_re ]]; then
+            echo "FAIL: UNEXPECTED_TAINTED_LOAD_SYMBOL elf=$label sym=$sym" >&2
+            grep "sym=$sym " "$out_log" | head -n 5 >&2
+            bad=1
+        fi
+    done < "$syms_uniq"
+    test "$bad" -eq 0 || exit 1
+    # Verify both S-box symbols and ALL KeySchedule (m72) routines remain strictly lookup-free (0 tainted loads)
+    if grep -qE 'sym=clef_m[0-9]+_bitslice(Inv)?SboxInPlace ' "$out_log"; then
+        echo "FAIL: bitslice S-box tainted load in $label" >&2
+        exit 1
+    fi
+    if grep -qE 'sym=clef_m72_' "$out_log"; then
+        echo "FAIL: KeySchedule (m72) tainted load in $label" >&2
+        grep -E 'sym=clef_m72_' "$out_log" | head -n 5 >&2
+        exit 1
+    fi
+    if [[ "$label" == "libssl.so.3" ]]; then
+        local m72_cnt
+        m72_cnt="$(awk '/^[0-9a-f]+ <clef_m72_.*>:$/ {n++} END {print n+0}' "$disasm")"
+        test "$m72_cnt" -eq 76 || { echo "FAIL: expected 76 KeySchedule m72 symbols in libssl disasm, got $m72_cnt" >&2; exit 1; }
+        echo "KEYSCHEDULE_M72_COVERAGE=${m72_cnt}/76 tainted_loads=0"
+    fi
+}
+
+verify_taint_elf "$ELF_LIBSSL" "libssl.so.3" "$ALLOW_LIBSSL_RE"
+verify_taint_elf "$ELF_LIBCRYPTO" "libcrypto.so.3" "$ALLOW_LIBCRYPTO_RE"
+echo "WHOLE_BINARY_ELF_TAINT_AUDIT_OK=1"
+
 clef compile src/Policy/SafrSSL.Policy.fidproj --check-only --no-cache --emit-dossier "$WORK/policy.dossier.json" > /dev/null 2>&1
 "$ELF_CLI" genpkey -algorithm ML-DSA-87 -out "$WORK/mldsa87.key" -outpubkey "$WORK/mldsa87.pub" > /dev/null
 "$ELF_CLI" genpkey -algorithm SLH-DSA-SHA2-256f -out "$WORK/slh256f.key" -outpubkey "$WORK/slh256f.pub" > /dev/null
@@ -447,9 +600,9 @@ grep -q "Dossier Cryptographically Verified OK" "$WORK/ver_slh.txt" || { cat "$W
 echo "LIVE_DOSSIER_PQ_VERIFY_OK (ML-DSA-87 + SLH-DSA-SHA2-256f --strict)"
 
 # =========================================================================
-# 5. 5 Discriminating Controlled Fault-Injection Mutants
+# 5. 10 Discriminating Controlled Fault-Injection Mutants
 # =========================================================================
-echo "=== 5. CONTROLLED FAULT-INJECTION MUTANTS (5 MUTANTS) ==="
+echo "=== 5. CONTROLLED FAULT-INJECTION MUTANTS (10 MUTANTS) ==="
 PASS=0
 FAIL=0
 
@@ -573,6 +726,137 @@ else
     FAIL=$((FAIL + 1))
 fi
 
+# Mutant 6: M_LWR_RECORD_EXTENT (OSSL-01 TLS 1.3 record-extent guard relaxed +1)
+echo "----------------------------------------------------------------"
+echo "MUTANT: M_LWR_RECORD_EXTENT  FILE: $SRC_REC"
+perl -0777 -i -pe 's/elif fragLen > maxPlaintextLength then/elif fragLen > maxPlaintextLength + 1 then/ || die "no match"' "$SRC_REC"
+diff -u "$WORK/bak/RecordLayer.clef" "$SRC_REC" || true
+rm -f "$ELF_REC"
+clef build --no-cache tests/Tls13RecordTests.fidproj > "$WORK/mut6_build.log" 2>&1
+MUT6_SHA="$(sha256sum "$ELF_REC" | awk '{print $1}')"
+test "$MUT6_SHA" != "$CLEAN_REC_SHA"
+set +e
+"$ELF_REC" > "$WORK/mut6_run.log" 2>&1
+m6_rc=$?
+set -e
+echo "MUT6_BIN_SHA256=$MUT6_SHA MUT6_RC=$m6_rc"
+tail -n 3 "$WORK/mut6_run.log"
+if [[ "$m6_rc" -eq 1 ]] && grep -qF "FAIL plain.over16385EncodeRefused" "$WORK/mut6_run.log"; then
+    echo "MUTANT_STATUS: KILLED (record_extent_overflow_detected)"
+    PASS=$((PASS + 1))
+else
+    echo "MUTANT_STATUS: FAILED" >&2
+    FAIL=$((FAIL + 1))
+fi
+cp "$WORK/bak/RecordLayer.clef" "$SRC_REC"
+cp "$WORK/bak/SafrSSL.Tls13RecordTests" "$ELF_REC"
+
+# Mutant 7: M_LWR_WOLF01_CLIENT_CA_PROMOTE (WOLF-01 promote peer-supplied CA c0 into trust anchors)
+echo "----------------------------------------------------------------"
+echo "MUTANT: M_LWR_WOLF01_CLIENT_CA_PROMOTE  FILE: $SRC_HS"
+perl -0777 -i -pe 's/match verifyPeerChainWithCount conn\.Opts leafCert interCount c0 c1 c2 c3 c4 c5 c6 anchors now purpose target with/let effAnchors = if interCount >= 1 then [ c0 ] else anchors\n                    let effInter = if interCount >= 1 then 0 else interCount\n                    match verifyPeerChainWithCount conn.Opts leafCert effInter c0 c1 c2 c3 c4 c5 c6 effAnchors now purpose target with/ || die "no match"' "$SRC_HS"
+diff -u "$WORK/bak/Handshake.clef" "$SRC_HS" || true
+rm -f "$ELF_HS"
+clef build --no-cache tests/Tls13HandshakeTests.fidproj > "$WORK/mut7_build.log" 2>&1
+MUT7_SHA="$(sha256sum "$ELF_HS" | awk '{print $1}')"
+test "$MUT7_SHA" != "$CLEAN_HS_SHA"
+set +e
+"$ELF_HS" > "$WORK/mut7_run.log" 2>&1
+m7_rc=$?
+set -e
+echo "MUT7_BIN_SHA256=$MUT7_SHA MUT7_RC=$m7_rc"
+tail -n 3 "$WORK/mut7_run.log"
+if [[ "$m7_rc" -eq 1 ]] && grep -qF "FAIL: mtlsWolf.wolf01ClientSuppliedCaNotTrusted" "$WORK/mut7_run.log"; then
+    echo "MUTANT_STATUS: KILLED (wolf01_client_ca_promotion_detected)"
+    PASS=$((PASS + 1))
+else
+    echo "MUTANT_STATUS: FAILED" >&2
+    FAIL=$((FAIL + 1))
+fi
+cp "$WORK/bak/Handshake.clef" "$SRC_HS"
+cp "$WORK/bak/SafrSSL.Tls13HandshakeTests" "$ELF_HS"
+
+# Mutant 8: M_LWR_WOLF02_SERVER_CHAIN_AS_CLIENT_ANCHOR (WOLF-02 treat server chain CA as client issuer anchor)
+echo "----------------------------------------------------------------"
+echo "MUTANT: M_LWR_WOLF02_SERVER_CHAIN_AS_CLIENT_ANCHOR  FILE: $SRC_HS"
+perl -0777 -i -pe 's/(\| Some \(AuthX509AllowEmptyHost \(anchors, now\)\) ->\n            )validateX509PeerChain conn purpose msgRo pcm anchors now TargetNone/${1}let effAnchors =\n                match conn.LocalId with\n                | PqSigningIdentity (_, srvChain, _, _) when srvChain.Length >= 2 ->\n                    match X509Parser.parseCertificate srvChain.[1] with\n                    | Ok srvCa -> [ srvCa ]\n                    | Error _ -> anchors\n                | _ -> anchors\n            validateX509PeerChain conn purpose msgRo pcm effAnchors now TargetNone/s || die "no match"' "$SRC_HS"
+diff -u "$WORK/bak/Handshake.clef" "$SRC_HS" || true
+rm -f "$ELF_HS"
+clef build --no-cache tests/Tls13HandshakeTests.fidproj > "$WORK/mut8_build.log" 2>&1
+MUT8_SHA="$(sha256sum "$ELF_HS" | awk '{print $1}')"
+test "$MUT8_SHA" != "$CLEAN_HS_SHA"
+set +e
+"$ELF_HS" > "$WORK/mut8_run.log" 2>&1
+m8_rc=$?
+set -e
+echo "MUT8_BIN_SHA256=$MUT8_SHA MUT8_RC=$m8_rc"
+tail -n 3 "$WORK/mut8_run.log"
+if [[ "$m8_rc" -eq 1 ]] && grep -qF "FAIL: mtlsWolf.wolf02ServerChainNotTrustedAsClientIssuer" "$WORK/mut8_run.log"; then
+    echo "MUTANT_STATUS: KILLED (wolf02_server_chain_leak_detected)"
+    PASS=$((PASS + 1))
+else
+    echo "MUTANT_STATUS: FAILED" >&2
+    FAIL=$((FAIL + 1))
+fi
+cp "$WORK/bak/Handshake.clef" "$SRC_HS"
+cp "$WORK/bak/SafrSSL.Tls13HandshakeTests" "$ELF_HS"
+
+# Mutant 9: M_LWR_WOLF03_BYPASS_TRUST_DIGEST (WOLF-03 bypass ticket trust-context digest check)
+echo "----------------------------------------------------------------"
+echo "MUTANT: M_LWR_WOLF03_BYPASS_TRUST_DIGEST  FILE: $SRC_HS"
+perl -0777 -i -pe 's/(\| ClientAuthRequired ->\n            slot\.PeerCertValidated\n            && slot\.HasPeerLeafFingerprint\n            )&& digestMatches/${1}&& true/s || die "no match"' "$SRC_HS"
+diff -u "$WORK/bak/Handshake.clef" "$SRC_HS" || true
+rm -f "$ELF_HS"
+clef build --no-cache tests/Tls13HandshakeTests.fidproj > "$WORK/mut9_build.log" 2>&1
+MUT9_SHA="$(sha256sum "$ELF_HS" | awk '{print $1}')"
+test "$MUT9_SHA" != "$CLEAN_HS_SHA"
+set +e
+"$ELF_HS" > "$WORK/mut9_run.log" 2>&1
+m9_rc=$?
+set -e
+echo "MUT9_BIN_SHA256=$MUT9_SHA MUT9_RC=$m9_rc"
+tail -n 3 "$WORK/mut9_run.log"
+if [[ "$m9_rc" -eq 1 ]] && grep -qF "FAIL: mtlsPsk.plantsLandmarkDistinctAnchorKeysDeclinesPsk" "$WORK/mut9_run.log"; then
+    echo "MUTANT_STATUS: KILLED (wolf03_trust_digest_bypass_detected)"
+    PASS=$((PASS + 1))
+else
+    echo "MUTANT_STATUS: FAILED" >&2
+    FAIL=$((FAIL + 1))
+fi
+cp "$WORK/bak/Handshake.clef" "$SRC_HS"
+cp "$WORK/bak/SafrSSL.Tls13HandshakeTests" "$ELF_HS"
+
+# Mutant 10: M_LWR_SECRET_INDEXED_LOAD (inject bounded secret-indexed lookup into ctEqualArrAndRo)
+echo "----------------------------------------------------------------"
+echo "MUTANT: M_LWR_SECRET_INDEXED_LOAD  FILE: $SRC_HS"
+perl -0777 -i -pe 's/(let ctEqualArrAndRo.*?while i < aLen do\n                )diff <- diff \|\|\| \(\(a\.\[i\] &&& 255\) \^\^\^ \(b\.\[bOff \+ i\] &&& 255\)\)/${1}let sIdx = b.[bOff + i] &&& 7\n                let sByte = if sIdx >= 0 && sIdx < a.Length then a.[sIdx] else 0\n                diff <- diff ||| ((a.[i] &&& 255) ^^^ (b.[bOff + i] &&& 255) ^^^ (sByte &&& 1))/s || die "no match"' "$SRC_HS"
+diff -u "$WORK/bak/Handshake.clef" "$SRC_HS" || true
+rm -f "$ELF_HS"
+clef build --no-cache tests/Tls13HandshakeTests.fidproj > "$WORK/mut10_build.log" 2>&1
+MUT10_SHA="$(sha256sum "$ELF_HS" | awk '{print $1}')"
+test "$MUT10_SHA" != "$CLEAN_HS_SHA"
+m10_sym="$(sym_of_suffix "$ELF_HS" ctEqualArrAndRo)"
+m10_disasm="$WORK/mut10.asm"
+m10_log="$WORK/mut10_taint.log"
+m10_exp="$(llvm-objdump -t "$ELF_HS" | awk '$3=="F" && $4==".text" {n++} END {print n+0}')"
+llvm-objdump -d --section=.text "$ELF_HS" > "$m10_disasm"
+set +e
+"$TAINT_BIN" --label=mut10 --mode=all --min-funcs="$m10_exp" "$m10_disasm" > "$m10_log" 2>&1
+m10_rc=$?
+set -e
+echo "MUT10_BIN_SHA256=$MUT10_SHA MUT10_RC=$m10_rc EXPECTED_TEXT_FUNCS=$m10_exp"
+grep -E "^ELF_TAINT_AUDIT_SUMMARY |sym=${m10_sym} " "$m10_log"
+m10_scanned="$(grep '^ELF_TAINT_AUDIT_SUMMARY ' "$m10_log" | sed -n 's/.*funcs_scanned=\([0-9]*\).*/\1/p')"
+if [[ "$m10_rc" -eq 1 && "$m10_scanned" -eq "$m10_exp" ]] && grep -qF "SECRET_INDEXED_LOAD_DETECTED sym=${m10_sym} " "$m10_log"; then
+    echo "MUTANT_STATUS: KILLED (secret_indexed_load_detected_via_full_scan)"
+    PASS=$((PASS + 1))
+else
+    echo "MUTANT_STATUS: FAILED" >&2
+    FAIL=$((FAIL + 1))
+fi
+cp "$WORK/bak/Handshake.clef" "$SRC_HS"
+cp "$WORK/bak/SafrSSL.Tls13HandshakeTests" "$ELF_HS"
+
 # =========================================================================
 # 6. Post-Run Restore & Hash Verification
 # =========================================================================
@@ -582,6 +866,6 @@ trap - EXIT
 sha256sum -c "$WORK/before.sha256"
 rm -rf "$WORK"
 echo "M6_LOWERING_MUTATION_SUMMARY: $PASS killed, $FAIL failed"
-test "$PASS" -eq 5
+test "$PASS" -eq 10
 test "$FAIL" -eq 0
 echo "ALL_M6_LOWERING_PRESERVATION_OK=1"
