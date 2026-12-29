@@ -71,15 +71,46 @@ module CAbi : gradeZero =
     let issuedTableCountBss : int array = Array.zeroCreate 1
 
     let packSlotWord (generation: int) (typeTag: int) (state: int) : int =
+        require (0 <= generation && generation <= GEN_MASK && 0 <= typeTag && typeTag <= TAG_MASK && 0 <= state && state <= STATE_MASK)
+        ensure fun w -> (w &&& STATE_MASK) = state && ((w >>> 2) &&& TAG_MASK) = typeTag && ((w >>> 10) &&& GEN_MASK) = generation
         ((generation &&& GEN_MASK) <<< 10)
         ||| ((typeTag &&& TAG_MASK) <<< 2)
         ||| (state &&& STATE_MASK)
 
+    let nextGeneration (gen: int) (maxGen: int) : int =
+        require (1 <= gen && 1 <= maxGen && maxGen <= GEN_MASK)
+        ensure fun ng ->
+            (gen < maxGen || ng = maxGen)
+            && (gen >= maxGen || (ng = gen + 1 && ng <= maxGen))
+        if gen >= maxGen then maxGen
+        else gen + 1
+
+    let nextFreeSlotWord (gen: int) (maxGen: int) : int =
+        require (1 <= gen && 1 <= maxGen && maxGen <= GEN_MASK)
+        ensure fun w ->
+            (gen < maxGen || ((w &&& STATE_MASK) = STATE_EXHAUSTED && ((w >>> 10) &&& GEN_MASK) = maxGen))
+            && (gen >= maxGen || ((w &&& STATE_MASK) = STATE_FREE && ((w >>> 10) &&& GEN_MASK) = gen + 1))
+        let ng = nextGeneration gen maxGen
+        if gen >= maxGen then
+            prove (ng = maxGen)
+            packSlotWord ng 0 STATE_EXHAUSTED
+        else
+            prove (ng = gen + 1 && ng <= maxGen && ng <= GEN_MASK)
+            packSlotWord ng 0 STATE_FREE
+
+    // Unbounded 52-bit positivity (h > 0) and exact field bijection/injectivity are proved in
+    // proofs/rocq/SafrSslTier2Bridge.v (cabi_handle_pack_unpack_bijective) and
+    // proofs/smt/06_cabi_handle_bounds.smt2; clef 0.5.1 checks the 20-bit low half
+    // (slot * 256 + typeTag in 1..1048575) due to clef#233 (PK_SAFE_LIM = 10^9).
     let packHandle (tableId: int) (slot: int) (generation: int) (typeTag: int) : int =
-        ((tableId &&& TABLE_MASK) <<< 44)
-        ||| ((generation &&& GEN_MASK) <<< 20)
-        ||| ((slot &&& SLOT_MASK) <<< 8)
-        ||| (typeTag &&& TAG_MASK)
+        require (1 <= tableId && tableId <= TABLE_MASK && 0 <= slot && slot <= SLOT_MASK && 1 <= generation && generation <= GEN_MASK && 1 <= typeTag && typeTag <= TAG_MASK)
+        let lo = (slot * 256) + typeTag
+        prove (1 <= lo && lo <= 1048575)
+        let h =
+            ((tableId &&& TABLE_MASK) <<< 44)
+            ||| ((generation &&& GEN_MASK) <<< 20)
+            ||| lo
+        h
 
     // Returns unboxed packed `(gen <<< 12) ||| slot` inside `Result<int, HandleError>` so
     // `decodeCanonical` performs zero heap boxing and stays 100% lock-free across threads.
@@ -91,10 +122,17 @@ module CAbi : gradeZero =
             let slot = (handleToken >>> 8) &&& SLOT_MASK
             let gen = (handleToken >>> 20) &&& GEN_MASK
             let tid = (handleToken >>> 44) &&& TABLE_MASK
-            if packHandle tid slot gen tag <> handleToken then
+            let repacked =
+                ((tid &&& TABLE_MASK) <<< 44)
+                ||| ((gen &&& GEN_MASK) <<< 20)
+                ||| ((slot &&& SLOT_MASK) <<< 8)
+                ||| (tag &&& TAG_MASK)
+            if repacked <> handleToken then
                 Error HandleNonCanonicalToken
-            elif tid <= 0 || gen <= 0 || tag <= 0 then
+            elif tid <= 0 || tid > TABLE_MASK || gen <= 0 || gen > GEN_MASK || tag <= 0 || tag > TAG_MASK || slot < 0 || slot > SLOT_MASK then
                 Error HandleInvalid
+            elif packHandle tid slot gen tag <> handleToken then
+                Error HandleNonCanonicalToken
             elif tid <> table.TableId then
                 Error HandleOwnerMismatch
             elif slot < 0 || slot >= table.SlotWords.Length then
@@ -109,6 +147,8 @@ module CAbi : gradeZero =
             Error HandleInvalid
         elif genLimit <= 0 || genLimit > maxGeneration then
             Error HandleInvalid
+        elif issuedTableCountBss.Length < 1 then
+            Error HandleTableFull
         else
             let mutable assignedId = 0
             let mutable exhausted = false
@@ -118,6 +158,7 @@ module CAbi : gradeZero =
                     exhausted <- true
                 else
                     let next = cur + 1
+                    prove (1 <= next && next <= maxTableId)
                     let prev = Atomic.SeqCst.compareExchangeAt issuedTableCountBss 0 cur next
                     if prev = cur then
                         assignedId <- next
@@ -144,7 +185,8 @@ module CAbi : gradeZero =
         table.TableId
 
     let allocHandle (table: HandleTable) (typeTag: int) : Result<int, HandleError> =
-        if typeTag <= 0 || typeTag > maxTypeTag then
+        let tid = table.TableId
+        if typeTag <= 0 || typeTag > TAG_MASK || tid <= 0 || tid > TABLE_MASK then
             Error HandleInvalid
         else
             let n = table.SlotWords.Length
@@ -154,12 +196,15 @@ module CAbi : gradeZero =
                 let cur = Atomic.Acquire.loadAt table.SlotWords i
                 if (cur &&& STATE_MASK) = STATE_FREE then
                     let gen = (cur >>> 10) &&& GEN_MASK
-                    let desired = packSlotWord gen typeTag STATE_ACTIVE
-                    let prev = Atomic.AcquireRelease.compareExchangeAt table.SlotWords i cur desired
-                    if prev = cur then
-                        token <- packHandle table.TableId i gen typeTag
-                    elif (prev &&& STATE_MASK) <> STATE_FREE then
-                        i <- i + 1
+                    if gen <= 0 || gen > GEN_MASK || i < 0 || i > SLOT_MASK then
+                        i <- n
+                    else
+                        let desired = packSlotWord gen typeTag STATE_ACTIVE
+                        let prev = Atomic.AcquireRelease.compareExchangeAt table.SlotWords i cur desired
+                        if prev = cur then
+                            token <- packHandle tid i gen typeTag
+                        elif (prev &&& STATE_MASK) <> STATE_FREE then
+                            i <- i + 1
                 else
                     i <- i + 1
             if token = 0 then
@@ -173,36 +218,13 @@ module CAbi : gradeZero =
         | Ok packed ->
             let slot = packed &&& SLOT_MASK
             let gen = (packed >>> 12) &&& GEN_MASK
-            let w = Atomic.Acquire.loadAt table.SlotWords slot
-            let curState = w &&& STATE_MASK
-            let curTag = (w >>> 2) &&& TAG_MASK
-            let curGen = (w >>> 10) &&& GEN_MASK
-            if curGen <> gen then
-                Error HandleStaleGeneration
-            elif curState = STATE_RETIRED then
-                Error HandleRetired
-            elif curState <> STATE_ACTIVE then
-                Error HandleStaleGeneration
-            elif curTag <> expectedTypeTag then
-                Error HandleTypeMismatch
+            if slot < 0 || slot >= table.SlotWords.Length then
+                Error HandleInvalid
             else
-                Ok slot
-
-    let retireHandle (table: HandleTable) (handleToken: int) (expectedTypeTag: int) : Result<unit, HandleError> =
-        match decodeCanonical table handleToken expectedTypeTag with
-        | Error e -> Error e
-        | Ok packed ->
-            let slot = packed &&& SLOT_MASK
-            let gen = (packed >>> 12) &&& GEN_MASK
-            let expected = packSlotWord gen expectedTypeTag STATE_ACTIVE
-            let desired = packSlotWord gen expectedTypeTag STATE_RETIRED
-            let prev = Atomic.AcquireRelease.compareExchangeAt table.SlotWords slot expected desired
-            if prev = expected then
-                Ok ()
-            else
-                let curState = prev &&& STATE_MASK
-                let curTag = (prev >>> 2) &&& TAG_MASK
-                let curGen = (prev >>> 10) &&& GEN_MASK
+                let w = Atomic.Acquire.loadAt table.SlotWords slot
+                let curState = w &&& STATE_MASK
+                let curTag = (w >>> 2) &&& TAG_MASK
+                let curGen = (w >>> 10) &&& GEN_MASK
                 if curGen <> gen then
                     Error HandleStaleGeneration
                 elif curState = STATE_RETIRED then
@@ -212,7 +234,37 @@ module CAbi : gradeZero =
                 elif curTag <> expectedTypeTag then
                     Error HandleTypeMismatch
                 else
-                    Error HandleStaleGeneration
+                    Ok slot
+
+    let retireHandle (table: HandleTable) (handleToken: int) (expectedTypeTag: int) : Result<unit, HandleError> =
+        match decodeCanonical table handleToken expectedTypeTag with
+        | Error e -> Error e
+        | Ok packed ->
+            let slot = packed &&& SLOT_MASK
+            let gen = (packed >>> 12) &&& GEN_MASK
+            if slot < 0 || slot >= table.SlotWords.Length || gen <= 0 || gen > GEN_MASK || expectedTypeTag <= 0 || expectedTypeTag > TAG_MASK then
+                Error HandleInvalid
+            else
+                let expected = packSlotWord gen expectedTypeTag STATE_ACTIVE
+                let desired = packSlotWord gen expectedTypeTag STATE_RETIRED
+                prove ((desired &&& STATE_MASK) = STATE_RETIRED)
+                let prev = Atomic.AcquireRelease.compareExchangeAt table.SlotWords slot expected desired
+                if prev = expected then
+                    Ok ()
+                else
+                    let curState = prev &&& STATE_MASK
+                    let curTag = (prev >>> 2) &&& TAG_MASK
+                    let curGen = (prev >>> 10) &&& GEN_MASK
+                    if curGen <> gen then
+                        Error HandleStaleGeneration
+                    elif curState = STATE_RETIRED then
+                        Error HandleRetired
+                    elif curState <> STATE_ACTIVE then
+                        Error HandleStaleGeneration
+                    elif curTag <> expectedTypeTag then
+                        Error HandleTypeMismatch
+                    else
+                        Error HandleStaleGeneration
 
     let freeHandle (table: HandleTable) (handleToken: int) (expectedTypeTag: int) : Result<unit, HandleError> =
         match decodeCanonical table handleToken expectedTypeTag with
@@ -220,27 +272,27 @@ module CAbi : gradeZero =
         | Ok packed ->
             let slot = packed &&& SLOT_MASK
             let gen = (packed >>> 12) &&& GEN_MASK
-            let mutable doneFlag = false
-            let mutable res : Result<unit, HandleError> = Error HandleStaleGeneration
-            while not doneFlag do
-                let w = Atomic.Acquire.loadAt table.SlotWords slot
-                let curState = w &&& STATE_MASK
-                let curTag = (w >>> 2) &&& TAG_MASK
-                let curGen = (w >>> 10) &&& GEN_MASK
-                if curGen <> gen || curState = STATE_FREE || curState = STATE_EXHAUSTED then
-                    res <- Error HandleStaleGeneration
-                    doneFlag <- true
-                elif curTag <> expectedTypeTag then
-                    res <- Error HandleTypeMismatch
-                    doneFlag <- true
-                else
-                    let desired =
-                        if gen >= table.MaxGen then
-                            packSlotWord table.MaxGen 0 STATE_EXHAUSTED
-                        else
-                            packSlotWord (gen + 1) 0 STATE_FREE
-                    let prev = Atomic.AcquireRelease.compareExchangeAt table.SlotWords slot w desired
-                    if prev = w then
-                        res <- Ok ()
+            let mgen = table.MaxGen
+            if slot < 0 || slot >= table.SlotWords.Length || gen <= 0 || gen > GEN_MASK || mgen <= 0 || mgen > GEN_MASK then
+                Error HandleInvalid
+            else
+                let mutable doneFlag = false
+                let mutable res : Result<unit, HandleError> = Error HandleStaleGeneration
+                while not doneFlag do
+                    let w = Atomic.Acquire.loadAt table.SlotWords slot
+                    let curState = w &&& STATE_MASK
+                    let curTag = (w >>> 2) &&& TAG_MASK
+                    let curGen = (w >>> 10) &&& GEN_MASK
+                    if curGen <> gen || curState = STATE_FREE || curState = STATE_EXHAUSTED then
+                        res <- Error HandleStaleGeneration
                         doneFlag <- true
-            res
+                    elif curTag <> expectedTypeTag then
+                        res <- Error HandleTypeMismatch
+                        doneFlag <- true
+                    else
+                        let desired = nextFreeSlotWord gen mgen
+                        let prev = Atomic.AcquireRelease.compareExchangeAt table.SlotWords slot w desired
+                        if prev = w then
+                            res <- Ok ()
+                            doneFlag <- true
+                res

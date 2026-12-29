@@ -152,15 +152,34 @@ module Asn1 : gradeZero =
 
     let emptyBound : int array = Array.zeroCreate 0
 
+    let stepLifecycleRetired (curState: int) : int =
+        require (curState = STATE_ACTIVE || curState = STATE_COMPLETE || curState = STATE_RETIRED)
+        ensure fun next -> next = STATE_RETIRED
+        STATE_RETIRED
+
     let retireDecoderWith (wipe: int array -> unit) (dec: FlatDecoder) : unit =
         if dec.Lifecycle.Length >= 1 then
-            dec.Lifecycle.[0] <- STATE_RETIRED
+            let prev = dec.Lifecycle.[0]
+            let next =
+                if prev = STATE_ACTIVE || prev = STATE_COMPLETE || prev = STATE_RETIRED then
+                    stepLifecycleRetired prev
+                else
+                    STATE_RETIRED
+            prove (next = STATE_RETIRED)
+            dec.Lifecycle.[0] <- next
         if dec.HasBoundData && dec.BoundData.Length > 0 then
             wipe dec.BoundData
 
     let retireDecoder (dec: FlatDecoder) : unit =
         if dec.Lifecycle.Length >= 1 then
-            dec.Lifecycle.[0] <- STATE_RETIRED
+            let prev = dec.Lifecycle.[0]
+            let next =
+                if prev = STATE_ACTIVE || prev = STATE_COMPLETE || prev = STATE_RETIRED then
+                    stepLifecycleRetired prev
+                else
+                    STATE_RETIRED
+            prove (next = STATE_RETIRED)
+            dec.Lifecycle.[0] <- next
         if dec.HasBoundData && dec.BoundData.Length > 0 then
             Octets.zeroize (View.ofArray dec.BoundData)
 
@@ -601,6 +620,13 @@ module Asn1 : gradeZero =
                     retireDecoder dec
                     Error e
 
+    let derTlvEndChecked (pos: int) (valStart: int) (valLen: int) (lim: int) : int =
+        require (0 <= pos && pos < valStart && valStart <= 1048576 && 0 <= valLen && valLen <= 1048576 && lim <= 1048576 && valStart + valLen <= lim)
+        ensure fun endOff -> endOff = valStart + valLen && pos < endOff && valStart <= endOff && endOff <= lim
+        let endOff = valStart + valLen
+        prove (endOff = valStart + valLen && pos < endOff && valStart <= endOff && endOff <= lim)
+        endOff
+
     // Canonical TLV-aligned step: requires Slot.[IDX_ALIGNED] = 1 (never after raw advance!),
     // validates canonical tag + canonical length, and advances Slot.[IDX_OFFSET] across the complete TLV.
     let stepTlv (dec: FlatDecoder) : Result<DerTlvRaw, Asn1Error> =
@@ -635,8 +661,12 @@ module Asn1 : gradeZero =
                             if lenByte > lim - valStart then
                                 retireDecoder dec
                                 Error Asn1TruncatedInput
+                            elif not (pos >= 0 && pos < valStart && valStart <= 1048576 && lenByte >= 0 && lenByte <= 1048576 && lim <= 1048576 && valStart + lenByte <= lim) then
+                                retireDecoder dec
+                                Error Asn1CapacityExceeded
                             else
-                                dec.Slot.[IDX_OFFSET] <- valStart + lenByte
+                                let nextOff = derTlvEndChecked pos valStart lenByte lim
+                                dec.Slot.[IDX_OFFSET] <- nextOff
                                 Ok {
                                     TagInfo = tagInfo
                                     HeaderStart = pos
@@ -675,8 +705,12 @@ module Asn1 : gradeZero =
                                     if valLen > lim - valStart then
                                         retireDecoder dec
                                         Error Asn1TruncatedInput
+                                    elif not (pos >= 0 && pos < valStart && valStart <= 1048576 && valLen >= 0 && valLen <= 1048576 && lim <= 1048576 && valStart + valLen <= lim) then
+                                        retireDecoder dec
+                                        Error Asn1CapacityExceeded
                                     else
-                                        dec.Slot.[IDX_OFFSET] <- valStart + valLen
+                                        let nextOff = derTlvEndChecked pos valStart valLen lim
+                                        dec.Slot.[IDX_OFFSET] <- nextOff
                                         Ok {
                                             TagInfo = tagInfo
                                             HeaderStart = pos
@@ -763,7 +797,14 @@ module Asn1 : gradeZero =
 
     let retireFramer (framer: StreamingFramer) : unit =
         if framer.Meta.Length >= 4 then
-            framer.Meta.[F_STATE] <- STATE_RETIRED
+            let prev = framer.Meta.[F_STATE]
+            let next =
+                if prev = STATE_ACTIVE || prev = STATE_COMPLETE || prev = STATE_RETIRED then
+                    stepLifecycleRetired prev
+                else
+                    STATE_RETIRED
+            prove (next = STATE_RETIRED)
+            framer.Meta.[F_STATE] <- next
             Octets.zeroize (View.ofArray framer.Buf)
 
     let tryResolveDerTotalLength (buf: int array) (used: int) (cap: int) : Result<int, Asn1Error> =
@@ -863,11 +904,13 @@ module Asn1 : gradeZero =
                 retireFramer framer
                 Error Asn1CapacityExceeded
             else
+                prove (0 <= used && used <= cap && 0 <= k && k <= cap - used && used + k <= cap)
                 let mutable i = 0
                 while i < k do
                     framer.Buf.[used + i] <- chunk.[i]
                     i <- i + 1
                 let newUsed = used + k
+                prove (0 <= newUsed && newUsed <= cap)
                 framer.Meta.[F_USED] <- newUsed
                 match tryResolveDerTotalLength framer.Buf newUsed cap with
                 | Error e ->

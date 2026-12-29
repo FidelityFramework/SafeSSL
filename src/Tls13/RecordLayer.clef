@@ -241,16 +241,24 @@ module RecordLayer : gradeZero =
     }
 
     let cipherSuiteWireCode (suite: TlsCipherSuite) : int =
+        ensure fun c -> c = 0x1301 || c = 0x1302 || c = 0x1303
         match suite with
         | SuiteAes256GcmSha384 -> 0x1302
         | SuiteChaCha20Poly1305Sha256 -> 0x1303
         | SuiteAes128GcmSha256 -> 0x1301
 
+    let cipherSuiteKeyLengthOfWireCode (code: int) : int =
+        require (code = 0x1301 || code = 0x1302 || code = 0x1303)
+        ensure fun k ->
+            ((code = 0x1302 || code = 0x1303) && k = 32)
+            || (code = 0x1301 && k = 16)
+        if code = 0x1302 then 32
+        elif code = 0x1303 then 32
+        else 16
+
     let cipherSuiteKeyLength (suite: TlsCipherSuite) : int =
-        match suite with
-        | SuiteAes256GcmSha384 -> 32
-        | SuiteChaCha20Poly1305Sha256 -> 32
-        | SuiteAes128GcmSha256 -> 16
+        ensure fun k -> k = 32 || k = 16
+        cipherSuiteKeyLengthOfWireCode (cipherSuiteWireCode suite)
 
     let primitiveOfSuite (suite: TlsCipherSuite) : CorePrimitive =
         match suite with
@@ -502,12 +510,20 @@ module RecordLayer : gradeZero =
     let setRecordVolatileWipe (st: RecordLayerState) (wipe: int array -> unit) : unit =
         st.WipeBuf <- wipe
 
+    let retiredStateFlag () : bool =
+        ensure fun r -> r = true
+        true
+
     let retireRecordState (st: RecordLayerState) : unit =
-        st.Retired <- true
+        let r = retiredStateFlag ()
+        prove r
+        st.Retired <- r
         zeroizeAllState st
 
     let retireRecordStateWith (wipe: int array -> unit) (st: RecordLayerState) : unit =
-        st.Retired <- true
+        let r = retiredStateFlag ()
+        prove r
+        st.Retired <- r
         wipe st.KeyBuf
         wipe st.IvBuf
         wipe st.NonceBuf
@@ -517,7 +533,9 @@ module RecordLayer : gradeZero =
         wipe st.TagBuf
 
     let retireWithTerminalError (st: RecordLayerState) (err: RecordError) : unit =
-        st.Retired <- true
+        let r = retiredStateFlag ()
+        prove r
+        st.Retired <- r
         st.TerminalError <- Some err
         zeroizeAllState st
 
@@ -537,16 +555,45 @@ module RecordLayer : gradeZero =
             nonceBuf.[10] <- (ivBuf.[10] ^^^ ((seqLo >>> 8) &&& 255)) &&& 255
             nonceBuf.[11] <- (ivBuf.[11] ^^^ (seqLo &&& 255)) &&& 255
 
+    let nextSeqHi (seqHi: int) (seqLo: int) : int =
+        require (0 <= seqHi && seqHi <= maxSeqWord && 0 <= seqLo && seqLo <= maxSeqWord && not (seqHi = maxSeqWord && seqLo = maxSeqWord))
+        ensure fun nh -> (seqLo = maxSeqWord && nh = seqHi + 1) || (seqLo < maxSeqWord && nh = seqHi)
+        if seqLo = maxSeqWord then
+            prove (seqHi < maxSeqWord)
+            seqHi + 1
+        else
+            seqHi
+
+    let nextSeqLo (seqHi: int) (seqLo: int) : int =
+        require (0 <= seqHi && seqHi <= maxSeqWord && 0 <= seqLo && seqLo <= maxSeqWord && not (seqHi = maxSeqWord && seqLo = maxSeqWord))
+        ensure fun nl -> (seqLo = maxSeqWord && nl = 0) || (seqLo < maxSeqWord && nl = seqLo + 1)
+        if seqLo = maxSeqWord then
+            0
+        else
+            prove (seqLo < maxSeqWord)
+            seqLo + 1
+
     let isSequenceAtWrapLimit (st: RecordLayerState) : bool =
         st.SeqHi = maxSeqWord && st.SeqLo = maxSeqWord
 
     // Precondition: not (isSequenceAtWrapLimit st), so incrementing cannot wrap 2^64 - 1 -> 0.
-    let incrementSequence (st: RecordLayerState) : unit =
-        if st.SeqLo = maxSeqWord then
-            st.SeqLo <- 0
-            st.SeqHi <- st.SeqHi + 1
+    // Fails closed with full retirement and zeroization if called in an invalid or exhausted state.
+    let incrementSequenceChecked (st: RecordLayerState) : bool =
+        let hi = st.SeqHi
+        let lo = st.SeqLo
+        if hi >= 0 && hi <= maxSeqWord && lo >= 0 && lo <= maxSeqWord && not (hi = maxSeqWord && lo = maxSeqWord) then
+            let nh = nextSeqHi hi lo
+            let nl = nextSeqLo hi lo
+            if lo = maxSeqWord then
+                prove (hi < maxSeqWord && nh >= hi && nl >= 0)
+            else
+                prove (lo < maxSeqWord && nh >= hi && nl >= 0)
+            st.SeqHi <- nh
+            st.SeqLo <- nl
+            true
         else
-            st.SeqLo <- st.SeqLo + 1
+            retireWithTerminalError st RecSequenceExhausted
+            false
 
     let createRecordStateAtSeq
         (opts: PolicyOptions)
@@ -731,13 +778,13 @@ module RecordLayer : gradeZero =
                 Octets.zeroize outRecord
                 Error RecDecodeError
             else
-                let maxAllowedPad = maxPlaintextLength - ptLen
-                if paddingLen < 0 || paddingLen > maxAllowedPad then
+                if paddingLen < 0 || paddingLen > maxPlaintextLength - ptLen then
                     retireWithTerminalError st RecInvalidPaddingLen
                     Octets.zeroize outRecord
                     Error RecInvalidPaddingLen
                 else
                     let innerLen = ptLen + 1 + paddingLen
+                    prove (innerLen <= maxPlaintextLength + 1 && innerLen + aeadTagLength <= maxCiphertextLength && recordHeaderLength + maxCiphertextLength = maxRecordWireLength)
                     let encryptedLen = innerLen + aeadTagLength
                     let wireLen = recordHeaderLength + encryptedLen
                     if View.length outRecord < wireLen then
@@ -807,19 +854,22 @@ module RecordLayer : gradeZero =
                             while i < aeadTagLength && recordHeaderLength + innerLen + i >= 0 && recordHeaderLength + innerLen + i < View.length outRecord && i < st.TagBuf.Length do
                                 outRecord.[recordHeaderLength + innerLen + i] <- st.TagBuf.[i] &&& 255
                                 i <- i + 1
-                            incrementSequence st
-                            let adm = admOfWarnCode warnCode
-                            st.Admission <- adm
-                            st.WarningTag <- Symmetric.warningCodeString adm.Warning
-                            let retireAfterAlert =
-                                match contentType with
-                                | ContentAlert -> ptLen >= 2 && isRetiringAlert plaintext.[0] plaintext.[1]
-                                | _ -> false
-                            if retireAfterAlert then
-                                retireRecordState st
+                            if not (incrementSequenceChecked st) then
+                                Octets.zeroize outRecord
+                                Error RecSequenceExhausted
                             else
-                                zeroizeScratch st
-                            Ok wireLen
+                                let adm = admOfWarnCode warnCode
+                                st.Admission <- adm
+                                st.WarningTag <- Symmetric.warningCodeString adm.Warning
+                                let retireAfterAlert =
+                                    match contentType with
+                                    | ContentAlert -> ptLen >= 2 && isRetiringAlert plaintext.[0] plaintext.[1]
+                                    | _ -> false
+                                if retireAfterAlert then
+                                    retireRecordState st
+                                else
+                                    zeroizeScratch st
+                                Ok wireLen
 
     let encryptRecordInto
         (st: RecordLayerState)
@@ -954,18 +1004,21 @@ module RecordLayer : gradeZero =
                                         while i < contentLen && i < st.InnerBuf.Length && i < View.length outPlaintext do
                                             outPlaintext.[i] <- st.InnerBuf.[i] &&& 255
                                             i <- i + 1
-                                        incrementSequence st
-                                        let adm = admOfWarnCode warnCode
-                                        st.Admission <- adm
-                                        st.WarningTag <- Symmetric.warningCodeString adm.Warning
-                                        if retireAfterAlert then
-                                            retireRecordState st
+                                        if not (incrementSequenceChecked st) then
+                                            Octets.zeroize outPlaintext
+                                            Error RecSequenceExhausted
                                         else
-                                            zeroizeScratch st
-                                        outMeta3.[0] <- innerTypeByte
-                                        outMeta3.[1] <- contentLen
-                                        outMeta3.[2] <- paddingLen
-                                        Ok contentLen
+                                            let adm = admOfWarnCode warnCode
+                                            st.Admission <- adm
+                                            st.WarningTag <- Symmetric.warningCodeString adm.Warning
+                                            if retireAfterAlert then
+                                                retireRecordState st
+                                            else
+                                                zeroizeScratch st
+                                            outMeta3.[0] <- innerTypeByte
+                                            outMeta3.[1] <- contentLen
+                                            outMeta3.[2] <- paddingLen
+                                            Ok contentLen
 
     let decryptRecordInto
         (st: RecordLayerState)
