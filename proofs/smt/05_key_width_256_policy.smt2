@@ -14,9 +14,11 @@
   (ite (or (= s 4866) (= s 4867)) 32 (ite (= s 4865) 16 0)))
 (define-fun strictNoAmber ((p Int)) Bool (or (= p 1) (= p 2) (= p 3)))
 (define-fun admitted ((p Int) (s Int) (al Bool)) Bool
-  (ite (isGreen s) true
-    (ite (strictNoAmber p) false
-      (ite (= s 4865) al false))))
+  (ite (= p 3)
+    (= s 4866)
+    (ite (isGreen s) true
+      (ite (strictNoAmber p) false
+        (ite (= s 4865) al false)))))
 
 (define-fun H () Bool
   (and (or (= suite 4866) (= suite 4867) (= suite 4865))
@@ -27,10 +29,12 @@
 (define-fun antC1 () Bool (isGreen suite))
 (define-fun antC2 () Bool (and (= suite 4865) (strictNoAmber profile)))
 (define-fun antC3 () Bool (and (= suite 4865) (not (strictNoAmber profile)) (= allow128 false)))
+(define-fun antC4 () Bool (and (= profile 3) (= suite 4867)))
 
 (define-fun C1 () Bool (=> antC1 (= kb 32)))
 (define-fun C2 () Bool (=> antC2 (not adm)))
 (define-fun C3 () Bool (=> antC3 (not adm)))
+(define-fun C4 () Bool (=> antC4 (not adm)))
 
 (echo "SAT_H")
 (push 1)
@@ -59,6 +63,13 @@
 (check-sat)
 (pop 1)
 
+(echo "SAT_H_AND_ANT_C4")
+(push 1)
+(assert H)
+(assert antC4)
+(check-sat)
+(pop 1)
+
 (echo "SAT_NOT_C1")
 (push 1)
 (assert (not C1))
@@ -77,9 +88,15 @@
 (check-sat)
 (pop 1)
 
+(echo "SAT_NOT_C4")
+(push 1)
+(assert (not C4))
+(check-sat)
+(pop 1)
+
 (echo "UNSAT_H_AND_NOT_C")
 (push 1)
 (assert H)
-(assert (not (and C1 C2 C3)))
+(assert (not (and C1 C2 C3 C4)))
 (check-sat)
 (pop 1)

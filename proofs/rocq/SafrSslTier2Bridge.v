@@ -275,9 +275,14 @@ Definition profile_blocks_amber (p : SecurityProfile) : bool :=
   end.
 
 Definition suite_admitted (p : SecurityProfile) (s : TlsSuite) (allow_aes128 : bool) : bool :=
-  if suite_is_tier_green s then true
-  else if profile_blocks_amber p then false
-  else allow_aes128.
+  match p, s with
+  | ProfileCnsa20, SuiteAes256GcmSha384 => true
+  | ProfileCnsa20, _ => false
+  | _, SuiteAes256GcmSha384 => true
+  | _, SuiteChaCha20Poly1305Sha256 => true
+  | _, SuiteAes128GcmSha256 =>
+      if profile_blocks_amber p then false else allow_aes128
+  end.
 
 Theorem key_width_256_tier_green_policy :
   suite_key_bytes SuiteAes256GcmSha384 = 32 /\
@@ -290,6 +295,21 @@ Theorem key_width_256_tier_green_policy :
   suite_admitted ProfileNistGeneralInterop SuiteAes128GcmSha256 false = false.
 Proof.
   repeat split; intros; reflexivity.
+Qed.
+
+Theorem cnsa20_rejects_chacha20_admits_only_aes256 :
+  (forall allow : bool, suite_admitted ProfileCnsa20 SuiteAes256GcmSha384 allow = true) /\
+  (forall allow : bool, suite_admitted ProfileCnsa20 SuiteChaCha20Poly1305Sha256 allow = false) /\
+  (forall allow : bool, suite_admitted ProfileCnsa20 SuiteAes128GcmSha256 allow = false) /\
+  (forall s allow, suite_admitted ProfileCnsa20 s allow = true -> s = SuiteAes256GcmSha384).
+Proof.
+  split.
+  - intro allow; reflexivity.
+  - split.
+    + intro allow; reflexivity.
+    + split.
+      * intro allow; reflexivity.
+      * intros s allow H; destruct s; simpl in H; try discriminate; reflexivity.
 Qed.
 
 (** 7. C-ABI canonical 52-bit handle packing bijection and non-wrapping generation *)

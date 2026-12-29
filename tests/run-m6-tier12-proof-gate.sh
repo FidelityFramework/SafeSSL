@@ -239,7 +239,7 @@ check_smt_exact proofs/smt/03_retirement_permanence.smt2 "$(printf '"SAT_H"\nsat
 echo "SMT_03_retirement_permanence=OK"
 check_smt_exact proofs/smt/04_tls13_seq64_nowrap.smt2 "$(printf '"SAT_H"\nsat\n"SAT_H_AND_BR_CARRY"\nsat\n"SAT_H_AND_BR_NOCARRY"\nsat\n"SAT_NOT_C1"\nsat\n"SAT_NOT_C2"\nsat\n"SAT_NOT_C3"\nsat\n"SAT_NOT_C4"\nsat\n"UNSAT_H_AND_NOT_C"\nunsat')"
 echo "SMT_04_tls13_seq64_nowrap=OK"
-check_smt_exact proofs/smt/05_key_width_256_policy.smt2 "$(printf '"SAT_H"\nsat\n"SAT_H_AND_ANT_C1"\nsat\n"SAT_H_AND_ANT_C2"\nsat\n"SAT_H_AND_ANT_C3"\nsat\n"SAT_NOT_C1"\nsat\n"SAT_NOT_C2"\nsat\n"SAT_NOT_C3"\nsat\n"UNSAT_H_AND_NOT_C"\nunsat')"
+check_smt_exact proofs/smt/05_key_width_256_policy.smt2 "$(printf '"SAT_H"\nsat\n"SAT_H_AND_ANT_C1"\nsat\n"SAT_H_AND_ANT_C2"\nsat\n"SAT_H_AND_ANT_C3"\nsat\n"SAT_H_AND_ANT_C4"\nsat\n"SAT_NOT_C1"\nsat\n"SAT_NOT_C2"\nsat\n"SAT_NOT_C3"\nsat\n"SAT_NOT_C4"\nsat\n"UNSAT_H_AND_NOT_C"\nunsat')"
 echo "SMT_05_key_width_256_policy=OK"
 check_smt_exact proofs/smt/06_cabi_handle_bounds.smt2 "$(printf '"SAT_H"\nsat\n"SAT_H_AND_ANT_C2"\nsat\n"SAT_H_AND_ANT_C3"\nsat\n"SAT_H_AND_ANT_C4"\nsat\n"SAT_NOT_C1"\nsat\n"SAT_NOT_C2"\nsat\n"SAT_NOT_C3"\nsat\n"SAT_NOT_C4"\nsat\n"UNSAT_H_AND_NOT_C"\nunsat')"
 echo "SMT_06_cabi_handle_bounds=OK"
@@ -305,6 +305,8 @@ assert_lit proofs/rocq/SafrSslTier2Bridge.v '\| ProfileNistGeneralInterop => 4$'
 assert_lit proofs/rocq/SafrSslTier2Bridge.v '\| ProfilePurePq => true$' ROCQ_BLOCK_PURE
 assert_lit proofs/rocq/SafrSslTier2Bridge.v '\| ProfilePqStrict => true$' ROCQ_BLOCK_STRICT
 assert_lit proofs/rocq/SafrSslTier2Bridge.v '\| ProfileCnsa20 => true$' ROCQ_BLOCK_CNSA
+assert_lit proofs/rocq/SafrSslTier2Bridge.v '\| ProfileCnsa20, SuiteAes256GcmSha384 => true$' ROCQ_CNSA_ONLY_AES256
+assert_lit proofs/smt/05_key_width_256_policy.smt2 '\(ite \(= p 3\)' SMT05_CNSA_ONLY_4866
 assert_lit proofs/rocq/SafrSslTier2Bridge.v '\| ProfileDefaultPq => false$' ROCQ_ALLOW_DEF
 assert_lit proofs/rocq/SafrSslTier2Bridge.v '\| ProfileNistGeneralInterop => false$' ROCQ_ALLOW_NIST
 # C-ABI masks, slot states, packing shifts, and multipliers
@@ -333,7 +335,7 @@ assert_lit proofs/smt/06_cabi_handle_bounds.smt2 '\(define-fun GEN_MASK \(\) Int
 assert_lit proofs/smt/06_cabi_handle_bounds.smt2 '\(define-fun TABLE_MASK \(\) Int 255\)' SMT06_TABLE
 assert_lit proofs/smt/06_cabi_handle_bounds.smt2 '\(\* tid 17592186044416\) \(\* gen 1048576\) \(\* slot 256\) tag' SMT06_TOK_MULT
 assert_lit proofs/smt/06_cabi_handle_bounds.smt2 '\(ite \(>= gen maxGen\) 3 0\)' SMT06_STATE_TRANS
-PARITY_EXPECTED=75
+PARITY_EXPECTED=77
 echo "CONSTANT_PARITY_CHECKS_OK=${PARITY_OK}/${PARITY_EXPECTED}"
 test "$PARITY_OK" -eq "$PARITY_EXPECTED"
 
@@ -369,6 +371,7 @@ Print Assumptions tls13_distinct_seq64_yield_distinct_nonces.
 Print Assumptions tls13_step_nonce_distinct.
 Print Assumptions tls13_record_expansion_bound.
 Print Assumptions key_width_256_tier_green_policy.
+Print Assumptions cnsa20_rejects_chacha20_admits_only_aes256.
 Print Assumptions cabi_handle_pack_unpack_bijective.
 Print Assumptions cabi_slot_word_pack_unpack_bijective.
 Print Assumptions cabi_generation_no_wrap_no_aba.
@@ -401,7 +404,7 @@ test "$ROCQ_COMPILE_RC" -eq 0
 test "$ROCQ_CHECK_RC" -eq 0
 test "$ROCQ_ASSUMP_RC" -eq 0
 test "$ROCQ_CHK_OK" -eq 1
-test "$ROCQ_CLOSED_CNT" -eq 15
+test "$ROCQ_CLOSED_CNT" -eq 16
 test "$ROCQ_HAS_AXIOMS" -eq 0
 if [[ -n "$ROCQ_ASSUMPTIONS_LOG" ]]; then
     {
@@ -409,9 +412,9 @@ if [[ -n "$ROCQ_ASSUMPTIONS_LOG" ]]; then
         grep -E 'Checking library:|checking cst:|Modules were successfully checked|Closed under the global context|^Axioms:' "$WORK/rocq_orig.log"
     } > "$ROCQ_ASSUMPTIONS_LOG"
 fi
-echo "ROCQ_BRIDGE_OK=1 THEOREMS_CLOSED=15 AXIOMS=0"
+echo "ROCQ_BRIDGE_OK=1 THEOREMS_CLOSED=16 AXIOMS=0"
 
-echo "=== 5. CONTROLLED FAULT-INJECTION MUTATIONS (18 EXACT-REASON MUTANTS) ==="
+echo "=== 5. CONTROLLED FAULT-INJECTION MUTATIONS (19 EXACT-REASON MUTANTS) ==="
 PASS=0
 FAIL=0
 
@@ -722,11 +725,29 @@ perl -0777 -i -pe 's/(Open Scope Z_scope\.)/$1\nAxiom cheat : False./; s/(Theore
 diff -u proofs/rocq/SafrSslTier2Bridge.v "$WORK/rocq_mut/SafrSslTier2Bridge.v" | head -n 16 || true
 run_rocq_steps "$WORK/rocq_mut" "$WORK/rocq_mut.log"
 if [[ "$ROCQ_COMPILE_RC" -eq 0 && "$ROCQ_CHECK_RC" -eq 0 && "$ROCQ_ASSUMP_RC" -eq 0 && "$ROCQ_HAS_AXIOMS" -eq 1 ]] && grep -qE '^cheat : False$' "$WORK/rocq_mut.log"; then
-    echo "BUILD_RC=na ROCQ_COMPILE_RC=$ROCQ_COMPILE_RC ROCQ_CHECK_RC=$ROCQ_CHECK_RC ROCQ_ASSUMP_RC=$ROCQ_ASSUMP_RC ORIG_EVAL=closed:15/15 MUT_EVAL=closed:${ROCQ_CLOSED_CNT}/15,has_axioms:1 GATE_VERDICT=KILLED KILL_REASON=rocq_axiom_rejected"
+    echo "BUILD_RC=na ROCQ_COMPILE_RC=$ROCQ_COMPILE_RC ROCQ_CHECK_RC=$ROCQ_CHECK_RC ROCQ_ASSUMP_RC=$ROCQ_ASSUMP_RC ORIG_EVAL=closed:16/16 MUT_EVAL=closed:${ROCQ_CLOSED_CNT}/16,has_axioms:1 GATE_VERDICT=KILLED KILL_REASON=rocq_axiom_rejected"
     echo "MUTANT_STATUS: KILLED (rocq_axiom_rejected)"
     PASS=$((PASS + 1))
 else
-    echo "BUILD_RC=na ROCQ_COMPILE_RC=$ROCQ_COMPILE_RC ROCQ_CHECK_RC=$ROCQ_CHECK_RC ROCQ_ASSUMP_RC=$ROCQ_ASSUMP_RC ORIG_EVAL=closed:15/15 MUT_EVAL=closed:${ROCQ_CLOSED_CNT}/15,has_axioms:${ROCQ_HAS_AXIOMS} GATE_VERDICT=FAILED KILL_REASON=INFRA:m18_unexpected" >&2
+    echo "BUILD_RC=na ROCQ_COMPILE_RC=$ROCQ_COMPILE_RC ROCQ_CHECK_RC=$ROCQ_CHECK_RC ROCQ_ASSUMP_RC=$ROCQ_ASSUMP_RC ORIG_EVAL=closed:16/16 MUT_EVAL=closed:${ROCQ_CLOSED_CNT}/16,has_axioms:${ROCQ_HAS_AXIOMS} GATE_VERDICT=FAILED KILL_REASON=INFRA:m18_unexpected" >&2
+    FAIL=$((FAIL + 1))
+fi
+
+# 19: CNSA-2.0 ChaCha20 admission mutant (caught by cnsa20_rejects_chacha20_admits_only_aes256)
+echo "----------------------------------------------------------------"
+echo "MUTANT: M_M6_CNSA20_ALLOW_CHACHA20  FILE: proofs/rocq/SafrSslTier2Bridge.v (scratch)"
+mkdir -p "$WORK/rocq_mut19"
+cp proofs/rocq/_CoqProject proofs/rocq/SafrSslTier2Bridge.v "$WORK/rocq_mut19/"
+perl -0777 -i -pe 's/(\| ProfileCnsa20, _ => false)/| ProfileCnsa20, SuiteChaCha20Poly1305Sha256 => true\n  $1/ || die "no match"' "$WORK/rocq_mut19/SafrSslTier2Bridge.v"
+diff -u proofs/rocq/SafrSslTier2Bridge.v "$WORK/rocq_mut19/SafrSslTier2Bridge.v" | head -n 16 || true
+run_rocq_steps "$WORK/rocq_mut19" "$WORK/rocq_mut19.log"
+if [[ "$ROCQ_COMPILE_RC" -eq 1 ]] && perl -0777 -ne 'exit(m/Unable to unify "false" with\s+"suite_admitted ProfileCnsa20 SuiteChaCha20Poly1305Sha256/s ? 0 : 1)' "$WORK/rocq_mut19.log"; then
+    echo "BUILD_RC=na ROCQ_COMPILE_RC=$ROCQ_COMPILE_RC ROCQ_CHECK_RC=$ROCQ_CHECK_RC ROCQ_ASSUMP_RC=$ROCQ_ASSUMP_RC GATE_VERDICT=KILLED KILL_REASON=cnsa20_chacha20_rejected"
+    echo "MUTANT_STATUS: KILLED (cnsa20_chacha20_rejected)"
+    PASS=$((PASS + 1))
+else
+    echo "BUILD_RC=na ROCQ_COMPILE_RC=$ROCQ_COMPILE_RC ROCQ_CHECK_RC=$ROCQ_CHECK_RC ROCQ_ASSUMP_RC=$ROCQ_ASSUMP_RC GATE_VERDICT=FAILED KILL_REASON=INFRA:m19_unexpected" >&2
+    tail -n 20 "$WORK/rocq_mut19.log" >&2
     FAIL=$((FAIL + 1))
 fi
 
@@ -743,4 +764,4 @@ if ! sha256sum -c "$WORK/art_before.sha256"; then
 fi
 echo "ART_HASH_MATCH=OK"
 echo "=== M6 MUTATION SUMMARY: $PASS killed, $FAIL failed ==="
-test "$PASS" -eq 18 && test "$FAIL" -eq 0
+test "$PASS" -eq 19 && test "$FAIL" -eq 0

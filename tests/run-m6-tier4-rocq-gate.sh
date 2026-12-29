@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SafrSSL#18 Tranche 1 (M6): Zero-axiom Rocq 9.3.0 Tier 4 protocol & cryptographic proof gate.
-# Verifies all 4 Rocq theories (53 closed theorems, 0 axioms, 0 Admitted) via clean scratch
+# Verifies all 4 Rocq theories (54 closed theorems, 0 axioms, 0 Admitted) via clean scratch
 # compilation, rocq check -norec, theorem-qualified unfiltered Print Assumptions, 135/135
 # definition-/arm-scoped operational source-to-proof parity checks (zero file-wide grep),
 # and 10 discriminating controlled fault-injection mutants (requiring exact expected failing
@@ -47,6 +47,7 @@ THEOREMS=(
     tls13_step_nonce_distinct
     tls13_record_expansion_bound
     key_width_256_tier_green_policy
+    cnsa20_rejects_chacha20_admits_only_aes256
     cabi_handle_pack_unpack_bijective
     cabi_slot_word_pack_unpack_bijective
     cabi_generation_no_wrap_no_aba
@@ -90,7 +91,7 @@ THEOREMS=(
     server_psk_resumption_reachable
 )
 EXPECTED_THEOREMS="${#THEOREMS[@]}"
-test "$EXPECTED_THEOREMS" -eq 53
+test "$EXPECTED_THEOREMS" -eq 54
 
 mkdir -p "$WORK/rocq"
 sha256sum "${ROCQ_SRC[@]}" > "$WORK/rocq_before.sha256"
@@ -143,7 +144,7 @@ run_rocq_t4_steps() {
             echo "Check ${thm}."
             echo "Print Assumptions ${thm}."
         done
-    } > "$rdir/_check_all_53.v"
+    } > "$rdir/_check_all_54.v"
 
     set +e
     for m in "${MODULES[@]}"; do
@@ -166,8 +167,8 @@ run_rocq_t4_steps() {
         MOD_CHECK_RCS=" skipped_compile_failed"
     fi
     if [[ "$ANY_COMPILE_FAIL" -eq 0 && "$ANY_CHECK_FAIL" -eq 0 ]]; then
-        echo "--- rocq compile _check_all_53.v ---" >> "$out_log"
-        (cd "$rdir" && rocq compile -Q . SafrSslProofs _check_all_53.v) >> "$out_log" 2>&1
+        echo "--- rocq compile _check_all_54.v ---" >> "$out_log"
+        (cd "$rdir" && rocq compile -Q . SafrSslProofs _check_all_54.v) >> "$out_log" 2>&1
         ASSUMP_RC=$?
     fi
     set -e
@@ -179,7 +180,7 @@ run_rocq_t4_steps() {
     fi
 }
 
-echo "=== 1. CLEAN SCRATCH COMPILE, ROCQ CHECK -NOREC & PRINT ASSUMPTIONS (4 MODULES, 53 THEOREMS) ==="
+echo "=== 1. CLEAN SCRATCH COMPILE, ROCQ CHECK -NOREC & PRINT ASSUMPTIONS (4 MODULES, 54 THEOREMS) ==="
 cp "${ROCQ_SRC[@]}" "$WORK/rocq/"
 run_rocq_t4_steps "$WORK/rocq" "$WORK/rocq_orig.log"
 echo "ROCQ_T4_COMPILE_RCS:${MOD_COMPILE_RCS}"
