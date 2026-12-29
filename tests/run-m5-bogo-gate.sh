@@ -13,8 +13,8 @@ fi
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BOGO_PIN="f24cd3cd5e22fcfda0080cfe2da127db5b26e8d3"
 OSSL_BIN="${OSSL_BIN:-$(command -v openssl)}"
-EXPECTED_PASS_B=155
-EXPECTED_CATALOG_TOTAL=2987
+EXPECTED_PASS_B=165
+EXPECTED_CATALOG_TOTAL=2997
 
 mkdir -p "$ROOT_DIR/build" "$ROOT_DIR/tests/build"
 WORK="$(mktemp -d "$ROOT_DIR/build/.tmp-m5-bogo.XXXXXX")"
@@ -210,7 +210,7 @@ grep -oE 'add[A-Za-z0-9_]+\(\)' "$BOGO_DIR/ssl/test/runner/runner.go" | LC_ALL=C
 (cd "$WORK/proto_mod/ssl/test/runner" && go test -v -run '^TestDumpNonTCP$' .) > "$WORK/proto_dump.log" 2>&1
 grep '^NONTCP	' "$WORK/proto_dump.log" | cut -f2 | LC_ALL=C sort -u > "$WORK/nontcp_fixtures.txt"
 jq -r '.tests | keys[]' "$PASS_B_JSON" | LC_ALL=C sort -u > "$WORK/passb_keys.txt"
-comm -12 "$WORK/passb_keys.txt" "$WORK/nontcp_fixtures.txt" > "$WORK/passb_nontcp_hits.txt"
+LC_ALL=C comm -12 "$WORK/passb_keys.txt" "$WORK/nontcp_fixtures.txt" > "$WORK/passb_nontcp_hits.txt"
 PB_NON_TCP="$(wc -l < "$WORK/passb_nontcp_hits.txt")"
 if [[ "$PB_NON_TCP" -ne 0 ]]; then
     echo "  [FAIL] Pass B leaked $PB_NON_TCP non-TCP (protocol != tls) fixtures into JSON:" >&2
@@ -249,8 +249,12 @@ CurveTest-Invalid-MLKEMEncapKeyNotReduced-Server-MLKEM1024-TLS13
 CurveTest-Invalid-MLKEMEncapKeyNotReduced-Server-X25519MLKEM768-TLS13
 CurveTest-Invalid-PadKeyShare-Client-MLKEM1024-TLS13
 CurveTest-Invalid-PadKeyShare-Client-X25519MLKEM768-TLS13
+CurveTest-Invalid-PadKeyShare-Server-MLKEM1024-TLS13
+CurveTest-Invalid-PadKeyShare-Server-X25519MLKEM768-TLS13
 CurveTest-Invalid-TruncateKeyShare-Client-MLKEM1024-TLS13
 CurveTest-Invalid-TruncateKeyShare-Client-X25519MLKEM768-TLS13
+CurveTest-Invalid-TruncateKeyShare-Server-MLKEM1024-TLS13
+CurveTest-Invalid-TruncateKeyShare-Server-X25519MLKEM768-TLS13
 CurveTest-Server-MLKEM1024-TLS13
 CurveTest-Server-X25519MLKEM768-TLS13
 CurveTest-SetX25519HighBit-Client-X25519MLKEM768-TLS13
@@ -286,6 +290,7 @@ LargePlaintext-TLS13-Padded-16383-1
 LargePlaintext-TLS13-Padded-16384-1
 LargePlaintext-TLS13-Padded-8192-8192
 LargePlaintext-TLS13-Padded-8193-8192
+LooseInitialRecordVersion-TLS13
 MinimumVersion-Client2-TLS13-TLS12-TLS
 MinimumVersion-Client2-TLS13-TLS13-TLS
 MinimumVersion-Server2-TLS13-TLS12-TLS
@@ -341,6 +346,9 @@ Server-SignDefault-ML-DSA-65-TLS13
 Server-SignDefault-ML-DSA-87-TLS13
 Server-TooLongSessionID-TLS12
 Server-TooLongSessionID-TLS13
+Server-VerifyDefault-ML-DSA-44-TLS13
+Server-VerifyDefault-ML-DSA-65-TLS13
+Server-VerifyDefault-ML-DSA-87-TLS13
 SkipChangeCipherSpec-Client-TLS13
 SkipChangeCipherSpec-Server-TLS13
 SkipClientCertificate-TLS13
@@ -356,6 +364,8 @@ TLS13-Client-UnknownTicketFlags-4
 TLS13-RecordPadding-TLS
 TLS13-Server-NoResumptionAcrossNames
 TLS-ECH-Server-Disabled
+TooManyChangeCipherSpec-Client-TLS13
+TooManyChangeCipherSpec-Server-TLS13
 TrailingDataWithFinished-Client-TLS13
 TrailingDataWithFinished-Resume-Client-TLS13
 TrailingKeyShareData-TLS13
@@ -462,7 +472,7 @@ fi
 PC_PASS="$(jq '[.tests[] | select(.actual == "PASS")] | length' "$PASS_C_JSON")"
 echo "  [PASS] Pass C ASan+UBSan+LSan: CCS selftest 7/7 + $PC_PASS/$EXPECTED_PASS_C BoGo passed, 0 leaks, 0 UB, 0 log_path files"
 
-echo "=== 7. Mandatory Discriminating Fault-Injection Mutants (13/13 BEFORE report signing) ==="
+echo "=== 7. Mandatory Discriminating Fault-Injection Mutants (14/14 BEFORE report signing) ==="
 MUT_PASS=0
 MUT_LOG="$ROOT_DIR/build/m5-bogo-mutants.log"
 : > "$MUT_LOG"
@@ -590,7 +600,18 @@ expect_mut_code "M_CCS_SLOT_NORESET" 1 'CCS_SELFTEST_FAIL slot_reuse reuse srv_c
     env LD_LIBRARY_PATH="$WORK/mut_noreset:$ROOT_DIR/build" ./tests/build/bogo_shim \
     -safrssl-ccs-selftest -cert-file "$WORK/srv.pem" -key-file "$WORK/srv.key" -trust-cert "$WORK/ca.pem"
 
-echo "=== 8. Emit & sign machine-readable report (ML-DSA-87) AFTER all 13/13 mutants ==="
+# M14: Real LibSslCore.clef mutant emitting duplicate middlebox CCS on server flight
+build_libssl_mutant "$WORK/mut_dup"
+perl -i -pe 's/let ok2 = ok1 && appendTxWire s middleboxCcsRecord 0 6/let ok2 = ok1 && appendTxWire s middleboxCcsRecord 0 6 && appendTxWire s middleboxCcsRecord 0 6/' "$WORK/mut_dup/LibSslCore.clef"
+grep -q 'appendTxWire s middleboxCcsRecord 0 6 && appendTxWire s middleboxCcsRecord 0 6' "$WORK/mut_dup/LibSslCore.clef"
+clef compile --no-cache --shared --soname libssl.so.3 \
+    --version-script exports/libssl.ver --export-bare exports/libssl.fbare \
+    "$WORK/mut_dup/SafrSSL.LibSsl.fidproj" -o "$WORK/mut_dup/libssl.so.3" >/dev/null 2>&1
+expect_mut_code "M_CCS_DUPLICATE" 1 'CCS_SELFTEST_FAIL initial srv_ccs=2' \
+    env LD_LIBRARY_PATH="$WORK/mut_dup:$ROOT_DIR/build" ./tests/build/bogo_shim \
+    -safrssl-ccs-selftest -cert-file "$WORK/srv.pem" -key-file "$WORK/srv.key" -trust-cert "$WORK/ca.pem"
+
+echo "=== 8. Emit & sign machine-readable report (ML-DSA-87) AFTER all 14/14 mutants ==="
 WILDCARD_RULES="$(jq '[.DisabledTests | keys[] | select(contains("*"))] | length' tests/bogo_shim_config.json)"
 EXACT_DISABLED_TOTAL="$(jq '[.DisabledTests | keys[] | select(contains("*") | not)] | length' tests/bogo_shim_config.json)"
 DISABLED_TIER_RED_PROTO="$(jq '[.DisabledTests | to_entries[] | select((.key | contains("*") | not) and (.value | startswith("[TIER-RED-PROTO]")))] | length' tests/bogo_shim_config.json)"
@@ -647,7 +668,7 @@ jq -n \
             outOfScopeShim: $d_oos,
             m5Followup: $d_m5
         },
-        mutantsBeforeSign: { passed: $mut_pass, expected: 13 },
+        mutantsBeforeSign: { passed: $mut_pass, expected: 14 },
         runnerAdaptations: [
             "Pass B builds a non-mutating temporary copy inside build/.tmp-m5-bogo.*/mod (upstream build/bogo-upstream stays clean) verified against the exact 4 hunks (+6/-2):",
             "runner.go initCertificates: add Name: pkix.Name{CommonName: \"test\"} to satisfy RFC 5280 sec.4.1.2.6 (SafrSSL X509Parser strictly rejects empty Subject DN with non-critical SAN)",
@@ -662,7 +683,7 @@ jq -n \
 
 jq -e \
     --argjson pb "$PB_PASS" --argjson pc "$PC_PASS" --argjson mp "$MUT_PASS" \
-    '.looseErrorsEnabled == false and .passes.passB_fullStrictTcpCatalog.pass == $pb and .passes.passB_fullStrictTcpCatalog.fail == 0 and .passes.passB_fullStrictTcpCatalog.nonTcpEntries == 0 and .passes.passC_asanUbsanLsan.pass == $pc and .mutantsBeforeSign.passed == $mp and $mp == 13 and (.exactDisabledByCategory.tierRedProto + .exactDisabledByCategory.tierRedCrypto + .exactDisabledByCategory.outOfScopeShim + .exactDisabledByCategory.m5Followup) == .exactDisabledTotal' \
+    '.looseErrorsEnabled == false and .passes.passB_fullStrictTcpCatalog.pass == $pb and .passes.passB_fullStrictTcpCatalog.fail == 0 and .passes.passB_fullStrictTcpCatalog.nonTcpEntries == 0 and .passes.passC_asanUbsanLsan.pass == $pc and .mutantsBeforeSign.passed == $mp and $mp == 14 and (.exactDisabledByCategory.tierRedProto + .exactDisabledByCategory.tierRedCrypto + .exactDisabledByCategory.outOfScopeShim + .exactDisabledByCategory.m5Followup) == .exactDisabledTotal' \
     build/m5-bogo-report.json >/dev/null
 
 "$OSSL_BIN" genpkey -algorithm ML-DSA-87 -out "$WORK/rep_mldsa87.key" >/dev/null 2>&1
@@ -680,4 +701,4 @@ expect_mut_code "M_BOGO_REPORT_SIG_TAMPER" 1 'Verification [Ff]ailure' \
     -signature build/m5-bogo-report.json.mldsa87.sig \
     "$WORK/tampered_report.json"
 
-echo "=== M5 BoringSSL BoGo Gate PASS (passB=$PB_PASS/$PB_TOTAL fail=0 non_tcp=0 passC=$PC_PASS/$EXPECTED_PASS_C mutants=$MUT_PASS/14) ==="
+echo "=== M5 BoringSSL BoGo Gate PASS (passB=$PB_PASS/$PB_TOTAL fail=0 non_tcp=0 passC=$PC_PASS/$EXPECTED_PASS_C mutants=$MUT_PASS/15) ==="

@@ -389,6 +389,7 @@ module Handshake : gradeZero =
     let literal MAX_ALPN_LEN = 255
     let literal MAX_QUIC_TP_LEN = 1024
     let literal MAX_PEER_CERT_DER = 65536
+    let literal MAX_CONSECUTIVE_MIDDLEBOX_CCS = 32
 
     let emptyOctetBuf : int array = Array.zeroCreate 0
     let emptyOctets () : ReadOnlyView<int> = View.asReadOnly (View.ofArray emptyOctetBuf)
@@ -514,6 +515,7 @@ module Handshake : gradeZero =
         mutable WriteClosed: bool
         mutable KeyUpdateReplyPending: bool
         mutable KeyUpdateReplyCount: int
+        mutable MiddleboxCcsCount: int
         mutable CurrentTimeMs: int
         PeerSigAlgs: int array
         mutable PeerSigAlgsLen: int
@@ -1477,6 +1479,7 @@ module Handshake : gradeZero =
         conn.ReadEncrypted <- false
         conn.WriteEncrypted <- false
         conn.KeyUpdateReplyPending <- false
+        conn.MiddleboxCcsCount <- 0
         conn.HsReasmFilled <- 0
         conn.SniLen <- 0
         conn.AlpnLen <- 0
@@ -1546,6 +1549,7 @@ module Handshake : gradeZero =
         conn.ReadEncrypted <- false
         conn.WriteEncrypted <- false
         conn.KeyUpdateReplyPending <- false
+        conn.MiddleboxCcsCount <- 0
         conn.HsReasmFilled <- 0
         conn.SniLen <- 0
         conn.AlpnLen <- 0
@@ -1855,6 +1859,7 @@ module Handshake : gradeZero =
             WriteClosed = false
             KeyUpdateReplyPending = false
             KeyUpdateReplyCount = 0
+            MiddleboxCcsCount = 0
             CurrentTimeMs = -1
             PeerSigAlgs = ws.PeerSigAlgs
             PeerSigAlgsLen = 0
@@ -3931,7 +3936,8 @@ module Handshake : gradeZero =
                                                     if conn.IsQuic && conn.LocalQuicTpLen > 0 && conn.LocalQuicTpLen <= conn.LocalQuicTpBuf.Length then
                                                         View.slice 0 (conn.LocalQuicTpLen - 1) (View.asReadOnly (View.ofArray conn.LocalQuicTpBuf))
                                                     else emptyOctets ()
-                                                let ackSniNow = conn.AckSni && pch.HasSni
+                                                // RFC 6066 §3: on PSK session resumption, server MUST NOT acknowledge server_name in EncryptedExtensions.
+                                                let ackSniNow = conn.AckSni && pch.HasSni && not conn.PskResumed
                                                 match HandshakeCodec.encodeEncryptedExtensionsWithQuicInto alpnOutRo ackSniNow quicTpOutRo (View.ofArray conn.WorkBuf) with
                                                 | Error ce -> Error (HsCodecErr ce)
                                                 | Ok eeLen ->
@@ -4396,9 +4402,10 @@ module Handshake : gradeZero =
             let wasConnected = match conn.Phase with | PhaseConnected -> true | _ -> false
             if not conn.ReadEncrypted then
                 if isMiddleboxPlaintextCcs wireRecord then
-                    if conn.Phase = PhaseStart || wasConnected || conn.HsReasmFilled > 0 then
+                    if conn.Phase = PhaseStart || wasConnected || conn.HsReasmFilled > 0 || conn.MiddleboxCcsCount >= MAX_CONSECUTIVE_MIDDLEBOX_CCS then
                         Error HsUnexpectedMessage
                     else
+                        conn.MiddleboxCcsCount <- conn.MiddleboxCcsCount + 1
                         Ok {
                             OutFlightLength = 0
                             OutAppDataLength = 0
@@ -4408,11 +4415,24 @@ module Handshake : gradeZero =
                             TicketReceived = false
                         }
                 else
-                    match RecordLayer.decodePlaintextRecordInto wireRecord (View.ofArray conn.DecBuf) with
+                    let isInitialSrvCh =
+                        conn.Role = TlsServer
+                        && conn.Phase = PhaseStart
+                        && conn.HsReasmFilled = 0
+                        && View.length wireRecord >= 6
+                        && (wireRecord.[0] &&& 255) = 22
+                        && (wireRecord.[5] &&& 255) = 1
+                    let decRes =
+                        if isInitialSrvCh then
+                            RecordLayer.decodeInitialClientHelloRecordInto wireRecord (View.ofArray conn.DecBuf)
+                        else
+                            RecordLayer.decodePlaintextRecordInto wireRecord (View.ofArray conn.DecBuf)
+                    match decRes with
                     | Error re -> Error (HsRecordErr re)
                     | Ok pr ->
                         match pr.ContentType with
                         | ContentAlert ->
+                            conn.MiddleboxCcsCount <- 0
                             if pr.BytesWritten <> 2 || conn.DecBuf.Length < 2 || conn.HsReasmFilled > 0 then Error HsUnexpectedMessage
                             else
                                 let level = conn.DecBuf.[0] &&& 255
@@ -4420,6 +4440,7 @@ module Handshake : gradeZero =
                                 if level = 1 && desc = 0 then Error HsPeerCloseNotify
                                 else Error (HsPeerFatalAlert desc)
                         | ContentHandshake ->
+                            conn.MiddleboxCcsCount <- 0
                             if pr.BytesWritten = 0 then
                                 Octets.zeroize (View.ofArray conn.DecBuf)
                                 Error HsUnexpectedMessage
@@ -4449,9 +4470,10 @@ module Handshake : gradeZero =
                         | _ -> Error HsUnexpectedMessage
             else
                 if isMiddleboxPlaintextCcs wireRecord then
-                    if wasConnected || conn.HsReasmFilled > 0 then
+                    if wasConnected || conn.HsReasmFilled > 0 || conn.MiddleboxCcsCount >= MAX_CONSECUTIVE_MIDDLEBOX_CCS then
                         Error HsUnexpectedMessage
                     else
+                        conn.MiddleboxCcsCount <- conn.MiddleboxCcsCount + 1
                         Ok {
                             OutFlightLength = 0
                             OutAppDataLength = 0
@@ -4467,6 +4489,7 @@ module Handshake : gradeZero =
                         match RecordLayer.decryptRecordInto rr conn.Opts wireRecord (View.ofArray conn.DecBuf) with
                         | Error re -> Error (HsRecordErr re)
                         | Ok dr ->
+                            conn.MiddleboxCcsCount <- 0
                             match dr.ContentType with
                             | ContentApplicationData ->
                                 if not wasConnected then
