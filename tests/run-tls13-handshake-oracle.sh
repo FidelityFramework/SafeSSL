@@ -136,7 +136,7 @@ assert_exact "elf_entrypoints_erase_entropy" "cs=$CS_ZERO pr=$PR_ZERO pq=$PQ_ZER
 
 llvm-objdump -d --disassemble-symbols="$SRV_INIT_KS_FN" "$BIN" > "$WORKDIR/srv_init_ks.txt"
 SIK_RET_KS="$(grep -Ec "callq?[[:space:]].*<${RET_KS_FN}>" "$WORKDIR/srv_init_ks.txt" || true)"
-assert_exact "elf_serverInitEarlyKeySchedule_retire_exact" "$SIK_RET_KS" "3"
+assert_exact "elf_serverInitEarlyKeySchedule_retire_exact" "$SIK_RET_KS" "5"
 
 count_malloc_zero() {
     awk '

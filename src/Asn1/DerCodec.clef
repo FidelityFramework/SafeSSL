@@ -347,7 +347,7 @@ module DerCodec : gradeZero =
                 Ok ()
 
     let isCanonicalIntegerView (src: ReadOnlyView<int>) (startOff: int) (len: int) : bool =
-        if len <= 0 then
+        if len <= 0 || startOff < 0 || startOff + len > View.length src then
             false
         elif len = 1 then
             true
@@ -476,6 +476,9 @@ module DerCodec : gradeZero =
         b >= 0x80 && b <= 0xBF
 
     let isValidUtf8View (src: ReadOnlyView<int>) (startOff: int) (len: int) : bool =
+        if startOff < 0 || len < 0 || startOff + len > View.length src then
+            false
+        else
         let mutable ok = true
         let mutable i = 0
         while i < len && ok do
@@ -793,15 +796,15 @@ module DerCodec : gradeZero =
             Ok { Pos = pos; Buf = buf }
 
     let writerLength (w: DerWriter) : int =
-        w.Pos.[0]
+        if w.Pos.Length >= 1 then w.Pos.[0] else 0
 
     let zeroizeWriterWith (wipe: int array -> unit) (w: DerWriter) : unit =
         wipe w.Buf
-        w.Pos.[0] <- 0
+        if w.Pos.Length >= 1 then w.Pos.[0] <- 0
 
     let zeroizeWriter (w: DerWriter) : unit =
         Octets.zeroize (View.ofArray w.Buf)
-        w.Pos.[0] <- 0
+        if w.Pos.Length >= 1 then w.Pos.[0] <- 0
 
     let encodedTagSize (tagNum: int) : int =
         if tagNum < 31 then 1
@@ -819,7 +822,9 @@ module DerCodec : gradeZero =
 
     // Private checked tag+length header emitter (called ONLY after full total-size check).
     let writeTagAndLengthPrivate (w: DerWriter) (tagClass: int) (constructed: bool) (tagNum: int) (valLen: int) : Result<unit, Asn1Error> =
-        if tagClass < 0 || tagClass > 3 || tagNum < 0 || tagNum > Asn1.maxTagNumber then
+        if w.Pos.Length < 1 then
+            Error Asn1CapacityExceeded
+        elif tagClass < 0 || tagClass > 3 || tagNum < 0 || tagNum > Asn1.maxTagNumber then
             Error Asn1MalformedTag
         elif valLen < 0 || valLen > Asn1.maxBufferLimit then
             Error Asn1CapacityExceeded
@@ -828,53 +833,56 @@ module DerCodec : gradeZero =
             let lSize = encodedLengthSize valLen
             let totalNeeded = tSize + lSize + valLen
             let pos = w.Pos.[0]
-            if pos < 0 || totalNeeded > w.Buf.Length - pos then
+            if pos < 0 || totalNeeded < 0 || pos + totalNeeded > w.Buf.Length || pos + tSize + lSize > w.Buf.Length then
                 Error Asn1CapacityExceeded
             else
                 let leadPrefix = (tagClass <<< 6) ||| (if constructed then 0x20 else 0)
-                if tSize = 1 then
+                if tSize = 1 && pos < w.Buf.Length then
                     w.Buf.[pos] <- leadPrefix ||| tagNum
-                elif tSize = 2 then
+                elif tSize = 2 && pos + 1 < w.Buf.Length then
                     w.Buf.[pos] <- leadPrefix ||| 0x1F
                     w.Buf.[pos + 1] <- tagNum &&& 0x7F
-                elif tSize = 3 then
+                elif tSize = 3 && pos + 2 < w.Buf.Length then
                     w.Buf.[pos] <- leadPrefix ||| 0x1F
                     w.Buf.[pos + 1] <- 0x80 ||| ((tagNum >>> 7) &&& 0x7F)
                     w.Buf.[pos + 2] <- tagNum &&& 0x7F
-                elif tSize = 4 then
+                elif tSize = 4 && pos + 3 < w.Buf.Length then
                     w.Buf.[pos] <- leadPrefix ||| 0x1F
                     w.Buf.[pos + 1] <- 0x80 ||| ((tagNum >>> 14) &&& 0x7F)
                     w.Buf.[pos + 2] <- 0x80 ||| ((tagNum >>> 7) &&& 0x7F)
                     w.Buf.[pos + 3] <- tagNum &&& 0x7F
-                else
+                elif pos + 4 < w.Buf.Length then
                     w.Buf.[pos] <- leadPrefix ||| 0x1F
                     w.Buf.[pos + 1] <- 0x80 ||| ((tagNum >>> 21) &&& 0x7F)
                     w.Buf.[pos + 2] <- 0x80 ||| ((tagNum >>> 14) &&& 0x7F)
                     w.Buf.[pos + 3] <- 0x80 ||| ((tagNum >>> 7) &&& 0x7F)
                     w.Buf.[pos + 4] <- tagNum &&& 0x7F
                 let lOff = pos + tSize
-                if lSize = 1 then
-                    w.Buf.[lOff] <- valLen
-                elif lSize = 2 then
-                    w.Buf.[lOff] <- 0x81
-                    w.Buf.[lOff + 1] <- valLen &&& 255
-                elif lSize = 3 then
-                    w.Buf.[lOff] <- 0x82
-                    w.Buf.[lOff + 1] <- (valLen >>> 8) &&& 255
-                    w.Buf.[lOff + 2] <- valLen &&& 255
-                elif lSize = 4 then
-                    w.Buf.[lOff] <- 0x83
-                    w.Buf.[lOff + 1] <- (valLen >>> 16) &&& 255
-                    w.Buf.[lOff + 2] <- (valLen >>> 8) &&& 255
-                    w.Buf.[lOff + 3] <- valLen &&& 255
+                if lOff < 0 || lOff + lSize > w.Buf.Length then
+                    Error Asn1CapacityExceeded
                 else
-                    w.Buf.[lOff] <- 0x84
-                    w.Buf.[lOff + 1] <- (valLen >>> 24) &&& 255
-                    w.Buf.[lOff + 2] <- (valLen >>> 16) &&& 255
-                    w.Buf.[lOff + 3] <- (valLen >>> 8) &&& 255
-                    w.Buf.[lOff + 4] <- valLen &&& 255
-                w.Pos.[0] <- lOff + lSize
-                Ok ()
+                    if lSize = 1 && lOff < w.Buf.Length then
+                        w.Buf.[lOff] <- valLen
+                    elif lSize = 2 && lOff + 1 < w.Buf.Length then
+                        w.Buf.[lOff] <- 0x81
+                        w.Buf.[lOff + 1] <- valLen &&& 255
+                    elif lSize = 3 && lOff + 2 < w.Buf.Length then
+                        w.Buf.[lOff] <- 0x82
+                        w.Buf.[lOff + 1] <- (valLen >>> 8) &&& 255
+                        w.Buf.[lOff + 2] <- valLen &&& 255
+                    elif lSize = 4 && lOff + 3 < w.Buf.Length then
+                        w.Buf.[lOff] <- 0x83
+                        w.Buf.[lOff + 1] <- (valLen >>> 16) &&& 255
+                        w.Buf.[lOff + 2] <- (valLen >>> 8) &&& 255
+                        w.Buf.[lOff + 3] <- valLen &&& 255
+                    elif lOff + 4 < w.Buf.Length then
+                        w.Buf.[lOff] <- 0x84
+                        w.Buf.[lOff + 1] <- (valLen >>> 24) &&& 255
+                        w.Buf.[lOff + 2] <- (valLen >>> 16) &&& 255
+                        w.Buf.[lOff + 3] <- (valLen >>> 8) &&& 255
+                        w.Buf.[lOff + 4] <- valLen &&& 255
+                    w.Pos.[0] <- lOff + lSize
+                    Ok ()
 
     let writeValidatedTlvPrivate (w: DerWriter) (tagClass: int) (constructed: bool) (tagNum: int) (body: ReadOnlyView<int>) : Result<unit, Asn1Error> =
         if not (Octets.allOctetsValid body) then
@@ -884,13 +892,19 @@ module DerCodec : gradeZero =
             match writeTagAndLengthPrivate w tagClass constructed tagNum bodyLen with
             | Error e -> Error e
             | Ok () ->
-                let start = w.Pos.[0]
-                let mutable i = 0
-                while i < bodyLen do
-                    w.Buf.[start + i] <- body.[i]
-                    i <- i + 1
-                w.Pos.[0] <- start + bodyLen
-                Ok ()
+                if w.Pos.Length < 1 then
+                    Error Asn1CapacityExceeded
+                else
+                    let start = w.Pos.[0]
+                    if start < 0 || bodyLen < 0 || start > w.Buf.Length - bodyLen then
+                        Error Asn1CapacityExceeded
+                    else
+                        let mutable i = 0
+                        while i < bodyLen && start + i >= 0 && start + i < w.Buf.Length do
+                            w.Buf.[start + i] <- body.[i]
+                            i <- i + 1
+                        w.Pos.[0] <- start + bodyLen
+                        Ok ()
 
     let writeBoolean (w: DerWriter) (v: bool) : Result<unit, Asn1Error> =
         let b : int array = Array.zeroCreate 1
@@ -924,14 +938,20 @@ module DerCodec : gradeZero =
             match writeTagAndLengthPrivate w classUniversal false tagNumBitString valLen with
             | Error e -> Error e
             | Ok () ->
-                let start = w.Pos.[0]
-                w.Buf.[start] <- unusedBits
-                let mutable i = 0
-                while i < n do
-                    w.Buf.[start + 1 + i] <- bytes.[i]
-                    i <- i + 1
-                w.Pos.[0] <- start + valLen
-                Ok ()
+                if w.Pos.Length < 1 then
+                    Error Asn1CapacityExceeded
+                else
+                    let start = w.Pos.[0]
+                    if start < 0 || valLen < 1 || start > w.Buf.Length - valLen then
+                        Error Asn1CapacityExceeded
+                    else
+                        w.Buf.[start] <- unusedBits
+                        let mutable i = 0
+                        while i < n && start + 1 + i >= 0 && start + 1 + i < w.Buf.Length do
+                            w.Buf.[start + 1 + i] <- bytes.[i]
+                            i <- i + 1
+                        w.Pos.[0] <- start + valLen
+                        Ok ()
 
     let writeOidBytes (w: DerWriter) (oidBytes: ReadOnlyView<int>) : Result<unit, Asn1Error> =
         let n = View.length oidBytes
@@ -1267,13 +1287,17 @@ module DerCodec : gradeZero =
             | Ok () -> writeValidatedTlvPrivate w classContext true tagNum bodyTlvs
 
     let copyWriterInto (w: DerWriter) (dst: View<int>) : Result<int, Asn1Error> =
-        let n = w.Pos.[0]
-        if n < 0 || n > w.Buf.Length || View.length dst < n then
+        if w.Pos.Length < 1 then
             Octets.zeroize dst
             Error Asn1CapacityExceeded
         else
-            let mutable i = 0
-            while i < n do
-                dst.[i] <- w.Buf.[i]
-                i <- i + 1
-            Ok n
+            let n = w.Pos.[0]
+            if n < 0 || n > w.Buf.Length || View.length dst < n then
+                Octets.zeroize dst
+                Error Asn1CapacityExceeded
+            else
+                let mutable i = 0
+                while i < n do
+                    dst.[i] <- w.Buf.[i]
+                    i <- i + 1
+                Ok n

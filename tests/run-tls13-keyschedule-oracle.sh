@@ -77,7 +77,7 @@ RATCHET_FN="${MOD_PFX}_ratchetAppSecretWithLabel"
 FIN_FN="${MOD_PFX}_computeFinishedVerifyDataWithWipe"
 VFIN_FN="${MOD_PFX}_verifyFinishedVerifyDataWithWipe"
 RET_TS_FN="${MOD_PFX}_retireTranscript"
-EMPTY_FN="${MOD_PFX}_emptyOctets"
+EMPTY_FN="${MOD_PFX}_emptyOctetBuf"
 SHA384_INTO_FN="$(sym_of_suffix sha384Into)"
 SHA384_Z_FN="${SHA384_INTO_FN%_sha384Into}_zeroizeState"
 SHA256_INTO_FN="$(sym_of_suffix hashViewInto)"
@@ -111,7 +111,7 @@ fi
 PASS=$((PASS + 1))
 echo "PASS [elf_zeroizeMasterAndAppSecrets_7_calls]"
 
-EXACT_ADV_HS=1
+EXACT_ADV_HS=2
 llvm-objdump -d --disassemble-symbols="$ADV_HS_FN" "$BIN" > "$WORKDIR/adv_hs_fn.txt"
 ADV_HS_CALLS="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/adv_hs_fn.txt" || true)"
 if [[ "$ADV_HS_CALLS" -ne "$EXACT_ADV_HS" ]] || ! grep -Eq "callq?[[:space:]].*<${ZSCR_FN}>" "$WORKDIR/adv_hs_fn.txt"; then
@@ -121,7 +121,7 @@ fi
 PASS=$((PASS + 1))
 echo "PASS [elf_advanceToHandshake_erases_early]"
 
-EXACT_ADV_MS=3
+EXACT_ADV_MS=6
 llvm-objdump -d --disassemble-symbols="$ADV_MS_FN" "$BIN" > "$WORKDIR/adv_ms_fn.txt"
 ADV_MS_CALLS="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/adv_ms_fn.txt" || true)"
 if [[ "$ADV_MS_CALLS" -ne "$EXACT_ADV_MS" ]] || ! grep -Eq "callq?[[:space:]].*<${ZSCR_FN}>" "$WORKDIR/adv_ms_fn.txt"; then
@@ -131,7 +131,7 @@ fi
 PASS=$((PASS + 1))
 echo "PASS [elf_advanceToMaster_erases_3_hs_secrets]"
 
-EXACT_ADV_RES=1
+EXACT_ADV_RES=2
 llvm-objdump -d --disassemble-symbols="$ADV_RES_FN" "$BIN" > "$WORKDIR/adv_res_fn.txt"
 ADV_RES_CALLS="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/adv_res_fn.txt" || true)"
 if [[ "$ADV_RES_CALLS" -ne "$EXACT_ADV_RES" ]] || ! grep -Eq "callq?[[:space:]].*<${ZSCR_FN}>" "$WORKDIR/adv_res_fn.txt"; then

@@ -92,7 +92,7 @@ module Revocation : gradeZero =
             Ok ()
 
     let arrRangeEq (a: int array) (aStart: int) (aLen: int) (b: int array) (bStart: int) (bLen: int) : bool =
-        if aLen <> bLen then false
+        if aLen < 0 || aLen <> bLen || aStart < 0 || bStart < 0 || aStart + aLen > a.Length || bStart + bLen > b.Length then false
         else
             let mutable eq = true
             let mutable i = 0
@@ -151,7 +151,7 @@ module Revocation : gradeZero =
                                 Error PkixMalformedAlgorithmParameters
 
     let isCanonicalPositiveIntSlice (rawRo: ReadOnlyView<int>) (off: int) (len: int) : bool =
-        if len < 1 || len > 20 then false
+        if off < 0 || len < 1 || len > 20 || off + len > View.length rawRo then false
         else
             let b0 = rawRo.[off]
             if b0 >= 128 then false
@@ -162,7 +162,7 @@ module Revocation : gradeZero =
 
     // Strictly validate recognized non-critical extension value DER according to its RFC 5280 / 6960 context.
     let validateKnownExtValue (raw: int array) (rawRo: ReadOnlyView<int>) (valStart: int) (valLen: int) (kindCode: int) (issuerSkiBuf: int array) : bool =
-        if valLen <= 0 then false
+        if valStart < 0 || valLen <= 0 || valStart + valLen > View.length rawRo then false
         else
             let vView = View.slice valStart (valStart + valLen - 1) rawRo
             match Asn1.initDecoderForSlice vView with
@@ -222,7 +222,9 @@ module Revocation : gradeZero =
                     elif kindCode = 2 then
                         // CRLNumber: non-negative canonical INTEGER
                         match DerCodec.readInteger vDec with
-                        | Ok sp when sp.ValueLength >= 1 && sp.ValueLength <= 20 && rawRo.[valStart + sp.ValueStart] < 128 && expectEndOk vDec -> true
+                        | Ok sp when sp.ValueLength >= 1 && sp.ValueLength <= 20 && expectEndOk vDec ->
+                            let idx = valStart + sp.ValueStart
+                            idx >= 0 && idx < View.length rawRo && rawRo.[idx] < 128
                         | _ -> false
                     elif kindCode = 3 then
                         // CRLReason (complete-CRL profile, RFC 5280 §5.3.1): ENUMERATED 0..10 excluding unused 7 and delta-only removeFromCRL (8)
@@ -230,8 +232,11 @@ module Revocation : gradeZero =
                         | Ok (Some et) when et.TagClass = DerCodec.classUniversal && not et.Constructed && et.TagNumber = 10 ->
                             match DerCodec.readTlv vDec with
                             | Ok sp when sp.ValueLength = 1 && expectEndOk vDec ->
-                                let rc = rawRo.[valStart + sp.ValueStart]
-                                rc >= 0 && rc <= 10 && rc <> 7 && rc <> 8
+                                let idx = valStart + sp.ValueStart
+                                if idx >= 0 && idx < View.length rawRo then
+                                    let rc = rawRo.[idx]
+                                    rc >= 0 && rc <= 10 && rc <> 7 && rc <> 8
+                                else false
                             | _ -> false
                         | _ -> false
                     elif kindCode = 4 then
@@ -294,6 +299,9 @@ module Revocation : gradeZero =
                                 si <- si + 1
                             if dup then
                                 errOpt <- Some PkixDuplicateExtension
+                                okLoop <- false
+                            elif cnt < 0 || cnt >= seenS.Length || cnt >= seenL.Length then
+                                errOpt <- Some PkixCapacityExceeded
                                 okLoop <- false
                             else
                                 seenS.[cnt] <- oStart
@@ -451,13 +459,17 @@ module Revocation : gradeZero =
                     Error PkixMalformedCrl
                 | Ok issTlv ->
                     let iSubjLen = X509Parser.subjectLength issuer
+                    let issTotLen = (issTlv.ValueStart - issTlv.HeaderStart) + issTlv.ValueLength
+                    if iSubjLen <= 0 || issTlv.HeaderStart < 0 || issTotLen <= 0 || issTlv.HeaderStart + issTotLen > View.length rawRo then
+                        Asn1.retireDecoder tbsDec
+                        Error PkixMalformedCrl
+                    else
                     let iSubjBuf : int array = Array.zeroCreate iSubjLen
                     match X509Parser.copySubjectDerInto issuer (View.ofArray iSubjBuf) with
                     | Error pe ->
                         Asn1.retireDecoder tbsDec
                         Error pe
                     | Ok _ ->
-                        let issTotLen = (issTlv.ValueStart - issTlv.HeaderStart) + issTlv.ValueLength
                         let issView = View.slice issTlv.HeaderStart (issTlv.HeaderStart + issTotLen - 1) rawRo
                         match X509Parser.validateNameDer issView with
                         | Error _ ->
@@ -486,6 +498,10 @@ module Revocation : gradeZero =
                                             Error PkixCrlExpired
                                         else
                                             let tSerLen = X509Parser.serialLength target
+                                            if tSerLen <= 0 then
+                                                Asn1.retireDecoder tbsDec
+                                                Error PkixMalformedCrl
+                                            else
                                             let tSerBuf : int array = Array.zeroCreate tSerLen
                                             match X509Parser.copySerialInto target (View.ofArray tSerBuf) with
                                             | Error pe ->
@@ -584,6 +600,9 @@ module Revocation : gradeZero =
                     else
                         // Authoritative target-to-issuer cryptographic binding: prove `issuer` actually signed `target`!
                         let pkLen = X509Parser.publicKeyLength issuer
+                        if pkLen <= 0 then
+                            Error PkixMalformedPublicKey
+                        else
                         let pkBuf : int array = Array.zeroCreate pkLen
                         match X509Parser.copyPublicKeyInto issuer (View.ofArray pkBuf) with
                         | Error pe ->
@@ -636,7 +655,7 @@ module Revocation : gradeZero =
                                                                             match DerCodec.readBitString crlDec with
                                                                             | Error _ -> Error PkixMalformedCrl
                                                                             | Ok sigBs ->
-                                                                                if sigBs.UnusedBits <> 0 || not (expectEndOk crlDec) then
+                                                                                if sigBs.UnusedBits <> 0 || not (expectEndOk crlDec) || tbsStart < 0 || tbsLen <= 0 || tbsStart + tbsLen > View.length rawRo || sigBs.BytesStart < 0 || sigBs.BytesLength <= 0 || sigBs.BytesStart + sigBs.BytesLength > View.length rawRo then
                                                                                     Error PkixMalformedCrl
                                                                                 else
                                                                                     let tbsV = View.slice tbsStart (tbsStart + tbsLen - 1) rawRo
@@ -730,17 +749,22 @@ module Revocation : gradeZero =
                     Error PkixMalformedOcsp
                 | Ok nameTlv ->
                     let nameStart = nameTlv.HeaderStart
+                    let ns = bStart + nameStart
                     let nameLen = (nameTlv.ValueStart - nameTlv.HeaderStart) + nameTlv.ValueLength
-                    if nameLen < 2 || not (expectEndOk w) then
+                    let nEnd = ns + nameLen - 1
+                    if not (expectEndOk w) then
                         Asn1.retireDecoder tbsDec
                         Error PkixMalformedOcsp
-                    else
-                        let nameView = View.slice (bStart + nameStart) (bStart + nameStart + nameLen - 1) rawRo
+                    elif nameLen >= 2 && ns >= 0 && nEnd >= ns && nEnd < View.length rawRo then
+                        let nameView = View.slice ns nEnd rawRo
                         match X509Parser.validateNameDer nameView with
                         | Ok () -> Ok (nameStart, nameLen)
                         | Error _ ->
                             Asn1.retireDecoder tbsDec
                             Error PkixMalformedOcsp
+                    else
+                        Asn1.retireDecoder tbsDec
+                        Error PkixMalformedOcsp
         | Ok (Some rt) when rt.TagClass = DerCodec.classContext && rt.Constructed && rt.TagNumber = 2 ->
             Asn1.retireDecoder tbsDec
             Error PkixLegacyClassicalKeyRetired
@@ -788,8 +812,11 @@ module Revocation : gradeZero =
                             | Ok (Some et) when et.TagClass = DerCodec.classUniversal && not et.Constructed && et.TagNumber = 10 ->
                                 match DerCodec.readTlv rrW with
                                 | Ok esp when esp.ValueLength = 1 && expectEndOk rrW ->
-                                    let rc = rawRo.[bStart + esp.ValueStart]
-                                    if rc < 0 || rc > 10 || rc = 7 || rc = 8 then rrOk <- false
+                                    let idx = bStart + esp.ValueStart
+                                    if idx >= 0 && idx < View.length rawRo then
+                                        let rc = rawRo.[idx]
+                                        if rc < 0 || rc > 10 || rc = 7 || rc = 8 then rrOk <- false
+                                    else rrOk <- false
                                 | _ -> rrOk <- false
                             | _ -> rrOk <- false
                     | Ok None -> ()
@@ -972,6 +999,11 @@ module Revocation : gradeZero =
                                     | Ok rCertTlv ->
                                         let rStart = bStart + rCertTlv.HeaderStart
                                         let rLen = (rCertTlv.ValueStart - rCertTlv.HeaderStart) + rCertTlv.ValueLength
+                                        if rStart < 0 || rLen <= 0 || rStart + rLen > View.length rawRo then
+                                            parsedAll <- false
+                                            parseErr <- Some PkixMalformedOcsp
+                                            inCerts <- false
+                                        else
                                         let rView = View.slice rStart (rStart + rLen - 1) rawRo
                                         match X509Parser.parseCertificate rView with
                                         | Error pe ->
@@ -1012,6 +1044,9 @@ module Revocation : gradeZero =
                                                                 | Error pe -> lastCandErr <- Some pe
                                                                 | Ok () ->
                                                                     let rPkLen = X509Parser.publicKeyLength respCert
+                                                                    if rPkLen <= 0 then
+                                                                        lastCandErr <- Some PkixMalformedPublicKey
+                                                                    else
                                                                     let rPkBuf : int array = Array.zeroCreate rPkLen
                                                                     match X509Parser.copyPublicKeyInto respCert (View.ofArray rPkBuf) with
                                                                     | Error pe ->
@@ -1047,6 +1082,8 @@ module Revocation : gradeZero =
         (iPkBuf: int array)
         (target: ParsedCertificate)
         (now: DerTime) : Result<unit, PkixError> =
+        if bStart < 0 || bLen <= 0 || bStart + bLen > View.length rawRo then Error PkixMalformedOcsp
+        else
         let bView = View.slice bStart (bStart + bLen - 1) rawRo
         match Asn1.initDecoderForSlice bView with
         | Error _ -> Error PkixMalformedOcsp
@@ -1090,8 +1127,10 @@ module Revocation : gradeZero =
                                                 | Ok respsDec ->
                                                     // RFC 6960 §4.1.1: issuerNameHash is hashed over the target certificate's original issuer DER.
                                                     let tIssLen = X509Parser.issuerLength target
-                                                    let tIssBuf : int array = Array.zeroCreate tIssLen
                                                     let tSerLen = X509Parser.serialLength target
+                                                    if tIssLen <= 0 || tSerLen <= 0 then Error PkixMalformedOcsp
+                                                    else
+                                                    let tIssBuf : int array = Array.zeroCreate tIssLen
                                                     let tSerBuf : int array = Array.zeroCreate tSerLen
                                                     match X509Parser.copyIssuerDerInto target (View.ofArray tIssBuf), X509Parser.copySerialInto target (View.ofArray tSerBuf) with
                                                     | Ok _, Ok _ ->
@@ -1140,6 +1179,9 @@ module Revocation : gradeZero =
                                                                             if dupCid || (sr.Status >= 0 && foundStatus >= 0) then
                                                                                 respErr <- Some PkixMalformedOcsp
                                                                                 inResps <- false
+                                                                            elif sCount < 0 || sCount >= seenHK.Length then
+                                                                                respErr <- Some PkixCapacityExceeded
+                                                                                inResps <- false
                                                                             else
                                                                                 seenHK.[sCount] <- sr.HashKind
                                                                                 seenInhS.[sCount] <- sr.InhAbsStart
@@ -1175,10 +1217,12 @@ module Revocation : gradeZero =
                                                                     match DerCodec.readBitString basicDec with
                                                                     | Error _ -> Error PkixMalformedOcsp
                                                                     | Ok sigBs ->
-                                                                        if sigBs.UnusedBits <> 0 then Error PkixMalformedOcsp
+                                                                        let sigAbsStart = bStart + sigBs.BytesStart
+                                                                        let sigAbsLen = sigBs.BytesLength
+                                                                        if sigBs.UnusedBits <> 0 || tbsAbsStart < 0 || tbsLen <= 0 || tbsAbsStart + tbsLen > View.length rawRo || sigAbsStart < 0 || sigAbsLen <= 0 || sigAbsStart + sigAbsLen > View.length rawRo then Error PkixMalformedOcsp
                                                                         else
                                                                             let tbsV = View.slice tbsAbsStart (tbsAbsStart + tbsLen - 1) rawRo
-                                                                            let sigV = View.slice (bStart + sigBs.BytesStart) (bStart + sigBs.BytesStart + sigBs.BytesLength - 1) rawRo
+                                                                            let sigV = View.slice sigAbsStart (sigAbsStart + sigAbsLen - 1) rawRo
                                                                             match verifyOcspSignature opts raw rawRo bStart respStart respLen basicDec tbsV sigAlg sigV issuer iPkBuf now with
                                                                             | Error pe -> Error pe
                                                                             | Ok () ->
@@ -1214,6 +1258,9 @@ module Revocation : gradeZero =
             | Ok () ->
                 // Authoritative target-to-issuer cryptographic binding: prove `issuer` actually signed `target`!
                 let iPkLen = X509Parser.publicKeyLength issuer
+                if iPkLen <= 0 then
+                    Error PkixMalformedPublicKey
+                else
                 let iPkBuf : int array = Array.zeroCreate iPkLen
                 match X509Parser.copyPublicKeyInto issuer (View.ofArray iPkBuf) with
                 | Error pe ->
@@ -1246,7 +1293,7 @@ module Revocation : gradeZero =
                                                 match DerCodec.readTlv topDec with
                                                 | Error _ -> Error PkixMalformedOcsp
                                                 | Ok stSp ->
-                                                    if stSp.ValueLength <> 1 || raw.[stSp.ValueStart] <> 0 then
+                                                    if stSp.ValueLength <> 1 || stSp.ValueStart < 0 || stSp.ValueStart >= raw.Length || raw.[stSp.ValueStart] <> 0 then
                                                         Error PkixMalformedOcsp
                                                     else
                                                         match DerCodec.enterContextExplicit topDec 0 with

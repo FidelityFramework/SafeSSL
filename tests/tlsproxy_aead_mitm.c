@@ -1,9 +1,11 @@
 /*
- * SafeSSL#38: Live Localhost TCP TLS 1.3 AEAD MITM Proxy for 70-test_sslrecords.t
+ * SafeSSL#38 / SafeSSL#60: Live Localhost TCP TLS 1.3 AEAD Conformance Proxy
  *
- * Implements the TLS 1.3 record-layer wire mutations of OpenSSL's upstream
- * test/recipes/70-test_sslrecords.t (Tests 8 to 16) over live localhost TCP
- * between `safessl s_client` and `safessl s_server`, using real OpenSSL 4.1.1
+ * Implements the TLS 1.3 record-layer and extension/PSK wire-mutation tests
+ * of OpenSSL's upstream test/recipes/70-test_sslrecords.t (Tests 8 to 16),
+ * 70-test_tls13kexmodes.t, 70-test_tls13psk.t, 70-test_tls13alerts.t,
+ * 70-test_tlspskext.t, and 70-test_sslextension.t over live localhost TCP
+ * between `safessl` / `openssl` endpoints, using real OpenSSL 4.1.1
  * `EVP_aes_256_gcm()` AEAD and RFC 8446 HKDF-Expand-Label (SHA-384) via
  * standard `-keylogfile` (zero null-cipher downgrade, real PQ groups).
  */
@@ -348,6 +350,209 @@ static int is_hrr_server_hello(const TlsRecord *rec) {
     return memcmp(rec->body + 6, HRR_MAGIC_RANDOM, 32) == 0;
 }
 
+static uint16_t read_u16_be(const uint8_t *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static void write_u16_be(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)((v >> 8) & 0xff);
+    p[1] = (uint8_t)(v & 0xff);
+}
+
+static void write_u24_be(uint8_t *p, size_t v) {
+    p[0] = (uint8_t)((v >> 16) & 0xff);
+    p[1] = (uint8_t)((v >> 8) & 0xff);
+    p[2] = (uint8_t)(v & 0xff);
+}
+
+static int find_ch_ext_off(const uint8_t *msg, size_t len, size_t *ext_len_off_out) {
+    if (len < 42 || msg[0] != 0x01) return 0;
+    size_t body_len = ((size_t)msg[1] << 16) | ((size_t)msg[2] << 8) | (size_t)msg[3];
+    if (4 + body_len != len) return 0;
+    size_t sid_len = msg[38];
+    size_t off = 39 + sid_len;
+    if (off + 2 > len) return 0;
+    size_t cs_len = read_u16_be(msg + off);
+    off += 2 + cs_len;
+    if (off + 1 > len) return 0;
+    size_t comp_len = msg[off];
+    off += 1 + comp_len;
+    if (off + 2 > len) return 0;
+    size_t ext_total = read_u16_be(msg + off);
+    if (off + 2 + ext_total != len) return 0;
+    *ext_len_off_out = off;
+    return 1;
+}
+
+static int find_sh_ext_off(const uint8_t *msg, size_t len, size_t *ext_len_off_out) {
+    if (len < 44 || msg[0] != 0x02) return 0;
+    size_t body_len = ((size_t)msg[1] << 16) | ((size_t)msg[2] << 8) | (size_t)msg[3];
+    if (4 + body_len != len) return 0;
+    size_t sid_len = msg[38];
+    size_t off = 39 + sid_len + 3; /* cipher_suite(2) + compression_method(1) */
+    if (off + 2 > len) return 0;
+    size_t ext_total = read_u16_be(msg + off);
+    if (off + 2 + ext_total != len) return 0;
+    *ext_len_off_out = off;
+    return 1;
+}
+
+static int msg_find_ext(const uint8_t *msg, size_t len, size_t ext_len_off,
+                        uint16_t ext_type, size_t *ext_hdr_off_out, size_t *ext_data_len_out) {
+    if (ext_len_off + 2 > len) return 0;
+    size_t ext_total = read_u16_be(msg + ext_len_off);
+    size_t ext_end = ext_len_off + 2 + ext_total;
+    if (ext_end > len) return 0;
+    size_t p = ext_len_off + 2;
+    while (p + 4 <= ext_end) {
+        uint16_t et = read_u16_be(msg + p);
+        size_t el = read_u16_be(msg + p + 2);
+        if (p + 4 + el > ext_end) return 0;
+        if (et == ext_type) {
+            if (ext_hdr_off_out) *ext_hdr_off_out = p;
+            if (ext_data_len_out) *ext_data_len_out = el;
+            return 1;
+        }
+        p += 4 + el;
+    }
+    return 0;
+}
+
+static int msg_has_ext(const uint8_t *msg, size_t len, size_t ext_len_off, uint16_t ext_type) {
+    return msg_find_ext(msg, len, ext_len_off, ext_type, NULL, NULL);
+}
+
+static int msg_has_noncore_ch_ext(const uint8_t *msg, size_t len, size_t ext_len_off) {
+    if (ext_len_off + 2 > len) return 0;
+    size_t ext_total = read_u16_be(msg + ext_len_off);
+    size_t ext_end = ext_len_off + 2 + ext_total;
+    if (ext_end > len) return 0;
+    size_t p = ext_len_off + 2;
+    while (p + 4 <= ext_end) {
+        uint16_t et = read_u16_be(msg + p);
+        size_t el = read_u16_be(msg + p + 2);
+        if (p + 4 + el > ext_end) return 0;
+        if (et != 0x0000 && et != 0x000a && et != 0x000d && et != 0x0010 &&
+            et != 0x0029 && et != 0x002b && et != 0x002c && et != 0x002d &&
+            et != 0x0033 && et != 0x0039) {
+            return 1;
+        }
+        p += 4 + el;
+    }
+    return 0;
+}
+
+static int msg_remove_ext(uint8_t *msg, size_t *len_io, size_t ext_len_off, uint16_t ext_type) {
+    size_t hdr_off = 0, data_len = 0;
+    if (!msg_find_ext(msg, *len_io, ext_len_off, ext_type, &hdr_off, &data_len)) return 0;
+    size_t rem_bytes = 4 + data_len;
+    size_t ext_total = read_u16_be(msg + ext_len_off);
+    size_t msg_body_len = ((size_t)msg[1] << 16) | ((size_t)msg[2] << 8) | (size_t)msg[3];
+    if (rem_bytes > ext_total || rem_bytes > msg_body_len) return 0;
+    size_t tail_off = hdr_off + rem_bytes;
+    memmove(msg + hdr_off, msg + tail_off, *len_io - tail_off);
+    *len_io -= rem_bytes;
+    write_u16_be(msg + ext_len_off, (uint16_t)(ext_total - rem_bytes));
+    write_u24_be(msg + 1, msg_body_len - rem_bytes);
+    return 1;
+}
+
+static int msg_replace_ext(uint8_t *msg, size_t *len_io, size_t max_len, size_t ext_len_off,
+                           uint16_t ext_type, const uint8_t *new_data, size_t new_data_len) {
+    size_t hdr_off = 0, old_data_len = 0;
+    if (!msg_find_ext(msg, *len_io, ext_len_off, ext_type, &hdr_off, &old_data_len)) return 0;
+    size_t ext_total = read_u16_be(msg + ext_len_off);
+    size_t msg_body_len = ((size_t)msg[1] << 16) | ((size_t)msg[2] << 8) | (size_t)msg[3];
+    if (new_data_len > old_data_len && *len_io + (new_data_len - old_data_len) > max_len) return 0;
+    size_t new_ext_total = ext_total - old_data_len + new_data_len;
+    size_t new_body_len = msg_body_len - old_data_len + new_data_len;
+    if (new_ext_total > 65535 || new_body_len > 16777215) return 0;
+    size_t old_tail = hdr_off + 4 + old_data_len;
+    size_t new_tail = hdr_off + 4 + new_data_len;
+    memmove(msg + new_tail, msg + old_tail, *len_io - old_tail);
+    write_u16_be(msg + hdr_off + 2, (uint16_t)new_data_len);
+    if (new_data_len > 0 && new_data) {
+        memcpy(msg + hdr_off + 4, new_data, new_data_len);
+    }
+    *len_io = *len_io - old_data_len + new_data_len;
+    write_u16_be(msg + ext_len_off, (uint16_t)new_ext_total);
+    write_u24_be(msg + 1, new_body_len);
+    return 1;
+}
+
+static int msg_append_ext(uint8_t *msg, size_t *len_io, size_t max_len, size_t ext_len_off,
+                          uint16_t ext_type, const uint8_t *data, size_t data_len) {
+    if (ext_len_off + 2 > *len_io) return 0;
+    size_t ext_total = read_u16_be(msg + ext_len_off);
+    size_t ext_end = ext_len_off + 2 + ext_total;
+    if (ext_end > *len_io) return 0;
+    size_t add = 4 + data_len;
+    if (*len_io + add > max_len) return 0;
+    size_t msg_body_len = ((size_t)msg[1] << 16) | ((size_t)msg[2] << 8) | (size_t)msg[3];
+    if (ext_total + add > 65535 || msg_body_len + add > 16777215) return 0;
+    if (ext_end < *len_io) {
+        memmove(msg + ext_end + add, msg + ext_end, *len_io - ext_end);
+    }
+    write_u16_be(msg + ext_end, ext_type);
+    write_u16_be(msg + ext_end + 2, (uint16_t)data_len);
+    if (data_len > 0 && data) {
+        memcpy(msg + ext_end + 4, data, data_len);
+    }
+    *len_io += add;
+    write_u16_be(msg + ext_len_off, (uint16_t)(ext_total + add));
+    write_u24_be(msg + 1, msg_body_len + add);
+    return 1;
+}
+
+static void capture_and_forward_server_alert(int srv_fd, int cli_fd) {
+    TlsRecord rec;
+    for (int tries = 0; tries < 8; tries++) {
+        int r = recv_record(srv_fd, &rec, 3000);
+        if (r <= 0) break;
+        if (rec.type == 20) continue;
+        if (rec.type == 21 && rec.len == 2) {
+            printf("SERVER_ALERT level=%u desc=%u encrypted=0\n",
+                   (unsigned)rec.body[0], (unsigned)rec.body[1]);
+            fflush(stdout);
+            (void)send_record(cli_fd, &rec);
+            return;
+        }
+    }
+    printf("SERVER_ALERT level=0 desc=0 encrypted=0\n");
+    fflush(stdout);
+}
+
+static void capture_server_hs_alert(int srv_fd, TrafficKeyState *srv_hs_ks) {
+    TlsRecord rec;
+    uint8_t pt[MAX_REC_BODY];
+    for (int tries = 0; tries < 8; tries++) {
+        int r = recv_record(srv_fd, &rec, 3000);
+        if (r <= 0) break;
+        if (rec.type == 20) continue;
+        if (rec.type == 21 && rec.len == 2) {
+            printf("SERVER_ALERT level=%u desc=%u encrypted=0\n",
+                   (unsigned)rec.body[0], (unsigned)rec.body[1]);
+            fflush(stdout);
+            return;
+        }
+        if (rec.type == 23 && srv_hs_ks && srv_hs_ks->ready) {
+            size_t pt_len = 0;
+            uint8_t inner_type = 0;
+            if (decrypt_tls13_record(srv_hs_ks, srv_hs_ks->seq, &rec, pt, &pt_len, &inner_type)) {
+                srv_hs_ks->seq++;
+                if (inner_type == 21 && pt_len == 2) {
+                    printf("SERVER_ALERT level=%u desc=%u encrypted=1\n",
+                           (unsigned)pt[0], (unsigned)pt[1]);
+                    fflush(stdout);
+                    return;
+                }
+            }
+        }
+    }
+    printf("SERVER_ALERT level=0 desc=0 encrypted=0\n");
+    fflush(stdout);
+}
+
 /* Scan decrypted handshake stream bytes (across records) to detect Finished (0x14). */
 typedef struct {
     int in_hdr;
@@ -651,9 +856,161 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Step 1: Forward ClientHello(1) */
+    /* Step 1: Receive ClientHello(1) */
     TlsRecord ch1;
-    if (recv_record(cli_fd, &ch1, 5000) <= 0 || !send_record(srv_fd, &ch1)) {
+    if (recv_record(cli_fd, &ch1, 5000) <= 0) {
+        fprintf(stderr, "proxy: failed receiving ClientHello(1)\n");
+        goto cleanup;
+    }
+
+    /* SafeSSL#60 ClientHello inspection & extension/PSK conformance modes */
+    if (strcmp(mode, "psk_inspect") == 0) {
+        size_t ch_ext_off = 0;
+        if (!find_ch_ext_off(ch1.body, ch1.len, &ch_ext_off)) {
+            fprintf(stderr, "proxy: psk_inspect invalid ClientHello\n");
+            goto cleanup;
+        }
+        printf("CH_HAS_SNI=%d\n", msg_has_ext(ch1.body, ch1.len, ch_ext_off, 0x0000));
+        printf("CH_HAS_PSK=%d\n", msg_has_ext(ch1.body, ch1.len, ch_ext_off, 0x0029));
+        printf("CH_HAS_PSK_KEX_MODES=%d\n", msg_has_ext(ch1.body, ch1.len, ch_ext_off, 0x002d));
+        printf("CH_HAS_NONCORE_EXT=%d\n", msg_has_noncore_ch_ext(ch1.body, ch1.len, ch_ext_off));
+        fflush(stdout);
+        if (!send_record(srv_fd, &ch1)) goto cleanup;
+        TlsRecord first_srv;
+        if (recv_record(srv_fd, &first_srv, 5000) <= 0) {
+            fprintf(stderr, "proxy: psk_inspect failed reading server response\n");
+            goto cleanup;
+        }
+        if (first_srv.type == 21 && first_srv.len == 2) {
+            printf("SERVER_ALERT level=%u desc=%u encrypted=0\n",
+                   (unsigned)first_srv.body[0], (unsigned)first_srv.body[1]);
+            fflush(stdout);
+            (void)send_record(cli_fd, &first_srv);
+            printf("PROXY_OK=1\n");
+            fflush(stdout);
+            rc = 0;
+            goto cleanup;
+        }
+        size_t sh_ext_off = 0;
+        if (first_srv.type == 22 && find_sh_ext_off(first_srv.body, first_srv.len, &sh_ext_off)) {
+            printf("SH_HAS_PSK=%d\n", msg_has_ext(first_srv.body, first_srv.len, sh_ext_off, 0x0029));
+            fflush(stdout);
+        }
+        if (!send_record(cli_fd, &first_srv)) goto cleanup;
+        relay_bidirectional_until_eof(cli_fd, srv_fd);
+        printf("PROXY_OK=1\n");
+        fflush(stdout);
+        rc = 0;
+        goto cleanup;
+    }
+
+    if (strcmp(mode, "pskext_bad_sh_len") == 0) {
+        /* SafeSSL#60 A5 (RFC 8446 §4.2.11 / §6.2): on a real PSK-offering handshake, replace ServerHello 0x0029 with 4 bytes -> client decode_error (alert 50) */
+        size_t ch_ext_off = 0;
+        if (!find_ch_ext_off(ch1.body, ch1.len, &ch_ext_off)) goto cleanup;
+        int ch_psk = msg_has_ext(ch1.body, ch1.len, ch_ext_off, 0x0029);
+        printf("CH_HAS_PSK=%d\n", ch_psk);
+        fflush(stdout);
+        if (!ch_psk || !send_record(srv_fd, &ch1)) goto cleanup;
+        TlsRecord sh;
+        if (recv_record(srv_fd, &sh, 5000) <= 0) goto cleanup;
+        size_t sh_ext_off = 0;
+        if (sh.type != 22 || !find_sh_ext_off(sh.body, sh.len, &sh_ext_off)) goto cleanup;
+        int sh_psk = msg_has_ext(sh.body, sh.len, sh_ext_off, 0x0029);
+        printf("SH_HAS_PSK=%d\n", sh_psk);
+        fflush(stdout);
+        const uint8_t psk4[4] = { 0x00, 0x00, 0x00, 0x00 };
+        if (!sh_psk || !msg_replace_ext(sh.body, &sh.len, 16384, sh_ext_off, 0x0029, psk4, 4)) goto cleanup;
+        if (!send_record(cli_fd, &sh)) goto cleanup;
+        capture_client_alert(cli_fd, NULL, NULL, 0);
+        printf("PROXY_OK=1\n");
+        fflush(stdout);
+        rc = 0;
+        goto cleanup;
+    }
+
+    if (strcmp(mode, "ext_unknown_ch_srv") == 0) {
+        size_t ch_ext_off = 0;
+        const uint8_t unk2[2] = { 0xab, 0xcd };
+        if (!find_ch_ext_off(ch1.body, ch1.len, &ch_ext_off) ||
+            !msg_append_ext(ch1.body, &ch1.len, 16384, ch_ext_off, 0xfefe, unk2, 2)) {
+            fprintf(stderr, "proxy: ext_unknown_ch_srv failed appending 0xFEFE\n");
+            goto cleanup;
+        }
+        if (!send_record(srv_fd, &ch1)) goto cleanup;
+        TlsRecord first_srv;
+        if (recv_record(srv_fd, &first_srv, 5000) <= 0) goto cleanup;
+        int accepted = (first_srv.type == 22 && first_srv.len >= 6 && first_srv.body[0] == 0x02) ? 1 : 0;
+        printf("SRV_ACCEPTED_UNKNOWN_CH_EXT=%d\n", accepted);
+        fflush(stdout);
+        (void)send_record(cli_fd, &first_srv);
+        relay_bidirectional_until_eof(cli_fd, srv_fd);
+        printf("PROXY_OK=1\n");
+        fflush(stdout);
+        rc = 0;
+        goto cleanup;
+    }
+
+    if (strcmp(mode, "kex_strip_modes") == 0 ||
+        strcmp(mode, "kex_empty_modes") == 0 ||
+        strcmp(mode, "kex_non_dhe_only") == 0 ||
+        strcmp(mode, "kex_unknown_modes") == 0 ||
+        strcmp(mode, "psk_not_last") == 0 ||
+        strcmp(mode, "psk_bad_binder") == 0 ||
+        strcmp(mode, "psk_trunc_ch") == 0 ||
+        strcmp(mode, "ext_dup_ch") == 0) {
+        size_t ch_ext_off = 0;
+        if (!find_ch_ext_off(ch1.body, ch1.len, &ch_ext_off)) {
+            fprintf(stderr, "proxy: %s invalid ClientHello\n", mode);
+            goto cleanup;
+        }
+        int ok_mut = 0;
+        if (strcmp(mode, "kex_strip_modes") == 0) {
+            ok_mut = msg_has_ext(ch1.body, ch1.len, ch_ext_off, 0x0029) &&
+                     msg_remove_ext(ch1.body, &ch1.len, ch_ext_off, 0x002d);
+        } else if (strcmp(mode, "kex_empty_modes") == 0) {
+            const uint8_t empty_m[1] = { 0x00 };
+            ok_mut = msg_has_ext(ch1.body, ch1.len, ch_ext_off, 0x0029) &&
+                     msg_replace_ext(ch1.body, &ch1.len, 16384, ch_ext_off, 0x002d, empty_m, 1);
+        } else if (strcmp(mode, "kex_non_dhe_only") == 0) {
+            const uint8_t nondhe[2] = { 0x01, 0x00 };
+            ok_mut = msg_has_ext(ch1.body, ch1.len, ch_ext_off, 0x0029) &&
+                     msg_replace_ext(ch1.body, &ch1.len, 16384, ch_ext_off, 0x002d, nondhe, 2);
+        } else if (strcmp(mode, "kex_unknown_modes") == 0) {
+            const uint8_t unk_m[3] = { 0x02, 0xfe, 0xff };
+            ok_mut = msg_has_ext(ch1.body, ch1.len, ch_ext_off, 0x0029) &&
+                     msg_replace_ext(ch1.body, &ch1.len, 16384, ch_ext_off, 0x002d, unk_m, 3);
+        } else if (strcmp(mode, "psk_not_last") == 0) {
+            const uint8_t tail2[2] = { 0xaa, 0xbb };
+            ok_mut = msg_has_ext(ch1.body, ch1.len, ch_ext_off, 0x0029) &&
+                     msg_append_ext(ch1.body, &ch1.len, 16384, ch_ext_off, 0xfefe, tail2, 2);
+        } else if (strcmp(mode, "psk_bad_binder") == 0) {
+            size_t psk_hdr = 0, psk_dlen = 0;
+            if (msg_find_ext(ch1.body, ch1.len, ch_ext_off, 0x0029, &psk_hdr, &psk_dlen) && psk_dlen >= 16) {
+                ch1.body[psk_hdr + 4 + psk_dlen - 1] ^= 0x01;
+                ok_mut = 1;
+            }
+        } else if (strcmp(mode, "psk_trunc_ch") == 0) {
+            const uint8_t trunc3[3] = { 0x00, 0x10, 0x00 };
+            ok_mut = msg_replace_ext(ch1.body, &ch1.len, 16384, ch_ext_off, 0x0029, trunc3, 3);
+        } else if (strcmp(mode, "ext_dup_ch") == 0) {
+            const uint8_t d2[2] = { 0x11, 0x22 };
+            ok_mut = msg_append_ext(ch1.body, &ch1.len, 16384, ch_ext_off, 0xfefe, d2, 2) &&
+                     msg_append_ext(ch1.body, &ch1.len, 16384, ch_ext_off, 0xfefe, d2, 2);
+        }
+        if (!ok_mut) {
+            fprintf(stderr, "proxy: %s mutation precondition failed\n", mode);
+            goto cleanup;
+        }
+        if (!send_record(srv_fd, &ch1)) goto cleanup;
+        capture_and_forward_server_alert(srv_fd, cli_fd);
+        printf("PROXY_OK=1\n");
+        fflush(stdout);
+        rc = 0;
+        goto cleanup;
+    }
+
+    if (!send_record(srv_fd, &ch1)) {
         fprintf(stderr, "proxy: failed forwarding ClientHello(1)\n");
         goto cleanup;
     }
@@ -719,6 +1076,143 @@ int main(int argc, char **argv) {
 
     if (saw_hrr) {
         fprintf(stderr, "proxy: unexpected HRR in mode %s\n", mode);
+        goto cleanup;
+    }
+
+    if (strcmp(mode, "alert_unenc_from_cli") == 0) {
+        /* 70-test_tls13alerts.t: corrupt ServerHello session_id_echo -> client emits unencrypted alert 47 to encrypted server; capture server's encrypted alert 10 on wire */
+        if (f1_count < 1 || flight1[0].type != 22 || flight1[0].len < 40 || flight1[0].body[0] != 0x02) {
+            goto cleanup;
+        }
+        uint8_t sid_len = flight1[0].body[38];
+        if (sid_len == 0 || (size_t)(39 + sid_len) > flight1[0].len) goto cleanup;
+        flight1[0].body[39] ^= 0xff;
+        for (int i = 0; i < f1_count; i++) {
+            if (!send_record(cli_fd, &flight1[i])) goto cleanup;
+        }
+        TlsRecord cli_alert;
+        int got_unenc = 0;
+        for (int tries = 0; tries < 8; tries++) {
+            if (recv_record(cli_fd, &cli_alert, 3000) <= 0) break;
+            if (cli_alert.type == 20) continue;
+            if (cli_alert.type == 21 && cli_alert.len == 2) {
+                printf("CLIENT_ALERT level=%u desc=%u encrypted=0\n",
+                       (unsigned)cli_alert.body[0], (unsigned)cli_alert.body[1]);
+                fflush(stdout);
+                if (send_record(srv_fd, &cli_alert)) {
+                    printf("FWD_UNENC_ALERT_TO_SRV=1\n");
+                    fflush(stdout);
+                    capture_server_hs_alert(srv_fd, &srv_hs_ks);
+                }
+                got_unenc = 1;
+                break;
+            }
+        }
+        if (!got_unenc) {
+            printf("CLIENT_ALERT level=0 desc=0 encrypted=0\n");
+            printf("SERVER_ALERT level=0 desc=0 encrypted=0\n");
+        }
+        printf("PROXY_OK=1\n");
+        fflush(stdout);
+        rc = 0;
+        goto cleanup;
+    }
+
+    if (strcmp(mode, "alert_unenc_to_cli") == 0) {
+        /* 70-test_tls13alerts.t: after valid ServerHello (handshake encryption active), send plaintext alert record */
+        if (f1_count < 1 || flight1[0].type != 22 || flight1[0].body[0] != 0x02) goto cleanup;
+        if (!send_record(cli_fd, &flight1[0])) goto cleanup;
+        TlsRecord plain_alert;
+        memset(&plain_alert, 0, sizeof(plain_alert));
+        plain_alert.type = 21;
+        plain_alert.ver_hi = 0x03;
+        plain_alert.ver_lo = 0x03;
+        plain_alert.len = 2;
+        plain_alert.body[0] = 2;
+        plain_alert.body[1] = 10;
+        if (!send_record(cli_fd, &plain_alert)) goto cleanup;
+        capture_client_alert(cli_fd, &cli_hs_ks, NULL, 0);
+        printf("PROXY_OK=1\n");
+        fflush(stdout);
+        rc = 0;
+        goto cleanup;
+    }
+
+    if (strcmp(mode, "pskext_unsolicited_sh") == 0 ||
+        strcmp(mode, "ext_dup_sh") == 0 ||
+        strcmp(mode, "ext_unsolicited_sh") == 0) {
+        size_t sh_ext_off = 0;
+        if (f1_count < 1 || flight1[0].type != 22 ||
+            !find_sh_ext_off(flight1[0].body, flight1[0].len, &sh_ext_off)) {
+            goto cleanup;
+        }
+        int ok_mut = 0;
+        if (strcmp(mode, "pskext_unsolicited_sh") == 0) {
+            const uint8_t psk0[2] = { 0x00, 0x00 };
+            ok_mut = msg_append_ext(flight1[0].body, &flight1[0].len, 16384, sh_ext_off, 0x0029, psk0, 2);
+        } else if (strcmp(mode, "ext_dup_sh") == 0) {
+            const uint8_t sv13[2] = { 0x03, 0x04 };
+            ok_mut = msg_append_ext(flight1[0].body, &flight1[0].len, 16384, sh_ext_off, 0x002b, sv13, 2);
+        } else if (strcmp(mode, "ext_unsolicited_sh") == 0) {
+            const uint8_t u2[2] = { 0x00, 0x00 };
+            ok_mut = msg_append_ext(flight1[0].body, &flight1[0].len, 16384, sh_ext_off, 0xfefe, u2, 2);
+        }
+        if (!ok_mut) goto cleanup;
+        for (int i = 0; i < f1_count; i++) {
+            if (!send_record(cli_fd, &flight1[i])) goto cleanup;
+        }
+        capture_client_alert(cli_fd, &cli_hs_ks, NULL, 0);
+        printf("PROXY_OK=1\n");
+        fflush(stdout);
+        rc = 0;
+        goto cleanup;
+    }
+
+    if (strcmp(mode, "pskext_in_ee") == 0 ||
+        strcmp(mode, "ext_unsolicited_ee_unknown") == 0 ||
+        strcmp(mode, "ext_unsolicited_ee_alpn") == 0 ||
+        strcmp(mode, "ext_unsolicited_ee_sni") == 0) {
+        /* Decrypt EncryptedExtensions (flight1 first encrypted record, seq=0), append extension, re-encrypt with real AEAD */
+        int enc_idx = -1;
+        for (int i = 0; i < f1_count; i++) {
+            if (flight1[i].type == 23) { enc_idx = i; break; }
+        }
+        if (enc_idx < 0) goto cleanup;
+        uint8_t pt[MAX_REC_BODY];
+        size_t pt_len = 0;
+        uint8_t inner_type = 0;
+        if (!decrypt_tls13_record(&srv_hs_ks, 0, &flight1[enc_idx], pt, &pt_len, &inner_type) ||
+            inner_type != 22 || pt_len < 6 || pt[0] != 0x08) {
+            fprintf(stderr, "proxy: %s failed decrypting EncryptedExtensions\n", mode);
+            goto cleanup;
+        }
+        int ok_mut = 0;
+        if (strcmp(mode, "pskext_in_ee") == 0) {
+            const uint8_t psk0[2] = { 0x00, 0x00 };
+            ok_mut = msg_append_ext(pt, &pt_len, 16384, 4, 0x0029, psk0, 2);
+        } else if (strcmp(mode, "ext_unsolicited_ee_unknown") == 0) {
+            const uint8_t u2[2] = { 0x00, 0x00 };
+            ok_mut = msg_append_ext(pt, &pt_len, 16384, 4, 0xfefe, u2, 2);
+        } else if (strcmp(mode, "ext_unsolicited_ee_alpn") == 0) {
+            const uint8_t alpn_h2[5] = { 0x00, 0x03, 0x02, (uint8_t)'h', (uint8_t)'2' };
+            ok_mut = msg_append_ext(pt, &pt_len, 16384, 4, 0x0010, alpn_h2, 5);
+        } else if (strcmp(mode, "ext_unsolicited_ee_sni") == 0) {
+            ok_mut = msg_append_ext(pt, &pt_len, 16384, 4, 0x0000, NULL, 0);
+        }
+        if (!ok_mut) goto cleanup;
+        TlsRecord patched;
+        if (!encrypt_tls13_record(&srv_hs_ks, 0, 22, pt, pt_len, &patched)) {
+            fprintf(stderr, "proxy: %s failed re-encrypting EncryptedExtensions\n", mode);
+            goto cleanup;
+        }
+        for (int i = 0; i < f1_count; i++) {
+            const TlsRecord *to_send = (i == enc_idx) ? &patched : &flight1[i];
+            if (!send_record(cli_fd, to_send)) goto cleanup;
+        }
+        capture_client_alert(cli_fd, &cli_hs_ks, NULL, 0);
+        printf("PROXY_OK=1\n");
+        fflush(stdout);
+        rc = 0;
         goto cleanup;
     }
 
@@ -933,6 +1427,69 @@ int main(int argc, char **argv) {
         !init_traffic_key(&cli_s2c_app_ks, secrets.server_app) ||
         !init_traffic_key(&cli_app_ks, secrets.client_app)) {
         fprintf(stderr, "proxy: failed deriving application keys\n");
+        goto cleanup;
+    }
+
+    if (strcmp(mode, "nst_count_check") == 0) {
+        /* SafeSSL#60 A6: decrypt and count post-handshake NewSessionTicket records, verify distinct nonces and full 32-bit ticket_age_add */
+        TlsRecord cli_app_rec;
+        if (recv_record(cli_fd, &cli_app_rec, 5000) <= 0 || !send_record(srv_fd, &cli_app_rec)) {
+            fprintf(stderr, "proxy: nst_count_check failed forwarding client app data\n");
+            goto cleanup;
+        }
+        uint8_t nonces[16][8];
+        int nst_count = 0;
+        int valid_nonces = 0;
+        int distinct_nonces = 0;
+        int bad_nonce_shape = 0;
+        uint8_t pt[MAX_REC_BODY];
+        TlsRecord srec;
+        for (int tries = 0; tries < 24; tries++) {
+            int rr = recv_record(srv_fd, &srec, 3000);
+            if (rr <= 0) break;
+            if (!send_record(cli_fd, &srec)) goto cleanup;
+            if (srec.type != 23) continue;
+            size_t pt_len = 0;
+            uint8_t inner_t = 0;
+            if (!decrypt_tls13_record(&srv_app_ks, srv_app_ks.seq++, &srec, pt, &pt_len, &inner_t)) {
+                fprintf(stderr, "proxy: nst_count_check AEAD decrypt failed\n");
+                goto cleanup;
+            }
+            if (inner_t == 22 && pt_len >= 4 && pt[0] == 0x04) {
+                int idx = nst_count++;
+                if (pt_len < 18) {
+                    bad_nonce_shape++;
+                } else {
+                    uint32_t age_add = ((uint32_t)pt[8] << 24) | ((uint32_t)pt[9] << 16) |
+                                       ((uint32_t)pt[10] << 8) | (uint32_t)pt[11];
+                    uint8_t nlen = pt[12];
+                    printf("NST_AGE_ADD[%d]=%08x\n", idx, (unsigned)age_add);
+                    if (nlen != 8 || (size_t)(13 + nlen) > pt_len || valid_nonces >= 16) {
+                        bad_nonce_shape++;
+                    } else {
+                        int dup = 0;
+                        for (int prev = 0; prev < valid_nonces; prev++) {
+                            if (memcmp(nonces[prev], pt + 13, 8) == 0) dup = 1;
+                        }
+                        memcpy(nonces[valid_nonces++], pt + 13, 8);
+                        if (!dup) distinct_nonces++;
+                    }
+                }
+            } else if (inner_t == 21 && pt_len == 2 && pt[0] == 1 && pt[1] == 0) {
+                /* Server sent close_notify; drain client's close_notify to server */
+                TlsRecord c_cn;
+                if (recv_record(cli_fd, &c_cn, 3000) > 0) {
+                    (void)send_record(srv_fd, &c_cn);
+                }
+                break;
+            }
+        }
+        printf("NST_COUNT=%d\n", nst_count);
+        printf("NST_DISTINCT_NONCES=%d\n", distinct_nonces);
+        printf("NST_BAD_NONCE_SHAPE=%d\n", bad_nonce_shape);
+        printf("PROXY_OK=1\n");
+        fflush(stdout);
+        rc = 0;
         goto cleanup;
     }
 

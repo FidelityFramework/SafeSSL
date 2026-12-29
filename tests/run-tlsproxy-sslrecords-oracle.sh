@@ -16,6 +16,11 @@ ORACLE_REPO="${ORACLE_REPO:-/home/hhh/repos/openssl-oracle}"
 UPSTREAM_RECIPE="$ORACLE_REPO/test/recipes/70-test_sslrecords.t"
 
 EXPECTED_UPSTREAM_RECIPE_SHA256="cb073889aef0c09a6bd5dab245fef536505223fc62b72c9a8a38804b130538fb"
+EXPECTED_KEXMODES_SHA256="4e16110a9006add88c23915d2d87063551616219f500ad85ecf342e9e00f29ca"
+EXPECTED_TLS13PSK_SHA256="a3400169161b95e8bd74e26936d0e938198d2dd2ff19e0fa61ae86240903060c"
+EXPECTED_TLS13ALERTS_SHA256="c93bb04557aa3e9fdb156dc001a44e2cdcf168d3e997527ccbeb19684f091437"
+EXPECTED_TLSPSKEXT_SHA256="cf25bad565735c1568fd17e577b7f0d830cb4ccf5c42bcb433592f5c536543d6"
+EXPECTED_SSLEXT_SHA256="5c3fc18166ac47de0f40232044e89cfb506e887cc164d65eb080e7291ccf02ca"
 EXPECTED_ORACLE_REPO_HEAD="e6d19b7ea82019f3b12f1dc6c291e4d7bda36e39"
 
 [ -x "$SAFESSL_BIN" ] || { echo "FAIL: SAFESSL_BIN not executable: $SAFESSL_BIN" >&2; exit 1; }
@@ -25,12 +30,28 @@ command -v prove >/dev/null 2>&1 || { echo "FAIL: Perl prove not found" >&2; exi
 command -v cc >/dev/null 2>&1 || { echo "FAIL: C compiler not found" >&2; exit 1; }
 command -v objdump >/dev/null 2>&1 || { echo "FAIL: objdump not found" >&2; exit 1; }
 
-# 1. Enforce exact upstream recipe SHA-256 pin and git commit pin (SAFESSL-ADL-18 §2)
-ACTUAL_RECIPE_SHA256="$(sha256sum "$UPSTREAM_RECIPE" | awk '{print $1}')"
-if [ "$ACTUAL_RECIPE_SHA256" != "$EXPECTED_UPSTREAM_RECIPE_SHA256" ]; then
-    echo "FAIL: upstream recipe SHA-256 mismatch (got=$ACTUAL_RECIPE_SHA256 expected=$EXPECTED_UPSTREAM_RECIPE_SHA256)" >&2
-    exit 1
-fi
+# 1. Enforce exact upstream recipe SHA-256 pins and git commit pin (SAFESSL-ADL-18 §2 + SafeSSL#60)
+pin_upstream_recipe() {
+    local rname="$1"
+    local exp_sha="$2"
+    local rpath="$ORACLE_REPO/test/recipes/$rname"
+    [ -r "$rpath" ] || { echo "FAIL: upstream recipe missing: $rpath" >&2; exit 1; }
+    local act_sha
+    act_sha="$(sha256sum "$rpath" | awk '{print $1}')"
+    if [ "$act_sha" != "$exp_sha" ]; then
+        echo "FAIL: upstream recipe $rname SHA-256 mismatch (got=$act_sha expected=$exp_sha)" >&2
+        exit 1
+    fi
+}
+
+pin_upstream_recipe "70-test_sslrecords.t" "$EXPECTED_UPSTREAM_RECIPE_SHA256"
+pin_upstream_recipe "70-test_tls13kexmodes.t" "$EXPECTED_KEXMODES_SHA256"
+pin_upstream_recipe "70-test_tls13psk.t" "$EXPECTED_TLS13PSK_SHA256"
+pin_upstream_recipe "70-test_tls13alerts.t" "$EXPECTED_TLS13ALERTS_SHA256"
+pin_upstream_recipe "70-test_tlspskext.t" "$EXPECTED_TLSPSKEXT_SHA256"
+pin_upstream_recipe "70-test_sslextension.t" "$EXPECTED_SSLEXT_SHA256"
+ACTUAL_RECIPE_SHA256="$EXPECTED_UPSTREAM_RECIPE_SHA256"
+
 if [ -d "$ORACLE_REPO/.git" ]; then
     ACTUAL_ORACLE_HEAD="$(git -C "$ORACLE_REPO" rev-parse HEAD)"
     if [ "$ACTUAL_ORACLE_HEAD" != "$EXPECTED_ORACLE_REPO_HEAD" ]; then
@@ -39,11 +60,24 @@ if [ -d "$ORACLE_REPO/.git" ]; then
     fi
 fi
 
-# Word-boundary 1-to-1 symbol parity check against pinned upstream test/recipes/70-test_sslrecords.t
+# Word-boundary symbol parity checks against all 6 pinned upstream recipes
 for sym in change_version add_unknown_record_type change_outer_record_type \
            DATA_AFTER_SERVER_HELLO DATA_AFTER_FINISHED DATA_AFTER_KEY_UPDATE \
            DATA_BETWEEN_KEY_UPDATE NO_DATA_BETWEEN_KEY_UPDATE change_server_hello_version; do
     grep -qw "$sym" "$UPSTREAM_RECIPE" || { echo "FAIL: upstream recipe missing exact symbol $sym" >&2; exit 1; }
+done
+for sym in DELETE_EXTENSION EMPTY_EXTENSION NON_DHE_KEX_MODE_ONLY UNKNOWN_KEX_MODES; do
+    grep -qw "$sym" "$ORACLE_REPO/test/recipes/70-test_tls13kexmodes.t" || { echo "FAIL: 70-test_tls13kexmodes.t missing symbol $sym" >&2; exit 1; }
+done
+for sym in PSK_LAST_FIRST_CH AL_DESC_DECRYPT_ERROR; do
+    grep -qw "$sym" "$ORACLE_REPO/test/recipes/70-test_tls13psk.t" || { echo "FAIL: 70-test_tls13psk.t missing symbol $sym" >&2; exit 1; }
+done
+grep -qw "alert_filter" "$ORACLE_REPO/test/recipes/70-test_tls13alerts.t" || { echo "FAIL: 70-test_tls13alerts.t missing symbol alert_filter" >&2; exit 1; }
+for sym in check_psk_in_ch check_psk_in_sh; do
+    grep -qw "$sym" "$ORACLE_REPO/test/recipes/70-test_tlspskext.t" || { echo "FAIL: 70-test_tlspskext.t missing symbol $sym" >&2; exit 1; }
+done
+for sym in inject_duplicate_extension_clienthello inject_duplicate_extension_serverhello UNKNOWN_SERVER_HELLO_TLS13 UNSOLICITED_SERVER_NAME_TLS13; do
+    grep -qw "$sym" "$ORACLE_REPO/test/recipes/70-test_sslextension.t" || { echo "FAIL: 70-test_sslextension.t missing symbol $sym" >&2; exit 1; }
 done
 
 WORKDIR="$(mktemp -d /tmp/safessl-70-sslrecords-oracle-XXXXXX)"
@@ -73,15 +107,24 @@ count_fn_calls() {
 ELF_APPEND_KL_WIPE="$(count_fn_calls "appendKeyLogEpochInto" "zeroizeBytes")"
 ELF_SCLIENT_WIPE="$(count_fn_calls "cmdSClient" "zeroizeBytes")"
 ELF_SSERVER_WIPE="$(count_fn_calls "cmdSServer" "zeroizeBytes")"
+ELF_EMIT_NST_WIPE="$(count_fn_calls "emitServerNewSessionTickets" "zeroizeBytes")"
+ELF_EMIT_NST_7F_MASK="$(awk '
+    /^[0-9a-f]+ <.*emitServerNewSessionTickets>:/ {in_fn=1; next}
+    /^[0-9a-f]+ </ && in_fn {exit}
+    in_fn && /and.*\$0x7f/ {c++}
+    END {print c+0}
+' "$DISASM")"
 ELF_ZB_TO_VOLATILE="$(count_fn_calls "zeroizeBytes" "zeroizeArrayVolatile")"
 ELF_ZV_TO_CHECKED="$(count_fn_calls "zeroizeArrayVolatile" "explicitBzeroWordsChecked")"
 ELF_CHECKED_TO_CWRAP="$(count_fn_calls "explicitBzeroWordsChecked" "clef_c_explicit_bzero_words")"
 ELF_CWRAP_TO_BZERO="$(count_fn_calls "clef_c_explicit_bzero_words" "explicit_bzero@plt")"
 
-echo "ELF_CLI_ZEROIZE appendKeyLogEpochInto=$ELF_APPEND_KL_WIPE cmdSClient=$ELF_SCLIENT_WIPE cmdSServer=$ELF_SSERVER_WIPE zeroizeBytes_to_volatile=$ELF_ZB_TO_VOLATILE volatile_to_checked=$ELF_ZV_TO_CHECKED checked_to_cwrap=$ELF_CHECKED_TO_CWRAP cwrap_to_explicit_bzero=$ELF_CWRAP_TO_BZERO"
+echo "ELF_CLI_ZEROIZE appendKeyLogEpochInto=$ELF_APPEND_KL_WIPE cmdSClient=$ELF_SCLIENT_WIPE cmdSServer=$ELF_SSERVER_WIPE emitServerNewSessionTickets=$ELF_EMIT_NST_WIPE emitNst_7f_mask=$ELF_EMIT_NST_7F_MASK zeroizeBytes_to_volatile=$ELF_ZB_TO_VOLATILE volatile_to_checked=$ELF_ZV_TO_CHECKED checked_to_cwrap=$ELF_CHECKED_TO_CWRAP cwrap_to_explicit_bzero=$ELF_CWRAP_TO_BZERO"
 [ "$ELF_APPEND_KL_WIPE" -eq 3 ] || { echo "FAIL: ELF appendKeyLogEpochInto zeroizeBytes count=$ELF_APPEND_KL_WIPE (expected 3)" >&2; exit 1; }
-[ "$ELF_SCLIENT_WIPE" -eq 14 ] || { echo "FAIL: ELF cmdSClient zeroizeBytes count=$ELF_SCLIENT_WIPE (expected 14)" >&2; exit 1; }
+[ "$ELF_SCLIENT_WIPE" -eq 17 ] || { echo "FAIL: ELF cmdSClient zeroizeBytes count=$ELF_SCLIENT_WIPE (expected 17)" >&2; exit 1; }
 [ "$ELF_SSERVER_WIPE" -eq 12 ] || { echo "FAIL: ELF cmdSServer zeroizeBytes count=$ELF_SSERVER_WIPE (expected 12)" >&2; exit 1; }
+[ "$ELF_EMIT_NST_WIPE" -eq 3 ] || { echo "FAIL: ELF emitServerNewSessionTickets zeroizeBytes count=$ELF_EMIT_NST_WIPE (expected 3)" >&2; exit 1; }
+[ "$ELF_EMIT_NST_7F_MASK" -eq 0 ] || { echo "FAIL: ELF emitServerNewSessionTickets unexpectedly masks ageAdd to 31 bits (and \$0x7f count=$ELF_EMIT_NST_7F_MASK)" >&2; exit 1; }
 [ "$ELF_ZB_TO_VOLATILE" -ge 1 ] || { echo "FAIL: ELF zeroizeBytes -> zeroizeArrayVolatile missing" >&2; exit 1; }
 [ "$ELF_ZV_TO_CHECKED" -ge 1 ] || { echo "FAIL: ELF zeroizeArrayVolatile -> explicitBzeroWordsChecked missing" >&2; exit 1; }
 [ "$ELF_CHECKED_TO_CWRAP" -ge 1 ] || { echo "FAIL: ELF explicitBzeroWordsChecked -> clef_c_explicit_bzero_words missing" >&2; exit 1; }
@@ -145,10 +188,24 @@ if [ -d "$ORACLE_REPO/.git" ]; then
 fi
 
 SAFESSL_BIN="$SAFESSL_BIN" \
+OPENSSL_BIN="$OPENSSL_BIN" \
 TLSPROXY_BIN="$PROXY_BIN" \
 SAFESSL_CA_PEM="$WORKDIR/ca.pem" \
 SAFESSL_CERT_PEM="$WORKDIR/leaf.pem" \
 SAFESSL_KEY_PEM="$WORKDIR/leaf.key" \
 prove -v "$REPO_ROOT/tests/run-70-test-sslrecords-cli.t"
 
+SAFESSL_BIN="$SAFESSL_BIN" \
+OPENSSL_BIN="$OPENSSL_BIN" \
+TLSPROXY_BIN="$PROXY_BIN" \
+SAFESSL_CA_PEM="$WORKDIR/ca.pem" \
+SAFESSL_CERT_PEM="$WORKDIR/leaf.pem" \
+SAFESSL_KEY_PEM="$WORKDIR/leaf.key" \
+prove -v "$REPO_ROOT/tests/run-70-test-tls13-wire-mutations.t"
+
 echo "PASS: SafeSSL#38 70-test_sslrecords.t live TCP CLI AEAD proxy oracle (37/37 TAP assertions: 29 executed + 8 ADL-04 skipped)"
+echo "PASS: SafeSSL#60 70-test_tls13kexmodes.t live PQ TLSProxy wire-mutation suite (5/5 TAP assertions)"
+echo "PASS: SafeSSL#60 70-test_tls13psk.t live PQ TLSProxy wire-mutation suite (3/3 TAP assertions)"
+echo "PASS: SafeSSL#60 70-test_tls13alerts.t live PQ TLSProxy wire-mutation suite (2/2 TAP assertions)"
+echo "PASS: SafeSSL#60 70-test_tlspskext.t live PQ TLSProxy wire-mutation suite (5/5 TAP assertions)"
+echo "PASS: SafeSSL#60 70-test_sslextension.t live PQ TLSProxy wire-mutation suite (7/7 TAP assertions)"

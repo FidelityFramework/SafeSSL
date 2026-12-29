@@ -194,7 +194,6 @@ module KeySchedule : gradeZero =
     let literal MIN_TLS13_IKM_LEN = 32
     let maxTranscriptBytes : int = 1073741824
     let emptyOctetBuf : int array = Array.zeroCreate 0
-    let emptyOctets () : ReadOnlyView<int> = View.asReadOnly (View.ofArray emptyOctetBuf)
 
     // RFC 8446 §6 AlertDescription wire values
     let literal ALERT_UNEXPECTED_MESSAGE = 10
@@ -380,10 +379,11 @@ module KeySchedule : gradeZero =
         | Ok adm -> Ok adm
 
     let copyArrToView (src: int array) (dst: View<int>) (len: int) : unit =
-        let mutable i = 0
-        while i < len do
-            dst.[i] <- src.[i] &&& 255
-            i <- i + 1
+        if len >= 0 && len <= src.Length && len <= View.length dst then
+            let mutable i = 0
+            while i < len do
+                dst.[i] <- src.[i] &&& 255
+                i <- i + 1
 
     // =========================================================================
     // Internal RFC 8446 §7.1 Primitives (over Fidelity.Cryptography.{Kdf,Mac})
@@ -489,7 +489,7 @@ module KeySchedule : gradeZero =
             Octets.zeroize outIv12
             Error KsBufferTooSmall
         else
-            let emptyCtx = emptyOctets ()
+            let emptyCtx = View.asReadOnly (View.ofArray emptyOctetBuf)
             let keyView = View.slice 0 (klen - 1) outKey
             let ivView = View.slice 0 (ivLen - 1) outIv12
             match hkdfExpandLabelInternal suite trafficSecret (View.asReadOnly (View.ofArray lblKey)) emptyCtx keyView with
@@ -514,7 +514,7 @@ module KeySchedule : gradeZero =
             Octets.zeroize outFinishedKey
             Error KsBufferTooSmall
         else
-            let emptyCtx = emptyOctets ()
+            let emptyCtx = View.asReadOnly (View.ofArray emptyOctetBuf)
             hkdfExpandLabelInternal suite baseSecret (View.asReadOnly (View.ofArray lblFinished)) emptyCtx (View.slice 0 (hlen - 1) outFinishedKey)
 
     let hmacForSuiteInto
@@ -786,19 +786,29 @@ module KeySchedule : gradeZero =
             Octets.zeroize outHash
             Error KsBufferTooSmall
         elif ts.IsSha384 then
-            match Sha384.snapshotDigestInto ts.Sha384St (View.slice 0 47 outHash) with
-            | Ok () -> Ok 48
-            | Error _ ->
+            if View.length outHash < 48 then
                 retireTranscript ts
                 Octets.zeroize outHash
-                Error (KsCryptoError DeviceFault)
+                Error KsBufferTooSmall
+            else
+                match Sha384.snapshotDigestInto ts.Sha384St (View.slice 0 47 outHash) with
+                | Ok () -> Ok 48
+                | Error _ ->
+                    retireTranscript ts
+                    Octets.zeroize outHash
+                    Error (KsCryptoError DeviceFault)
         else
-            match Sha256.snapshotDigestInto ts.Sha256St (View.slice 0 31 outHash) with
-            | Ok () -> Ok 32
-            | Error _ ->
+            if View.length outHash < 32 then
                 retireTranscript ts
                 Octets.zeroize outHash
-                Error (KsCryptoError DeviceFault)
+                Error KsBufferTooSmall
+            else
+                match Sha256.snapshotDigestInto ts.Sha256St (View.slice 0 31 outHash) with
+                | Ok () -> Ok 32
+                | Error _ ->
+                    retireTranscript ts
+                    Octets.zeroize outHash
+                    Error (KsCryptoError DeviceFault)
 
     // RFC 8446 §4.4.1 HelloRetryRequest synthetic message_hash compression:
     // Replaces running transcript H(CH1) with Hash(0xFE || 0x00 || 0x00 || HashLen || H(CH1)).
@@ -809,7 +819,7 @@ module KeySchedule : gradeZero =
         elif ts.HrrApplied then
             retireTranscript ts
             Error KsDuplicateHelloRetryRequest
-        elif ts.TotalBytes = 0 then
+        elif ts.TotalBytes = 0 || ts.HashLen <= 0 || ts.HashLen > MAX_HASH_LEN then
             retireTranscript ts
             Error KsInvalidStateTransition
         else
@@ -1023,18 +1033,21 @@ module KeySchedule : gradeZero =
     // Compute Derive-Secret(secret, "derived", "") into ks.ScratchA.[0..hlen-1]
     let deriveEmptyDerivedSecret (ks: KeyScheduleState) (secretArr: int array) : Result<unit, KeyScheduleError> =
         let hlen = ks.HashLen
-        let secRo = View.slice 0 (hlen - 1) (View.asReadOnly (View.ofArray secretArr))
-        let lblRo = View.asReadOnly (View.ofArray lblDerived)
-        let emptyRo = emptyOctets ()
-        let dstView = View.slice 0 (hlen - 1) (View.ofArray ks.ScratchA)
-        let res =
-            if ks.IsSha384 then
-                Tls13Hkdf.deriveSecretSha384Into secRo lblRo emptyRo dstView
-            else
-                Tls13Hkdf.deriveSecretSha256Into secRo lblRo emptyRo dstView
-        match res with
-        | Ok () -> Ok ()
-        | Error ce -> Error (mapCryptoErr ce)
+        if hlen <= 0 || hlen > secretArr.Length || hlen > ks.ScratchA.Length then
+            Error KsInvalidSecretLength
+        else
+            let secRo = View.slice 0 (hlen - 1) (View.asReadOnly (View.ofArray secretArr))
+            let lblRo = View.asReadOnly (View.ofArray lblDerived)
+            let emptyRo = View.asReadOnly (View.ofArray emptyOctetBuf)
+            let dstView = View.slice 0 (hlen - 1) (View.ofArray ks.ScratchA)
+            let res =
+                if ks.IsSha384 then
+                    Tls13Hkdf.deriveSecretSha384Into secRo lblRo emptyRo dstView
+                else
+                    Tls13Hkdf.deriveSecretSha256Into secRo lblRo emptyRo dstView
+            match res with
+            | Ok () -> Ok ()
+            | Error ce -> Error (mapCryptoErr ce)
 
     // Transition 1: EpochInitial -> EpochEarly
     // Early Secret = HKDF-Extract(0, PSK) where PSK = zeros[HashLen] when psk is empty.
@@ -1049,6 +1062,9 @@ module KeySchedule : gradeZero =
             elif not (Octets.allOctetsValid psk) then
                 retireWithError ks KsInvalidOctet
                 Error KsInvalidOctet
+            elif ks.HashLen <= 0 || ks.HashLen > ks.ZeroHashBuf.Length || ks.HashLen > ks.EarlySecret.Length then
+                retireWithError ks KsInvalidSecretLength
+                Error KsInvalidSecretLength
             else
                 let zeroSalt = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ZeroHashBuf))
                 let ikm = if pskLen = 0 then zeroSalt else psk
@@ -1087,19 +1103,25 @@ module KeySchedule : gradeZero =
                     retireWithError ks e
                     Error e
                 | Ok () ->
-                    let derivedRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchA))
-                    let outHs = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.HandshakeSecret)
-                    let res = hkdfExtractInternal ks.Suite derivedRo sharedSecret outHs
-                    // Immediately erase EarlySecret and intermediate Derived secret via registered volatile wipe (SAFESSL-ADL-08).
-                    ks.WipeBuf ks.EarlySecret
-                    zeroizeScratch ks
-                    match res with
-                    | Error e ->
-                        retireWithError ks e
-                        Error e
-                    | Ok _ ->
-                        ks.Epoch <- EpochHandshake
-                        Ok ()
+                    if ks.HashLen <= 0 || ks.HashLen > ks.ScratchA.Length || ks.HashLen > ks.HandshakeSecret.Length then
+                        ks.WipeBuf ks.EarlySecret
+                        zeroizeScratch ks
+                        retireWithError ks KsInvalidSecretLength
+                        Error KsInvalidSecretLength
+                    else
+                        let derivedRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchA))
+                        let outHs = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.HandshakeSecret)
+                        let res = hkdfExtractInternal ks.Suite derivedRo sharedSecret outHs
+                        // Immediately erase EarlySecret and intermediate Derived secret via registered volatile wipe (SAFESSL-ADL-08).
+                        ks.WipeBuf ks.EarlySecret
+                        zeroizeScratch ks
+                        match res with
+                        | Error e ->
+                            retireWithError ks e
+                            Error e
+                        | Ok _ ->
+                            ks.Epoch <- EpochHandshake
+                            Ok ()
         | _ ->
             retireWithError ks KsInvalidStateTransition
             Error KsInvalidStateTransition
@@ -1118,6 +1140,9 @@ module KeySchedule : gradeZero =
             elif not (Octets.allOctetsValid chToShHash) then
                 retireWithError ks KsInvalidOctet
                 Error KsInvalidOctet
+            elif ks.HashLen <= 0 || ks.HashLen > ks.HandshakeSecret.Length || ks.HashLen > ks.ClientHsTrafficSecret.Length || ks.HashLen > ks.ServerHsTrafficSecret.Length then
+                retireWithError ks KsInvalidSecretLength
+                Error KsInvalidSecretLength
             else
                 let hsRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.HandshakeSecret))
                 let outClient = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ClientHsTrafficSecret)
@@ -1156,23 +1181,32 @@ module KeySchedule : gradeZero =
                     retireWithError ks e
                     Error e
                 | Ok () ->
-                    let derivedRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchA))
-                    let zeroIkm = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ZeroHashBuf))
-                    let outMaster = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.MasterSecret)
-                    let res = hkdfExtractInternal ks.Suite derivedRo zeroIkm outMaster
-                    // Immediately erase HandshakeSecret and handshake traffic secrets via registered volatile wipe (SAFESSL-ADL-08).
-                    ks.WipeBuf ks.HandshakeSecret
-                    ks.WipeBuf ks.ClientHsTrafficSecret
-                    ks.WipeBuf ks.ServerHsTrafficSecret
-                    zeroizeScratch ks
-                    ks.HsTrafficDerived <- false
-                    match res with
-                    | Error e ->
-                        retireWithError ks e
-                        Error e
-                    | Ok _ ->
-                        ks.Epoch <- EpochMaster
-                        Ok ()
+                    if ks.HashLen <= 0 || ks.HashLen > ks.ScratchA.Length || ks.HashLen > ks.ZeroHashBuf.Length || ks.HashLen > ks.MasterSecret.Length then
+                        ks.WipeBuf ks.HandshakeSecret
+                        ks.WipeBuf ks.ClientHsTrafficSecret
+                        ks.WipeBuf ks.ServerHsTrafficSecret
+                        zeroizeScratch ks
+                        ks.HsTrafficDerived <- false
+                        retireWithError ks KsInvalidSecretLength
+                        Error KsInvalidSecretLength
+                    else
+                        let derivedRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchA))
+                        let zeroIkm = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ZeroHashBuf))
+                        let outMaster = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.MasterSecret)
+                        let res = hkdfExtractInternal ks.Suite derivedRo zeroIkm outMaster
+                        // Immediately erase HandshakeSecret and handshake traffic secrets via registered volatile wipe (SAFESSL-ADL-08).
+                        ks.WipeBuf ks.HandshakeSecret
+                        ks.WipeBuf ks.ClientHsTrafficSecret
+                        ks.WipeBuf ks.ServerHsTrafficSecret
+                        zeroizeScratch ks
+                        ks.HsTrafficDerived <- false
+                        match res with
+                        | Error e ->
+                            retireWithError ks e
+                            Error e
+                        | Ok _ ->
+                            ks.Epoch <- EpochMaster
+                            Ok ()
         | _ ->
             retireWithError ks KsInvalidStateTransition
             Error KsInvalidStateTransition
@@ -1191,6 +1225,9 @@ module KeySchedule : gradeZero =
             elif not (Octets.allOctetsValid chToSfHash) then
                 retireWithError ks KsInvalidOctet
                 Error KsInvalidOctet
+            elif ks.HashLen <= 0 || ks.HashLen > ks.MasterSecret.Length || ks.HashLen > ks.ClientAppTrafficSecretA.Length || ks.HashLen > ks.ServerAppTrafficSecretA.Length || ks.HashLen > ks.ExporterMasterSecret.Length then
+                retireWithError ks KsInvalidSecretLength
+                Error KsInvalidSecretLength
             else
                 let msRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.MasterSecret))
                 let outC = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ClientAppTrafficSecretA)
@@ -1237,6 +1274,11 @@ module KeySchedule : gradeZero =
             elif not (Octets.allOctetsValid chToCfHash) then
                 retireWithError ks KsInvalidOctet
                 Error KsInvalidOctet
+            elif ks.HashLen <= 0 || ks.HashLen > ks.MasterSecret.Length || ks.HashLen > ks.ResumptionMasterSecret.Length then
+                ks.WipeBuf ks.MasterSecret
+                zeroizeScratch ks
+                retireWithError ks KsInvalidSecretLength
+                Error KsInvalidSecretLength
             else
                 let msRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.MasterSecret))
                 let outR = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ResumptionMasterSecret)
@@ -1269,26 +1311,30 @@ module KeySchedule : gradeZero =
             else
                 let prevArr = activeAppSecretArr ks role
                 let nextArr = inactiveAppSecretArr ks role
-                let curRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray prevArr))
-                let emptyCtx = emptyOctets ()
-                let nextView = View.slice 0 (ks.HashLen - 1) (View.ofArray nextArr)
-                match hkdfExpandLabelInternal ks.Suite curRo (View.asReadOnly (View.ofArray lbl)) emptyCtx nextView with
-                | Error e ->
-                    retireWithError ks e
-                    Error e
-                | Ok _ ->
-                    // Immediately erase superseded generation secret slot before activating generation N+1.
-                    ks.WipeBuf prevArr
-                    zeroizeScratch ks
-                    match role with
-                    | RoleClient ->
-                        ks.ClientAppActiveSlot <- 1 - ks.ClientAppActiveSlot
-                        ks.ClientAppGen <- ks.ClientAppGen + 1
-                        Ok ks.ClientAppGen
-                    | RoleServer ->
-                        ks.ServerAppActiveSlot <- 1 - ks.ServerAppActiveSlot
-                        ks.ServerAppGen <- ks.ServerAppGen + 1
-                        Ok ks.ServerAppGen
+                if ks.HashLen <= 0 || ks.HashLen > prevArr.Length || ks.HashLen > nextArr.Length then
+                    retireWithError ks KsInvalidSecretLength
+                    Error KsInvalidSecretLength
+                else
+                    let curRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray prevArr))
+                    let emptyCtx = View.asReadOnly (View.ofArray emptyOctetBuf)
+                    let nextView = View.slice 0 (ks.HashLen - 1) (View.ofArray nextArr)
+                    match hkdfExpandLabelInternal ks.Suite curRo (View.asReadOnly (View.ofArray lbl)) emptyCtx nextView with
+                    | Error e ->
+                        retireWithError ks e
+                        Error e
+                    | Ok _ ->
+                        // Immediately erase superseded generation secret slot before activating generation N+1.
+                        ks.WipeBuf prevArr
+                        zeroizeScratch ks
+                        match role with
+                        | RoleClient ->
+                            ks.ClientAppActiveSlot <- 1 - ks.ClientAppActiveSlot
+                            ks.ClientAppGen <- ks.ClientAppGen + 1
+                            Ok ks.ClientAppGen
+                        | RoleServer ->
+                            ks.ServerAppActiveSlot <- 1 - ks.ServerAppActiveSlot
+                            ks.ServerAppGen <- ks.ServerAppGen + 1
+                            Ok ks.ServerAppGen
         | _ ->
             retireWithError ks KsInvalidStateTransition
             Error KsInvalidStateTransition
@@ -1364,12 +1410,18 @@ module KeySchedule : gradeZero =
             Error KsInvalidStateTransition
         else
             let src = match role with | RoleClient -> ks.ClientHsTrafficSecret | RoleServer -> ks.ServerHsTrafficSecret
-            let secRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray src))
-            match deriveTrafficKeyIvInternal ks.Suite secRo outKey outIv12 with
-            | Ok () -> Ok ()
-            | Error e ->
-                retireWithError ks e
-                Error e
+            if ks.HashLen <= 0 || ks.HashLen > src.Length then
+                retireWithError ks KsInvalidSecretLength
+                Octets.zeroize outKey
+                Octets.zeroize outIv12
+                Error KsInvalidSecretLength
+            else
+                let secRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray src))
+                match deriveTrafficKeyIvInternal ks.Suite secRo outKey outIv12 with
+                | Ok () -> Ok ()
+                | Error e ->
+                    retireWithError ks e
+                    Error e
 
     let deriveApplicationTrafficKeyIvInto (ks: KeyScheduleState) (role: TrafficRole) (outKey: View<int>) (outIv12: View<int>) : Result<unit, KeyScheduleError> =
         if ksIsRetired ks then
@@ -1383,12 +1435,18 @@ module KeySchedule : gradeZero =
             Error KsInvalidStateTransition
         else
             let src = activeAppSecretArr ks role
-            let secRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray src))
-            match deriveTrafficKeyIvInternal ks.Suite secRo outKey outIv12 with
-            | Ok () -> Ok ()
-            | Error e ->
-                retireWithError ks e
-                Error e
+            if ks.HashLen <= 0 || ks.HashLen > src.Length then
+                retireWithError ks KsInvalidSecretLength
+                Octets.zeroize outKey
+                Octets.zeroize outIv12
+                Error KsInvalidSecretLength
+            else
+                let secRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray src))
+                match deriveTrafficKeyIvInternal ks.Suite secRo outKey outIv12 with
+                | Ok () -> Ok ()
+                | Error e ->
+                    retireWithError ks e
+                    Error e
 
     let deriveHandshakeFinishedKeyInto (ks: KeyScheduleState) (role: TrafficRole) (outKey: View<int>) : Result<int, KeyScheduleError> =
         if ksIsRetired ks then
@@ -1400,12 +1458,17 @@ module KeySchedule : gradeZero =
             Error KsInvalidStateTransition
         else
             let src = match role with | RoleClient -> ks.ClientHsTrafficSecret | RoleServer -> ks.ServerHsTrafficSecret
-            let secRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray src))
-            match deriveFinishedKeyInternal ks.Suite secRo outKey with
-            | Ok n -> Ok n
-            | Error e ->
-                retireWithError ks e
-                Error e
+            if ks.HashLen <= 0 || ks.HashLen > src.Length then
+                retireWithError ks KsInvalidSecretLength
+                Octets.zeroize outKey
+                Error KsInvalidSecretLength
+            else
+                let secRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray src))
+                match deriveFinishedKeyInternal ks.Suite secRo outKey with
+                | Ok n -> Ok n
+                | Error e ->
+                    retireWithError ks e
+                    Error e
 
     let computeHandshakeFinishedInto
         (ks: KeyScheduleState)
@@ -1421,37 +1484,42 @@ module KeySchedule : gradeZero =
             Error KsInvalidStateTransition
         else
             let src = match role with | RoleClient -> ks.ClientHsTrafficSecret | RoleServer -> ks.ServerHsTrafficSecret
-            let secRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray src))
-            let finKeyView = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ScratchB)
-            let finRes : Result<int, KeyScheduleError> =
-                if View.length transcriptHash <> ks.HashLen then
-                    Octets.zeroize outVerifyData
-                    Error KsInvalidHashLength
-                elif View.length outVerifyData < ks.HashLen then
-                    Octets.zeroize outVerifyData
-                    Error KsBufferTooSmall
-                elif not (Octets.allOctetsValid transcriptHash) then
-                    Octets.zeroize outVerifyData
-                    Error KsInvalidOctet
-                else
-                    match deriveFinishedKeyInternal ks.Suite secRo finKeyView with
-                    | Error e ->
+            if ks.HashLen <= 0 || ks.HashLen > src.Length || ks.HashLen > ks.ScratchB.Length then
+                retireWithError ks KsInvalidSecretLength
+                Octets.zeroize outVerifyData
+                Error KsInvalidSecretLength
+            else
+                let secRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray src))
+                let finKeyView = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ScratchB)
+                let finRes : Result<int, KeyScheduleError> =
+                    if View.length transcriptHash <> ks.HashLen then
                         Octets.zeroize outVerifyData
-                        Error e
-                    | Ok _ ->
-                        let finKeyRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchB))
-                        let macOut = View.slice 0 (ks.HashLen - 1) outVerifyData
-                        match hmacForSuiteInto ks.Suite finKeyRo transcriptHash macOut with
-                        | Ok () -> Ok ks.HashLen
-                        | Error ce ->
+                        Error KsInvalidHashLength
+                    elif ks.HashLen > View.length outVerifyData then
+                        Octets.zeroize outVerifyData
+                        Error KsBufferTooSmall
+                    elif not (Octets.allOctetsValid transcriptHash) then
+                        Octets.zeroize outVerifyData
+                        Error KsInvalidOctet
+                    else
+                        match deriveFinishedKeyInternal ks.Suite secRo finKeyView with
+                        | Error e ->
                             Octets.zeroize outVerifyData
-                            Error (mapCryptoErr ce)
-            ks.WipeBuf ks.ScratchB
-            match finRes with
-            | Ok n -> Ok n
-            | Error e ->
-                retireWithError ks e
-                Error e
+                            Error e
+                        | Ok _ ->
+                            let finKeyRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchB))
+                            let macOut = View.slice 0 (ks.HashLen - 1) outVerifyData
+                            match hmacForSuiteInto ks.Suite finKeyRo transcriptHash macOut with
+                            | Ok () -> Ok ks.HashLen
+                            | Error ce ->
+                                Octets.zeroize outVerifyData
+                                Error (mapCryptoErr ce)
+                ks.WipeBuf ks.ScratchB
+                match finRes with
+                | Ok n -> Ok n
+                | Error e ->
+                    retireWithError ks e
+                    Error e
 
     // Stateful peer Finished verification: permanently retires and zeroizes key schedule on mismatch (SAFESSL-ADL-07).
     let verifyHandshakeFinished
@@ -1472,32 +1540,36 @@ module KeySchedule : gradeZero =
             Error KsInvalidOctet
         else
             let src = match role with | RoleClient -> ks.ClientHsTrafficSecret | RoleServer -> ks.ServerHsTrafficSecret
-            let secRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray src))
-            let finKeyView = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ScratchB)
-            let expView = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ScratchC)
-            let verRes : Result<unit, KeyScheduleError> =
-                if View.length transcriptHash <> ks.HashLen then
-                    Error KsInvalidHashLength
-                elif not (Octets.allOctetsValid transcriptHash) then
-                    Error KsInvalidOctet
-                else
-                    match deriveFinishedKeyInternal ks.Suite secRo finKeyView with
-                    | Error e -> Error e
-                    | Ok _ ->
-                        let finKeyRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchB))
-                        match hmacForSuiteInto ks.Suite finKeyRo transcriptHash expView with
-                        | Error ce -> Error (mapCryptoErr ce)
-                        | Ok () ->
-                            let expRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchC))
-                            if Octets.constantTimeEqual expRo peerVerifyData then Ok ()
-                            else Error KsFinishedVerifyFailed
-            ks.WipeBuf ks.ScratchB
-            ks.WipeBuf ks.ScratchC
-            match verRes with
-            | Ok () -> Ok ()
-            | Error e ->
-                retireWithError ks e
-                Error e
+            if ks.HashLen <= 0 || ks.HashLen > src.Length || ks.HashLen > ks.ScratchB.Length || ks.HashLen > ks.ScratchC.Length then
+                retireWithError ks KsInvalidSecretLength
+                Error KsInvalidSecretLength
+            else
+                let secRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray src))
+                let finKeyView = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ScratchB)
+                let expView = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ScratchC)
+                let verRes : Result<unit, KeyScheduleError> =
+                    if View.length transcriptHash <> ks.HashLen then
+                        Error KsInvalidHashLength
+                    elif not (Octets.allOctetsValid transcriptHash) then
+                        Error KsInvalidOctet
+                    else
+                        match deriveFinishedKeyInternal ks.Suite secRo finKeyView with
+                        | Error e -> Error e
+                        | Ok _ ->
+                            let finKeyRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchB))
+                            match hmacForSuiteInto ks.Suite finKeyRo transcriptHash expView with
+                            | Error ce -> Error (mapCryptoErr ce)
+                            | Ok () ->
+                                let expRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ScratchC))
+                                if Octets.constantTimeEqual expRo peerVerifyData then Ok ()
+                                else Error KsFinishedVerifyFailed
+                ks.WipeBuf ks.ScratchB
+                ks.WipeBuf ks.ScratchC
+                match verRes with
+                | Ok () -> Ok ()
+                | Error e ->
+                    retireWithError ks e
+                    Error e
 
     // RFC 8446 §7.5 TLS-Exporter:
     //   derived = Derive-Secret(exporter_master_secret, label, "")
@@ -1526,9 +1598,13 @@ module KeySchedule : gradeZero =
             retireWithError ks KsInvalidOctet
             Octets.zeroize outBuf
             Error KsInvalidOctet
+        elif ks.HashLen <= 0 || ks.HashLen > ks.ExporterMasterSecret.Length || ks.HashLen > ks.ScratchA.Length || ks.HashLen > ks.ScratchB.Length then
+            retireWithError ks KsInvalidSecretLength
+            Octets.zeroize outBuf
+            Error KsInvalidSecretLength
         else
             let expRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ExporterMasterSecret))
-            let emptyRo = emptyOctets ()
+            let emptyRo = View.asReadOnly (View.ofArray emptyOctetBuf)
             let derivedView = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ScratchA)
             let ctxHashView = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ScratchB)
             let step1 =
@@ -1579,10 +1655,14 @@ module KeySchedule : gradeZero =
             retireWithError ks KsInvalidHashLength
             Octets.zeroize outPsk
             Error KsInvalidHashLength
-        elif View.length outPsk < ks.HashLen then
+        elif ks.HashLen <= 0 || View.length outPsk < ks.HashLen then
             retireWithError ks KsBufferTooSmall
             Octets.zeroize outPsk
             Error KsBufferTooSmall
+        elif ks.HashLen > ks.ResumptionMasterSecret.Length then
+            retireWithError ks KsInvalidSecretLength
+            Octets.zeroize outPsk
+            Error KsInvalidSecretLength
         else
             let resRo = View.slice 0 (ks.HashLen - 1) (View.asReadOnly (View.ofArray ks.ResumptionMasterSecret))
             match hkdfExpandLabelInternal ks.Suite resRo (View.asReadOnly (View.ofArray lblResumption)) ticketNonce (View.slice 0 (ks.HashLen - 1) outPsk) with
@@ -1594,20 +1674,27 @@ module KeySchedule : gradeZero =
     // RFC 8446 §7.1 Resumption PSK binder_key = Derive-Secret(Early Secret, "res binder", "")
     let deriveResumptionBinderKeyInternal (ks: KeyScheduleState) (outBinderKey: View<int>) : Result<int, KeyScheduleError> =
         let hlen = ks.HashLen
-        let earlyRo = View.slice 0 (hlen - 1) (View.asReadOnly (View.ofArray ks.EarlySecret))
-        let lblRo = View.asReadOnly (View.ofArray lblResBinder)
-        let emptyRo = emptyOctets ()
-        let dstView = View.slice 0 (hlen - 1) outBinderKey
-        let res =
-            if ks.IsSha384 then
-                Tls13Hkdf.deriveSecretSha384Into earlyRo lblRo emptyRo dstView
-            else
-                Tls13Hkdf.deriveSecretSha256Into earlyRo lblRo emptyRo dstView
-        match res with
-        | Ok () -> Ok hlen
-        | Error ce ->
+        if hlen <= 0 || hlen > View.length outBinderKey then
             Octets.zeroize outBinderKey
-            Error (mapCryptoErr ce)
+            Error KsBufferTooSmall
+        elif hlen > ks.EarlySecret.Length then
+            Octets.zeroize outBinderKey
+            Error KsInvalidSecretLength
+        else
+            let earlyRo = View.slice 0 (hlen - 1) (View.asReadOnly (View.ofArray ks.EarlySecret))
+            let lblRo = View.asReadOnly (View.ofArray lblResBinder)
+            let emptyRo = View.asReadOnly (View.ofArray emptyOctetBuf)
+            let dstView = View.slice 0 (hlen - 1) outBinderKey
+            let res =
+                if ks.IsSha384 then
+                    Tls13Hkdf.deriveSecretSha384Into earlyRo lblRo emptyRo dstView
+                else
+                    Tls13Hkdf.deriveSecretSha256Into earlyRo lblRo emptyRo dstView
+            match res with
+            | Ok () -> Ok hlen
+            | Error ce ->
+                Octets.zeroize outBinderKey
+                Error (mapCryptoErr ce)
 
     let deriveResumptionBinderKeyInto (ks: KeyScheduleState) (outBinderKey: View<int>) : Result<int, KeyScheduleError> =
         if ksIsRetired ks then
@@ -1644,7 +1731,7 @@ module KeySchedule : gradeZero =
             retireWithError ks KsInvalidHashLength
             Octets.zeroize outBinder
             Error KsInvalidHashLength
-        elif View.length outBinder < ks.HashLen then
+        elif ks.HashLen <= 0 || View.length outBinder < ks.HashLen then
             retireWithError ks KsBufferTooSmall
             Octets.zeroize outBinder
             Error KsBufferTooSmall
@@ -1652,6 +1739,10 @@ module KeySchedule : gradeZero =
             retireWithError ks KsInvalidOctet
             Octets.zeroize outBinder
             Error KsInvalidOctet
+        elif ks.HashLen > ks.ScratchA.Length || ks.HashLen > ks.ScratchB.Length then
+            retireWithError ks KsInvalidSecretLength
+            Octets.zeroize outBinder
+            Error KsInvalidSecretLength
         else
             let bkView = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ScratchA)
             match deriveResumptionBinderKeyInternal ks bkView with
@@ -1700,6 +1791,9 @@ module KeySchedule : gradeZero =
         elif not (Octets.allOctetsValid peerBinder) then
             retireWithError ks KsInvalidOctet
             Error KsInvalidOctet
+        elif ks.HashLen <= 0 || ks.HashLen > ks.ScratchA.Length || ks.HashLen > ks.ScratchB.Length || ks.HashLen > ks.ScratchC.Length then
+            retireWithError ks KsInvalidSecretLength
+            Error KsInvalidSecretLength
         else
             let bkView = View.slice 0 (ks.HashLen - 1) (View.ofArray ks.ScratchA)
             match deriveResumptionBinderKeyInternal ks bkView with

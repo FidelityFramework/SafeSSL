@@ -159,7 +159,7 @@ run_gate() {
     fi
 }
 
-if [[ "${SAFESSL_QUAL_FAST_NEG_ONLY:-0}" != "1" ]]; then
+if [[ "${SAFESSL_QUAL_FAST_NEG_ONLY:-0}" != "1" && "${SAFESSL_QUAL_TAP_SELFTEST_ONLY:-0}" != "1" ]]; then
     mkdir -p tests/build
     run_gate G_LIBCRYPTO   "bash tests/run-libcrypto-cabi-oracle.sh"
     run_gate G_LIBSSL      "mkdir -p '$WORK/libssl_sub' && SAFESSL_ORACLE_LOG_DIR='$WORK/libssl_sub' bash tests/run-libssl-cabi-oracle.sh && echo '=== cabi_libssl_consumer per-assertion log ===' && cat '$WORK/libssl_sub/cabi_libssl_dyn.log'"
@@ -173,6 +173,7 @@ if [[ "${SAFESSL_QUAL_FAST_NEG_ONLY:-0}" != "1" ]]; then
     run_gate G_THREADS_ASN1 "clef compile tests/CAbiThreadTests.fidproj -o tests/build/CAbiThreadTests && tests/build/CAbiThreadTests && clef compile tests/Asn1CodecTests.fidproj -o tests/build/Asn1CodecTests && tests/build/Asn1CodecTests"
 fi
 
+if [[ "${SAFESSL_QUAL_TAP_SELFTEST_ONLY:-0}" != "1" ]]; then
 echo "=== Gate G_RETIRED_NEG (live retired-legacy negative rejection + 90-test_shlibload + TLS 1.2 wire & exact CLI refusals) ==="
 NEG_LOG="$WORK/gates/G_RETIRED_NEG.log"
 set +e
@@ -349,11 +350,325 @@ done < "$MANIFEST"
 
 check "$([[ "$EVIDENCE_CHECKED_CNT" -gt 0 && "$UNMATCHED_EVIDENCE_CNT" -eq 0 ]] && echo 1 || echo 0)" \
     "Per-recipe evidence_pattern matching verified against live gate logs (checked=$EVIDENCE_CHECKED_CNT, unmatched=$UNMATCHED_EVIDENCE_CNT)"
+fi
 
-# Scan ALL gate logs with a strict TAP 13 backslash-aware parser (catches 1..0 / 1..00 / 1..0# SKIP /
-# 1..0 skipped: / nonzero plan skips 1..N # SKIP / numbered, unnumbered, indented, ok-..., and
-# escaped-hash \# descriptions, reconciles TAP 1..N plans against observed test points, and enforces
-# the exact complete non-duplicated SAFESSL-ADL-04 exemption set at G_TLSPROXY points 1..7 and 19)
+# Scan ALL gate logs with a strict TAP 13 parser (Perl + TAP::Parser; zero Python):
+#   - Detects zero plans (1..0, 1..00, 1..0 # SKIP) AND zero-padded nonzero plans with SKIP (1..01 # SKIP)
+#   - Rejects mid-stream bare `ok` lines, unnumbered test points, and non-consecutive point numbering (1..N)
+#   - Reconciles every TAP stream with `TAP::Parser` (parse_errors==0, is_good_plan, failed==0)
+#   - Enforces the exact complete non-duplicated SAFESSL-ADL-04 exemption set at G_TLSPROXY stream 1 points 1..7 & 19
+#     and exact 0 skips on G_TLSPROXY stream 2 (run-70-test-tls13-wire-mutations.t, 1..24)
+audit_tap13_log() {
+    local gid="$1"
+    local glog="$2"
+    perl -MTAP::Parser -e '
+        use strict;
+        use warnings;
+        my ($gid, $path) = @ARGV;
+        open(my $fh, "<", $path) or die "Cannot open $path: $!\n";
+
+        sub is_tap_skip_directive {
+            my ($s) = @_;
+            my $esc = 0;
+            my $len = length($s);
+            for (my $i = 0; $i < $len; $i++) {
+                my $ch = substr($s, $i, 1);
+                if ($esc) { $esc = 0; next; }
+                if ($ch eq "\\") { $esc = 1; next; }
+                if ($ch eq "#") {
+                    my $tail = substr($s, $i + 1);
+                    $tail =~ s/^\s+//;
+                    return (lc($tail) =~ /^skip/) ? 1 : 0;
+                }
+            }
+            return 0;
+        }
+
+        my $explained = 0;
+        my $unexplained = 0;
+        my $in_stream = 0;
+        my $stream_idx = 0;
+        my $stream_plan = -1;
+        my $stream_pts = 0;
+        my $expected_pt = 1;
+        my $saw_prove_ok = 0;
+        my $stream_tap = "";
+        my @stream_plans;
+        my %seen_pt;
+
+        my $finish_stream = sub {
+            return if $stream_plan < 0;
+            if ($stream_pts != $stream_plan) {
+                $unexplained++;
+                print STDERR "  [TAP-PLAN-MISMATCH] gate=$gid stream=$stream_idx plan=$stream_plan observed_points=$stream_pts\n";
+            } elsif ($stream_plan > 0 && $stream_tap ne "") {
+                my $parser = TAP::Parser->new({ tap => $stream_tap });
+                while (defined(my $res = $parser->next)) { }
+                my $want_skip = ($gid eq "G_TLSPROXY" && $stream_idx == 1) ? 8 : 0;
+                if ($parser->parse_errors != 0 || !$parser->is_good_plan || $parser->failed != 0 ||
+                    $parser->actual_passed != $stream_plan || $parser->skipped != $want_skip) {
+                    $unexplained++;
+                    print STDERR sprintf(
+                        "  [TAP-PARSER-REJECT] gate=%s stream=%d errors=%d good_plan=%d failed=%d passed=%d skipped=%d want_skip=%d\n",
+                        $gid, $stream_idx, scalar($parser->parse_errors), ($parser->is_good_plan ? 1 : 0),
+                        $parser->failed, $parser->actual_passed, $parser->skipped, $want_skip
+                    );
+                }
+            }
+            $in_stream = 0;
+            $stream_plan = -1;
+            $stream_pts = 0;
+            $expected_pt = 1;
+            $stream_tap = "";
+        };
+
+        while (my $raw = <$fh>) {
+            $raw =~ s/\r?\n$//;
+            my $line = $raw;
+            $line =~ s/^\s+//;
+
+            if ($line =~ /^Bail out!/i) {
+                if ($in_stream || $stream_idx > 0 || $gid eq "G_TLSPROXY") {
+                    $unexplained++;
+                    print STDERR "  [TAP-BAIL-OUT] gate=$gid stream=$stream_idx line=$raw\n";
+                    $stream_tap .= "$line\n" if $in_stream;
+                }
+                next;
+            }
+            if ($line =~ /^1\.\.0+(?:\s|$|#)/) {
+                $finish_stream->() if $stream_plan >= 0;
+                $stream_idx++;
+                push @stream_plans, 0;
+                $unexplained++;
+                print STDERR "  [UNEXPLAINED-TAP-SKIP] gate=$gid line=$raw\n";
+                next;
+            }
+            if ($line =~ /^1\.\.(0*[1-9][0-9]*)(?:\s|$|#)/) {
+                $finish_stream->() if $stream_plan >= 0;
+                my $n_str = $1;
+                my $n_val = int($n_str);
+                $stream_idx++;
+                push @stream_plans, $n_val;
+                $in_stream = 1;
+                $stream_plan = $n_val;
+                $stream_pts = 0;
+                $expected_pt = 1;
+                $saw_prove_ok = 0;
+                $stream_tap = "1..$n_val\n";
+                if ($n_str =~ /^0/ || is_tap_skip_directive($line) || lc($line) =~ /^1\.\.[0-9]+\s+skip/) {
+                    $unexplained++;
+                    print STDERR "  [UNEXPLAINED-TAP-PLAN-SKIP] gate=$gid line=$raw\n";
+                }
+                next;
+            }
+            if ($line =~ /^(?:not\s+)?ok(?:[^A-Za-z0-9_]|$)/) {
+                if ($line eq "ok") {
+                    if ($raw eq "ok" && $in_stream && $stream_pts == $stream_plan && $stream_plan > 0 && !$saw_prove_ok) {
+                        $saw_prove_ok = 1;
+                        $finish_stream->();
+                    } elsif ($in_stream || $stream_idx > 0 || $gid eq "G_TLSPROXY") {
+                        $unexplained++;
+                        print STDERR "  [TAP-BARE-OK-MIDSTREAM] gate=$gid stream=$stream_idx pts=$stream_pts plan=$stream_plan line=$raw\n";
+                    }
+                    next;
+                }
+                if ($line =~ /^not\s+ok/) {
+                    if ($in_stream || $stream_idx > 0 || $gid eq "G_TLSPROXY" || is_tap_skip_directive($line)) {
+                        $unexplained++;
+                        print STDERR "  [TAP-NOT-OK] gate=$gid stream=$stream_idx line=$raw\n";
+                    }
+                    next;
+                }
+                if (!$in_stream) {
+                    if ($stream_idx > 0 || $gid eq "G_TLSPROXY" || is_tap_skip_directive($line) || $line =~ /^ok\s+\d+(?:\s|$|#|-)/) {
+                        $unexplained++;
+                        print STDERR "  [TAP-STRAY-OK] gate=$gid line=$raw\n";
+                    }
+                    next;
+                }
+                if ($line =~ /^ok\s+([0-9]+)(?:\s|$|#|-)/) {
+                    my $pt_raw = $1;
+                    if ($pt_raw ne "$expected_pt") {
+                        $unexplained++;
+                        print STDERR "  [TAP-NONCONSECUTIVE-POINT] gate=$gid stream=$stream_idx expected=$expected_pt got=$pt_raw line=$raw\n";
+                    }
+                    $stream_pts++;
+                    $expected_pt++;
+                    $stream_tap .= "$line\n";
+                } else {
+                    $unexplained++;
+                    print STDERR "  [TAP-UNNUMBERED-POINT] gate=$gid stream=$stream_idx line=$raw\n";
+                    $stream_pts++;
+                    $expected_pt++;
+                }
+
+                if (is_tap_skip_directive($line)) {
+                    if ($gid eq "G_TLSPROXY" && $stream_idx == 1 && (
+                        $raw =~ /^ok [1-7] #\s*[Ss][Kk][Ii][Pp]\s+SAFESSL-ADL-04 permanently excludes SSLv3\/TLS 1\.1\/TLS 1\.2\/DTLS 1\.x \(Tier Red\)$/ ||
+                        $raw =~ /^ok 19 #\s*[Ss][Kk][Ii][Pp]\s+SAFESSL-ADL-04 permanently excludes DTLS 1\.2 \(Tier Red\)$/
+                    )) {
+                        my ($pt) = ($raw =~ /^ok (\d+)/);
+                        if (!$seen_pt{$pt}) {
+                            $seen_pt{$pt} = 1;
+                            $explained++;
+                        } else {
+                            $unexplained++;
+                            print STDERR "  [UNEXPLAINED-TAP-SKIP] gate=$gid line=$raw (duplicate exemption point $pt)\n";
+                        }
+                    } else {
+                        $unexplained++;
+                        print STDERR "  [UNEXPLAINED-TAP-SKIP] gate=$gid line=$raw\n";
+                    }
+                }
+                next;
+            }
+        }
+        close($fh);
+        $finish_stream->() if $stream_plan >= 0;
+
+        if ($gid eq "G_TLSPROXY") {
+            if (scalar(@stream_plans) != 2 || $stream_plans[0] != 37 || $stream_plans[1] != 31) {
+                $unexplained++;
+                print STDERR "  [TAP-PLAN-MISMATCH] gate=G_TLSPROXY required=1..37,1..31 observed=" . join(",", @stream_plans) . "\n";
+            }
+            for my $rp (1, 2, 3, 4, 5, 6, 7, 19) {
+                if (!$seen_pt{$rp}) {
+                    $unexplained++;
+                    print STDERR "  [MISSING-TAP-EXEMPTION] gate=G_TLSPROXY missing authorized ADL-04 skip point $rp\n";
+                }
+            }
+        } elsif (scalar(@stream_plans) > 1) {
+            $unexplained++;
+            print STDERR "  [TAP-MULTI-STREAM] gate=$gid observed_plans=" . join(",", @stream_plans) . "\n";
+        }
+        print "$explained $unexplained\n";
+    ' "$gid" "$glog"
+}
+
+run_tap13_selftest() {
+    local tdir="$WORK/tap_selftest"
+    mkdir -p "$tdir"
+
+    # 1. Positive control: valid 2-stream G_TLSPROXY log (37 with 8 ADL-04 skips + 24 with 0 skips)
+    {
+        echo "1..37"
+        for i in 1 2 3 4 5 6 7; do
+            echo "ok $i # skip SAFESSL-ADL-04 permanently excludes SSLv3/TLS 1.1/TLS 1.2/DTLS 1.x (Tier Red)"
+        done
+        for i in $(seq 8 18); do
+            echo "ok $i - positive control $i"
+        done
+        echo "ok 19 # skip SAFESSL-ADL-04 permanently excludes DTLS 1.2 (Tier Red)"
+        for i in $(seq 20 37); do
+            echo "ok $i - positive control $i"
+        done
+        echo "ok"
+        echo "1..31"
+        for i in $(seq 1 31); do
+            echo "ok $i - wire mutation $i"
+        done
+        echo "ok"
+    } > "$tdir/pos_tlsproxy.log"
+    local res_pos
+    res_pos="$(audit_tap13_log G_TLSPROXY "$tdir/pos_tlsproxy.log" 2>/dev/null)"
+    [[ "$res_pos" == "8 0" ]] || { echo "TAP13 selftest FAIL: pos_tlsproxy got '$res_pos' (want '8 0')" >&2; return 1; }
+
+    # 2. Positive control: backslash-escaped \# skip is description text, not a directive
+    printf '1..1\nok 1 - literal \\# skip in description\nok\n' > "$tdir/pos_escaped.log"
+    local res_esc
+    res_esc="$(audit_tap13_log G_CLI "$tdir/pos_escaped.log" 2>/dev/null)"
+    [[ "$res_esc" == "0 0" ]] || { echo "TAP13 selftest FAIL: pos_escaped got '$res_esc' (want '0 0')" >&2; return 1; }
+
+    # 3. Negative control: zero-padded nonzero TAP plan with SKIP (1..01 # SKIP ...)
+    printf '1..01 # SKIP hidden zero-padded plan\nok 1 - dummy\n' > "$tdir/neg_zeropad_plan.log"
+    local res_zp
+    res_zp="$(audit_tap13_log G_CLI "$tdir/neg_zeropad_plan.log" 2>/dev/null)"
+    [[ "$(echo "$res_zp" | awk '{print $2}')" -ge 1 ]] || { echo "TAP13 selftest FAIL: neg_zeropad_plan was not rejected ($res_zp)" >&2; return 1; }
+
+    # 4. Negative control: mid-stream bare `ok` line
+    printf '1..2\nok 1 - first\nok\nok 2 - second\n' > "$tdir/neg_bare_ok.log"
+    local res_bare
+    res_bare="$(audit_tap13_log G_CLI "$tdir/neg_bare_ok.log" 2>/dev/null)"
+    [[ "$(echo "$res_bare" | awk '{print $2}')" -ge 1 ]] || { echo "TAP13 selftest FAIL: neg_bare_ok was not rejected ($res_bare)" >&2; return 1; }
+
+    # 5. Negative control: non-consecutive numbering (gap 1 -> 3) with exact scanner diagnostic
+    printf '1..2\nok 1 - first\nok 3 - skipped number\n' > "$tdir/neg_gap.log"
+    local res_gap
+    res_gap="$(audit_tap13_log G_CLI "$tdir/neg_gap.log" 2>"$tdir/neg_gap.err")"
+    [[ "$(echo "$res_gap" | awk '{print $2}')" -ge 1 ]] && grep -qF '[TAP-NONCONSECUTIVE-POINT]' "$tdir/neg_gap.err" \
+        || { echo "TAP13 selftest FAIL: neg_gap missing [TAP-NONCONSECUTIVE-POINT] ($res_gap)" >&2; return 1; }
+
+    # 6. Negative control: duplicate point numbering (1 -> 1) with exact scanner diagnostic
+    printf '1..2\nok 1 - first\nok 1 - duplicate\n' > "$tdir/neg_dup.log"
+    local res_dup
+    res_dup="$(audit_tap13_log G_CLI "$tdir/neg_dup.log" 2>"$tdir/neg_dup.err")"
+    [[ "$(echo "$res_dup" | awk '{print $2}')" -ge 1 ]] && grep -qF '[TAP-NONCONSECUTIVE-POINT]' "$tdir/neg_dup.err" \
+        || { echo "TAP13 selftest FAIL: neg_dup missing [TAP-NONCONSECUTIVE-POINT] ($res_dup)" >&2; return 1; }
+
+    # 6b. Negative control: leading-zero point number (ok 01), accepted by TAP::Parser, caught solely by scanner's consecutive-point guard
+    printf '1..1\nok 01 - leading zero point\n' > "$tdir/neg_leadzero_pt.log"
+    local res_lz
+    res_lz="$(audit_tap13_log G_CLI "$tdir/neg_leadzero_pt.log" 2>"$tdir/neg_leadzero_pt.err")"
+    [[ "$(echo "$res_lz" | awk '{print $2}')" -ge 1 ]] && grep -qF '[TAP-NONCONSECUTIVE-POINT]' "$tdir/neg_leadzero_pt.err" \
+        || { echo "TAP13 selftest FAIL: neg_leadzero_pt was not rejected ($res_lz)" >&2; return 1; }
+
+    # 7. Negative control: unnumbered TAP point
+    printf '1..2\nok 1 - first\nok - missing number\n' > "$tdir/neg_unnum.log"
+    local res_unnum
+    res_unnum="$(audit_tap13_log G_CLI "$tdir/neg_unnum.log" 2>/dev/null)"
+    [[ "$(echo "$res_unnum" | awk '{print $2}')" -ge 1 ]] || { echo "TAP13 selftest FAIL: neg_unnum was not rejected ($res_unnum)" >&2; return 1; }
+
+    # 8. Negative control: duplicate trailing bare `ok` after completed stream
+    printf '1..1\nok 1 - first\nok\nok\n' > "$tdir/neg_dup_bare_ok.log"
+    local res_dbare
+    res_dbare="$(audit_tap13_log G_CLI "$tdir/neg_dup_bare_ok.log" 2>/dev/null)"
+    [[ "$(echo "$res_dbare" | awk '{print $2}')" -ge 1 ]] || { echo "TAP13 selftest FAIL: neg_dup_bare_ok was not rejected ($res_dbare)" >&2; return 1; }
+
+    # 9. Negative control: multiple TAP plans in non-G_TLSPROXY gate (single-stream enforcement)
+    printf '1..1\nok 1 - first\n1..1\nok 1 - second\n' > "$tdir/neg_multistream.log"
+    local res_ms
+    res_ms="$(audit_tap13_log G_CLI "$tdir/neg_multistream.log" 2>/dev/null)"
+    [[ "$(echo "$res_ms" | awk '{print $2}')" -ge 1 ]] || { echo "TAP13 selftest FAIL: neg_multistream was not rejected ($res_ms)" >&2; return 1; }
+
+    # 10. Negative control: Bail out! inside an active TAP stream
+    {
+        echo "1..37"
+        for i in 1 2 3 4 5 6 7; do
+            echo "ok $i # skip SAFESSL-ADL-04 permanently excludes SSLv3/TLS 1.1/TLS 1.2/DTLS 1.x (Tier Red)"
+        done
+        for i in $(seq 8 18); do
+            echo "ok $i - positive control $i"
+        done
+        echo "ok 19 # skip SAFESSL-ADL-04 permanently excludes DTLS 1.2 (Tier Red)"
+        for i in $(seq 20 37); do
+            echo "ok $i - positive control $i"
+        done
+        echo "ok"
+        echo "1..31"
+        for i in $(seq 1 6); do
+            echo "ok $i - wire mutation $i"
+        done
+        echo "Bail out! aborted mid-stream"
+        for i in $(seq 7 31); do
+            echo "ok $i - wire mutation $i"
+        done
+        echo "ok"
+    } > "$tdir/neg_bailout.log"
+    local res_bail
+    res_bail="$(audit_tap13_log G_TLSPROXY "$tdir/neg_bailout.log" 2>/dev/null)"
+    [[ "$(echo "$res_bail" | awk '{print $2}')" -ge 1 ]] || { echo "TAP13 selftest FAIL: neg_bailout was not rejected ($res_bail)" >&2; return 1; }
+
+    return 0
+}
+
+TAP13_SELFTEST_OK="$(run_tap13_selftest && echo 1 || echo 0)"
+check "$TAP13_SELFTEST_OK" "TAP 13 parser self-test passed (valid 2-stream + escaped-# positive; zero-padded plan skip, mid-stream bare ok, gap, duplicate, unnumbered, multi-stream, and Bail out! all rejected)"
+if [[ "${SAFESSL_QUAL_TAP_SELFTEST_ONLY:-0}" == "1" ]]; then
+    echo "=== TAP 13 self-test-only mode complete: pass=$PASS, fail=$FAIL ==="
+    [[ "$FAIL" -eq 0 ]]
+    exit 0
+fi
+
 EXPLAINED_SUBTEST_SKIPS=0
 UNEXPLAINED_LOG_SKIPS=0
 for gid in $VALID_GATES; do
@@ -362,89 +677,7 @@ for gid in $VALID_GATES; do
         glog="${SAFESSL_QUAL_EXISTING_LOG_DIR}/${gid}.log"
     fi
     [[ ! -f "$glog" ]] && continue
-    tap_report="$(awk -v gid="$gid" '
-    function is_tap_skip_directive(s,    i, ch, esc, tail) {
-        esc = 0;
-        for (i = 1; i <= length(s); i++) {
-            ch = substr(s, i, 1);
-            if (esc) { esc = 0; continue; }
-            if (ch == "\\") { esc = 1; continue; }
-            if (ch == "#") {
-                tail = substr(s, i + 1);
-                sub(/^[[:space:]]+/, "", tail);
-                return (tolower(tail) ~ /^skip/) ? 1 : 0;
-            }
-        }
-        return 0;
-    }
-    BEGIN {
-        plan_seen = 0;
-        plan_n = -1;
-        test_pts = 0;
-        explained = 0;
-        unexplained = 0;
-    }
-    {
-        raw = $0;
-        line = raw;
-        sub(/^[[:space:]]+/, "", line);
-        is_skip = 0;
-        if (line ~ /^1\.\.0+([[:space:]]|$|#)/) {
-            is_skip = 1;
-            plan_seen++;
-            plan_n = 0;
-        } else if (line ~ /^1\.\.[1-9][0-9]*([[:space:]]|$|#)/) {
-            plan_seen++;
-            tmp = line;
-            sub(/^1\.\./, "", tmp);
-            sub(/[^0-9].*$/, "", tmp);
-            plan_n = tmp + 0;
-            if (is_tap_skip_directive(line) || tolower(line) ~ /^1\.\.[0-9]+[[:space:]]+skip/) is_skip = 1;
-        } else if (line ~ /^(not[[:space:]]+)?ok([^A-Za-z0-9_]|$)/) {
-            if (line != "ok") test_pts++;
-            if (is_tap_skip_directive(line)) is_skip = 1;
-        }
-        if (is_skip) {
-            if (gid == "G_TLSPROXY" && ( \
-                raw ~ /^ok [1-7] #[[:space:]]*[Ss][Kk][Ii][Pp][[:space:]]+SAFESSL-ADL-04 permanently excludes SSLv3\/TLS 1\.1\/TLS 1\.2\/DTLS 1\.x \(Tier Red\)$/ || \
-                raw ~ /^ok 19 #[[:space:]]*[Ss][Kk][Ii][Pp][[:space:]]+SAFESSL-ADL-04 permanently excludes DTLS 1\.2 \(Tier Red\)$/ \
-            )) {
-                split(raw, f, " ");
-                pt = f[2];
-                if (!(pt in seen_pt)) {
-                    seen_pt[pt] = 1;
-                    explained++;
-                } else {
-                    unexplained++;
-                    printf "  [UNEXPLAINED-TAP-SKIP] gate=%s line=%s (duplicate exemption point %s)\n", gid, raw, pt > "/dev/stderr";
-                }
-            } else {
-                unexplained++;
-                printf "  [UNEXPLAINED-TAP-SKIP] gate=%s line=%s\n", gid, raw > "/dev/stderr";
-            }
-        }
-    }
-    END {
-        if (gid == "G_TLSPROXY") {
-            if (plan_seen != 1 || plan_n != 37 || test_pts != 37) {
-                unexplained++;
-                printf "  [TAP-PLAN-MISMATCH] gate=G_TLSPROXY required=1..37 observed_plans=%d plan_n=%d test_pts=%d\n", plan_seen, plan_n, test_pts > "/dev/stderr";
-            }
-            req_n = split("1 2 3 4 5 6 7 19", req_pts, " ");
-            for (ri = 1; ri <= req_n; ri++) {
-                rp = req_pts[ri];
-                if (!(rp in seen_pt)) {
-                    unexplained++;
-                    printf "  [MISSING-TAP-EXEMPTION] gate=G_TLSPROXY missing authorized ADL-04 skip point %s\n", rp > "/dev/stderr";
-                }
-            }
-        } else if (plan_seen > 0 && (plan_seen != 1 || test_pts != plan_n)) {
-            unexplained++;
-            printf "  [TAP-PLAN-MISMATCH] gate=%s plans=%d expected=%d observed_points=%d\n", gid, plan_seen, plan_n, test_pts > "/dev/stderr";
-        }
-        printf "%d %d\n", explained + 0, unexplained + 0;
-    }
-    ' "$glog")"
+    tap_report="$(audit_tap13_log "$gid" "$glog")"
     g_exp="$(echo "$tap_report" | awk '{print $1}')"
     g_unexp="$(echo "$tap_report" | awk '{print $2}')"
     EXPLAINED_SUBTEST_SKIPS=$((EXPLAINED_SUBTEST_SKIPS + g_exp))
