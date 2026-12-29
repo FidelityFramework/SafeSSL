@@ -1,0 +1,971 @@
+///{ SafrSSL#15 Tranche 1: Native Pure-NTU Clef NIST ACVP + Google Wycheproof Conformance Runner.
+     Exercises Fidelity.Cryptography and SafrSSL directly over TAB-delimited hex vectors prepared
+     by tests/run-m5-acvp-wycheproof-gate.sh (zero Python, zero hardcoded vector arrays).
+     Suites:
+       mlkem      - FIPS 203 ML-KEM keyGen (75) + encap (75) + decap (30) + ekCheck (30) + dkCheck (30)
+       mldsa      - FIPS 204 ML-DSA keyGen (75) + sigVer (180 incl. preHash supported) + sigGen (all supported)
+       slhdsa     - FIPS 205 SLH-DSA keyGen (120) + sigVer (504, strength-gated) + sigGen (90 covering all 12 sets)
+       fndsa      - Round 3 Falcon-512 (100) + Falcon-1024 (99 fitting 1280B padded format) + tampered negatives
+       drbg       - SP 800-90A CTR_DRBG AES-256 (90) + HMAC_DRBG SHA-256 (60)
+       x25519     - Wycheproof X25519 (518: 31 low-order rejected, 487 valid/acceptable exact match)
+       asn1_x509  - Local SafrSSL DerCodec + X509Parser adversarial DER controls
+}///
+module SafrSSL.Tests.AcvpWycheproofTests
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Kem.Contracts
+open Fidelity.Cryptography.Kem.MlKem
+open Fidelity.Cryptography.Kem.X25519
+open Fidelity.Cryptography.Random.Drbg
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.MlDsa
+open Fidelity.Cryptography.Signature.MlDsaVerify
+open Fidelity.Cryptography.Signature.SlhDsa
+open Fidelity.Cryptography.Signature.SlhDsaVerify
+open Fidelity.Cryptography.Signature.FnDsaVerify
+open SafrSSL.Asn1.Asn1
+open SafrSSL.Asn1.DerCodec
+open SafrSSL.Pkix.Pkix
+open SafrSSL.Pkix.X509Parser
+open SafrSSL.Platform.Linux.LinuxAdapter
+
+let literal MAX_VEC_FILE_BYTES = 67108864
+let literal MAX_COLS = 12
+
+let emptyArr () : int array = Array.zeroCreate 0
+
+let hexVal (b: int) : int =
+    if b >= 48 && b <= 57 then b - 48
+    elif b >= 65 && b <= 70 then b - 55
+    elif b >= 97 && b <= 102 then b - 87
+    else -1
+
+let decodeHexSlice (src: int array) (lo: int) (hiEx: int) : Result<int array, string> =
+    let n = hiEx - lo
+    if n <= 0 then Ok (emptyArr ())
+    elif n = 1 && src.[lo] = 45 then Ok (emptyArr ()) // "-" sentinel for empty octet string
+    elif (n &&& 1) <> 0 then Error "odd hex length"
+    else
+        let blen = n >>> 1
+        let out : int array = Array.zeroCreate blen
+        let mutable i = 0
+        let mutable ok = true
+        while i < blen && ok do
+            let h = hexVal src.[lo + 2 * i]
+            let l = hexVal src.[lo + 2 * i + 1]
+            if h < 0 || l < 0 then ok <- false
+            else out.[i] <- (h <<< 4) ||| l
+            i <- i + 1
+        if ok then Ok out else Error "invalid hex byte"
+
+let sliceEqAscii (src: int array) (lo: int) (hiEx: int) (lit: string) : bool =
+    let litB = String.toBytes lit
+    if hiEx - lo <> litB.Length then false
+    else
+        let mutable i = 0
+        let mutable eq = true
+        while i < litB.Length && eq do
+            if src.[lo + i] <> litB.[i] then eq <- false
+            i <- i + 1
+        eq
+
+let sliceToDecimalChecked (src: int array) (lo: int) (hiEx: int) (okFlag: int array) : int =
+    if hiEx <= lo then
+        if okFlag.Length > 0 then okFlag.[0] <- 0
+        0
+    else
+        let mutable v = 0
+        let mutable i = lo
+        while i < hiEx do
+            let d = src.[i] - 48
+            if d >= 0 && d <= 9 then v <- v * 10 + d
+            else if okFlag.Length > 0 then okFlag.[0] <- 0
+            i <- i + 1
+        v
+
+let parseBoolChecked (src: int array) (lo: int) (hiEx: int) (okFlag: int array) : bool =
+    if sliceEqAscii src lo hiEx "true" then true
+    elif sliceEqAscii src lo hiEx "false" then false
+    else
+        if okFlag.Length > 0 then okFlag.[0] <- 0
+        false
+
+let bytesEq (a: int array) (b: int array) : bool =
+    if a.Length <> b.Length then false
+    else
+        let mutable i = 0
+        let mutable eq = true
+        while i < a.Length && eq do
+            if a.[i] <> b.[i] then eq <- false
+            i <- i + 1
+        eq
+
+let findLineEnd (data: int array) (start: int) : int =
+    let mutable i = start
+    while i < data.Length && data.[i] <> 10 do
+        i <- i + 1
+    i
+
+let trimCr (data: int array) (lo: int) (hiEx: int) : int =
+    if hiEx > lo && data.[hiEx - 1] = 13 then hiEx - 1 else hiEx
+
+let splitLineTabs (data: int array) (lo: int) (hiEx: int) (starts: int array) (ends: int array) : int =
+    let mutable count = 0
+    let mutable cur = lo
+    let mutable i = lo
+    while i < hiEx do
+        if data.[i] = 9 then
+            if count >= 0 && count < starts.Length && count < ends.Length then
+                starts.[count] <- cur
+                ends.[count] <- i
+                count <- count + 1
+            cur <- i + 1
+        i <- i + 1
+    if count >= 0 && count < starts.Length && count < ends.Length then
+        starts.[count] <- cur
+        ends.[count] <- hiEx
+        count <- count + 1
+    count
+
+let readFileChecked (path: string) : Result<int array, string> =
+    match LinuxAdapter.readRegularFileBytesBounded path MAX_VEC_FILE_BYTES with
+    | Ok b -> Ok b
+    | Error _ ->
+        Console.ewriteln $"FATAL: cannot read {path}"
+        Error path
+
+let parseMlKemParam (data: int array) (lo: int) (hiEx: int) : option<MlKemParameterSet * int * int * int> =
+    if sliceEqAscii data lo hiEx "ML-KEM-512" then Some (MlKem512Param, 800, 1632, 768)
+    elif sliceEqAscii data lo hiEx "ML-KEM-768" then Some (MlKem768Param, 1184, 2400, 1088)
+    elif sliceEqAscii data lo hiEx "ML-KEM-1024" then Some (MlKem1024Param, 1568, 3168, 1568)
+    else None
+
+let parseMlDsaParam (data: int array) (lo: int) (hiEx: int) : option<MlDsaParameterSet * int * int * int> =
+    if sliceEqAscii data lo hiEx "ML-DSA-44" then Some (MlDsa44Param, 1312, 2560, 2420)
+    elif sliceEqAscii data lo hiEx "ML-DSA-65" then Some (MlDsa65Param, 1952, 4032, 3309)
+    elif sliceEqAscii data lo hiEx "ML-DSA-87" then Some (MlDsa87Param, 2592, 4896, 4627)
+    else None
+
+let parseSlhDsaParam (data: int array) (lo: int) (hiEx: int) : option<SlhDsaParameterSet * int * int * int * int> =
+    if sliceEqAscii data lo hiEx "SLH-DSA-SHA2-128s" then Some (SlhDsaSha2_128s, 16, 32, 64, 7856)
+    elif sliceEqAscii data lo hiEx "SLH-DSA-SHA2-128f" then Some (SlhDsaSha2_128f, 16, 32, 64, 17088)
+    elif sliceEqAscii data lo hiEx "SLH-DSA-SHA2-192s" then Some (SlhDsaSha2_192s, 24, 48, 96, 16224)
+    elif sliceEqAscii data lo hiEx "SLH-DSA-SHA2-192f" then Some (SlhDsaSha2_192f, 24, 48, 96, 35664)
+    elif sliceEqAscii data lo hiEx "SLH-DSA-SHA2-256s" then Some (SlhDsaSha2_256s, 32, 64, 128, 29792)
+    elif sliceEqAscii data lo hiEx "SLH-DSA-SHA2-256f" then Some (SlhDsaSha2_256f, 32, 64, 128, 49856)
+    elif sliceEqAscii data lo hiEx "SLH-DSA-SHAKE-128s" then Some (SlhDsaShake_128s, 16, 32, 64, 7856)
+    elif sliceEqAscii data lo hiEx "SLH-DSA-SHAKE-128f" then Some (SlhDsaShake_128f, 16, 32, 64, 17088)
+    elif sliceEqAscii data lo hiEx "SLH-DSA-SHAKE-192s" then Some (SlhDsaShake_192s, 24, 48, 96, 16224)
+    elif sliceEqAscii data lo hiEx "SLH-DSA-SHAKE-192f" then Some (SlhDsaShake_192f, 24, 48, 96, 35664)
+    elif sliceEqAscii data lo hiEx "SLH-DSA-SHAKE-256s" then Some (SlhDsaShake_256s, 32, 64, 128, 29792)
+    elif sliceEqAscii data lo hiEx "SLH-DSA-SHAKE-256f" then Some (SlhDsaShake_256f, 32, 64, 128, 49856)
+    else None
+
+let parseAcvpHashAlg (data: int array) (lo: int) (hiEx: int) : option<HashAlgorithm> =
+    if sliceEqAscii data lo hiEx "SHA2-256" then Some Sha256
+    elif sliceEqAscii data lo hiEx "SHA2-384" then Some Sha384
+    elif sliceEqAscii data lo hiEx "SHA2-512" then Some Sha512
+    elif sliceEqAscii data lo hiEx "SHA2-512/256" then Some Sha512_256
+    elif sliceEqAscii data lo hiEx "SHA3-256" then Some Sha3_256
+    elif sliceEqAscii data lo hiEx "SHA3-384" then Some Sha3_384
+    elif sliceEqAscii data lo hiEx "SHA3-512" then Some Sha3_512
+    elif sliceEqAscii data lo hiEx "SHAKE-128" then Some Shake128
+    elif sliceEqAscii data lo hiEx "SHAKE-256" then Some Shake256
+    else None
+
+let isVerifyValid (o: VerifyOutcome) : bool =
+    match o with
+    | SignatureValid -> true
+    | _ -> false
+
+let isResOk (r: Result<unit, 'E>) : bool =
+    match r with
+    | Ok () -> true
+    | Error _ -> false
+
+let printSuite (name: string) (pass: int) (fail: int) (skip: int) : int =
+    let effFail =
+        if pass <= 0 then
+            Console.ewriteln $"FAIL {name} vacuous_zero_pass"
+            fail + 1
+        else fail
+    Console.writeln $"SUITE {name} pass={pass} fail={effFail} skip={skip}"
+    effFail
+
+let decodeColChecked (data: int array) (s: int array) (e: int array) (idx: int) (okFlag: int array) : int array =
+    if idx >= 0 && idx < s.Length && idx < e.Length then
+        match decodeHexSlice data s.[idx] e.[idx] with
+        | Ok b -> b
+        | Error _ ->
+            if okFlag.Length > 0 then okFlag.[0] <- 0
+            emptyArr ()
+    else
+        if okFlag.Length > 0 then okFlag.[0] <- 0
+        emptyArr ()
+
+let roOf (b: int array) : ReadOnlyView<int> =
+    View.asReadOnly (View.ofArray b)
+
+// =========================================================================
+// 1. NIST ACVP FIPS 203 ML-KEM (keyGen + encap + decap + ekCheck + dkCheck)
+// =========================================================================
+let runMlKemKeygen (dir: string) : int =
+    match readFileChecked $"{dir}/acvp_mlkem_keygen.tsv" with
+    | Error _ -> printSuite "acvp_mlkem_keygen_clef" 0 1 0
+    | Ok data ->
+        let s : int array = Array.zeroCreate MAX_COLS
+        let e : int array = Array.zeroCreate MAX_COLS
+        let okFlag : int array = Array.zeroCreate 1
+        let mutable pass = 0
+        let mutable fail = 0
+        let mutable off = 0
+        while off < data.Length do
+            let nl = findLineEnd data off
+            let hi = trimCr data off nl
+            if hi > off then
+                let n = splitLineTabs data off hi s e
+                if n = 6 then
+                    match parseMlKemParam data s.[0] e.[0] with
+                    | None -> fail <- fail + 1
+                    | Some (p, ekL, dkL, _) ->
+                        okFlag.[0] <- 1
+                        let d = decodeColChecked data s e 2 okFlag
+                        let z = decodeColChecked data s e 3 okFlag
+                        let expEk = decodeColChecked data s e 4 okFlag
+                        let expDk = decodeColChecked data s e 5 okFlag
+                        if okFlag.[0] = 0 then fail <- fail + 1
+                        else
+                            let gotEk : int array = Array.zeroCreate (if ekL >= 0 then ekL else 0)
+                            let gotDk : int array = Array.zeroCreate (if dkL >= 0 then dkL else 0)
+                            match MlKem.keygenInternal p (roOf d) (roOf z) (View.ofArray gotEk) (View.ofArray gotDk) with
+                            | Ok () when bytesEq gotEk expEk && bytesEq gotDk expDk -> pass <- pass + 1
+                            | _ ->
+                                Console.ewriteln "FAIL acvp_mlkem_keygen"
+                                fail <- fail + 1
+                else
+                    fail <- fail + 1
+            off <- nl + 1
+        printSuite "acvp_mlkem_keygen_clef" pass fail 0
+
+let runMlKemEncap (dir: string) : int =
+    match readFileChecked $"{dir}/acvp_mlkem_encap.tsv" with
+    | Error _ -> printSuite "acvp_mlkem_encap_clef" 0 1 0
+    | Ok data ->
+        let s : int array = Array.zeroCreate MAX_COLS
+        let e : int array = Array.zeroCreate MAX_COLS
+        let okFlag : int array = Array.zeroCreate 1
+        let mutable pass = 0
+        let mutable fail = 0
+        let mutable off = 0
+        while off < data.Length do
+            let nl = findLineEnd data off
+            let hi = trimCr data off nl
+            if hi > off then
+                let n = splitLineTabs data off hi s e
+                if n = 6 then
+                    match parseMlKemParam data s.[0] e.[0] with
+                    | None -> fail <- fail + 1
+                    | Some (p, _, _, ctL) ->
+                        okFlag.[0] <- 1
+                        let ek = decodeColChecked data s e 2 okFlag
+                        let m = decodeColChecked data s e 3 okFlag
+                        let expCt = decodeColChecked data s e 4 okFlag
+                        let expK = decodeColChecked data s e 5 okFlag
+                        if okFlag.[0] = 0 then fail <- fail + 1
+                        else
+                            let gotCt : int array = Array.zeroCreate (if ctL >= 0 then ctL else 0)
+                            let gotK : int array = Array.zeroCreate 32
+                            match MlKem.encapsInternal p (roOf ek) (roOf m) (View.ofArray gotCt) (View.ofArray gotK) with
+                            | Ok () when bytesEq gotCt expCt && bytesEq gotK expK -> pass <- pass + 1
+                            | _ ->
+                                Console.ewriteln "FAIL acvp_mlkem_encap"
+                                fail <- fail + 1
+                else
+                    fail <- fail + 1
+            off <- nl + 1
+        printSuite "acvp_mlkem_encap_clef" pass fail 0
+
+let runMlKemVal (dir: string) : int =
+    match readFileChecked $"{dir}/acvp_mlkem_val.tsv" with
+    | Error _ -> printSuite "acvp_mlkem_val_clef" 0 1 0
+    | Ok data ->
+        let s : int array = Array.zeroCreate MAX_COLS
+        let e : int array = Array.zeroCreate MAX_COLS
+        let okFlag : int array = Array.zeroCreate 1
+        let mutable pass = 0
+        let mutable fail = 0
+        let mutable off = 0
+        while off < data.Length do
+            let nl = findLineEnd data off
+            let hi = trimCr data off nl
+            if hi > off then
+                let n = splitLineTabs data off hi s e
+                if n = 6 then
+                    match parseMlKemParam data s.[1] e.[1] with
+                    | None -> fail <- fail + 1
+                    | Some (p, _, _, _) ->
+                        okFlag.[0] <- 1
+                        let a1 = decodeColChecked data s e 3 okFlag
+                        let a2 = decodeColChecked data s e 4 okFlag
+                        if okFlag.[0] = 0 then fail <- fail + 1
+                        elif sliceEqAscii data s.[0] e.[0] "encapsulationKeyCheck" then
+                            let want = parseBoolChecked data s.[5] e.[5] okFlag
+                            if okFlag.[0] = 0 then fail <- fail + 1
+                            else
+                                let got = isResOk (MlKem.checkEncapsulationKey p (roOf a1))
+                                if got = want then pass <- pass + 1 else fail <- fail + 1
+                        elif sliceEqAscii data s.[0] e.[0] "decapsulationKeyCheck" then
+                            let want = parseBoolChecked data s.[5] e.[5] okFlag
+                            if okFlag.[0] = 0 then fail <- fail + 1
+                            else
+                                let got = isResOk (MlKem.checkDecapsulationKey p (roOf a1))
+                                if got = want then pass <- pass + 1 else fail <- fail + 1
+                        elif sliceEqAscii data s.[0] e.[0] "decapsulation" then
+                            let expK = decodeColChecked data s e 5 okFlag
+                            if okFlag.[0] = 0 then fail <- fail + 1
+                            else
+                                let gotK : int array = Array.zeroCreate 32
+                                match MlKem.decapsInternal p (roOf a1) (roOf a2) (View.ofArray gotK) with
+                                | Ok () when bytesEq gotK expK -> pass <- pass + 1
+                                | _ ->
+                                    Console.ewriteln "FAIL acvp_mlkem_decap"
+                                    fail <- fail + 1
+                        else
+                            fail <- fail + 1
+                else
+                    fail <- fail + 1
+            off <- nl + 1
+        printSuite "acvp_mlkem_val_clef" pass fail 0
+
+// =========================================================================
+// 2. NIST ACVP FIPS 204 ML-DSA (keyGen + sigVer + sigGen)
+// =========================================================================
+let runMlDsaKeygen (dir: string) : int =
+    match readFileChecked $"{dir}/acvp_mldsa_keygen.tsv" with
+    | Error _ -> printSuite "acvp_mldsa_keygen_clef" 0 1 0
+    | Ok data ->
+        let s : int array = Array.zeroCreate MAX_COLS
+        let e : int array = Array.zeroCreate MAX_COLS
+        let okFlag : int array = Array.zeroCreate 1
+        let mutable pass = 0
+        let mutable fail = 0
+        let mutable off = 0
+        while off < data.Length do
+            let nl = findLineEnd data off
+            let hi = trimCr data off nl
+            if hi > off then
+                let n = splitLineTabs data off hi s e
+                if n = 5 then
+                    match parseMlDsaParam data s.[0] e.[0] with
+                    | None -> fail <- fail + 1
+                    | Some (p, pkL, skL, _) ->
+                        okFlag.[0] <- 1
+                        let seed = decodeColChecked data s e 2 okFlag
+                        let expPk = decodeColChecked data s e 3 okFlag
+                        let expSk = decodeColChecked data s e 4 okFlag
+                        if okFlag.[0] = 0 then fail <- fail + 1
+                        else
+                            let gotPk : int array = Array.zeroCreate (if pkL >= 0 then pkL else 0)
+                            let gotSk : int array = Array.zeroCreate (if skL >= 0 then skL else 0)
+                            match MlDsa.keygenInternal p (roOf seed) (View.ofArray gotPk) (View.ofArray gotSk) with
+                            | Ok () when bytesEq gotPk expPk && bytesEq gotSk expSk -> pass <- pass + 1
+                            | _ ->
+                                Console.ewriteln "FAIL acvp_mldsa_keygen"
+                                fail <- fail + 1
+                else
+                    fail <- fail + 1
+            off <- nl + 1
+        printSuite "acvp_mldsa_keygen_clef" pass fail 0
+
+let runMlDsaSigVer (dir: string) : int =
+    match readFileChecked $"{dir}/acvp_mldsa_sigver.tsv" with
+    | Error _ -> printSuite "acvp_mldsa_sigver_clef" 0 1 0
+    | Ok data ->
+        let s : int array = Array.zeroCreate MAX_COLS
+        let e : int array = Array.zeroCreate MAX_COLS
+        let okFlag : int array = Array.zeroCreate 1
+        let mutable pass = 0
+        let mutable fail = 0
+        let mutable skip = 0
+        let mutable off = 0
+        while off < data.Length do
+            let nl = findLineEnd data off
+            let hi = trimCr data off nl
+            if hi > off then
+                // mode  ps  tcId  hashAlg  ctx  pk  msgOrMu  sig  expect
+                let n = splitLineTabs data off hi s e
+                if n = 9 then
+                    match parseMlDsaParam data s.[1] e.[1] with
+                    | None -> fail <- fail + 1
+                    | Some (p, _, _, _) ->
+                        okFlag.[0] <- 1
+                        let want = parseBoolChecked data s.[8] e.[8] okFlag
+                        let ctx = decodeColChecked data s e 4 okFlag
+                        let pk = decodeColChecked data s e 5 okFlag
+                        let msg = decodeColChecked data s e 6 okFlag
+                        let sig = decodeColChecked data s e 7 okFlag
+                        if okFlag.[0] = 0 then fail <- fail + 1
+                        elif sliceEqAscii data s.[0] e.[0] "ext_pure" then
+                            let got = isVerifyValid (MlDsaVerify.verifyPure p (roOf pk) (roOf msg) (roOf ctx) (roOf sig))
+                            if got = want then pass <- pass + 1 else fail <- fail + 1
+                        elif sliceEqAscii data s.[0] e.[0] "int_msg" then
+                            let got = isVerifyValid (MlDsaVerify.verifyInternal p (roOf pk) (roOf msg) (roOf sig))
+                            if got = want then pass <- pass + 1 else fail <- fail + 1
+                        elif sliceEqAscii data s.[0] e.[0] "int_mu" then
+                            let got = isVerifyValid (MlDsaVerify.verifyExternalMuInternal p (roOf pk) (roOf msg) (roOf sig))
+                            if got = want then pass <- pass + 1 else fail <- fail + 1
+                        elif sliceEqAscii data s.[0] e.[0] "ext_prehash" then
+                            match parseAcvpHashAlg data s.[3] e.[3] with
+                            | None -> skip <- skip + 1
+                            | Some ha ->
+                                if not (MlDsaVerify.checkNativePreHashStrength p ha) then
+                                    skip <- skip + 1
+                                else
+                                    let got = isVerifyValid (MlDsaVerify.verifyPreHash p ha (roOf pk) (roOf msg) (roOf ctx) (roOf sig))
+                                    if got = want then pass <- pass + 1 else fail <- fail + 1
+                        else
+                            fail <- fail + 1
+                else
+                    fail <- fail + 1
+            off <- nl + 1
+        printSuite "acvp_mldsa_sigver_clef" pass fail skip
+
+let runMlDsaSigGen (dir: string) : int =
+    match readFileChecked $"{dir}/acvp_mldsa_siggen.tsv" with
+    | Error _ -> printSuite "acvp_mldsa_siggen_clef" 0 1 0
+    | Ok data ->
+        let s : int array = Array.zeroCreate MAX_COLS
+        let e : int array = Array.zeroCreate MAX_COLS
+        let okFlag : int array = Array.zeroCreate 1
+        let mutable pass = 0
+        let mutable fail = 0
+        let mutable skip = 0
+        let mutable off = 0
+        while off < data.Length do
+            let nl = findLineEnd data off
+            let hi = trimCr data off nl
+            if hi > off then
+                // mode  ps  tcId  hashAlg  ctx  rnd  sk  msgOrMu  expSig
+                let n = splitLineTabs data off hi s e
+                if n = 9 then
+                    match parseMlDsaParam data s.[1] e.[1] with
+                    | None -> fail <- fail + 1
+                    | Some (p, _, _, sigL) ->
+                        okFlag.[0] <- 1
+                        let ctx = decodeColChecked data s e 4 okFlag
+                        let rndIn = decodeColChecked data s e 5 okFlag
+                        let sk = decodeColChecked data s e 6 okFlag
+                        let msg = decodeColChecked data s e 7 okFlag
+                        let expSig = decodeColChecked data s e 8 okFlag
+                        if okFlag.[0] = 0 || (rndIn.Length <> 0 && rndIn.Length <> 32) then fail <- fail + 1
+                        else
+                            let rnd32 = if rndIn.Length = 32 then rndIn else Array.zeroCreate 32
+                            let gotSig : int array = Array.zeroCreate (if sigL >= 0 then sigL else 0)
+                            if sliceEqAscii data s.[0] e.[0] "ext_pure" then
+                                match MlDsa.signPureInternal p (roOf sk) (roOf msg) (roOf ctx) (roOf rnd32) (View.ofArray gotSig) with
+                                | Ok () when bytesEq gotSig expSig -> pass <- pass + 1
+                                | _ -> fail <- fail + 1
+                            elif sliceEqAscii data s.[0] e.[0] "int_msg" then
+                                match MlDsa.signInternal p (roOf sk) (roOf msg) (roOf rnd32) (View.ofArray gotSig) with
+                                | Ok () when bytesEq gotSig expSig -> pass <- pass + 1
+                                | _ -> fail <- fail + 1
+                            elif sliceEqAscii data s.[0] e.[0] "int_mu" then
+                                match MlDsa.signExternalMuInternal p (roOf sk) (roOf msg) (roOf rnd32) (View.ofArray gotSig) with
+                                | Ok () when bytesEq gotSig expSig -> pass <- pass + 1
+                                | _ -> fail <- fail + 1
+                            elif sliceEqAscii data s.[0] e.[0] "ext_prehash" then
+                                match parseAcvpHashAlg data s.[3] e.[3] with
+                                | None -> skip <- skip + 1
+                                | Some ha ->
+                                    if not (MlDsaVerify.checkNativePreHashStrength p ha) then
+                                        skip <- skip + 1
+                                    else
+                                        match MlDsa.signPreHashInternal p ha (roOf sk) (roOf msg) (roOf ctx) (roOf rnd32) (View.ofArray gotSig) with
+                                        | Ok () when bytesEq gotSig expSig -> pass <- pass + 1
+                                        | _ -> fail <- fail + 1
+                            else
+                                fail <- fail + 1
+                else
+                    fail <- fail + 1
+            off <- nl + 1
+        printSuite "acvp_mldsa_siggen_clef" pass fail skip
+
+// =========================================================================
+// 3. NIST ACVP FIPS 205 SLH-DSA (keyGen + sigVer + 90 budgeted sigGen)
+// =========================================================================
+let runSlhDsaKeygen (dir: string) : int =
+    match readFileChecked $"{dir}/acvp_slhdsa_keygen.tsv" with
+    | Error _ -> printSuite "acvp_slhdsa_keygen_clef" 0 1 0
+    | Ok data ->
+        let s : int array = Array.zeroCreate MAX_COLS
+        let e : int array = Array.zeroCreate MAX_COLS
+        let okFlag : int array = Array.zeroCreate 1
+        let mutable pass = 0
+        let mutable fail = 0
+        let mutable off = 0
+        while off < data.Length do
+            let nl = findLineEnd data off
+            let hi = trimCr data off nl
+            if hi > off then
+                // ps  tcId  skSeed  skPrf  pkSeed  expPk  expSk
+                let n = splitLineTabs data off hi s e
+                if n = 7 then
+                    match parseSlhDsaParam data s.[0] e.[0] with
+                    | None -> fail <- fail + 1
+                    | Some (p, _, pkL, skL, _) ->
+                        okFlag.[0] <- 1
+                        let skSeed = decodeColChecked data s e 2 okFlag
+                        let skPrf = decodeColChecked data s e 3 okFlag
+                        let pkSeed = decodeColChecked data s e 4 okFlag
+                        let expPk = decodeColChecked data s e 5 okFlag
+                        let expSk = decodeColChecked data s e 6 okFlag
+                        if okFlag.[0] = 0 then fail <- fail + 1
+                        else
+                            let gotPk : int array = Array.zeroCreate (if pkL >= 0 then pkL else 0)
+                            let gotSk : int array = Array.zeroCreate (if skL >= 0 then skL else 0)
+                            match SlhDsa.keygenInternal p (roOf skSeed) (roOf skPrf) (roOf pkSeed) (View.ofArray gotPk) (View.ofArray gotSk) with
+                            | Ok () when bytesEq gotPk expPk && bytesEq gotSk expSk -> pass <- pass + 1
+                            | _ ->
+                                Console.ewriteln "FAIL acvp_slhdsa_keygen"
+                                fail <- fail + 1
+                else
+                    fail <- fail + 1
+            off <- nl + 1
+        printSuite "acvp_slhdsa_keygen_clef" pass fail 0
+
+let runSlhDsaSigVer (dir: string) : int =
+    match readFileChecked $"{dir}/acvp_slhdsa_sigver.tsv" with
+    | Error _ -> printSuite "acvp_slhdsa_sigver_clef" 0 1 0
+    | Ok data ->
+        let s : int array = Array.zeroCreate MAX_COLS
+        let e : int array = Array.zeroCreate MAX_COLS
+        let okFlag : int array = Array.zeroCreate 1
+        let mutable pass = 0
+        let mutable fail = 0
+        let mutable skip = 0
+        let mutable off = 0
+        while off < data.Length do
+            let nl = findLineEnd data off
+            let hi = trimCr data off nl
+            if hi > off then
+                // mode  ps  tcId  hashAlg  ctx  pk  msg  sig  expect
+                let n = splitLineTabs data off hi s e
+                if n = 9 then
+                    match parseSlhDsaParam data s.[1] e.[1] with
+                    | None -> fail <- fail + 1
+                    | Some (p, _, _, _, _) ->
+                        okFlag.[0] <- 1
+                        let want = parseBoolChecked data s.[8] e.[8] okFlag
+                        let ctx = decodeColChecked data s e 4 okFlag
+                        let pk = decodeColChecked data s e 5 okFlag
+                        let msg = decodeColChecked data s e 6 okFlag
+                        let sig = decodeColChecked data s e 7 okFlag
+                        if okFlag.[0] = 0 then fail <- fail + 1
+                        elif sliceEqAscii data s.[0] e.[0] "ext_pure" then
+                            let got = isVerifyValid (SlhDsaVerify.verifyPure p (roOf pk) (roOf msg) (roOf ctx) (roOf sig))
+                            if got = want then pass <- pass + 1 else fail <- fail + 1
+                        elif sliceEqAscii data s.[0] e.[0] "int_msg" then
+                            let got = isVerifyValid (SlhDsaVerify.verifyInternal p (roOf pk) (roOf msg) (roOf sig))
+                            if got = want then pass <- pass + 1 else fail <- fail + 1
+                        elif sliceEqAscii data s.[0] e.[0] "ext_prehash" then
+                            match parseAcvpHashAlg data s.[3] e.[3] with
+                            | None -> skip <- skip + 1
+                            | Some ha ->
+                                if not (SlhDsaVerify.checkSlhNativePreHashStrength p ha) then
+                                    skip <- skip + 1
+                                else
+                                    let got = isVerifyValid (SlhDsaVerify.verifyPreHash p ha (roOf pk) (roOf msg) (roOf ctx) (roOf sig))
+                                    if got = want then pass <- pass + 1 else fail <- fail + 1
+                        else
+                            fail <- fail + 1
+                else
+                    fail <- fail + 1
+            off <- nl + 1
+        printSuite "acvp_slhdsa_sigver_clef" pass fail skip
+
+let runSlhDsaSigGen (dir: string) : int =
+    match readFileChecked $"{dir}/acvp_slhdsa_siggen.tsv" with
+    | Error _ -> printSuite "acvp_slhdsa_siggen_clef" 0 1 0
+    | Ok data ->
+        let s : int array = Array.zeroCreate MAX_COLS
+        let e : int array = Array.zeroCreate MAX_COLS
+        let okFlag : int array = Array.zeroCreate 1
+        let mutable pass = 0
+        let mutable fail = 0
+        let mutable skip = 0
+        let mutable off = 0
+        while off < data.Length do
+            let nl = findLineEnd data off
+            let hi = trimCr data off nl
+            if hi > off then
+                // mode  ps  tcId  hashAlg  ctx  optRand  sk  msg  expSig
+                let n = splitLineTabs data off hi s e
+                if n = 9 then
+                    match parseSlhDsaParam data s.[1] e.[1] with
+                    | None -> fail <- fail + 1
+                    | Some (p, _, _, _, sigL) ->
+                        okFlag.[0] <- 1
+                        let ctx = decodeColChecked data s e 4 okFlag
+                        let optR = decodeColChecked data s e 5 okFlag
+                        let optOpt = if optR.Length > 0 then Some (roOf optR) else None
+                        let sk = decodeColChecked data s e 6 okFlag
+                        let msg = decodeColChecked data s e 7 okFlag
+                        let expSig = decodeColChecked data s e 8 okFlag
+                        if okFlag.[0] = 0 then fail <- fail + 1
+                        else
+                            let gotSig : int array = Array.zeroCreate (if sigL >= 0 then sigL else 0)
+                            if sliceEqAscii data s.[0] e.[0] "ext_pure" then
+                                match SlhDsa.signPureInternal p (roOf sk) (roOf msg) (roOf ctx) optOpt (View.ofArray gotSig) with
+                                | Ok () when bytesEq gotSig expSig -> pass <- pass + 1
+                                | _ -> fail <- fail + 1
+                            elif sliceEqAscii data s.[0] e.[0] "int_msg" then
+                                match SlhDsa.signInternal p (roOf sk) (roOf msg) optOpt (View.ofArray gotSig) with
+                                | Ok () when bytesEq gotSig expSig -> pass <- pass + 1
+                                | _ -> fail <- fail + 1
+                            elif sliceEqAscii data s.[0] e.[0] "ext_prehash" then
+                                match parseAcvpHashAlg data s.[3] e.[3] with
+                                | None -> skip <- skip + 1
+                                | Some ha ->
+                                    if not (SlhDsaVerify.checkSlhNativePreHashStrength p ha) then
+                                        skip <- skip + 1
+                                    else
+                                        match SlhDsa.signPreHashInternal p ha (roOf sk) (roOf msg) (roOf ctx) optOpt (View.ofArray gotSig) with
+                                        | Ok () when bytesEq gotSig expSig -> pass <- pass + 1
+                                        | _ -> fail <- fail + 1
+                            else
+                                fail <- fail + 1
+                else
+                    fail <- fail + 1
+            off <- nl + 1
+        printSuite "acvp_slhdsa_siggen_clef" pass fail skip
+
+// =========================================================================
+// 4. Round 3 Falcon KAT (falcon512 100 + falcon1024 99 padded format)
+// =========================================================================
+let runFnDsaKat (dir: string) : int =
+    match readFileChecked $"{dir}/acvp_fndsa_kat.tsv" with
+    | Error _ -> printSuite "falcon_r3_kat_clef" 0 1 0
+    | Ok data ->
+        let s : int array = Array.zeroCreate MAX_COLS
+        let e : int array = Array.zeroCreate MAX_COLS
+        let okFlag : int array = Array.zeroCreate 1
+        let mutable pass = 0
+        let mutable fail = 0
+        let mutable off = 0
+        while off < data.Length do
+            let nl = findLineEnd data off
+            let hi = trimCr data off nl
+            if hi > off then
+                // alg  count  pk  msg  sig_padded
+                let n = splitLineTabs data off hi s e
+                if n = 5 then
+                    let is512 = sliceEqAscii data s.[0] e.[0] "FN-DSA-512"
+                    let is1024 = sliceEqAscii data s.[0] e.[0] "FN-DSA-1024"
+                    if not is512 && not is1024 then fail <- fail + 1
+                    else
+                        okFlag.[0] <- 1
+                        let param = if is512 then FnDsa512Param else FnDsa1024Param
+                        let pk = decodeColChecked data s e 2 okFlag
+                        let msg = decodeColChecked data s e 3 okFlag
+                        let sig = decodeColChecked data s e 4 okFlag
+                        if okFlag.[0] = 0 then fail <- fail + 1
+                        else
+                            let okPos = isVerifyValid (FnDsaVerify.verifyRound3 param (roOf pk) (roOf msg) (roOf sig))
+                            if okPos then
+                                // Also check single-bit flip on first 5 KATs per set
+                                let cnt = sliceToDecimalChecked data s.[1] e.[1] okFlag
+                                if okFlag.[0] = 0 then fail <- fail + 1
+                                elif cnt < 5 && sig.Length > 42 then
+                                    sig.[42] <- sig.[42] ^^^ 1
+                                    let badRes = isVerifyValid (FnDsaVerify.verifyRound3 param (roOf pk) (roOf msg) (roOf sig))
+                                    if not badRes then pass <- pass + 1 else fail <- fail + 1
+                                else
+                                    pass <- pass + 1
+                            else
+                                Console.ewriteln "FAIL falcon_r3_kat"
+                                fail <- fail + 1
+                else
+                    fail <- fail + 1
+            off <- nl + 1
+        printSuite "falcon_r3_kat_clef" pass fail 0
+
+// =========================================================================
+// 5. NIST ACVP SP 800-90A DRBG (CTR_DRBG AES-256 90 + HMAC_DRBG SHA-256 60)
+// =========================================================================
+let runDrbgCtr (data: int array) (s: int array) (e: int array) : bool =
+    let okFlag : int array = Array.zeroCreate 1
+    okFlag.[0] <- 1
+    let df = parseBoolChecked data s.[1] e.[1] okFlag
+    let pr = parseBoolChecked data s.[2] e.[2] okFlag
+    let outLen = sliceToDecimalChecked data s.[3] e.[3] okFlag
+    let ent = decodeColChecked data s e 4 okFlag
+    let nonce = decodeColChecked data s e 5 okFlag
+    let pers = decodeColChecked data s e 6 okFlag
+    let rsEnt = decodeColChecked data s e 7 okFlag
+    let rsAdd = decodeColChecked data s e 8 okFlag
+    let g1Ent = decodeColChecked data s e 9 okFlag
+    let g1Add = decodeColChecked data s e 10 okFlag
+    let g2Ent = decodeColChecked data s e 11 okFlag
+    let g2Add = decodeColChecked data s e 12 okFlag
+    let exp = decodeColChecked data s e 13 okFlag
+    if okFlag.[0] = 0 || outLen <= 0 then false
+    else
+    match Drbg.ctrDrbgInstantiate df (roOf ent) (roOf nonce) (roOf pers) 16 65536 with
+    | Error _ -> false
+    | Ok st ->
+        let mutable ok = true
+        if rsEnt.Length > 0 then
+            ok <- isResOk (Drbg.ctrDrbgReseed st (roOf rsEnt) (roOf rsAdd))
+        let outBuf : int array = Array.zeroCreate (if outLen >= 0 then outLen else 0)
+        if ok && pr && g1Ent.Length > 0 then
+            ok <- isResOk (Drbg.ctrDrbgReseed st (roOf g1Ent) (roOf g1Add))
+            if ok then ok <- isResOk (Drbg.ctrDrbgGenerateInto st (roOf (emptyArr ())) (View.ofArray outBuf))
+        elif ok then
+            ok <- isResOk (Drbg.ctrDrbgGenerateInto st (roOf g1Add) (View.ofArray outBuf))
+        if ok && pr && g2Ent.Length > 0 then
+            ok <- isResOk (Drbg.ctrDrbgReseed st (roOf g2Ent) (roOf g2Add))
+            if ok then ok <- isResOk (Drbg.ctrDrbgGenerateInto st (roOf (emptyArr ())) (View.ofArray outBuf))
+        elif ok then
+            ok <- isResOk (Drbg.ctrDrbgGenerateInto st (roOf g2Add) (View.ofArray outBuf))
+        Drbg.ctrDrbgZeroize st
+        ok && bytesEq outBuf exp
+
+let runDrbgHmac (data: int array) (s: int array) (e: int array) : bool =
+    let okFlag : int array = Array.zeroCreate 1
+    okFlag.[0] <- 1
+    let pr = parseBoolChecked data s.[2] e.[2] okFlag
+    let outLen = sliceToDecimalChecked data s.[3] e.[3] okFlag
+    let ent = decodeColChecked data s e 4 okFlag
+    let nonce = decodeColChecked data s e 5 okFlag
+    let pers = decodeColChecked data s e 6 okFlag
+    let rsEnt = decodeColChecked data s e 7 okFlag
+    let rsAdd = decodeColChecked data s e 8 okFlag
+    let g1Ent = decodeColChecked data s e 9 okFlag
+    let g1Add = decodeColChecked data s e 10 okFlag
+    let g2Ent = decodeColChecked data s e 11 okFlag
+    let g2Add = decodeColChecked data s e 12 okFlag
+    let exp = decodeColChecked data s e 13 okFlag
+    if okFlag.[0] = 0 || outLen <= 0 then false
+    else
+    match Drbg.hmacDrbgInstantiate (roOf ent) (roOf nonce) (roOf pers) 16 65536 with
+    | Error _ -> false
+    | Ok st ->
+        let mutable ok = true
+        if rsEnt.Length > 0 then
+            ok <- isResOk (Drbg.hmacDrbgReseed st (roOf rsEnt) (roOf rsAdd))
+        let outBuf : int array = Array.zeroCreate (if outLen >= 0 then outLen else 0)
+        if ok && pr && g1Ent.Length > 0 then
+            ok <- isResOk (Drbg.hmacDrbgReseed st (roOf g1Ent) (roOf g1Add))
+            if ok then ok <- isResOk (Drbg.hmacDrbgGenerateInto st (roOf (emptyArr ())) (View.ofArray outBuf))
+        elif ok then
+            ok <- isResOk (Drbg.hmacDrbgGenerateInto st (roOf g1Add) (View.ofArray outBuf))
+        if ok && pr && g2Ent.Length > 0 then
+            ok <- isResOk (Drbg.hmacDrbgReseed st (roOf g2Ent) (roOf g2Add))
+            if ok then ok <- isResOk (Drbg.hmacDrbgGenerateInto st (roOf (emptyArr ())) (View.ofArray outBuf))
+        elif ok then
+            ok <- isResOk (Drbg.hmacDrbgGenerateInto st (roOf g2Add) (View.ofArray outBuf))
+        Drbg.hmacDrbgZeroize st
+        ok && bytesEq outBuf exp
+
+let runDrbg (dir: string) : int =
+    match readFileChecked $"{dir}/acvp_drbg.tsv" with
+    | Error _ -> printSuite "acvp_sp800_90a_drbg_clef" 0 1 0
+    | Ok data ->
+        let s : int array = Array.zeroCreate 16
+        let e : int array = Array.zeroCreate 16
+        let mutable pass = 0
+        let mutable fail = 0
+        let mutable off = 0
+        while off < data.Length do
+            let nl = findLineEnd data off
+            let hi = trimCr data off nl
+            if hi > off then
+                let n = splitLineTabs data off hi s e
+                if n = 14 then
+                    let ok =
+                        if sliceEqAscii data s.[0] e.[0] "ctr" then runDrbgCtr data s e
+                        elif sliceEqAscii data s.[0] e.[0] "hmac" then runDrbgHmac data s e
+                        else false
+                    if ok then pass <- pass + 1
+                    else
+                        Console.ewriteln "FAIL acvp_drbg"
+                        fail <- fail + 1
+                else
+                    Console.ewriteln "FAIL acvp_drbg bad_cols"
+                    fail <- fail + 1
+            off <- nl + 1
+        printSuite "acvp_sp800_90a_drbg_clef" pass fail 0
+
+// =========================================================================
+// 6. Google Wycheproof X25519 (518 vectors: 31 low-order rejected, 487 exact)
+// =========================================================================
+let runX25519 (dir: string) : int =
+    match readFileChecked $"{dir}/wycheproof_x25519.tsv" with
+    | Error _ -> printSuite "wycheproof_x25519_clef" 0 1 0
+    | Ok data ->
+        let s : int array = Array.zeroCreate MAX_COLS
+        let e : int array = Array.zeroCreate MAX_COLS
+        let okFlag : int array = Array.zeroCreate 1
+        let mutable pass = 0
+        let mutable fail = 0
+        let mutable off = 0
+        while off < data.Length do
+            let nl = findLineEnd data off
+            let hi = trimCr data off nl
+            if hi > off then
+                // tcId  isLowOrderZero  priv  pub  expected_shared
+                let n = splitLineTabs data off hi s e
+                if n = 5 then
+                    okFlag.[0] <- 1
+                    let expectZero = parseBoolChecked data s.[1] e.[1] okFlag
+                    let priv = decodeColChecked data s e 2 okFlag
+                    let pub = decodeColChecked data s e 3 okFlag
+                    let exp = decodeColChecked data s e 4 okFlag
+                    if okFlag.[0] = 0 then fail <- fail + 1
+                    else
+                        let out : int array = Array.zeroCreate 32
+                        let res = X25519.scalarMultInto (roOf priv) (roOf pub) (View.ofArray out)
+                        if expectZero then
+                            match res with
+                            | Error InvalidPublicInput -> pass <- pass + 1
+                            | _ ->
+                                Console.ewriteln "FAIL wycheproof_x25519 low-order accepted"
+                                fail <- fail + 1
+                        else
+                            match res with
+                            | Ok () when bytesEq out exp -> pass <- pass + 1
+                            | _ ->
+                                Console.ewriteln "FAIL wycheproof_x25519 mismatch"
+                                fail <- fail + 1
+                else
+                    fail <- fail + 1
+            off <- nl + 1
+        printSuite "wycheproof_x25519_clef" pass fail 0
+
+// =========================================================================
+// 7. SafrSSL ASN.1 / X.509 Adversarial Parsing Controls
+// =========================================================================
+let isAsn1ErrIndef (r: Result<unit, Asn1Error>) : bool =
+    match r with | Error Asn1IndefiniteLengthRejected -> true | _ -> false
+
+let isAsn1ErrNonMin (r: Result<unit, Asn1Error>) : bool =
+    match r with | Error Asn1NonCanonicalLength -> true | _ -> false
+
+let isAsn1ErrTrail (r: Result<unit, Asn1Error>) : bool =
+    match r with | Error Asn1TrailingGarbage -> true | _ -> false
+
+let isAsn1ErrMalformed (r: Result<unit, Asn1Error>) : bool =
+    match r with | Error Asn1MalformedTag -> true | _ -> false
+
+let isAsn1ErrTrunc (r: Result<unit, Asn1Error>) : bool =
+    match r with | Error Asn1TruncatedInput -> true | _ -> false
+
+let isPkixErrClassical (r: Result<ParsedCertificate, PkixError>) : bool =
+    match r with | Error PkixLegacyClassicalKeyRetired -> true | _ -> false
+
+let isPkixOk (r: Result<ParsedCertificate, PkixError>) : bool =
+    match r with | Ok _ -> true | _ -> false
+
+let runAsn1X509 (dir: string) : int =
+    let mutable pass = 0
+    let mutable fail = 0
+
+    let indef : int array = [ 0x30; 0x80; 0x02; 0x01; 0x01; 0x00; 0x00 ]
+    let nonMin : int array = [ 0x30; 0x81; 0x03; 0x02; 0x01; 0x01 ]
+    let trailByte : int array = [ 0x02; 0x01; 0x05; 0x00 ]
+    let trailTlv : int array = [ 0x02; 0x01; 0x05; 0x02; 0x01; 0x06 ]
+    let trunc : int array = [ 0x30; 0x05; 0x02; 0x01; 0x01 ]
+    if isAsn1ErrIndef (DerCodec.validateCanonicalTlv (roOf indef)) then pass <- pass + 1 else (Console.ewriteln "FAIL asn1 indef"; fail <- fail + 1)
+    if isAsn1ErrNonMin (DerCodec.validateCanonicalTlv (roOf nonMin)) then pass <- pass + 1 else (Console.ewriteln "FAIL asn1 nonMin"; fail <- fail + 1)
+    if isAsn1ErrMalformed (DerCodec.validateCanonicalTlv (roOf trailByte)) then pass <- pass + 1 else (Console.ewriteln "FAIL asn1 trailByte"; fail <- fail + 1)
+    if isAsn1ErrTrail (DerCodec.validateCanonicalTlv (roOf trailTlv)) then pass <- pass + 1 else (Console.ewriteln "FAIL asn1 trailTlv"; fail <- fail + 1)
+    if isAsn1ErrTrunc (DerCodec.validateCanonicalTlv (roOf trunc)) then pass <- pass + 1 else (Console.ewriteln "FAIL asn1 trunc"; fail <- fail + 1)
+
+    // Non-canonical BOOLEAN (0x01 instead of 0xFF)
+    let badBool : int array = [ 0x01; 0x01; 0x01 ]
+    match Asn1.initDecoderForSlice (roOf badBool) with
+    | Error _ -> Console.ewriteln "FAIL asn1 badBool init"; fail <- fail + 1
+    | Ok dec ->
+        match DerCodec.readBoolean dec with
+        | Error Asn1NonCanonicalBoolean -> pass <- pass + 1
+        | _ -> Console.ewriteln "FAIL asn1 badBool err"; fail <- fail + 1
+        Asn1.retireDecoder dec
+
+    // Non-canonical INTEGER (redundant leading 0x00)
+    let badInt : int array = [ 0x02; 0x02; 0x00; 0x7F ]
+    match Asn1.initDecoderForSlice (roOf badInt) with
+    | Error _ -> Console.ewriteln "FAIL asn1 badInt init"; fail <- fail + 1
+    | Ok dec ->
+        match DerCodec.readInteger dec with
+        | Error Asn1NonCanonicalInteger -> pass <- pass + 1
+        | _ -> Console.ewriteln "FAIL asn1 badInt err"; fail <- fail + 1
+        Asn1.retireDecoder dec
+
+    // Bad BIT STRING unused bits (> 7)
+    let badBs : int array = [ 0x03; 0x02; 0x08; 0x00 ]
+    match Asn1.initDecoderForSlice (roOf badBs) with
+    | Error _ -> Console.ewriteln "FAIL asn1 badBs init"; fail <- fail + 1
+    | Ok dec ->
+        match DerCodec.readBitString dec with
+        | Error Asn1NonCanonicalBitString -> pass <- pass + 1
+        | _ -> Console.ewriteln "FAIL asn1 badBs err"; fail <- fail + 1
+        Asn1.retireDecoder dec
+
+    // Live X.509 positive + retired P-256/RSA negative controls
+    match readFileChecked $"{dir}/pos_mldsa65_cert.der" with
+    | Ok posCert when posCert.Length > 0 && isPkixOk (X509Parser.parseCertificate (roOf posCert)) -> pass <- pass + 1
+    | _ -> Console.ewriteln "FAIL asn1 posCert"; fail <- fail + 1
+    match readFileChecked $"{dir}/neg_p256_cert.der" with
+    | Ok p256Cert when p256Cert.Length > 0 && isPkixErrClassical (X509Parser.parseCertificate (roOf p256Cert)) -> pass <- pass + 1
+    | _ -> Console.ewriteln "FAIL asn1 p256Cert"; fail <- fail + 1
+    match readFileChecked $"{dir}/neg_rsa_cert.der" with
+    | Ok rsaCert when rsaCert.Length > 0 && isPkixErrClassical (X509Parser.parseCertificate (roOf rsaCert)) -> pass <- pass + 1
+    | _ -> Console.ewriteln "FAIL asn1 rsaCert"; fail <- fail + 1
+
+    printSuite "local_asn1_x509_controls_clef" pass fail 0
+
+[<EntryPoint>]
+let main (args: string array) : int =
+    if args.Length < 1 then
+        Console.ewriteln "usage: AcvpWycheproofTests <vectors_dir> [suite_filter]"
+        2
+    else
+        let dir = args.[0]
+        let flt = if args.Length >= 2 then args.[1] else "all"
+        let runAll = (flt = "all")
+        let mutable matched = false
+        let mutable totalFail = 0
+        if runAll || flt = "mlkem" then
+            matched <- true
+            totalFail <- totalFail + runMlKemKeygen dir
+            totalFail <- totalFail + runMlKemEncap dir
+            totalFail <- totalFail + runMlKemVal dir
+        if runAll || flt = "mldsa" then
+            matched <- true
+            totalFail <- totalFail + runMlDsaKeygen dir
+            totalFail <- totalFail + runMlDsaSigVer dir
+            totalFail <- totalFail + runMlDsaSigGen dir
+        if runAll || flt = "slhdsa" then
+            matched <- true
+            totalFail <- totalFail + runSlhDsaKeygen dir
+            totalFail <- totalFail + runSlhDsaSigVer dir
+            totalFail <- totalFail + runSlhDsaSigGen dir
+        if runAll || flt = "fndsa" then
+            matched <- true
+            totalFail <- totalFail + runFnDsaKat dir
+        if runAll || flt = "drbg" then
+            matched <- true
+            totalFail <- totalFail + runDrbg dir
+        if runAll || flt = "x25519" then
+            matched <- true
+            totalFail <- totalFail + runX25519 dir
+        if runAll || flt = "asn1_x509" then
+            matched <- true
+            totalFail <- totalFail + runAsn1X509 dir
+        if not matched then
+            Console.ewriteln $"FATAL: unknown suite filter: {flt}"
+            2
+        else
+            Console.writeln $"TOTAL_FAIL {totalFail}"
+            if totalFail = 0 then 0 else 1

@@ -553,6 +553,41 @@ let evpPkeyKeygen (ctxH: int) (ppkeyOut: int array) : int =
                                 ppkeyOut.[0] <- h
                                 1
 
+// Validates already-snapshotted Farscape byte arrays directly (zero extra allocation, zero leak on rejection).
+let validateRawPubBytes (alg: int) (pub: int array) (len: int) : bool =
+    if len <= 0 || pub.Length <> len then false
+    else
+        match mlKemParamOf alg with
+        | Some kp ->
+            match MlKem.checkEncapsulationKey kp (View.asReadOnly (View.ofArray pub)) with
+            | Ok () -> true
+            | Error _ -> false
+        | None ->
+            if alg = PKEY_X25519_MLKEM768 then
+                if len >= 1216 && pub.Length >= 1216 then
+                    match MlKem.checkEncapsulationKey MlKem768Param (View.asReadOnly (View.slice 0 1183 pub)) with
+                    | Ok () -> not (X25519.isAllZero32 (View.asReadOnly (View.slice 1184 1215 pub)))
+                    | Error _ -> false
+                else false
+            else true
+
+let validateRawPrivBytes (alg: int) (priv: int array) (len: int) : bool =
+    if len <= 0 || priv.Length <> len then false
+    else
+        match mlKemParamOf alg with
+        | Some kp ->
+            match MlKem.checkDecapsulationKey kp (View.asReadOnly (View.ofArray priv)) with
+            | Ok () -> true
+            | Error _ -> false
+        | None ->
+            if alg = PKEY_X25519_MLKEM768 then
+                if len >= 2432 && priv.Length >= 2432 then
+                    match MlKem.checkDecapsulationKey MlKem768Param (View.asReadOnly (View.slice 0 2399 priv)) with
+                    | Ok () -> true
+                    | Error _ -> false
+                else false
+            else true
+
 let evpPkeyNewRawPublicKeyEx (libCtxH: int) (kt: string) (_prop: string) (pub: int array) (len: int) : int =
     let alg = parsePkeyAlgName kt
     if alg = 0 then pushError ERR_LIB_EVP ERR_R_UNSUPPORTED; 0
@@ -566,28 +601,15 @@ let evpPkeyNewRawPublicKeyEx (libCtxH: int) (kt: string) (_prop: string) (pub: i
                 match pkeyPolicyCheck opts alg with
                 | Error r -> pushError ERR_LIB_EVP r; 0
                 | Ok () ->
-                    let pk : int array = Array.zeroCreate len
-                    let mutable ci = 0
-                    while ci < len do pk.[ci] <- pub.[ci] &&& 255; ci <- ci + 1
-                    let validOk =
-                        match mlKemParamOf alg with
-                        | Some kp ->
-                            match MlKem.checkEncapsulationKey kp (View.asReadOnly (View.ofArray pk)) with
-                            | Ok () -> true
-                            | Error _ -> false
-                        | None ->
-                            if alg = PKEY_X25519_MLKEM768 then
-                                if pk.Length >= 1216 then
-                                    match MlKem.checkEncapsulationKey MlKem768Param (View.asReadOnly (View.slice 0 1183 pk)) with
-                                    | Ok () -> not (X25519.isAllZero32 (View.asReadOnly (View.slice 1184 1215 pk)))
-                                    | Error _ -> false
-                                else false
-                            else true
-                    if not validOk then
-                        zeroizeIntBuf pk
+                    // Validate in a non-escaping helper before allocating the slot-owned `pk` array
+                    // so rejected keys leak zero bytes under clef 0.7.0 DMM.
+                    if not (validateRawPubBytes alg pub len) then
                         pushError ERR_LIB_EVP ERR_R_PASSED_INVALID_ARGUMENT
                         0
                     else
+                        let pk : int array = Array.zeroCreate len
+                        let mutable ci = 0
+                        while ci < len do pk.[ci] <- pub.[ci] &&& 255; ci <- ci + 1
                         let h = allocPkeySlot alg libCtxH pk (Array.zeroCreate 0) (Array.zeroCreate 0) false
                         if h = 0 then zeroizeIntBuf pk
                         h
@@ -605,6 +627,12 @@ let evpPkeyNewRawPrivateKeyEx (libCtxH: int) (kt: string) (_prop: string) (priv:
                 match pkeyPolicyCheck opts alg with
                 | Error r -> pushError ERR_LIB_EVP r; 0
                 | Ok () ->
+                    // Validate ML-KEM / hybrid decapsulation keys in a non-escaping helper before allocating
+                    // the slot-owned `sk` array so rejected keys leak zero bytes under clef 0.7.0 DMM.
+                    if not (validateRawPrivBytes alg priv len) then
+                        pushError ERR_LIB_EVP ERR_R_PASSED_INVALID_ARGUMENT
+                        0
+                    else
                     let sk : int array = Array.zeroCreate len
                     let mutable ci = 0
                     while ci < len do sk.[ci] <- priv.[ci] &&& 255; ci <- ci + 1
