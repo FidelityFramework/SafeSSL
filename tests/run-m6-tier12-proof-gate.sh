@@ -3,8 +3,8 @@
 # fail-closed 8-package pending ownership audit (exporting all 8 doc_*.json when DOC_OUT_DIR set),
 # operational source-to-proof constant parity (including Rocq profile_blocks_amber and padded bounds),
 # independent cvc5 1.3.0 non-vacuity checks with shared named antecedents,
-# zero-axiom Rocq 9.3.0 Tier 2 -> Tier 4 bridge (15 theorems) with explicit per-step RC tracking,
-# and 18 controlled single-guard fault-injection mutations with exact single diagnostic code/span
+# zero-axiom Rocq 9.3.0 Tier 2 -> Tier 4 bridge (16 theorems) with explicit per-step RC tracking,
+# and 20 controlled single-guard fault-injection mutations with exact single diagnostic code/span
 # and ALL-required discriminating runtime failure assertions.
 # - Backups live strictly under repo-local build/.tmp-m6-mutations.XXXXXX (never /tmp).
 # - Prints pre-mutation AND post-mutation SHA-256 digests for all 10 source files and 7 binaries.
@@ -239,7 +239,7 @@ check_smt_exact proofs/smt/03_retirement_permanence.smt2 "$(printf '"SAT_H"\nsat
 echo "SMT_03_retirement_permanence=OK"
 check_smt_exact proofs/smt/04_tls13_seq64_nowrap.smt2 "$(printf '"SAT_H"\nsat\n"SAT_H_AND_BR_CARRY"\nsat\n"SAT_H_AND_BR_NOCARRY"\nsat\n"SAT_NOT_C1"\nsat\n"SAT_NOT_C2"\nsat\n"SAT_NOT_C3"\nsat\n"SAT_NOT_C4"\nsat\n"UNSAT_H_AND_NOT_C"\nunsat')"
 echo "SMT_04_tls13_seq64_nowrap=OK"
-check_smt_exact proofs/smt/05_key_width_256_policy.smt2 "$(printf '"SAT_H"\nsat\n"SAT_H_AND_ANT_C1"\nsat\n"SAT_H_AND_ANT_C2"\nsat\n"SAT_H_AND_ANT_C3"\nsat\n"SAT_H_AND_ANT_C4"\nsat\n"SAT_NOT_C1"\nsat\n"SAT_NOT_C2"\nsat\n"SAT_NOT_C3"\nsat\n"SAT_NOT_C4"\nsat\n"UNSAT_H_AND_NOT_C"\nunsat')"
+check_smt_exact proofs/smt/05_key_width_256_policy.smt2 "$(printf '"SAT_H"\nsat\n"SAT_H_AND_ANT_C1"\nsat\n"SAT_H_AND_ANT_C2"\nsat\n"SAT_H_AND_ANT_C3"\nsat\n"SAT_H_AND_ANT_C4"\nsat\n"SAT_H_AND_ANT_C5"\nsat\n"SAT_NOT_C1"\nsat\n"SAT_NOT_C2"\nsat\n"SAT_NOT_C3"\nsat\n"SAT_NOT_C4"\nsat\n"SAT_NOT_C5"\nsat\n"UNSAT_H_AND_NOT_C"\nunsat')"
 echo "SMT_05_key_width_256_policy=OK"
 check_smt_exact proofs/smt/06_cabi_handle_bounds.smt2 "$(printf '"SAT_H"\nsat\n"SAT_H_AND_ANT_C2"\nsat\n"SAT_H_AND_ANT_C3"\nsat\n"SAT_H_AND_ANT_C4"\nsat\n"SAT_NOT_C1"\nsat\n"SAT_NOT_C2"\nsat\n"SAT_NOT_C3"\nsat\n"SAT_NOT_C4"\nsat\n"UNSAT_H_AND_NOT_C"\nunsat')"
 echo "SMT_06_cabi_handle_bounds=OK"
@@ -306,7 +306,9 @@ assert_lit proofs/rocq/SafrSslTier2Bridge.v '\| ProfilePurePq => true$' ROCQ_BLO
 assert_lit proofs/rocq/SafrSslTier2Bridge.v '\| ProfilePqStrict => true$' ROCQ_BLOCK_STRICT
 assert_lit proofs/rocq/SafrSslTier2Bridge.v '\| ProfileCnsa20 => true$' ROCQ_BLOCK_CNSA
 assert_lit proofs/rocq/SafrSslTier2Bridge.v '\| ProfileCnsa20, SuiteAes256GcmSha384 => true$' ROCQ_CNSA_ONLY_AES256
-assert_lit proofs/smt/05_key_width_256_policy.smt2 '\(ite \(= p 3\)' SMT05_CNSA_ONLY_4866
+assert_lit proofs/smt/05_key_width_256_policy.smt2 '\(ite \(= p 3\)$' SMT05_CNSA_ONLY_4866
+assert_lit proofs/smt/05_key_width_256_policy.smt2 '^[[:space:]]*\(= s 4866\)$' SMT05_CNSA_ADMIT_4866
+assert_lit proofs/smt/05_key_width_256_policy.smt2 '\(define-fun C5 \(\) Bool \(=> antC5 adm\)\)$' SMT05_C5_ADMIT
 assert_lit proofs/rocq/SafrSslTier2Bridge.v '\| ProfileDefaultPq => false$' ROCQ_ALLOW_DEF
 assert_lit proofs/rocq/SafrSslTier2Bridge.v '\| ProfileNistGeneralInterop => false$' ROCQ_ALLOW_NIST
 # C-ABI masks, slot states, packing shifts, and multipliers
@@ -335,7 +337,7 @@ assert_lit proofs/smt/06_cabi_handle_bounds.smt2 '\(define-fun GEN_MASK \(\) Int
 assert_lit proofs/smt/06_cabi_handle_bounds.smt2 '\(define-fun TABLE_MASK \(\) Int 255\)' SMT06_TABLE
 assert_lit proofs/smt/06_cabi_handle_bounds.smt2 '\(\* tid 17592186044416\) \(\* gen 1048576\) \(\* slot 256\) tag' SMT06_TOK_MULT
 assert_lit proofs/smt/06_cabi_handle_bounds.smt2 '\(ite \(>= gen maxGen\) 3 0\)' SMT06_STATE_TRANS
-PARITY_EXPECTED=77
+PARITY_EXPECTED=79
 echo "CONSTANT_PARITY_CHECKS_OK=${PARITY_OK}/${PARITY_EXPECTED}"
 test "$PARITY_OK" -eq "$PARITY_EXPECTED"
 
@@ -751,6 +753,27 @@ else
     FAIL=$((FAIL + 1))
 fi
 
+# 20: SMT_05 all-false CNSA-2.0 branch mutant (caught by C5 positive AES-256 admission)
+echo "----------------------------------------------------------------"
+echo "MUTANT: M_M6_SMT_CNSA_ALL_FALSE  FILE: proofs/smt/05_key_width_256_policy.smt2 (scratch)"
+cp proofs/smt/05_key_width_256_policy.smt2 "$WORK/m20_cnsa_false.smt2"
+perl -0777 -i -pe 's/(\(ite \(= p 3\)\s+)\(= s 4866\)/${1}false/ || die "no match"' "$WORK/m20_cnsa_false.smt2"
+diff -u proofs/smt/05_key_width_256_policy.smt2 "$WORK/m20_cnsa_false.smt2" || true
+set +e
+orig_m20="$(cvc5 --incremental proofs/smt/05_key_width_256_policy.smt2 2>&1)"; orig_rc20=$?
+mut_m20="$(cvc5 --incremental "$WORK/m20_cnsa_false.smt2" 2>&1)"; mut_rc20=$?
+set -e
+orig_m20_flat="$(printf '%s' "$orig_m20" | tr '\n' ',')"
+mut_m20_flat="$(printf '%s' "$mut_m20" | tr '\n' ',')"
+if [[ "$orig_rc20" -eq 0 && "$mut_rc20" -eq 0 && "$orig_m20_flat" == *'"UNSAT_H_AND_NOT_C",unsat' && "$mut_m20_flat" == *'"UNSAT_H_AND_NOT_C",sat' ]]; then
+    echo "BUILD_RC=na PROC_RC=$mut_rc20 ORIG_EVAL=UNSAT_H_AND_NOT_C:unsat MUT_EVAL=UNSAT_H_AND_NOT_C:sat GATE_VERDICT=KILLED KILL_REASON=cnsa20_all_false_counterexample_detected"
+    echo "MUTANT_STATUS: KILLED (cnsa20_all_false_counterexample_detected)"
+    PASS=$((PASS + 1))
+else
+    echo "BUILD_RC=na PROC_RC=$mut_rc20 ORIG_EVAL=$orig_m20_flat MUT_EVAL=$mut_m20_flat GATE_VERDICT=FAILED KILL_REASON=INFRA:m20_unexpected" >&2
+    FAIL=$((FAIL + 1))
+fi
+
 echo "=== RESTORE & DETERMINISTIC VERIFICATION ==="
 restore_all
 if ! sha256sum -c "$WORK/src_before.sha256"; then
@@ -764,4 +787,4 @@ if ! sha256sum -c "$WORK/art_before.sha256"; then
 fi
 echo "ART_HASH_MATCH=OK"
 echo "=== M6 MUTATION SUMMARY: $PASS killed, $FAIL failed ==="
-test "$PASS" -eq 19 && test "$FAIL" -eq 0
+test "$PASS" -eq 20 && test "$FAIL" -eq 0

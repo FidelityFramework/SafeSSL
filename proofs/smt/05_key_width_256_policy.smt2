@@ -30,11 +30,13 @@
 (define-fun antC2 () Bool (and (= suite 4865) (strictNoAmber profile)))
 (define-fun antC3 () Bool (and (= suite 4865) (not (strictNoAmber profile)) (= allow128 false)))
 (define-fun antC4 () Bool (and (= profile 3) (= suite 4867)))
+(define-fun antC5 () Bool (and (= profile 3) (= suite 4866)))
 
 (define-fun C1 () Bool (=> antC1 (= kb 32)))
 (define-fun C2 () Bool (=> antC2 (not adm)))
 (define-fun C3 () Bool (=> antC3 (not adm)))
 (define-fun C4 () Bool (=> antC4 (not adm)))
+(define-fun C5 () Bool (=> antC5 adm))
 
 (echo "SAT_H")
 (push 1)
@@ -70,6 +72,13 @@
 (check-sat)
 (pop 1)
 
+(echo "SAT_H_AND_ANT_C5")
+(push 1)
+(assert H)
+(assert antC5)
+(check-sat)
+(pop 1)
+
 (echo "SAT_NOT_C1")
 (push 1)
 (assert (not C1))
@@ -94,9 +103,15 @@
 (check-sat)
 (pop 1)
 
+(echo "SAT_NOT_C5")
+(push 1)
+(assert (not C5))
+(check-sat)
+(pop 1)
+
 (echo "UNSAT_H_AND_NOT_C")
 (push 1)
 (assert H)
-(assert (not (and C1 C2 C3 C4)))
+(assert (not (and C1 C2 C3 C4 C5)))
 (check-sat)
 (pop 1)
