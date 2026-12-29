@@ -95,6 +95,7 @@ type DeframeStep =
 
 signature
     type RecordLayerState
+    type RecordLayerScratch
     type RecordDeframer
     val recordHeaderLength : int
     val maxPlaintextLength : int
@@ -122,6 +123,14 @@ signature
     val decodePlaintextRecordInto
         (wireRecord: ReadOnlyView<int>)
         (outFragment: View<int>) : Result<PlaintextRecordResult, RecordError>
+    val createRecordScratch : unit -> RecordLayerScratch
+    val zeroizeRecordScratchWith (wipe: int array -> unit) (sc: RecordLayerScratch) : unit
+    val createRecordStateWithScratch
+        (sc: RecordLayerScratch)
+        (opts: PolicyOptions)
+        (suite: TlsCipherSuite)
+        (key: ReadOnlyView<int>)
+        (iv12: ReadOnlyView<int>) : Result<RecordLayerState, RecordError>
     val createRecordState
         (opts: PolicyOptions)
         (suite: TlsCipherSuite)
@@ -208,6 +217,18 @@ module RecordLayer : gradeZero =
     let literal ALERT_INSUFFICIENT_SECURITY = 71
     let literal ALERT_INTERNAL_ERROR = 80
 
+    type RecordLayerScratch = {
+        KeyBuf: int array
+        IvBuf: int array
+        NonceBuf: int array
+        AadBuf: int array
+        InnerBuf: int array
+        CipherScratch: int array
+        TagBuf: int array
+        mutable OwnerGen: int
+        mutable InUse: bool
+    }
+
     type RecordLayerState = {
         Suite: TlsCipherSuite
         KeyLen: int
@@ -218,6 +239,8 @@ module RecordLayer : gradeZero =
         InnerBuf: int array
         CipherScratch: int array
         TagBuf: int array
+        ScratchOwner: RecordLayerScratch
+        ScratchGen: int
         mutable SeqHi: int
         mutable SeqLo: int
         mutable Epoch: int
@@ -518,26 +541,32 @@ module RecordLayer : gradeZero =
         let r = retiredStateFlag ()
         prove r
         st.Retired <- r
-        zeroizeAllState st
+        if st.ScratchGen = st.ScratchOwner.OwnerGen then
+            zeroizeAllState st
+            st.ScratchOwner.InUse <- false
 
     let retireRecordStateWith (wipe: int array -> unit) (st: RecordLayerState) : unit =
         let r = retiredStateFlag ()
         prove r
         st.Retired <- r
-        wipe st.KeyBuf
-        wipe st.IvBuf
-        wipe st.NonceBuf
-        wipe st.AadBuf
-        wipe st.InnerBuf
-        wipe st.CipherScratch
-        wipe st.TagBuf
+        if st.ScratchGen = st.ScratchOwner.OwnerGen then
+            wipe st.KeyBuf
+            wipe st.IvBuf
+            wipe st.NonceBuf
+            wipe st.AadBuf
+            wipe st.InnerBuf
+            wipe st.CipherScratch
+            wipe st.TagBuf
+            st.ScratchOwner.InUse <- false
 
     let retireWithTerminalError (st: RecordLayerState) (err: RecordError) : unit =
         let r = retiredStateFlag ()
         prove r
         st.Retired <- r
         st.TerminalError <- Some err
-        zeroizeAllState st
+        if st.ScratchGen = st.ScratchOwner.OwnerGen then
+            zeroizeAllState st
+            st.ScratchOwner.InUse <- false
 
     // RFC 8446 §5.3: 64-bit unsigned sequence number is big-endian XORed into the right-most 8 bytes of the 12-byte IV.
     let buildRecordNonceInto (ivBuf: int array) (seqHi: int) (seqLo: int) (nonceBuf: int array) : unit =
@@ -595,13 +624,40 @@ module RecordLayer : gradeZero =
             retireWithTerminalError st RecSequenceExhausted
             false
 
-    let createRecordStateAtSeq
+    let createRecordScratch () : RecordLayerScratch =
+        {
+            KeyBuf = Array.zeroCreate 32
+            IvBuf = Array.zeroCreate ivLength
+            NonceBuf = Array.zeroCreate ivLength
+            AadBuf = Array.zeroCreate recordHeaderLength
+            InnerBuf = Array.zeroCreate MAX_INNER_SCRATCH
+            CipherScratch = Array.zeroCreate MAX_INNER_SCRATCH
+            TagBuf = Array.zeroCreate aeadTagLength
+            OwnerGen = 0
+            InUse = false
+        }
+
+    let zeroizeRecordScratchWith (wipe: int array -> unit) (sc: RecordLayerScratch) : unit =
+        if not sc.InUse then
+            wipe sc.KeyBuf
+            wipe sc.IvBuf
+            wipe sc.NonceBuf
+            wipe sc.AadBuf
+            wipe sc.InnerBuf
+            wipe sc.CipherScratch
+            wipe sc.TagBuf
+
+    let createRecordStateAtSeqWithScratch
+        (sc: RecordLayerScratch)
         (opts: PolicyOptions)
         (suite: TlsCipherSuite)
         (key: ReadOnlyView<int>)
         (iv12: ReadOnlyView<int>)
         (initSeqHi: int)
         (initSeqLo: int) : Result<RecordLayerState, RecordError> =
+        if sc.InUse then
+            Error RecConnectionRetired
+        else
         let prim = primitiveOfSuite suite
         match Policy.admit opts prim RoleTlsCipherSuite with
         | Error pe -> Error (RecPolicyRejected pe)
@@ -614,14 +670,18 @@ module RecordLayer : gradeZero =
             elif initSeqHi < 0 || initSeqHi > maxSeqWord || initSeqLo < 0 || initSeqLo > maxSeqWord then
                 Error RecSequenceExhausted
             else
-                let keyBuf : int array = Array.zeroCreate 32
-                let ivBuf : int array = Array.zeroCreate ivLength
+                zeroizeRecordScratchWith defaultRecordWipe sc
+                sc.OwnerGen <- sc.OwnerGen + 1
+                sc.InUse <- true
+                let gen = sc.OwnerGen
+                let keyBuf = sc.KeyBuf
+                let ivBuf = sc.IvBuf
                 let mutable i = 0
-                while i < expectedKeyLen && i < keyBuf.Length && i < key.Length do
+                while i >= 0 && i < expectedKeyLen && i < keyBuf.Length && i < View.length key do
                     keyBuf.[i] <- key.[i] &&& 255
                     i <- i + 1
                 i <- 0
-                while i < ivLength do
+                while i >= 0 && i < ivLength && i < ivBuf.Length && i < View.length iv12 do
                     ivBuf.[i] <- iv12.[i] &&& 255
                     i <- i + 1
                 Ok {
@@ -629,11 +689,13 @@ module RecordLayer : gradeZero =
                     KeyLen = expectedKeyLen
                     KeyBuf = keyBuf
                     IvBuf = ivBuf
-                    NonceBuf = Array.zeroCreate ivLength
-                    AadBuf = Array.zeroCreate recordHeaderLength
-                    InnerBuf = Array.zeroCreate MAX_INNER_SCRATCH
-                    CipherScratch = Array.zeroCreate MAX_INNER_SCRATCH
-                    TagBuf = Array.zeroCreate aeadTagLength
+                    NonceBuf = sc.NonceBuf
+                    AadBuf = sc.AadBuf
+                    InnerBuf = sc.InnerBuf
+                    CipherScratch = sc.CipherScratch
+                    TagBuf = sc.TagBuf
+                    ScratchOwner = sc
+                    ScratchGen = gen
                     SeqHi = initSeqHi
                     SeqLo = initSeqLo
                     Epoch = 0
@@ -643,6 +705,23 @@ module RecordLayer : gradeZero =
                     TerminalError = None
                     WipeBuf = defaultRecordWipe
                 }
+
+    let createRecordStateAtSeq
+        (opts: PolicyOptions)
+        (suite: TlsCipherSuite)
+        (key: ReadOnlyView<int>)
+        (iv12: ReadOnlyView<int>)
+        (initSeqHi: int)
+        (initSeqLo: int) : Result<RecordLayerState, RecordError> =
+        createRecordStateAtSeqWithScratch (createRecordScratch ()) opts suite key iv12 initSeqHi initSeqLo
+
+    let createRecordStateWithScratch
+        (sc: RecordLayerScratch)
+        (opts: PolicyOptions)
+        (suite: TlsCipherSuite)
+        (key: ReadOnlyView<int>)
+        (iv12: ReadOnlyView<int>) : Result<RecordLayerState, RecordError> =
+        createRecordStateAtSeqWithScratch sc opts suite key iv12 0 0
 
     let createRecordState
         (opts: PolicyOptions)

@@ -4435,6 +4435,198 @@ let testWolf02ServerChainNotTrustedAsClientIssuer77
         r
     | _ -> false
 
+let wipeArr73 (a: int array) : unit =
+    Octets.zeroize (View.ofArray a)
+
+let testRecordScratchOwnership73 () : bool =
+    let defOpts = Policy.defaultOptions
+    let rsc = RecordLayer.createRecordScratch ()
+    let key1 = makePattern 731 32
+    let iv1 = makePattern 732 12
+    let key2 = makePattern 733 32
+    let iv2 = makePattern 734 12
+    let pt = asciiBytes "scratch-test"
+    let recOut1 : int array = Array.zeroCreate 128
+    let recOut2 : int array = Array.zeroCreate 128
+    match RecordLayer.createRecordStateWithScratch rsc defOpts SuiteAes256GcmSha384 (toRo key1) (toRo iv1) with
+    | Error _ -> false
+    | Ok r1 ->
+        let dblRefused =
+            match RecordLayer.createRecordStateWithScratch rsc defOpts SuiteAes256GcmSha384 (toRo key2) (toRo iv2) with
+            | Error RecConnectionRetired -> true
+            | _ -> false
+        // Active wipe must be a no-op
+        RecordLayer.zeroizeRecordScratchWith wipeArr73 rsc
+        let activeIntact =
+            not (RecordLayer.recordStateSecretsZeroed r1)
+            && (match RecordLayer.encryptRecordInto r1 defOpts ContentApplicationData (toRo pt) 0 (View.ofArray recOut1) with
+                | Ok er -> er.BytesWritten > 0
+                | Error _ -> false)
+        RecordLayer.retireRecordState r1
+        let reuseOk =
+            match RecordLayer.createRecordStateWithScratch rsc defOpts SuiteAes256GcmSha384 (toRo key2) (toRo iv2) with
+            | Error _ -> false
+            | Ok r2 ->
+                // Re-retiring stale r1 must NOT retire or zeroize r2
+                RecordLayer.retireRecordState r1
+                let r2Intact =
+                    not (RecordLayer.recordStateIsRetired r2)
+                    && not (RecordLayer.recordStateSecretsZeroed r2)
+                    && (match RecordLayer.encryptRecordInto r2 defOpts ContentApplicationData (toRo pt) 0 (View.ofArray recOut2) with
+                        | Ok er -> er.BytesWritten > 0
+                        | Error _ -> false)
+                RecordLayer.retireRecordState r2
+                RecordLayer.zeroizeRecordScratchWith wipeArr73 rsc
+                r2Intact && RecordLayer.recordStateSecretsZeroed r2
+        dblRefused && activeIntact && reuseOk
+
+let testKeyScheduleScratchOwnership73 () : bool =
+    let defOpts = Policy.defaultOptions
+    let ksc = KeySchedule.createKeyScheduleScratch ()
+    let psk1 = makePattern 735 48
+    let psk2 = makePattern 736 48
+    let outSec : int array = Array.zeroCreate 64
+    match KeySchedule.createKeyScheduleWithScratch ksc defOpts SuiteAes256GcmSha384 with
+    | Error _ -> false
+    | Ok k1 ->
+        let dblRefused =
+            match KeySchedule.createKeyScheduleWithScratch ksc defOpts SuiteAes256GcmSha384 with
+            | Error KsScheduleRetired -> true
+            | _ -> false
+        let adv1 =
+            match KeySchedule.advanceToEarlySecret k1 (toRo psk1) with
+            | Ok () -> true
+            | Error _ -> false
+        // Active wipe must be a no-op
+        KeySchedule.zeroizeKeyScheduleScratchWith wipeArr73 ksc
+        let activeIntact =
+            adv1
+            && not (KeySchedule.ksEarlySecretZeroed k1)
+            && (match KeySchedule.copyEarlySecretInto k1 (View.ofArray outSec) with
+                | Ok n -> n = 48
+                | Error _ -> false)
+        KeySchedule.retireKeySchedule k1
+        let reuseOk =
+            match KeySchedule.createKeyScheduleWithScratch ksc defOpts SuiteAes256GcmSha384 with
+            | Error _ -> false
+            | Ok k2 ->
+                let adv2 =
+                    match KeySchedule.advanceToEarlySecret k2 (toRo psk2) with
+                    | Ok () -> true
+                    | Error _ -> false
+                // Re-retiring stale k1 must NOT retire or zeroize k2
+                KeySchedule.retireKeySchedule k1
+                let k2Intact =
+                    adv2
+                    && not (KeySchedule.ksIsRetired k2)
+                    && not (KeySchedule.ksEarlySecretZeroed k2)
+                    && (match KeySchedule.copyEarlySecretInto k2 (View.ofArray outSec) with
+                        | Ok n -> n = 48
+                        | Error _ -> false)
+                KeySchedule.retireKeySchedule k2
+                KeySchedule.zeroizeKeyScheduleScratchWith wipeArr73 ksc
+                k2Intact && KeySchedule.ksAllSecretsZeroed k2
+        dblRefused && activeIntact && reuseOk
+
+let bytesPrefixEq73 (buf: int array) (expected: int array) (n: int) : bool =
+    if n <> expected.Length || n < 0 || n > buf.Length || n > expected.Length then false
+    else
+        let mutable eq = true
+        let mutable i = 0
+        while i >= 0 && i < n && i < buf.Length && i < expected.Length && eq do
+            if (buf.[i] &&& 255) <> (expected.[i] &&& 255) then eq <- false
+            i <- i + 1
+        eq
+
+let testWorkspaceExclusiveOwnershipAndStaleRetire73
+    (anchorsA: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (sniPq: int array) : bool =
+    let subOk = testRecordScratchOwnership73 () && testKeyScheduleScratchOwnership73 ()
+    if not subOk then false
+    else
+    let defOpts = Policy.defaultOptions
+    let ws = Handshake.createConnectionWorkspace ()
+    let sni2 = asciiBytes "second.safrssl.example"
+    let alpnH2 = asciiBytes "h2"
+    let outA : int array = Array.zeroCreate 64
+    let outB : int array = Array.zeroCreate 64
+    let outFp : int array = Array.zeroCreate 64
+    let outAlert : int array = Array.zeroCreate 256
+    let badRec : int array = [ 23; 3; 3; 0; 24; 1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 13; 14; 15; 16; 17; 18; 19; 20; 21; 22; 23; 24 ]
+    match Handshake.createClientConnectionWithWorkspace ws defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo alpnH2) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity None with
+    | Error _ -> false
+    | Ok c1 ->
+        // (a) Active workspace MUST refuse concurrent borrow
+        let doubleBorrowRefused =
+            match Handshake.createClientConnectionWithWorkspace ws defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sni2) (toRo alpnH2) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity None with
+            | Error HsInvalidConfig -> true
+            | _ -> false
+        // (b) Explicit wipe while c1 is active MUST be a no-op
+        Handshake.zeroizeConnectionWorkspaceWith wipeArr73 ws
+        let c1ActiveWipeSafe =
+            match Handshake.connCopySniInto c1 (View.ofArray outA) with
+            | Ok n -> bytesPrefixEq73 outA sniPq n
+            | _ -> false
+        // (c) Retire c1, then c2 reuses ws and completes a loopback handshake with ALPN + peer cert
+        Handshake.retireConnection c1
+        let staleIsolationOk =
+            if not (doubleBorrowRefused && c1ActiveWipeSafe) then false
+            else
+                match Handshake.createClientConnectionWithWorkspace ws defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sni2) (toRo alpnH2) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity None,
+                      Handshake.createServerConnection defOpts false (toRo alpnH2) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) None with
+                | Ok c2, Ok s2 ->
+                    fillPatternInto 737 s61RndC 32
+                    fillPatternInto 738 s61EntC 96
+                    fillPatternInto 739 s61RndS 32
+                    fillPatternInto 740 s61EntS 64
+                    let connected =
+                        match Handshake.clientStartHandshakeInto c2 (toRo s61RndC) (toRo emptyArr) (View.ofArray s61EntC) (View.ofArray s61Flight1) with
+                        | Error _ -> false
+                        | Ok l1 ->
+                            match feedAllRecords s2 s61Flight1 l1 s61RndS s61EntS s61Flight2 s61App with
+                            | Error _ -> false
+                            | Ok (l2, _, _, _, _) ->
+                                match feedAllRecords c2 s61Flight2 l2 s61RndS emptyMutArr s61Flight3 s61App with
+                                | Error _ -> false
+                                | Ok (l3, _, _, _, _) ->
+                                    match feedAllRecords s2 s61Flight3 l3 s61RndS emptyMutArr s61Flight1 s61App with
+                                    | Error _ -> false
+                                    | Ok _ -> Handshake.connAlpnMatched c2 && Handshake.connHasPeerLeafFingerprint c2
+                    // (d) Reading SNI, ALPN, peer leaf DER, fingerprint, or pending alert through stale c1 MUST NOT leak c2
+                    let noLeak =
+                        connected
+                        && (match Handshake.connCopySniInto c1 (View.ofArray outA) with | Ok 0 -> true | _ -> false)
+                        && (match Handshake.connCopyAlpnInto c1 (View.ofArray outA) with | Ok 0 -> true | _ -> false)
+                        && (match Handshake.connCopyPeerLeafDerInto c1 (View.ofArray s61Flight1) with | Ok 0 -> true | _ -> false)
+                        && not (Handshake.connHasPeerLeafFingerprint c1)
+                        && (match Handshake.connCopyPeerLeafFingerprintInto c1 (View.ofArray outFp) with | Ok 0 -> true | _ -> false)
+                        && (match Handshake.popPendingAlertRecordInto c1 (View.ofArray outAlert) with | Error HsUnexpectedMessage -> true | _ -> false)
+                    // (e) Explicit active wipe + re-retiring stale c1 MUST NOT wipe or retire c2
+                    Handshake.zeroizeConnectionWorkspaceWith wipeArr73 ws
+                    Handshake.retireConnection c1
+                    let c2Intact =
+                        not (Handshake.connIsRetired c2)
+                        && (match Handshake.connCopySniInto c2 (View.ofArray outB) with | Ok n -> bytesPrefixEq73 outB sni2 n | _ -> false)
+                        && (match Handshake.connCopyAlpnInto c2 (View.ofArray outA) with | Ok n -> bytesPrefixEq73 outA alpnH2 n | _ -> false)
+                        && (match Handshake.connCopyPeerLeafDerInto c2 (View.ofArray s61Flight1) with | Ok n -> n > 0 | _ -> false)
+                        && Handshake.connHasPeerLeafFingerprint c2
+                        && (match Handshake.connCopyPeerLeafFingerprintInto c2 (View.ofArray outFp) with | Ok 48 -> true | _ -> false)
+                    // (f) Pending fatal alert on c2 MUST NOT be readable via stale c1, and MUST be readable via c2
+                    let alertIsoOk =
+                        if not (noLeak && c2Intact) then false
+                        else
+                            match Handshake.processIncomingRecordInto c2 (toRo badRec) (toRo s61RndS) (View.ofArray emptyMutArr) (View.ofArray s61Flight2) (View.ofArray s61App) with
+                            | Error _ ->
+                                (match Handshake.popPendingAlertRecordInto c1 (View.ofArray outAlert) with | Error HsUnexpectedMessage -> true | _ -> false)
+                                && (match Handshake.popPendingAlertRecordInto c2 (View.ofArray outAlert) with | Ok n -> n > 0 | _ -> false)
+                            | Ok _ -> false
+                    Handshake.retireConnection s2
+                    Handshake.retireConnection c2
+                    alertIsoOk
+                | _ -> false
+        staleIsolationOk
+
 let runWolfIsolationControls77
     (tc: TestCounts)
     (anchorsA: ParsedCertificate array)
@@ -4479,6 +4671,8 @@ let runWolfIsolationControls77
     Octets.zeroize (View.ofArray rCliSk)
     Octets.zeroize (View.ofArray caBSk)
     zeroizeS61Scratch ()
+    expect tc "workspace.exclusiveOwnershipAndStaleRetireIsolation"
+        (testWorkspaceExclusiveOwnershipAndStaleRetire73 anchorsA srv65Id sniPq)
 
 let zeroizeIntArrR2 (a: int array) : unit =
     let mutable i = 0
@@ -6876,7 +7070,7 @@ let main (args: string array) : int =
         let tc = { Passed = 0; Failed = 0 }
         runLoopbackSuite tc
         expect tc "capacity.fragKeyUpdateRequestedPreDecryptRetryOk" (runSslRecordsEncryptedFaultMode "test15_cap" = 0 && runSslRecordsEncryptedFaultMode "test15_short_nst" = 0 && runSslRecordsEncryptedFaultMode "test15_short_nst_hc" = 0 && runSslRecordsEncryptedFaultMode "test15_short_nst_flat" = 0)
-        let expected = 95
+        let expected = 96
         let p = tc.Passed
         let f = tc.Failed
         Console.writeln $"Tls13HandshakeTests: {p} passed, {f} failed, expected={expected}"

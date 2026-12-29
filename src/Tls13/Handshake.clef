@@ -133,6 +133,7 @@ type QuicStepOutcome = {
 signature
     type PskResumptionTicket
     type ServerTicketStore
+    type TlsConnWorkspace
     type TlsConnection
 
     val hsAutomatonErrCode (err: HandshakeError) : int
@@ -161,7 +162,25 @@ signature
     val serverRetireTicketSlotWith (wipe: int array -> unit) (store: ServerTicketStore) (slotIdx: int) (gen: int) : bool
     val serverRetireLastIssuedTicketWith (wipe: int array -> unit) (conn: TlsConnection) : bool
 
+    // Reusable zeroized scratch workspace (strictly disjoint from monotonic per-handshake state)
+    val createConnectionWorkspace : unit -> TlsConnWorkspace
+    val zeroizeConnectionWorkspaceWith (wipe: int array -> unit) (ws: TlsConnWorkspace) : unit
+
     // Connection constructors (TLS 1.3 record-framed & RFC 9001 QUIC)
+    val createClientConnectionWithWorkspace
+        (ws: TlsConnWorkspace)
+        (opts: PolicyOptions)
+        (isQuic: bool)
+        (cipherSuites: ReadOnlyView<int>)
+        (supportedGroups: ReadOnlyView<int>)
+        (signatureAlgorithms: ReadOnlyView<int>)
+        (initialKeyShareGroup: int)
+        (sniHost: ReadOnlyView<int>)
+        (alpnProtocol: ReadOnlyView<int>)
+        (peerAuth: PeerAuthMode)
+        (clientIdentity: LocalIdentity)
+        (resumptionTicketOpt: option<PskResumptionTicket>) : Result<TlsConnection, HandshakeError>
+
     val createClientConnection
         (opts: PolicyOptions)
         (isQuic: bool)
@@ -174,6 +193,20 @@ signature
         (peerAuth: PeerAuthMode)
         (clientIdentity: LocalIdentity)
         (resumptionTicketOpt: option<PskResumptionTicket>) : Result<TlsConnection, HandshakeError>
+
+    val createServerConnectionWithWorkspace
+        (ws: TlsConnWorkspace)
+        (opts: PolicyOptions)
+        (isQuic: bool)
+        (alpnProtocol: ReadOnlyView<int>)
+        (ackServerName: bool)
+        (serverIdentity: LocalIdentity)
+        (clientAuthPolicy: ClientAuthPolicy)
+        (clientCertRequestContext: ReadOnlyView<int>)
+        (clientSigAlgs: ReadOnlyView<int>)
+        (clientPeerAuthOpt: option<PeerAuthMode>)
+        (hrrCookie: ReadOnlyView<int>)
+        (ticketStoreOpt: option<ServerTicketStore>) : Result<TlsConnection, HandshakeError>
 
     val createServerConnection
         (opts: PolicyOptions)
@@ -423,6 +456,45 @@ module Handshake : gradeZero =
         mutable WipeBuf: int array -> unit
     }
 
+    type TlsConnWorkspace = {
+        PeerSigAlgs: int array
+        OfferSuites: int array
+        OfferGroups: int array
+        OfferSigs: int array
+        SniBuf: int array
+        AlpnBuf: int array
+        AlpnWireBuf: int array
+        ClientTrustCtxDigest: int array
+        CrCtxBuf: int array
+        CrSigs: int array
+        ServerHrrCookieBuf: int array
+        ClientRandBuf: int array
+        SessionIdBuf: int array
+        Ch1Buf: int array
+        HrrCookieEchoBuf: int array
+        ExpectedClientCertCtxBuf: int array
+        PeerLeafPkBuf: int array
+        PeerLeafDerBuf: int array
+        PeerLeafFingerprintBuf: int array
+        SfHashBuf: int array
+        LocalQuicTpBuf: int array
+        PeerQuicTpBuf: int array
+        HsReasmBuf: int array
+        WorkBuf: int array
+        DecBuf: int array
+        SigBuf: int array
+        InputScratch146: int array
+        KeyScratch: int array
+        IvScratch: int array
+        SecScratch: int array
+        PendingAlertBuf: int array
+        KsScratch: KeyScheduleScratch
+        ReadRecScratch: RecordLayerScratch
+        WriteRecScratch: RecordLayerScratch
+        mutable OwnerGen: int
+        mutable InUse: bool
+    }
+
     type TlsConnection = {
         Role: TlsRole
         IsQuic: bool
@@ -527,6 +599,11 @@ module Handshake : gradeZero =
         SecScratch: int array
         PendingAlertBuf: int array
         mutable PendingAlertLen: int
+        KsScratch: KeyScheduleScratch
+        ReadRecScratch: RecordLayerScratch
+        WriteRecScratch: RecordLayerScratch
+        Workspace: TlsConnWorkspace
+        WsGen: int
         mutable TerminalError: option<HandshakeError>
         mutable TerminalAlertCode: int
         mutable WipeBuf: int array -> unit
@@ -1281,15 +1358,106 @@ module Handshake : gradeZero =
         match conn.ActiveClientKsSecOpt with | Some ksSec -> HandshakeCodec.setKeyShareVolatileWipe ksSec wipe | None -> ()
         // ServerTicketStore is shared across connections owned by the SSL_CTX; its wipe hook is bound exclusively during store/ctx creation.
 
+    let createConnectionWorkspace () : TlsConnWorkspace =
+        {
+            PeerSigAlgs = Array.zeroCreate 256
+            OfferSuites = Array.zeroCreate MAX_SUITE_OFFER
+            OfferGroups = Array.zeroCreate MAX_GROUP_OFFER
+            OfferSigs = Array.zeroCreate MAX_SIG_OFFER
+            SniBuf = Array.zeroCreate MAX_SNI_LEN
+            AlpnBuf = Array.zeroCreate MAX_ALPN_LEN
+            AlpnWireBuf = Array.zeroCreate 1024
+            ClientTrustCtxDigest = Array.zeroCreate MAX_HASH_LEN
+            CrCtxBuf = Array.zeroCreate 255
+            CrSigs = Array.zeroCreate MAX_SIG_OFFER
+            ServerHrrCookieBuf = Array.zeroCreate MAX_COOKIE_LEN
+            ClientRandBuf = Array.zeroCreate 32
+            SessionIdBuf = Array.zeroCreate 32
+            Ch1Buf = Array.zeroCreate 69632
+            HrrCookieEchoBuf = Array.zeroCreate MAX_COOKIE_LEN
+            ExpectedClientCertCtxBuf = Array.zeroCreate 255
+            PeerLeafPkBuf = Array.zeroCreate MAX_PK_LEN
+            PeerLeafDerBuf = Array.zeroCreate MAX_PEER_CERT_DER
+            PeerLeafFingerprintBuf = Array.zeroCreate MAX_HASH_LEN
+            SfHashBuf = Array.zeroCreate MAX_HASH_LEN
+            LocalQuicTpBuf = Array.zeroCreate MAX_QUIC_TP_LEN
+            PeerQuicTpBuf = Array.zeroCreate MAX_QUIC_TP_LEN
+            HsReasmBuf = Array.zeroCreate MAX_REASM_BYTES
+            WorkBuf = Array.zeroCreate MAX_WORK_BYTES
+            DecBuf = Array.zeroCreate MAX_WORK_BYTES
+            SigBuf = Array.zeroCreate MAX_SIG_LEN
+            InputScratch146 = Array.zeroCreate 146
+            KeyScratch = Array.zeroCreate 32
+            IvScratch = Array.zeroCreate 12
+            SecScratch = Array.zeroCreate 64
+            PendingAlertBuf = Array.zeroCreate 128
+            KsScratch = KeySchedule.createKeyScheduleScratch ()
+            ReadRecScratch = RecordLayer.createRecordScratch ()
+            WriteRecScratch = RecordLayer.createRecordScratch ()
+            OwnerGen = 0
+            InUse = false
+        }
+
+    let zeroizeConnectionWorkspaceWith (wipe: int array -> unit) (ws: TlsConnWorkspace) : unit =
+        if not ws.InUse then
+            wipe ws.PeerSigAlgs
+            wipe ws.OfferSuites
+            wipe ws.OfferGroups
+            wipe ws.OfferSigs
+            wipe ws.SniBuf
+            wipe ws.AlpnBuf
+            wipe ws.AlpnWireBuf
+            wipe ws.ClientTrustCtxDigest
+            wipe ws.CrCtxBuf
+            wipe ws.CrSigs
+            wipe ws.ServerHrrCookieBuf
+            wipe ws.ClientRandBuf
+            wipe ws.SessionIdBuf
+            wipe ws.Ch1Buf
+            wipe ws.HrrCookieEchoBuf
+            wipe ws.ExpectedClientCertCtxBuf
+            wipe ws.PeerLeafPkBuf
+            wipe ws.PeerLeafDerBuf
+            wipe ws.PeerLeafFingerprintBuf
+            wipe ws.SfHashBuf
+            wipe ws.LocalQuicTpBuf
+            wipe ws.PeerQuicTpBuf
+            wipe ws.HsReasmBuf
+            wipe ws.WorkBuf
+            wipe ws.DecBuf
+            wipe ws.SigBuf
+            wipe ws.InputScratch146
+            wipe ws.KeyScratch
+            wipe ws.IvScratch
+            wipe ws.SecScratch
+            wipe ws.PendingAlertBuf
+            KeySchedule.zeroizeKeyScheduleScratchWith wipe ws.KsScratch
+            RecordLayer.zeroizeRecordScratchWith wipe ws.ReadRecScratch
+            RecordLayer.zeroizeRecordScratchWith wipe ws.WriteRecScratch
+
     let createKsWithWipe (conn: TlsConnection) (suite: TlsCipherSuite) : Result<KeyScheduleState, KeyScheduleError> =
+        match KeySchedule.createKeyScheduleWithScratch conn.KsScratch conn.Opts suite with
+        | Error e -> Error e
+        | Ok ks ->
+            KeySchedule.setKeyScheduleVolatileWipe ks conn.WipeBuf
+            Ok ks
+
+    let createFreshKsWithWipe (conn: TlsConnection) (suite: TlsCipherSuite) : Result<KeyScheduleState, KeyScheduleError> =
         match KeySchedule.createKeySchedule conn.Opts suite with
         | Error e -> Error e
         | Ok ks ->
             KeySchedule.setKeyScheduleVolatileWipe ks conn.WipeBuf
             Ok ks
 
-    let createRecWithWipe (conn: TlsConnection) (keyRo: ReadOnlyView<int>) (ivRo: ReadOnlyView<int>) : Result<RecordLayerState, RecordError> =
-        match RecordLayer.createRecordState conn.Opts conn.SelectedSuite keyRo ivRo with
+    let createReadRecWithWipe (conn: TlsConnection) (keyRo: ReadOnlyView<int>) (ivRo: ReadOnlyView<int>) : Result<RecordLayerState, RecordError> =
+        match RecordLayer.createRecordStateWithScratch conn.ReadRecScratch conn.Opts conn.SelectedSuite keyRo ivRo with
+        | Error e -> Error e
+        | Ok rs ->
+            RecordLayer.setRecordVolatileWipe rs conn.WipeBuf
+            Ok rs
+
+    let createWriteRecWithWipe (conn: TlsConnection) (keyRo: ReadOnlyView<int>) (ivRo: ReadOnlyView<int>) : Result<RecordLayerState, RecordError> =
+        match RecordLayer.createRecordStateWithScratch conn.WriteRecScratch conn.Opts conn.SelectedSuite keyRo ivRo with
         | Error e -> Error e
         | Ok rs ->
             RecordLayer.setRecordVolatileWipe rs conn.WipeBuf
@@ -1301,12 +1469,26 @@ module Handshake : gradeZero =
         conn.WipeBuf conn.SecScratch
         conn.WipeBuf conn.InputScratch146
 
+    let connOwnsWorkspace (conn: TlsConnection) : bool =
+        conn.WsGen = conn.Workspace.OwnerGen
+
     let retireConnection (conn: TlsConnection) : unit =
         conn.Phase <- PhaseRetired
         conn.ReadEncrypted <- false
         conn.WriteEncrypted <- false
         conn.KeyUpdateReplyPending <- false
         conn.HsReasmFilled <- 0
+        conn.SniLen <- 0
+        conn.AlpnLen <- 0
+        conn.AlpnWireLen <- 0
+        conn.CrCtxLen <- 0
+        conn.CrSigsLen <- 0
+        conn.ServerHrrCookieLen <- 0
+        conn.SessionIdLen <- 0
+        conn.HrrCookieEchoLen <- 0
+        conn.ExpectedClientCertCtxLen <- 0
+        conn.LocalQuicTpLen <- 0
+        conn.PeerQuicTpLen <- 0
         conn.HasPeerLeafKey <- false
         conn.PeerLeafPkLen <- 0
         conn.PeerLeafDerLen <- 0
@@ -1314,45 +1496,50 @@ module Handshake : gradeZero =
         conn.HasPeerLeafFingerprint <- false
         conn.HasClientTrustCtx <- false
         conn.SfHashLen <- 0
-        match conn.KeyScheduleOpt with
-        | Some ks -> KeySchedule.retireKeySchedule ks
-        | None -> ()
-        match conn.OfferedPskKsOpt with
-        | Some pks -> KeySchedule.retireKeySchedule pks
-        | None -> ()
-        match conn.TranscriptOpt with
-        | Some ts -> KeySchedule.retireTranscript ts
-        | None -> ()
-        match conn.ReadRecOpt with
-        | Some rr -> RecordLayer.retireRecordState rr
-        | None -> ()
-        match conn.WriteRecOpt with
-        | Some wr -> RecordLayer.retireRecordState wr
-        | None -> ()
-        match conn.ActiveClientKsSecOpt with
-        | Some ksSec -> HandshakeCodec.retireKeyShareSecret ksSec
-        | None -> ()
-        match conn.OfferedTicketOpt with
-        | Some t -> retirePskTicketWith conn.WipeBuf t
-        | None -> ()
-        if conn.HasReceivedTicket then
-            retirePskTicketWith conn.WipeBuf conn.ReceivedTicket
-            conn.HasReceivedTicket <- false
+        conn.Ch1Len <- 0
         conn.DroppedTicketLen <- 0
         conn.LastIssuedTicketSlot <- -1
         conn.LastIssuedTicketGen <- 0
-        conn.WipeBuf conn.HsReasmBuf
-        conn.WipeBuf conn.WorkBuf
-        conn.WipeBuf conn.DecBuf
-        conn.WipeBuf conn.SigBuf
-        conn.WipeBuf conn.SfHashBuf
-        conn.WipeBuf conn.PeerLeafPkBuf
-        conn.WipeBuf conn.PeerLeafDerBuf
-        conn.WipeBuf conn.PeerLeafFingerprintBuf
-        conn.WipeBuf conn.ClientTrustCtxDigest
-        conn.WipeBuf conn.Ch1Buf
-        conn.Ch1Len <- 0
-        zeroizeTransientSecrets conn
+        if connOwnsWorkspace conn then
+            match conn.KeyScheduleOpt with
+            | Some ks -> KeySchedule.retireKeySchedule ks
+            | None -> ()
+            match conn.OfferedPskKsOpt with
+            | Some pks -> KeySchedule.retireKeySchedule pks
+            | None -> ()
+            match conn.TranscriptOpt with
+            | Some ts -> KeySchedule.retireTranscript ts
+            | None -> ()
+            match conn.ReadRecOpt with
+            | Some rr -> RecordLayer.retireRecordState rr
+            | None -> ()
+            match conn.WriteRecOpt with
+            | Some wr -> RecordLayer.retireRecordState wr
+            | None -> ()
+            match conn.ActiveClientKsSecOpt with
+            | Some ksSec -> HandshakeCodec.retireKeyShareSecret ksSec
+            | None -> ()
+            match conn.OfferedTicketOpt with
+            | Some t -> retirePskTicketWith conn.WipeBuf t
+            | None -> ()
+            if conn.HasReceivedTicket then
+                retirePskTicketWith conn.WipeBuf conn.ReceivedTicket
+                conn.HasReceivedTicket <- false
+            conn.WipeBuf conn.HsReasmBuf
+            conn.WipeBuf conn.WorkBuf
+            conn.WipeBuf conn.DecBuf
+            conn.WipeBuf conn.SigBuf
+            conn.WipeBuf conn.SfHashBuf
+            conn.WipeBuf conn.PeerLeafPkBuf
+            conn.WipeBuf conn.PeerLeafDerBuf
+            conn.WipeBuf conn.PeerLeafFingerprintBuf
+            conn.WipeBuf conn.ClientTrustCtxDigest
+            conn.WipeBuf conn.Ch1Buf
+            conn.WipeBuf conn.SniBuf
+            conn.WipeBuf conn.AlpnBuf
+            conn.WipeBuf conn.AlpnWireBuf
+            zeroizeTransientSecrets conn
+            conn.Workspace.InUse <- false
 
     let retireConnectionWith (wipe: int array -> unit) (conn: TlsConnection) : unit =
         conn.Phase <- PhaseRetired
@@ -1360,6 +1547,17 @@ module Handshake : gradeZero =
         conn.WriteEncrypted <- false
         conn.KeyUpdateReplyPending <- false
         conn.HsReasmFilled <- 0
+        conn.SniLen <- 0
+        conn.AlpnLen <- 0
+        conn.AlpnWireLen <- 0
+        conn.CrCtxLen <- 0
+        conn.CrSigsLen <- 0
+        conn.ServerHrrCookieLen <- 0
+        conn.SessionIdLen <- 0
+        conn.HrrCookieEchoLen <- 0
+        conn.ExpectedClientCertCtxLen <- 0
+        conn.LocalQuicTpLen <- 0
+        conn.PeerQuicTpLen <- 0
         conn.HasPeerLeafKey <- false
         conn.PeerLeafPkLen <- 0
         conn.PeerLeafDerLen <- 0
@@ -1367,48 +1565,51 @@ module Handshake : gradeZero =
         conn.HasPeerLeafFingerprint <- false
         conn.HasClientTrustCtx <- false
         conn.SfHashLen <- 0
-        match conn.KeyScheduleOpt with
-        | Some ks -> KeySchedule.retireKeyScheduleWith wipe ks
-        | None -> ()
-        match conn.OfferedPskKsOpt with
-        | Some pks -> KeySchedule.retireKeyScheduleWith wipe pks
-        | None -> ()
-        match conn.TranscriptOpt with
-        | Some ts -> KeySchedule.retireTranscript ts
-        | None -> ()
-        match conn.ReadRecOpt with
-        | Some rr -> RecordLayer.retireRecordStateWith wipe rr
-        | None -> ()
-        match conn.WriteRecOpt with
-        | Some wr -> RecordLayer.retireRecordStateWith wipe wr
-        | None -> ()
-        match conn.ActiveClientKsSecOpt with
-        | Some ksSec -> HandshakeCodec.retireKeyShareSecretWith wipe ksSec
-        | None -> ()
-        match conn.OfferedTicketOpt with
-        | Some t -> retirePskTicketWith wipe t
-        | None -> ()
-        if conn.HasReceivedTicket then
-            retirePskTicketWith wipe conn.ReceivedTicket
-            conn.HasReceivedTicket <- false
+        conn.Ch1Len <- 0
         conn.DroppedTicketLen <- 0
         conn.LastIssuedTicketSlot <- -1
         conn.LastIssuedTicketGen <- 0
-        wipe conn.HsReasmBuf
-        wipe conn.WorkBuf
-        wipe conn.DecBuf
-        wipe conn.SigBuf
-        wipe conn.SfHashBuf
-        wipe conn.PeerLeafPkBuf
-        wipe conn.PeerLeafDerBuf
-        wipe conn.PeerLeafFingerprintBuf
-        wipe conn.ClientTrustCtxDigest
-        wipe conn.Ch1Buf
-        conn.Ch1Len <- 0
-        wipe conn.KeyScratch
-        wipe conn.IvScratch
-        wipe conn.SecScratch
-        wipe conn.InputScratch146
+        if connOwnsWorkspace conn then
+            match conn.KeyScheduleOpt with
+            | Some ks -> KeySchedule.retireKeyScheduleWith wipe ks
+            | None -> ()
+            match conn.OfferedPskKsOpt with
+            | Some pks -> KeySchedule.retireKeyScheduleWith wipe pks
+            | None -> ()
+            match conn.TranscriptOpt with
+            | Some ts -> KeySchedule.retireTranscript ts
+            | None -> ()
+            match conn.ReadRecOpt with
+            | Some rr -> RecordLayer.retireRecordStateWith wipe rr
+            | None -> ()
+            match conn.WriteRecOpt with
+            | Some wr -> RecordLayer.retireRecordStateWith wipe wr
+            | None -> ()
+            match conn.ActiveClientKsSecOpt with
+            | Some ksSec -> HandshakeCodec.retireKeyShareSecretWith wipe ksSec
+            | None -> ()
+            match conn.OfferedTicketOpt with
+            | Some t -> retirePskTicketWith wipe t
+            | None -> ()
+            if conn.HasReceivedTicket then
+                retirePskTicketWith wipe conn.ReceivedTicket
+                conn.HasReceivedTicket <- false
+            wipe conn.HsReasmBuf
+            wipe conn.WorkBuf
+            wipe conn.DecBuf
+            wipe conn.SigBuf
+            wipe conn.SfHashBuf
+            wipe conn.PeerLeafPkBuf
+            wipe conn.PeerLeafDerBuf
+            wipe conn.PeerLeafFingerprintBuf
+            wipe conn.ClientTrustCtxDigest
+            wipe conn.Ch1Buf
+            wipe conn.KeyScratch
+            wipe conn.IvScratch
+            wipe conn.SecScratch
+            wipe conn.InputScratch146
+            conn.Workspace.InUse <- false
+            zeroizeConnectionWorkspaceWith wipe conn.Workspace
 
     let failWithAlert (conn: TlsConnection) (err: HandshakeError) : Result<'a, HandshakeError> =
         let alertDesc = hsAutomatonAlertCode err
@@ -1556,31 +1757,31 @@ module Handshake : gradeZero =
                         Error (HsKeyScheduleErr ke)
 
     let connCopyAlpnInto (conn: TlsConnection) (outBuf: View<int>) : Result<int, HandshakeError> =
-        if not conn.AlpnMatched || conn.AlpnLen <= 0 then Ok 0
+        if not (connOwnsWorkspace conn) || not conn.AlpnMatched || conn.AlpnLen <= 0 then Ok 0
         elif View.length outBuf < conn.AlpnLen then Error HsOutputBufferTooSmall
         else
             copyArrRangeToView conn.AlpnBuf 0 outBuf 0 conn.AlpnLen
             Ok conn.AlpnLen
 
     let connCopySniInto (conn: TlsConnection) (outBuf: View<int>) : Result<int, HandshakeError> =
-        if conn.SniLen <= 0 then Ok 0
+        if not (connOwnsWorkspace conn) || conn.SniLen <= 0 then Ok 0
         elif View.length outBuf < conn.SniLen then Error HsOutputBufferTooSmall
         else
             copyArrRangeToView conn.SniBuf 0 outBuf 0 conn.SniLen
             Ok conn.SniLen
 
     let connCopyPeerLeafDerInto (conn: TlsConnection) (outBuf: View<int>) : Result<int, HandshakeError> =
-        if conn.PeerLeafDerLen <= 0 then Ok 0
+        if not (connOwnsWorkspace conn) || conn.PeerLeafDerLen <= 0 then Ok 0
         elif View.length outBuf < conn.PeerLeafDerLen then Error HsOutputBufferTooSmall
         else
             copyArrRangeToView conn.PeerLeafDerBuf 0 outBuf 0 conn.PeerLeafDerLen
             Ok conn.PeerLeafDerLen
 
     let connHasPeerLeafFingerprint (conn: TlsConnection) : bool =
-        conn.PeerCertValidated && conn.HasPeerLeafFingerprint
+        connOwnsWorkspace conn && conn.PeerCertValidated && conn.HasPeerLeafFingerprint
 
     let connCopyPeerLeafFingerprintInto (conn: TlsConnection) (outBuf: View<int>) : Result<int, HandshakeError> =
-        if not (conn.PeerCertValidated && conn.HasPeerLeafFingerprint) then Ok 0
+        if not (connOwnsWorkspace conn) || not (conn.PeerCertValidated && conn.HasPeerLeafFingerprint) then Ok 0
         elif View.length outBuf < MAX_HASH_LEN then Error HsOutputBufferTooSmall
         else
             copyArrRangeToView conn.PeerLeafFingerprintBuf 0 outBuf 0 MAX_HASH_LEN
@@ -1606,7 +1807,7 @@ module Handshake : gradeZero =
         && arrayAllZero conn.ClientTrustCtxDigest
 
     let popPendingAlertRecordInto (conn: TlsConnection) (outRecord: View<int>) : Result<int, HandshakeError> =
-        if conn.PendingAlertLen <= 0 then
+        if not (connOwnsWorkspace conn) || conn.PendingAlertLen <= 0 then
             Error HsUnexpectedMessage
         elif View.length outRecord < conn.PendingAlertLen then
             Error HsOutputBufferTooSmall
@@ -1622,6 +1823,7 @@ module Handshake : gradeZero =
     // =========================================================================
 
     let allocateBlankConnection
+        (ws: TlsConnWorkspace)
         (role: TlsRole)
         (isQuic: bool)
         (opts: PolicyOptions)
@@ -1630,6 +1832,10 @@ module Handshake : gradeZero =
         (clientAuthPol: ClientAuthPolicy)
         (ackSni: bool)
         (ticketStoreOpt: option<ServerTicketStore>) : TlsConnection =
+        zeroizeConnectionWorkspaceWith defaultConnWipe ws
+        ws.OwnerGen <- ws.OwnerGen + 1
+        ws.InUse <- true
+        let wsGen = ws.OwnerGen
         {
             Role = role
             IsQuic = isQuic
@@ -1650,32 +1856,32 @@ module Handshake : gradeZero =
             KeyUpdateReplyPending = false
             KeyUpdateReplyCount = 0
             CurrentTimeMs = -1
-            PeerSigAlgs = Array.zeroCreate 256
+            PeerSigAlgs = ws.PeerSigAlgs
             PeerSigAlgsLen = 0
-            OfferSuites = Array.zeroCreate MAX_SUITE_OFFER
+            OfferSuites = ws.OfferSuites
             OfferSuitesLen = 0
-            OfferGroups = Array.zeroCreate MAX_GROUP_OFFER
+            OfferGroups = ws.OfferGroups
             OfferGroupsLen = 0
-            OfferSigs = Array.zeroCreate MAX_SIG_OFFER
+            OfferSigs = ws.OfferSigs
             OfferSigsLen = 0
             ActiveKsGroup = Tls13.groupX25519MlKem768
-            SniBuf = Array.zeroCreate MAX_SNI_LEN
+            SniBuf = ws.SniBuf
             SniLen = 0
-            AlpnBuf = Array.zeroCreate MAX_ALPN_LEN
+            AlpnBuf = ws.AlpnBuf
             AlpnLen = 0
-            AlpnWireBuf = Array.zeroCreate 1024
+            AlpnWireBuf = ws.AlpnWireBuf
             AlpnWireLen = 0
             AckSni = ackSni
             PeerAuthOpt = peerAuthOpt
             LocalId = localId
             ClientAuthPol = clientAuthPol
             HasClientTrustCtx = false
-            ClientTrustCtxDigest = Array.zeroCreate MAX_HASH_LEN
-            CrCtxBuf = Array.zeroCreate 255
+            ClientTrustCtxDigest = ws.ClientTrustCtxDigest
+            CrCtxBuf = ws.CrCtxBuf
             CrCtxLen = 0
-            CrSigs = Array.zeroCreate MAX_SIG_OFFER
+            CrSigs = ws.CrSigs
             CrSigsLen = 0
-            ServerHrrCookieBuf = Array.zeroCreate MAX_COOKIE_LEN
+            ServerHrrCookieBuf = ws.ServerHrrCookieBuf
             ServerHrrCookieLen = 0
             TicketStoreOpt = ticketStoreOpt
             OfferedTicketOpt = None
@@ -1685,14 +1891,14 @@ module Handshake : gradeZero =
             DroppedTicketLen = 0
             LastIssuedTicketSlot = -1
             LastIssuedTicketGen = 0
-            ClientRandBuf = Array.zeroCreate 32
-            SessionIdBuf = Array.zeroCreate 32
+            ClientRandBuf = ws.ClientRandBuf
+            SessionIdBuf = ws.SessionIdBuf
             SessionIdLen = 0
-            Ch1Buf = Array.zeroCreate 69632
+            Ch1Buf = ws.Ch1Buf
             Ch1Len = 0
-            HrrCookieEchoBuf = Array.zeroCreate MAX_COOKIE_LEN
+            HrrCookieEchoBuf = ws.HrrCookieEchoBuf
             HrrCookieEchoLen = 0
-            ExpectedClientCertCtxBuf = Array.zeroCreate 255
+            ExpectedClientCertCtxBuf = ws.ExpectedClientCertCtxBuf
             ExpectedClientCertCtxLen = 0
             ClientRequestedCert = false
             KeyScheduleOpt = None
@@ -1703,30 +1909,35 @@ module Handshake : gradeZero =
             ActiveClientKsSecOpt = None
             PeerLeafAlg = AlgMlDsa65
             HasPeerLeafKey = false
-            PeerLeafPkBuf = Array.zeroCreate MAX_PK_LEN
+            PeerLeafPkBuf = ws.PeerLeafPkBuf
             PeerLeafPkLen = 0
-            PeerLeafDerBuf = Array.zeroCreate MAX_PEER_CERT_DER
+            PeerLeafDerBuf = ws.PeerLeafDerBuf
             PeerLeafDerLen = 0
             HasPeerLeafFingerprint = false
-            PeerLeafFingerprintBuf = Array.zeroCreate MAX_HASH_LEN
-            SfHashBuf = Array.zeroCreate MAX_HASH_LEN
+            PeerLeafFingerprintBuf = ws.PeerLeafFingerprintBuf
+            SfHashBuf = ws.SfHashBuf
             SfHashLen = 0
-            LocalQuicTpBuf = Array.zeroCreate MAX_QUIC_TP_LEN
+            LocalQuicTpBuf = ws.LocalQuicTpBuf
             LocalQuicTpLen = 0
-            PeerQuicTpBuf = Array.zeroCreate MAX_QUIC_TP_LEN
+            PeerQuicTpBuf = ws.PeerQuicTpBuf
             PeerQuicTpLen = 0
             HasPeerQuicTp = false
-            HsReasmBuf = Array.zeroCreate MAX_REASM_BYTES
+            HsReasmBuf = ws.HsReasmBuf
             HsReasmFilled = 0
-            WorkBuf = Array.zeroCreate MAX_WORK_BYTES
-            DecBuf = Array.zeroCreate MAX_WORK_BYTES
-            SigBuf = Array.zeroCreate MAX_SIG_LEN
-            InputScratch146 = Array.zeroCreate 146
-            KeyScratch = Array.zeroCreate 32
-            IvScratch = Array.zeroCreate 12
-            SecScratch = Array.zeroCreate 64
-            PendingAlertBuf = Array.zeroCreate 128
+            WorkBuf = ws.WorkBuf
+            DecBuf = ws.DecBuf
+            SigBuf = ws.SigBuf
+            InputScratch146 = ws.InputScratch146
+            KeyScratch = ws.KeyScratch
+            IvScratch = ws.IvScratch
+            SecScratch = ws.SecScratch
+            PendingAlertBuf = ws.PendingAlertBuf
             PendingAlertLen = 0
+            KsScratch = ws.KsScratch
+            ReadRecScratch = ws.ReadRecScratch
+            WriteRecScratch = ws.WriteRecScratch
+            Workspace = ws
+            WsGen = wsGen
             TerminalError = None
             TerminalAlertCode = 0
             WipeBuf = defaultConnWipe
@@ -1781,7 +1992,8 @@ module Handshake : gradeZero =
                 Ok (AuthPlantsLandmark (trustSt, budget, suite, lidSnap, landmarkId, entryIdx, prSnap))
             | _ -> Error HsInvalidConfig
 
-    let createClientConnection
+    let createClientConnectionWithWorkspace
+        (ws: TlsConnWorkspace)
         (opts: PolicyOptions)
         (isQuic: bool)
         (cipherSuites: ReadOnlyView<int>)
@@ -1798,7 +2010,9 @@ module Handshake : gradeZero =
         let sigLen = View.length signatureAlgorithms
         let sniLen = View.length sniHost
         let alpnLen = View.length alpnProtocol
-        if csLen <= 0 || csLen > MAX_SUITE_OFFER || grpLen <= 0 || grpLen > MAX_GROUP_OFFER
+        if ws.InUse then
+            Error HsInvalidConfig
+        elif csLen <= 0 || csLen > MAX_SUITE_OFFER || grpLen <= 0 || grpLen > MAX_GROUP_OFFER
            || sigLen <= 0 || sigLen > MAX_SIG_OFFER || sniLen > MAX_SNI_LEN || alpnLen > MAX_ALPN_LEN then
             Error HsInvalidConfig
         elif not (Octets.allOctetsValid sniHost) || not (Octets.allOctetsValid alpnProtocol) || not (isValidPeerAuthMode peerAuth) then
@@ -1835,15 +2049,15 @@ module Handshake : gradeZero =
                 if not ksInGroups then
                     Error HsInvalidConfig
                 else
-                    let baseConn = allocateBlankConnection TlsClient isQuic opts (Some peerAuth) clientIdentity ClientAuthNone false None
+                    let baseConn = allocateBlankConnection ws TlsClient isQuic opts (Some peerAuth) clientIdentity ClientAuthNone false None
                     let mutable ci = 0
-                    while ci < csLen do baseConn.OfferSuites.[ci] <- suitesArr.[ci]; ci <- ci + 1
+                    while 0 <= ci && ci < csLen && ci < baseConn.OfferSuites.Length && ci < suitesArr.Length do baseConn.OfferSuites.[ci] <- suitesArr.[ci]; ci <- ci + 1
                     baseConn.OfferSuitesLen <- csLen
                     ci <- 0
-                    while ci < grpLen do baseConn.OfferGroups.[ci] <- groupsArr.[ci]; ci <- ci + 1
+                    while 0 <= ci && ci < grpLen && ci < baseConn.OfferGroups.Length && ci < groupsArr.Length do baseConn.OfferGroups.[ci] <- groupsArr.[ci]; ci <- ci + 1
                     baseConn.OfferGroupsLen <- grpLen
                     ci <- 0
-                    while ci < sigLen do baseConn.OfferSigs.[ci] <- sigsArr.[ci]; ci <- ci + 1
+                    while 0 <= ci && ci < sigLen && ci < baseConn.OfferSigs.Length && ci < sigsArr.Length do baseConn.OfferSigs.[ci] <- sigsArr.[ci]; ci <- ci + 1
                     baseConn.OfferSigsLen <- sigLen
                     baseConn.ActiveKsGroup <- initialKeyShareGroup
                     copyRoToArr sniHost baseConn.SniBuf sniLen
@@ -1853,7 +2067,22 @@ module Handshake : gradeZero =
                     baseConn.OfferedTicketOpt <- resumptionTicketOpt
                     Ok baseConn
 
-    let createServerConnection
+    let createClientConnection
+        (opts: PolicyOptions)
+        (isQuic: bool)
+        (cipherSuites: ReadOnlyView<int>)
+        (supportedGroups: ReadOnlyView<int>)
+        (signatureAlgorithms: ReadOnlyView<int>)
+        (initialKeyShareGroup: int)
+        (sniHost: ReadOnlyView<int>)
+        (alpnProtocol: ReadOnlyView<int>)
+        (peerAuth: PeerAuthMode)
+        (clientIdentity: LocalIdentity)
+        (resumptionTicketOpt: option<PskResumptionTicket>) : Result<TlsConnection, HandshakeError> =
+        createClientConnectionWithWorkspace (createConnectionWorkspace ()) opts isQuic cipherSuites supportedGroups signatureAlgorithms initialKeyShareGroup sniHost alpnProtocol peerAuth clientIdentity resumptionTicketOpt
+
+    let createServerConnectionWithWorkspace
+        (ws: TlsConnWorkspace)
         (opts: PolicyOptions)
         (isQuic: bool)
         (alpnProtocol: ReadOnlyView<int>)
@@ -1871,7 +2100,9 @@ module Handshake : gradeZero =
         let ckLen = View.length hrrCookie
         let hasServerId = match serverIdentity with | NoIdentity -> false | _ -> true
         let needClientAuth = match clientAuthPolicy with | ClientAuthNone -> false | _ -> true
-        if not hasServerId || alpnLen > MAX_ALPN_LEN || crCtxLen <> 0 || crSigsLen > MAX_SIG_OFFER || ckLen > MAX_COOKIE_LEN then
+        if ws.InUse then
+            Error HsInvalidConfig
+        elif not hasServerId || alpnLen > MAX_ALPN_LEN || crCtxLen <> 0 || crSigsLen > MAX_SIG_OFFER || ckLen > MAX_COOKIE_LEN then
             Error HsInvalidConfig
         elif needClientAuth && (crSigsLen <= 0 || (match clientPeerAuthOpt with | None -> true | Some m -> not (isValidPeerAuthMode m))) then
             Error HsInvalidConfig
@@ -1888,7 +2119,7 @@ module Handshake : gradeZero =
             match snappedRes with
             | Error e -> Error e
             | Ok snappedPeerAuthOpt ->
-                let baseConn = allocateBlankConnection TlsServer isQuic opts snappedPeerAuthOpt serverIdentity clientAuthPolicy ackServerName ticketStoreOpt
+                let baseConn = allocateBlankConnection ws TlsServer isQuic opts snappedPeerAuthOpt serverIdentity clientAuthPolicy ackServerName ticketStoreOpt
                 copyRoToArr alpnProtocol baseConn.AlpnBuf alpnLen
                 baseConn.AlpnLen <- alpnLen
                 copyRoToArr clientCertRequestContext baseConn.CrCtxBuf crCtxLen
@@ -1896,7 +2127,7 @@ module Handshake : gradeZero =
                 copyRoToArr hrrCookie baseConn.ServerHrrCookieBuf ckLen
                 baseConn.ServerHrrCookieLen <- ckLen
                 let mutable i = 0
-                while i < crSigsLen do
+                while 0 <= i && i < crSigsLen && i < baseConn.CrSigs.Length && i < View.length clientSigAlgs do
                     baseConn.CrSigs.[i] <- clientSigAlgs.[i]
                     i <- i + 1
                 baseConn.CrSigsLen <- crSigsLen
@@ -1905,12 +2136,28 @@ module Handshake : gradeZero =
                     | None -> Error HsInvalidConfig
                     | Some pa ->
                         match computeClientTrustCtxDigestInto opts clientSigAlgs pa baseConn.WorkBuf baseConn.ClientTrustCtxDigest with
-                        | Error e -> Error e
+                        | Error e ->
+                            retireConnection baseConn
+                            Error e
                         | Ok () ->
                             baseConn.HasClientTrustCtx <- true
                             Ok baseConn
                 else
                     Ok baseConn
+
+    let createServerConnection
+        (opts: PolicyOptions)
+        (isQuic: bool)
+        (alpnProtocol: ReadOnlyView<int>)
+        (ackServerName: bool)
+        (serverIdentity: LocalIdentity)
+        (clientAuthPolicy: ClientAuthPolicy)
+        (clientCertRequestContext: ReadOnlyView<int>)
+        (clientSigAlgs: ReadOnlyView<int>)
+        (clientPeerAuthOpt: option<PeerAuthMode>)
+        (hrrCookie: ReadOnlyView<int>)
+        (ticketStoreOpt: option<ServerTicketStore>) : Result<TlsConnection, HandshakeError> =
+        createServerConnectionWithWorkspace (createConnectionWorkspace ()) opts isQuic alpnProtocol ackServerName serverIdentity clientAuthPolicy clientCertRequestContext clientSigAlgs clientPeerAuthOpt hrrCookie ticketStoreOpt
 
     // =========================================================================
     // Internal Helpers: Traffic Key Installation, Framing, Signing, Peer Auth
@@ -2026,7 +2273,7 @@ module Handshake : gradeZero =
             | Ok () ->
                 match conn.ReadRecOpt with
                 | None ->
-                    match createRecWithWipe conn keyRo ivRo with
+                    match createReadRecWithWipe conn keyRo ivRo with
                     | Error re -> Error (HsRecordErr re)
                     | Ok rr ->
                         conn.ReadRecOpt <- Some rr
@@ -2050,7 +2297,7 @@ module Handshake : gradeZero =
                 | Ok () ->
                     match conn.WriteRecOpt with
                     | None ->
-                        match createRecWithWipe conn keyRo ivRo with
+                        match createWriteRecWithWipe conn keyRo ivRo with
                         | Error re -> Error (HsRecordErr re)
                         | Ok wr ->
                             conn.WriteRecOpt <- Some wr
@@ -2465,7 +2712,7 @@ module Handshake : gradeZero =
                             t.Consumed <- true
                             conn.WipeBuf t.ResumptionPsk
                         else
-                            match createKsWithWipe conn t.Suite with
+                            match createFreshKsWithWipe conn t.Suite with
                             | Error ke ->
                                 pskErr <- true
                                 pskErrVal <- HsKeyScheduleErr ke
