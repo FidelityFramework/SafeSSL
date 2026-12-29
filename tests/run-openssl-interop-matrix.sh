@@ -186,17 +186,24 @@ ch_has_psk_ext() {
                 p += 4
                 if (p + el > extend) break
                 if (et == 41 && el >= 4) {
+                    ext_end = p + el
                     ilen = b[p]*256 + b[p+1]
-                    idlen = b[p+2]*256 + b[p+3]
-                    if (ilen > 0 && idlen > 0 && p + 4 + idlen <= extend) {
-                        idhex = ""
-                        for (i = 0; i < idlen; i++) idhex = idhex sprintf("%02x", b[p + 4 + i])
-                        found = 1
+                    ident_end = p + 2 + ilen
+                    if (ilen >= 7 && ident_end <= ext_end) {
+                        idlen = b[p+2]*256 + b[p+3]
+                        if (idlen > 0 && p + 4 + idlen + 4 <= ident_end && ident_end + 2 <= ext_end) {
+                            blen = b[ident_end]*256 + b[ident_end+1]
+                            if (blen >= 33 && ident_end + 2 + blen == ext_end) {
+                                idhex = ""
+                                for (i = 0; i < idlen; i++) idhex = idhex sprintf("%02x", b[p + 4 + i])
+                                found = 1
+                            }
+                        }
                     }
                 }
                 p += el
             }
-            if (found) { printf "PSK_EXT=1 IDENT_LEN=%d IDENT_HEX=%s\n", ilen, idhex; exit 0 }
+            if (found) { printf "PSK_EXT=1 IDENT_VEC_LEN=%d IDENT_LEN=%d IDENT_HEX=%s\n", ilen, idlen, idhex; exit 0 }
             print "PSK_EXT=0 REASON=missing_ext_41"; exit 1
         }
     ' "$msg_log"
@@ -309,7 +316,11 @@ cc -std=c11 -Wall -Wextra -Werror -g -O1 -fsanitize=address,leak -I"$ROOT_DIR/in
     "$ROOT_DIR/tests/cabi_libssl_mtls_resumption_server.c" \
     -L"$BUILD_DIR" -Wl,-rpath,"$BUILD_DIR" -lssl -lcrypto -lpthread \
     -o "$WORK/mtls_srv_lsan"
-check "1" "cabi_libssl_mtls_resumption_server.c compiled cleanly (-std=c11 -Wall -Wextra -Werror, normal + ASan/LSan)"
+cc -std=c11 -Wall -Wextra -Werror -O2 \
+    "$ROOT_DIR/tests/ossl_b4_peer_helper.c" \
+    -lssl -lcrypto \
+    -o "$WORK/ossl_b4_helper"
+check "1" "cabi_libssl_mtls_resumption_server.c (normal + ASan/LSan) and ossl_b4_peer_helper.c compiled cleanly (-std=c11 -Wall -Wextra -Werror)"
 
 echo "=== 3. Bidirectional CLI Matrix: Groups (X25519MLKEM768, MLKEM768, MLKEM1024) ==="
 for GRP in X25519MLKEM768 MLKEM768 MLKEM1024; do
@@ -475,7 +486,7 @@ kill "$SPID" 2>/dev/null || true
 wait "$SPID" 2>/dev/null || true
 set -e
 KU_NEG_CNT="$(grep -c 'KeyUpdate' "$WORK/ossl_ku_neg.log" || true)"
-check "$([[ "$CRC" -ne 0 && "$KU_NEG_CNT" -eq 1 ]] && grep -q "no peer KeyUpdate response received" "$WORK/sc_ku_neg.err" && ! grep -q "KEY_UPDATE_COMPLETED=1" "$WORK/sc_ku_neg.out" && echo 1 || echo 0)" \
+check "$([[ "$CRC" -eq 1 && "$KU_NEG_CNT" -eq 1 ]] && grep -q "no peer KeyUpdate response received" "$WORK/sc_ku_neg.err" && ! grep -q "KEY_UPDATE_COMPLETED=1" "$WORK/sc_ku_neg.out" && echo 1 || echo 0)" \
     "KeyUpdate negative (fail-closed): safrssl s_client -keyupdate (no -send) rejects missing peer reply (rc=$CRC, msg_count=$KU_NEG_CNT)"
 
 # KeyUpdate: openssl s_client (K command) -> safrssl s_server (do NOT pass -ign_eof, which disables interactive K)
@@ -671,7 +682,10 @@ run_libssl_controls() {
     check "$([[ "$RC1" -eq 0 && "$RC2" -eq 0 && "$SRC" -eq 0 ]] && grep -q "Reused, TLSv1.3" "$WORK/ls_${ltag}_pos2.out" && grep -q "LIBSSL_RES_OK" "$WORK/ls_${ltag}_pos1.out" && grep -q "LIBSSL_RES_OK" "$WORK/ls_${ltag}_pos2.out" && grep -q "CONN idx=0 ok=1 err=0" "$WORK/ls_${ltag}_pos.log" && grep -q "CONN idx=1 ok=1 err=0" "$WORK/ls_${ltag}_pos.log" && ! grep -q "LeakSanitizer" "$WORK/ls_${ltag}_pos.log" && echo 1 || echo 0)" \
         "[$ltag] 9a. libssl.so.3 positive TLS 1.3 ticket resumption (Reused, both ok=1 err=0, src=$SRC)"
 
-    # 9b. Positive mTLS ticket resumption on libssl.so.3
+    # 9b. Positive mTLS ticket resumption on libssl.so.3 (incl. restored leaf DER check on resumed conn2)
+    local CLI65_DER_LEN CLI65_DER_SHA256
+    CLI65_DER_LEN="$("$OSSL_BIN" x509 -in "$WORK/cli_mldsa65.pem" -outform DER | wc -c)"
+    CLI65_DER_SHA256="$("$OSSL_BIN" x509 -in "$WORK/cli_mldsa65.pem" -outform DER | sha256sum | awk '{print $1}')"
     launch_srv "$WORK/ls_${ltag}_mtls.log" --serve 0 "$WORK/srv_mldsa65.pem" "$WORK/srv_mldsa65.key" "$WORK/ca_mldsa65.pem" req 0 2 $'LIBSSL_MTLS_RES_OK\n'
     SPID="$LAST_SPID"
     PORT="$(wait_port_from_log "$WORK/ls_${ltag}_mtls.log" '^READY port=')"
@@ -689,8 +703,8 @@ run_libssl_controls() {
     RC2=$?
     wait "$SPID" 2>/dev/null; SRC=$?; drop_pid "$SPID"
     set -e
-    check "$([[ "$RC1" -eq 0 && "$RC2" -eq 0 && "$SRC" -eq 0 ]] && grep -q "Reused, TLSv1.3" "$WORK/ls_${ltag}_mtls2.out" && grep -q "LIBSSL_MTLS_RES_OK" "$WORK/ls_${ltag}_mtls1.out" && grep -q "LIBSSL_MTLS_RES_OK" "$WORK/ls_${ltag}_mtls2.out" && grep -q "CONN idx=0 ok=1 err=0" "$WORK/ls_${ltag}_mtls.log" && grep -q "CONN idx=1 ok=1 err=0" "$WORK/ls_${ltag}_mtls.log" && ! grep -q "LeakSanitizer" "$WORK/ls_${ltag}_mtls.log" && echo 1 || echo 0)" \
-        "[$ltag] 9b. libssl.so.3 positive mTLS ticket resumption (Reused, both ok=1 err=0, src=$SRC)"
+    check "$([[ "$RC1" -eq 0 && "$RC2" -eq 0 && "$SRC" -eq 0 ]] && grep -q "Reused, TLSv1.3" "$WORK/ls_${ltag}_mtls2.out" && grep -q "LIBSSL_MTLS_RES_OK" "$WORK/ls_${ltag}_mtls1.out" && grep -q "LIBSSL_MTLS_RES_OK" "$WORK/ls_${ltag}_mtls2.out" && grep -q "CONN idx=0 ok=1 err=0 .* peer_cert=1 alert=0x0 peer_der_len=${CLI65_DER_LEN} peer_sha256=${CLI65_DER_SHA256}" "$WORK/ls_${ltag}_mtls.log" && grep -q "CONN idx=1 ok=1 err=0 .* peer_cert=1 alert=0x0 peer_der_len=${CLI65_DER_LEN} peer_sha256=${CLI65_DER_SHA256}" "$WORK/ls_${ltag}_mtls.log" && ! grep -q "LeakSanitizer" "$WORK/ls_${ltag}_mtls.log" && echo 1 || echo 0)" \
+        "[$ltag] 9b. libssl.so.3 positive mTLS ticket resumption (Reused, both ok=1 err=0, leaf DER sha256=${CLI65_DER_SHA256:0:12}.., src=$SRC)"
 
     # 9c. SSL_OP_NO_TICKET negative control (0 tickets issued, empty session file, valid app reply)
     launch_srv "$WORK/ls_${ltag}_notick.log" --serve 0 "$WORK/srv_mldsa65.pem" "$WORK/srv_mldsa65.key" "-" none 1 1 $'LIBSSL_NOTICK_OK\n'
@@ -708,6 +722,30 @@ run_libssl_controls() {
     [[ -f "$WORK/ls_${ltag}_notick.sess" ]] && SESS_SZ="$(wc -c < "$WORK/ls_${ltag}_notick.sess")"
     check "$([[ "$RC1" -eq 0 && "$SRC" -eq 0 && "$SESS_SZ" -eq 0 ]] && grep -q "LIBSSL_NOTICK_OK" "$WORK/ls_${ltag}_notick1.out" && grep -q "CONN idx=0 ok=1 err=0" "$WORK/ls_${ltag}_notick.log" && ! grep -q "LeakSanitizer" "$WORK/ls_${ltag}_notick.log" && echo 1 || echo 0)" \
         "[$ltag] 9c. SSL_OP_NO_TICKET negative control (0 tickets issued, sess_bytes=$SESS_SZ, app_ok, src=$SRC)"
+
+    # 9c2. Independent SSL_OP_NO_TICKET store-guard control: conn1 issues ticket, then SSL_OP_NO_TICKET set before conn2
+    launch_srv "$WORK/ls_${ltag}_notick_res.log" --serve-no-ticket-resume 0 "$WORK/srv_mldsa65.pem" "$WORK/srv_mldsa65.key" $'LIBSSL_NOTICK_RES_OK\n'
+    SPID="$LAST_SPID"
+    PORT="$(wait_port_from_log "$WORK/ls_${ltag}_notick_res.log" '^READY port=')"
+    rm -f "$WORK/ls_${ltag}_notick_res1.sess" "$WORK/ls_${ltag}_notick_res2.sess"
+    set +e
+    printf 'NR1\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
+        -CAfile "$WORK/ca_mldsa65.pem" -tls1_3 -groups X25519MLKEM768 -msg -sess_out "$WORK/ls_${ltag}_notick_res1.sess" \
+        -verify_return_error -ign_eof > "$WORK/ls_${ltag}_notick_res1.out" 2>&1
+    RC1=$?
+    printf 'NR2\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
+        -CAfile "$WORK/ca_mldsa65.pem" -tls1_3 -groups X25519MLKEM768 -msg -sess_in "$WORK/ls_${ltag}_notick_res1.sess" -sess_out "$WORK/ls_${ltag}_notick_res2.sess" \
+        -verify_return_error -ign_eof > "$WORK/ls_${ltag}_notick_res2.out" 2>&1
+    RC2=$?
+    wait "$SPID" 2>/dev/null; SRC=$?; drop_pid "$SPID"
+    set -e
+    local WNT_TID WNT_PSK WNT_OFFER SESS2_SZ=0
+    WNT_TID="$(nst_ticket_identity_hex "$WORK/ls_${ltag}_notick_res1.out" || true)"
+    WNT_PSK="$(ch_has_psk_ext "$WORK/ls_${ltag}_notick_res2.out" || true)"
+    WNT_OFFER="$(echo "$WNT_PSK" | sed -n 's/.*IDENT_HEX=\([0-9a-f]*\).*/\1/p')"
+    [[ -f "$WORK/ls_${ltag}_notick_res2.sess" ]] && SESS2_SZ="$(wc -c < "$WORK/ls_${ltag}_notick_res2.sess")"
+    check "$([[ "$RC1" -eq 0 && "$RC2" -eq 0 && "$SRC" -eq 0 && "$SESS2_SZ" -eq 0 ]] && [[ -n "$WNT_TID" && "$WNT_TID" == "$WNT_OFFER" ]] && grep -q "New, TLSv1.3" "$WORK/ls_${ltag}_notick_res2.out" && ! grep -q "Reused, TLSv1.3" "$WORK/ls_${ltag}_notick_res2.out" && grep -q "CONN idx=1 ok=1 err=0" "$WORK/ls_${ltag}_notick_res.log" && ! grep -q "LeakSanitizer" "$WORK/ls_${ltag}_notick_res.log" && echo 1 || echo 0)" \
+        "[$ltag] 9c2. SSL_OP_NO_TICKET store-guard control (exact offered PSK declined, New TLSv1.3, sess2_bytes=$SESS2_SZ, src=$SRC)"
 
     # 9d. WolfSSL Control 1: client sends rogue leaf + untrusted rogue CA in chain on conn1; conn2 sends leaf only and stays rejected
     local ROGUE_LEAF_DER ROGUE_CA_DER W1A_CHAIN
@@ -743,7 +781,7 @@ run_libssl_controls() {
     set -e
     local W2_CHAIN
     W2_CHAIN="$(client_cert_chain_info "$WORK/ls_${ltag}_w2.out" || true)"
-    check "$([[ "$SRC" -eq 0 ]] && [[ "$W2_CHAIN" == CERT_CNT=1* ]] && grep -q "CONN idx=0 ok=0 err=1 read_rc=-99 write_rc=-99 shutdown_rc=-99 verify_result=20 peer_cert=0 alert=0x130" "$WORK/ls_${ltag}_w2.log" && ! grep -q "LeakSanitizer" "$WORK/ls_${ltag}_w2.log" && echo 1 || echo 0)" \
+    check "$([[ "$SRC" -eq 0 ]] && [[ "$W2_CHAIN" == CERT_CNT=1* ]] && [[ -s "$WORK/ls_${ltag}_w2.log" ]] && grep -q "CONN idx=0 ok=0 err=1 read_rc=-99 write_rc=-99 shutdown_rc=-99 verify_result=20 peer_cert=0 alert=0x130" "$WORK/ls_${ltag}_w2.log" && ! grep -q "LeakSanitizer" "$WORK/ls_${ltag}_w2.log" && echo 1 || echo 0)" \
         "[$ltag] 9e. WolfSSL Control 2: server-chain CA NOT leaked into client trust anchors ($W2_CHAIN, exact vr=20 alert=0x130, src=$SRC)"
 
     # 9f. WolfSSL Control 3a: Non-mTLS ticket on SSL_VERIFY_PEER|FAIL_IF_NO_PEER_CERT WITHOUT client cert
@@ -766,7 +804,7 @@ run_libssl_controls() {
     W3A_TID="$(nst_ticket_identity_hex "$WORK/ls_${ltag}_w3a1.out" || true)"
     W3A_PSK="$(ch_has_psk_ext "$WORK/ls_${ltag}_w3a2.out" || true)"
     W3A_OFFER="$(echo "$W3A_PSK" | sed -n 's/.*IDENT_HEX=\([0-9a-f]*\).*/\1/p')"
-    check "$([[ "$RC1" -eq 0 && "$RC2" -ne 0 && "$SRC" -eq 0 ]] && [[ -n "$W3A_TID" && "$W3A_TID" == "$W3A_OFFER" ]] && grep -q "CONN idx=0 ok=1 err=0" "$WORK/ls_${ltag}_w3a.log" && grep -q "CONN idx=1 ok=0 err=1 read_rc=-99 write_rc=-99 shutdown_rc=-99 verify_result=0 peer_cert=0 alert=0x174" "$WORK/ls_${ltag}_w3a.log" && ! grep -q "Reused, TLSv1.3" "$WORK/ls_${ltag}_w3a2.out" && ! grep -q "LeakSanitizer" "$WORK/ls_${ltag}_w3a.log" && echo 1 || echo 0)" \
+    check "$([[ "$RC1" -eq 0 && "$RC2" -eq 1 && "$SRC" -eq 0 ]] && [[ -n "$W3A_TID" && "$W3A_TID" == "$W3A_OFFER" ]] && [[ -s "$WORK/ls_${ltag}_w3a.log" && -s "$WORK/ls_${ltag}_w3a2.out" ]] && grep -q "CONN idx=0 ok=1 err=0" "$WORK/ls_${ltag}_w3a.log" && grep -q "CONN idx=1 ok=0 err=1 read_rc=-99 write_rc=-99 shutdown_rc=-99 verify_result=0 peer_cert=0 alert=0x174" "$WORK/ls_${ltag}_w3a.log" && ! grep -q "Reused, TLSv1.3" "$WORK/ls_${ltag}_w3a2.out" && ! grep -q "LeakSanitizer" "$WORK/ls_${ltag}_w3a.log" && echo 1 || echo 0)" \
         "[$ltag] 9f. WolfSSL Control 3a (#61): exact issued NST identity matched offered PSK without cert refused with alert 0x174 (rc2=$RC2, src=$SRC)"
 
     # 9g. WolfSSL Control 3b: Non-mTLS ticket on SSL_VERIFY_PEER|FAIL_IF_NO_PEER_CERT WITH valid client cert
@@ -816,7 +854,7 @@ run_libssl_controls() {
     W3C_PSK="$(ch_has_psk_ext "$WORK/ls_${ltag}_w3c2.out" || true)"
     W3C_OFFER="$(echo "$W3C_PSK" | sed -n 's/.*IDENT_HEX=\([0-9a-f]*\).*/\1/p')"
     W3C_CHAIN="$(client_cert_chain_info "$WORK/ls_${ltag}_w3c2.out" || true)"
-    check "$([[ "$RC1" -eq 0 && "$RC2" -ne 0 && "$SRC" -eq 0 ]] && [[ -n "$W3C_TID" && "$W3C_TID" == "$W3C_OFFER" ]] && [[ "$W3C_CHAIN" == CERT_CNT=1* ]] && grep -q "CONN idx=0 ok=1 err=0" "$WORK/ls_${ltag}_w3c.log" && grep -q "CONN idx=1 ok=0 err=1 read_rc=-99 write_rc=-99 shutdown_rc=-99 verify_result=20 peer_cert=0 alert=0x130" "$WORK/ls_${ltag}_w3c.log" && ! grep -q "Reused, TLSv1.3" "$WORK/ls_${ltag}_w3c2.out" && ! grep -q "LeakSanitizer" "$WORK/ls_${ltag}_w3c.log" && echo 1 || echo 0)" \
+    check "$([[ "$RC1" -eq 0 && "$RC2" -eq 1 && "$SRC" -eq 0 ]] && [[ -n "$W3C_TID" && "$W3C_TID" == "$W3C_OFFER" ]] && [[ "$W3C_CHAIN" == CERT_CNT=1* ]] && [[ -s "$WORK/ls_${ltag}_w3c.log" && -s "$WORK/ls_${ltag}_w3c2.out" ]] && grep -q "CONN idx=0 ok=1 err=0" "$WORK/ls_${ltag}_w3c.log" && grep -q "CONN idx=1 ok=0 err=1 read_rc=-99 write_rc=-99 shutdown_rc=-99 verify_result=20 peer_cert=0 alert=0x130" "$WORK/ls_${ltag}_w3c.log" && ! grep -q "Reused, TLSv1.3" "$WORK/ls_${ltag}_w3c2.out" && ! grep -q "LeakSanitizer" "$WORK/ls_${ltag}_w3c.log" && echo 1 || echo 0)" \
         "[$ltag] 9h. WolfSSL Control 3c (#61): cross-vhost switch declines exact matched PSK ($W3C_CHAIN, vr=20 alert=0x130, rc2=$RC2, src=$SRC)"
 
     # 9i. WolfSSL Control 3c-same-ctx: trust-bundle switch on SAME SSL_CTX (shared TicketStore) declines ticket & forces full mTLS
@@ -856,6 +894,19 @@ run_libssl_controls() {
     set -e
     check "$([[ "$CTX_LC_RC" -eq 0 ]] && ! echo "$CTX_LC_OUT" | grep -q "LeakSanitizer" && echo 1 || echo 0)" \
         "[$ltag] 9j. B2 SSL_CTX_new/SSL_CTX_free steady-state lifecycle (N=50/2N=100: $(echo "$CTX_LC_OUT" | tr '\n' ' '))"
+
+    # 9j2. SSL_new/SSL_free steady-state heap check (N=50, 2N=100 under normal d1=0 d2=0; ASan/LSan leak-free)
+    local SSL_LC_OUT SSL_LC_RC
+    set +e
+    if [[ "$use_lsan" == "1" ]]; then
+        SSL_LC_OUT="$(env ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 LSAN_OPTIONS=detect_leaks=1:halt_on_error=1 "$srv_bin" --ssl-lifecycle-check 50 0 2>&1)"
+    else
+        SSL_LC_OUT="$("$srv_bin" --ssl-lifecycle-check 50 1 2>&1)"
+    fi
+    SSL_LC_RC=$?
+    set -e
+    check "$([[ "$SSL_LC_RC" -eq 0 ]] && ! echo "$SSL_LC_OUT" | grep -q "LeakSanitizer" && echo 1 || echo 0)" \
+        "[$ltag] 9j2. SSL_new/SSL_free steady-state lifecycle (N=50/2N=100: $(echo "$SSL_LC_OUT" | tr '\n' ' '))"
 }
 
 run_libssl_controls "normal" "$WORK/mtls_srv" 0
@@ -874,23 +925,23 @@ for TGT in conn1 conn2; do
         wait "$SPID" 2>/dev/null; SRC=$?; drop_pid "$SPID"
         set -e
         if [[ "$TGT" == "conn1" && "$FMODE" == "timeout" ]]; then
-            check "$([[ "$CRC" -eq 1 && "$SRC" -eq 0 ]] && grep -q "did not receive initial application-data response before timeout" "$WORK/rf_${TGT}_${FMODE}.err" && echo 1 || echo 0)" \
+            check "$([[ "$CRC" -eq 1 && "$SRC" -eq 0 ]] && grep -q "CONN idx=0 ok=1" "$WORK/rf_${TGT}_${FMODE}.log" && grep -q "did not receive initial application-data response before timeout" "$WORK/rf_${TGT}_${FMODE}.err" && echo 1 || echo 0)" \
                 "I2 reconnect fault ($TGT/$FMODE): fail-closed rc=$CRC"
         elif [[ "$TGT" == "conn1" && "$FMODE" == "close" ]]; then
-            check "$([[ "$CRC" -eq 1 && "$SRC" -eq 0 ]] && grep -q "peer closed before initial application-data response" "$WORK/rf_${TGT}_${FMODE}.err" && echo 1 || echo 0)" \
+            check "$([[ "$CRC" -eq 1 && "$SRC" -eq 0 ]] && grep -q "CONN idx=0 ok=1" "$WORK/rf_${TGT}_${FMODE}.log" && grep -q "peer closed before initial application-data response" "$WORK/rf_${TGT}_${FMODE}.err" && echo 1 || echo 0)" \
                 "I2 reconnect fault ($TGT/$FMODE): fail-closed rc=$CRC"
         elif [[ "$TGT" == "conn2" && "$FMODE" == "timeout" ]]; then
-            check "$([[ "$CRC" -eq 1 && "$SRC" -eq 0 ]] && grep -q "reconnect sent app-data but no response received before timeout" "$WORK/rf_${TGT}_${FMODE}.err" && echo 1 || echo 0)" \
+            check "$([[ "$CRC" -eq 1 && "$SRC" -eq 0 ]] && grep -q "CONN idx=0 ok=1" "$WORK/rf_${TGT}_${FMODE}.log" && grep -q "CONN idx=1 ok=1" "$WORK/rf_${TGT}_${FMODE}.log" && grep -q "reconnect sent app-data but no response received before timeout" "$WORK/rf_${TGT}_${FMODE}.err" && echo 1 || echo 0)" \
                 "I2 reconnect fault ($TGT/$FMODE): fail-closed rc=$CRC"
         else
-            check "$([[ "$CRC" -eq 1 && "$SRC" -eq 0 ]] && grep -q "reconnect peer closed before app-data response" "$WORK/rf_${TGT}_${FMODE}.err" && echo 1 || echo 0)" \
+            check "$([[ "$CRC" -eq 1 && "$SRC" -eq 0 ]] && grep -q "CONN idx=0 ok=1" "$WORK/rf_${TGT}_${FMODE}.log" && grep -q "CONN idx=1 ok=1" "$WORK/rf_${TGT}_${FMODE}.log" && grep -q "reconnect peer closed before app-data response" "$WORK/rf_${TGT}_${FMODE}.err" && echo 1 || echo 0)" \
                 "I2 reconnect fault ($TGT/$FMODE): fail-closed rc=$CRC"
         fi
     done
 done
 
-echo "=== 9l. I3 Deferred NST Transmission Failure Rollback (flush_fail & free_abandon) ==="
-for DMODE in flush_fail free_abandon; do
+echo "=== 9l. I3 Deferred & Immediate NST Transmission Failure Rollback (flush_fail, free_abandon, immediate_epipe) ==="
+for DMODE in flush_fail free_abandon immediate_epipe; do
     "$WORK/mtls_srv" --serve-deferred-nst-rollback 0 "$WORK/srv_mldsa65.pem" "$WORK/srv_mldsa65.key" "$DMODE" $'DEFERRED_OK\n' > "$WORK/dnst_${DMODE}.log" 2>&1 &
     SPID=$!; BG_PIDS+=("$SPID")
     PORT="$(wait_port_from_log "$WORK/dnst_${DMODE}.log" '^READY port=')"
@@ -910,9 +961,56 @@ for DMODE in flush_fail free_abandon; do
     DNST_PSK="$(ch_has_psk_ext "$WORK/dnst_${DMODE}_2.out" || true)"
     DNST_OFFER="$(echo "$DNST_PSK" | sed -n 's/.*IDENT_HEX=\([0-9a-f]*\).*/\1/p')"
     echo "  dnst_${DMODE}: src=$SRC rc1=$RC1 rc2=$RC2 tid=${DNST_TID:0:16}.. offer=${DNST_OFFER:0:16}.. log=$(grep -E '^DEFERRED_NST|^CONN ' "$WORK/dnst_${DMODE}.log" | tr '\n' ' ')"
-    check "$([[ "$SRC" -eq 0 && "$RC2" -eq 0 ]] && [[ -n "$DNST_TID" && "$DNST_TID" == "$DNST_OFFER" ]] && grep -q "DEFERRED_NST mode=${DMODE} accept_rc=-1 accept_err=3 " "$WORK/dnst_${DMODE}.log" && grep -q "CONN idx=1 ok=1 err=0" "$WORK/dnst_${DMODE}.log" && grep -q "DEFERRED_OK" "$WORK/dnst_${DMODE}_2.out" && grep -q "New, TLSv1.3" "$WORK/dnst_${DMODE}_2.out" && ! grep -q "Reused, TLSv1.3" "$WORK/dnst_${DMODE}_2.out" && echo 1 || echo 0)" \
-        "I3 deferred NST rollback ($DMODE): WANT_WRITE abandoned ticket rolled back, exact offered PSK NOT resumed (New, TLSv1.3)"
+    DNST_RC1_OK=0
+    if [[ "$RC1" -eq 0 || "$RC1" -eq 1 || "$RC1" -eq 104 ]]; then DNST_RC1_OK=1; fi
+    DNST_HDR_OK=0
+    if [[ "$DMODE" == "flush_fail" ]]; then
+        grep -q "DEFERRED_NST mode=flush_fail accept_rc=-1 accept_err=3 .* flush_rc=-1 flush_err=5 srv1_freed_early=0" "$WORK/dnst_${DMODE}.log" && DNST_HDR_OK=1
+    elif [[ "$DMODE" == "free_abandon" ]]; then
+        grep -q "DEFERRED_NST mode=free_abandon accept_rc=-1 accept_err=3 .* srv1_freed_early=1" "$WORK/dnst_${DMODE}.log" && DNST_HDR_OK=1
+    else
+        grep -q "DEFERRED_NST mode=immediate_epipe accept_rc=-1 accept_err=5 .* srv1_freed_early=0" "$WORK/dnst_${DMODE}.log" && DNST_HDR_OK=1
+    fi
+    check "$([[ "$SRC" -eq 0 && "$DNST_RC1_OK" -eq 1 && "$RC2" -eq 0 && "$DNST_HDR_OK" -eq 1 ]] && [[ -n "$DNST_TID" && "$DNST_TID" == "$DNST_OFFER" ]] && grep -q "CONN idx=1 ok=1 err=0" "$WORK/dnst_${DMODE}.log" && grep -q "DEFERRED_OK" "$WORK/dnst_${DMODE}_2.out" && grep -q "New, TLSv1.3" "$WORK/dnst_${DMODE}_2.out" && ! grep -q "Reused, TLSv1.3" "$WORK/dnst_${DMODE}_2.out" && echo 1 || echo 0)" \
+        "I3 NST rollback ($DMODE): failed ticket rolled back prior to conn2, exact offered PSK NOT resumed (New, TLSv1.3, rc1=$RC1)"
 done
+
+echo "=== 9m. B4 KeyUpdate Wrong-Mode, Early-App-Data, and App-Before-Ticket Ordering Controls ==="
+# B4a: peer sends ONLY KeyUpdate(update_requested), never update_not_requested
+"$WORK/ossl_b4_helper" --ku-wrong-mode 0 "$WORK/srv_mldsa65.pem" "$WORK/srv_mldsa65.key" 0 > "$WORK/b4a_srv.log" 2>&1 &
+SPID=$!; BG_PIDS+=("$SPID")
+PORT="$(wait_port_from_log "$WORK/b4a_srv.log" '^READY port=')"
+set +e
+timeout -k 2 15 "$SAFRSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
+    -CAfile "$WORK/ca_mldsa65.pem" -keyupdate > "$WORK/b4a_cli.out" 2> "$WORK/b4a_cli.err"
+CRC=$?; wait "$SPID" 2>/dev/null; SRC=$?; drop_pid "$SPID"
+set -e
+check "$([[ "$CRC" -eq 1 && "$SRC" -eq 0 ]] && grep -q "B4_KU_PEER ok=1 ku_ok=1 hs_ok=1 wr_ok=1 early_app=0" "$WORK/b4a_srv.log" && ! grep -q "KEY_UPDATE_COMPLETED=1" "$WORK/b4a_cli.out" && grep -q "KeyUpdate requested but peer closed connection before KeyUpdate response" "$WORK/b4a_cli.err" && echo 1 || echo 0)" \
+    "B4a KeyUpdate wrong-mode-only (update_requested): fail-closed rc=$CRC, KEY_UPDATE_COMPLETED absent"
+
+# B4b: peer sends KeyUpdate(update_requested) + EARLY_APP_DATA before update_not_requested
+"$WORK/ossl_b4_helper" --ku-wrong-mode 0 "$WORK/srv_mldsa65.pem" "$WORK/srv_mldsa65.key" 1 > "$WORK/b4b_srv.log" 2>&1 &
+SPID=$!; BG_PIDS+=("$SPID")
+PORT="$(wait_port_from_log "$WORK/b4b_srv.log" '^READY port=')"
+set +e
+timeout -k 2 15 "$SAFRSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
+    -CAfile "$WORK/ca_mldsa65.pem" -keyupdate -send $'PING\n' > "$WORK/b4b_cli.out" 2> "$WORK/b4b_cli.err"
+CRC=$?; wait "$SPID" 2>/dev/null; SRC=$?; drop_pid "$SPID"
+set -e
+check "$([[ "$CRC" -eq 1 && "$SRC" -eq 0 ]] && grep -q "B4_KU_PEER ok=1 ku_ok=1 hs_ok=1 wr_ok=1 early_app=1" "$WORK/b4b_srv.log" && ! grep -q "EARLY_APP_DATA" "$WORK/b4b_cli.out" && ! grep -q "KEY_UPDATE_COMPLETED=1" "$WORK/b4b_cli.out" && grep -q "KeyUpdate requested but peer sent application data before KeyUpdate response" "$WORK/b4b_cli.err" && echo 1 || echo 0)" \
+    "B4b KeyUpdate early app-data guard: fail-closed rc=$CRC, EARLY_APP_DATA withheld"
+
+# B4c: peer sends APP_FIRST_OK BEFORE NewSessionTicket; -reconnect must wait for ticket and resume
+"$WORK/ossl_b4_helper" --app-before-ticket 0 "$WORK/srv_mldsa65.pem" "$WORK/srv_mldsa65.key" > "$WORK/b4c_srv.log" 2>&1 &
+SPID=$!; BG_PIDS+=("$SPID")
+PORT="$(wait_port_from_log "$WORK/b4c_srv.log" '^READY port=')"
+set +e
+timeout -k 2 15 "$SAFRSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
+    -CAfile "$WORK/ca_mldsa65.pem" -reconnect -send $'PING\n' > "$WORK/b4c_cli.out" 2> "$WORK/b4c_cli.err"
+CRC=$?; wait "$SPID" 2>/dev/null; SRC=$?; drop_pid "$SPID"
+set -e
+check "$([[ "$CRC" -eq 0 && "$SRC" -eq 0 ]] && grep -q "APP_FIRST_OK" "$WORK/b4c_cli.out" && grep -q "PSK_RESUMED=1" "$WORK/b4c_cli.out" && grep -q "APP_SECOND_OK" "$WORK/b4c_cli.out" && grep -q "B4_APP_BEFORE_TICKET_CONN1 w1_ok=1 nst_q=1 nst_fl=1" "$WORK/b4c_srv.log" && grep -q "B4_APP_BEFORE_TICKET conn1_ok=1 conn2_ok=1 conn2_reused=1" "$WORK/b4c_srv.log" && echo 1 || echo 0)" \
+    "B4c app-data-before-ticket ordering: waited for NST and resumed (conn2_reused=1, rc=$CRC)"
 
 echo "=== 10. Live Cloudflare PQ Edge Verification (cloudflare.com:443) ==="
 CF_IPV4="$(getent ahostsv4 cloudflare.com | awk 'NR==1{print $1}' || true)"
@@ -929,8 +1027,8 @@ if [[ -n "$CF_IPV4" ]]; then
     echo "  cloudflare ipv4=$CF_IPV4 ossl_rc=$CF_ORC safrssl_rc=$CF_SRC"
     echo "  openssl negotiated: $(grep -E 'Negotiated TLS1\.3 group:|Peer signature type:' "$WORK/cf_ossl.out" | tr '\n' ' ')"
     echo "  safrssl stderr: $(tail -n 3 "$WORK/cf_safrssl.err" | tr '\n' ' ')"
-    check "$([[ "$CF_ORC" -eq 0 ]] && grep -qF "Negotiated TLS1.3 group: X25519MLKEM768" "$WORK/cf_ossl.out" && grep -qF "Peer signature type: ecdsa_secp256r1_sha256" "$WORK/cf_ossl.out" && echo 1 || echo 0)" \
-        "Cloudflare PQ edge (OpenSSL 4.1.1): negotiated exact X25519MLKEM768 + ecdsa_secp256r1_sha256"
+    check "$([[ "$CF_ORC" -eq 0 ]] && grep -qxF "Negotiated TLS1.3 group: X25519MLKEM768" "$WORK/cf_ossl.out" && grep -qxF "Peer signature type: ecdsa_secp256r1_sha256" "$WORK/cf_ossl.out" && echo 1 || echo 0)" \
+        "Cloudflare PQ edge (OpenSSL 4.1.1): exact X25519MLKEM768 + ecdsa_secp256r1_sha256"
     check "$([[ "$CF_SRC" -eq 1 ]] && grep -qxF "safrssl s_client: handshake failed (HS_PKIX_ERROR, alert=71) [code=102]" "$WORK/cf_safrssl.err" && echo 1 || echo 0)" \
         "Cloudflare PQ edge (SafrSSL): exact rc=1 and HS_PKIX_ERROR, alert=71 [code=102]"
 else

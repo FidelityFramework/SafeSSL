@@ -145,6 +145,7 @@ signature
     val retireServerTicketStoreWith (wipe: int array -> unit) (store: ServerTicketStore) : unit
     val setServerTicketStoreVolatileWipe (store: ServerTicketStore) (wipe: int array -> unit) : unit
     val serverTicketStoreAllZeroed (store: ServerTicketStore) : bool
+    val serverTicketStorePeerLeafDerAllZeroed (store: ServerTicketStore) : bool
     val serverTicketStoreCount (store: ServerTicketStore) : int
     val ticketSuite (t: PskResumptionTicket) : TlsCipherSuite
     val ticketLifetimeSeconds (t: PskResumptionTicket) : int
@@ -408,6 +409,8 @@ module Handshake : gradeZero =
         ClientTrustCtxDigest: int array
         mutable HasPeerLeafFingerprint: bool
         PeerLeafFingerprint: int array
+        PeerLeafDer: int array
+        mutable PeerLeafDerLen: int
     }
 
     type ServerTicketStore = {
@@ -1050,6 +1053,8 @@ module Handshake : gradeZero =
         ClientTrustCtxDigest = Array.zeroCreate MAX_HASH_LEN
         HasPeerLeafFingerprint = false
         PeerLeafFingerprint = Array.zeroCreate MAX_HASH_LEN
+        PeerLeafDer = Array.zeroCreate MAX_PEER_CERT_DER
+        PeerLeafDerLen = 0
     }
 
     let createServerTicketStore () : ServerTicketStore =
@@ -1077,10 +1082,12 @@ module Handshake : gradeZero =
             s.PeerCertValidated <- false
             s.HasClientTrustCtx <- false
             s.HasPeerLeafFingerprint <- false
+            s.PeerLeafDerLen <- 0
             wipe s.Psk
             wipe s.TicketId
             wipe s.ClientTrustCtxDigest
             wipe s.PeerLeafFingerprint
+            wipe s.PeerLeafDer
             i <- i + 1
         store.NextSlot <- 0
         store.ActiveCount <- 0
@@ -1100,10 +1107,12 @@ module Handshake : gradeZero =
             s.PeerCertValidated <- false
             s.HasClientTrustCtx <- false
             s.HasPeerLeafFingerprint <- false
+            s.PeerLeafDerLen <- 0
             store.WipeBuf s.Psk
             store.WipeBuf s.TicketId
             store.WipeBuf s.ClientTrustCtxDigest
             store.WipeBuf s.PeerLeafFingerprint
+            store.WipeBuf s.PeerLeafDer
             i <- i + 1
         store.NextSlot <- 0
         store.ActiveCount <- 0
@@ -1116,7 +1125,18 @@ module Handshake : gradeZero =
             if not (arrayAllZero s.Psk)
                || not (arrayAllZero s.TicketId)
                || not (arrayAllZero s.ClientTrustCtxDigest)
-               || not (arrayAllZero s.PeerLeafFingerprint) then
+               || not (arrayAllZero s.PeerLeafFingerprint)
+               || not (arrayAllZero s.PeerLeafDer) then
+                ok <- false
+            i <- i + 1
+        ok
+
+    let serverTicketStorePeerLeafDerAllZeroed (store: ServerTicketStore) : bool =
+        let mutable ok = true
+        let mutable i = 0
+        while i < MAX_TICKET_STORE && i < store.Slots.Length && ok do
+            let s = store.Slots.[i]
+            if s.PeerLeafDerLen <> 0 || not (arrayAllZero s.PeerLeafDer) then
                 ok <- false
             i <- i + 1
         ok
@@ -1135,27 +1155,32 @@ module Handshake : gradeZero =
         (hasClientTrustCtx: bool)
         (clientTrustCtxDigest: int array)
         (hasPeerLeafFingerprint: bool)
-        (peerLeafFingerprint: int array) : Result<int, HandshakeError> =
+        (peerLeafFingerprint: int array)
+        (peerLeafDer: int array)
+        (peerLeafDerLen: int) : Result<int, HandshakeError> =
         let tidLen = View.length ticketId
         let pskLen = View.length psk
         if tidLen <= 0 || tidLen > MAX_TICKET_ID_LEN || (pskLen <> 32 && pskLen <> 48) then
             Error HsInvalidConfig
         elif (hasClientTrustCtx && clientTrustCtxDigest.Length < MAX_HASH_LEN)
-             || (hasPeerLeafFingerprint && peerLeafFingerprint.Length < MAX_HASH_LEN) then
+             || (hasPeerLeafFingerprint && peerLeafFingerprint.Length < MAX_HASH_LEN)
+             || (peerLeafDerLen > 0 && (peerLeafDerLen > MAX_PEER_CERT_DER || peerLeafDerLen > peerLeafDer.Length)) then
             Error HsInvalidConfig
         else
             let idx = store.NextSlot % MAX_TICKET_STORE
             let s = store.Slots.[idx]
             let gen = store.NextGen
-            store.NextGen <- if gen >= 1000000000 then 1 else gen + 1
+            store.NextGen <- if gen >= 4611686018427387903 then 1 else gen + 1
             // Erase any evicted slot before overwriting (SAFRSSL-ADL-08)
             store.WipeBuf s.Psk
             store.WipeBuf s.TicketId
             store.WipeBuf s.ClientTrustCtxDigest
             store.WipeBuf s.PeerLeafFingerprint
+            store.WipeBuf s.PeerLeafDer
             s.PeerCertValidated <- false
             s.HasClientTrustCtx <- false
             s.HasPeerLeafFingerprint <- false
+            s.PeerLeafDerLen <- 0
             if not s.Occupied then store.ActiveCount <- store.ActiveCount + 1
             s.Occupied <- true
             s.Consumed <- false
@@ -1175,6 +1200,11 @@ module Handshake : gradeZero =
             s.HasPeerLeafFingerprint <- peerCertValidated && hasPeerLeafFingerprint
             if peerCertValidated && hasPeerLeafFingerprint then
                 copyArrFixed48 peerLeafFingerprint s.PeerLeafFingerprint
+            if peerCertValidated && peerLeafDerLen > 0 && peerLeafDerLen <= MAX_PEER_CERT_DER && peerLeafDerLen <= peerLeafDer.Length then
+                copyArrRangeToView peerLeafDer 0 (View.ofArray s.PeerLeafDer) 0 peerLeafDerLen
+                s.PeerLeafDerLen <- peerLeafDerLen
+            else
+                s.PeerLeafDerLen <- 0
             store.NextSlot <- (idx + 1) % MAX_TICKET_STORE
             Ok idx
 
@@ -1198,10 +1228,12 @@ module Handshake : gradeZero =
                 s.PeerCertValidated <- false
                 s.HasClientTrustCtx <- false
                 s.HasPeerLeafFingerprint <- false
+                s.PeerLeafDerLen <- 0
                 wipe s.Psk
                 wipe s.TicketId
                 wipe s.ClientTrustCtxDigest
                 wipe s.PeerLeafFingerprint
+                wipe s.PeerLeafDer
                 if store.ActiveCount > 0 then store.ActiveCount <- store.ActiveCount - 1
                 true
             else
@@ -3305,9 +3337,11 @@ module Handshake : gradeZero =
                         slot.PeerCertValidated <- false
                         slot.HasClientTrustCtx <- false
                         slot.HasPeerLeafFingerprint <- false
+                        slot.PeerLeafDerLen <- 0
                         store.WipeBuf slot.Psk
                         store.WipeBuf slot.ClientTrustCtxDigest
                         store.WipeBuf slot.PeerLeafFingerprint
+                        store.WipeBuf slot.PeerLeafDer
                         initEmptyEarlyKs conn pch.SelectedSuite
                     elif slot.Suite <> pch.SelectedSuite
                          || pch.PskBinderLength <> hlen
@@ -3391,13 +3425,18 @@ module Handshake : gradeZero =
                                             if slot.HasPeerLeafFingerprint then
                                                 copyArrFixed48 slot.PeerLeafFingerprint conn.PeerLeafFingerprintBuf
                                                 conn.HasPeerLeafFingerprint <- true
+                                            if slot.PeerLeafDerLen > 0 && slot.PeerLeafDerLen <= conn.PeerLeafDerBuf.Length then
+                                                copyArrRangeToView slot.PeerLeafDer 0 (View.ofArray conn.PeerLeafDerBuf) 0 slot.PeerLeafDerLen
+                                                conn.PeerLeafDerLen <- slot.PeerLeafDerLen
                                         slot.Consumed <- true
                                         slot.PeerCertValidated <- false
                                         slot.HasClientTrustCtx <- false
                                         slot.HasPeerLeafFingerprint <- false
+                                        slot.PeerLeafDerLen <- 0
                                         store.WipeBuf slot.Psk
                                         store.WipeBuf slot.ClientTrustCtxDigest
                                         store.WipeBuf slot.PeerLeafFingerprint
+                                        store.WipeBuf slot.PeerLeafDer
                                         conn.PskResumed <- true
                                         Ok ks
                 else
@@ -4789,7 +4828,9 @@ module Handshake : gradeZero =
                                                   conn.HasClientTrustCtx
                                                   conn.ClientTrustCtxDigest
                                                   (conn.PeerCertValidated && conn.HasPeerLeafFingerprint)
-                                                  conn.PeerLeafFingerprintBuf with
+                                                  conn.PeerLeafFingerprintBuf
+                                                  conn.PeerLeafDerBuf
+                                                  (if conn.PeerCertValidated then conn.PeerLeafDerLen else 0) with
                                         | Error e -> Error e
                                         | Ok regIdx ->
                                             if regIdx >= 0 && regIdx < store.Slots.Length then

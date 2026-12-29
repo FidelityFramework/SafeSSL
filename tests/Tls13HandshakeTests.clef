@@ -1494,7 +1494,12 @@ let runHardeningControls39A
                                                             match HandshakeCodec.parseClientHello defOpts (sliceRoRange f1 5 (chLen - 1)) with
                                                             | Ok pch when pch.HasPreSharedKey && pch.PskObfuscatedTicketAge = 0x80000300 ->
                                                                 match feedAllRecords s2 f1 chLen (makePattern 228 32) (makePattern 229 64) f2 app1 with
-                                                                | Ok _ -> not (Handshake.connIsPskResumed s2)
+                                                                | Ok _ ->
+                                                                    let noDer =
+                                                                        match Handshake.connCopyPeerLeafDerInto s2 (View.ofArray f3) with
+                                                                        | Ok 0 -> true
+                                                                        | _ -> false
+                                                                    not (Handshake.connIsPskResumed s2) && noDer
                                                                 | Error _ -> false
                                                             | _ -> false
                                                         | _ -> false
@@ -2843,6 +2848,10 @@ let s61Fp1 : int array = Array.zeroCreate 48
 let s61Fp2 : int array = Array.zeroCreate 48
 let s61Fp3 : int array = Array.zeroCreate 48
 let s61FpSmall : int array = Array.zeroCreate 16
+let s61Der1 : int array = Array.zeroCreate 65536
+let s61Der2 : int array = Array.zeroCreate 65536
+let s61Der3 : int array = Array.zeroCreate 65536
+let s61DerSmall : int array = Array.zeroCreate 1
 let s61Flight1 : int array = Array.zeroCreate 65536
 let s61Flight2 : int array = Array.zeroCreate 65536
 let s61Flight3 : int array = Array.zeroCreate 65536
@@ -2861,6 +2870,10 @@ let zeroizeS61Scratch () : unit =
     Octets.zeroize (View.ofArray s61Fp2)
     Octets.zeroize (View.ofArray s61Fp3)
     Octets.zeroize (View.ofArray s61FpSmall)
+    Octets.zeroize (View.ofArray s61Der1)
+    Octets.zeroize (View.ofArray s61Der2)
+    Octets.zeroize (View.ofArray s61Der3)
+    Octets.zeroize (View.ofArray s61DerSmall)
     Octets.zeroize (View.ofArray s61Alert)
 
 let issueTicketOnConnectedPair61
@@ -2924,7 +2937,12 @@ let testMtlsPskPositiveAndChained61
                                   Handshake.connCopyPeerLeafFingerprintInto s1 (View.ofArray s61FpSmall) with
                             | Ok 48, Error HsOutputBufferTooSmall -> arraysEqual s61Fp1 s61FpExp 48
                             | _ -> false
-                        if not fp1Ok then false
+                        let der1Len =
+                            match Handshake.connCopyPeerLeafDerInto s1 (View.ofArray s61Der1),
+                                  Handshake.connCopyPeerLeafDerInto s1 (View.ofArray s61DerSmall) with
+                            | Ok dl, Error HsOutputBufferTooSmall when dl > 0 && dl = cli65Der.Length && arraysEqual s61Der1 cli65Der dl -> dl
+                            | _ -> -1
+                        if not fp1Ok || der1Len <= 0 then false
                         else
                             match issueTicketOnConnectedPair61 c1 s1 615 with
                             | None -> false
@@ -2944,9 +2962,13 @@ let testMtlsPskPositiveAndChained61
                                                     match Handshake.connCopyPeerLeafFingerprintInto s2 (View.ofArray s61Fp2) with
                                                     | Ok 48 -> arraysEqual s61Fp2 s61FpExp 48
                                                     | _ -> false
-                                                if not fp2Ok then false
+                                                let der2Ok =
+                                                    match Handshake.connCopyPeerLeafDerInto s2 (View.ofArray s61Der2) with
+                                                    | Ok dl2 -> dl2 = der1Len && arraysEqual s61Der2 s61Der1 der1Len
+                                                    | _ -> false
+                                                if not fp2Ok || not der2Ok then false
                                                 else
-                                                    // Chained mTLS ticket re-issuance preserves restored provenance and fingerprint
+                                                    // Chained mTLS ticket re-issuance preserves restored provenance, fingerprint, and leaf DER
                                                     match issueTicketOnConnectedPair61 c2 s2 625 with
                                                     | None -> false
                                                     | Some t2 ->
@@ -2965,6 +2987,9 @@ let testMtlsPskPositiveAndChained61
                                                                     && (match Handshake.connCopyPeerLeafFingerprintInto s3 (View.ofArray s61Fp3) with
                                                                         | Ok 48 -> arraysEqual s61Fp3 s61FpExp 48
                                                                         | _ -> false)
+                                                                    && (match Handshake.connCopyPeerLeafDerInto s3 (View.ofArray s61Der3) with
+                                                                        | Ok dl3 -> dl3 = der1Len && arraysEqual s61Der3 s61Der1 der1Len
+                                                                        | _ -> false)
                                                                 Handshake.retireConnection c3
                                                                 Handshake.retireConnection s3
                                                                 inner3 && Handshake.connSecretsZeroed s3
@@ -2973,7 +2998,11 @@ let testMtlsPskPositiveAndChained61
                                                         r3
                                         Handshake.retireConnection c2
                                         Handshake.retireConnection s2
-                                        inner2 && Handshake.connSecretsZeroed s2 && not (Handshake.connHasPeerLeafFingerprint s2)
+                                        let postRetireDerZero =
+                                            match Handshake.connCopyPeerLeafDerInto s2 (View.ofArray s61Der2) with
+                                            | Ok 0 -> true
+                                            | _ -> false
+                                        inner2 && Handshake.connSecretsZeroed s2 && not (Handshake.connHasPeerLeafFingerprint s2) && postRetireDerZero
                                     | _ -> false
                                 Handshake.retirePskTicket t1
                                 r2
@@ -2982,7 +3011,47 @@ let testMtlsPskPositiveAndChained61
                 r && Handshake.connSecretsZeroed s1
             | _ -> false
     Handshake.retireServerTicketStore store
-    ok && Handshake.serverTicketStoreAllZeroed store
+    let storeExp = Handshake.createServerTicketStore ()
+    let expWipeOk =
+        match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) cli65Id None,
+              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some (AuthX509AllowEmptyHost (anchorsA, tNow))) (toRo emptyArr) (Some storeExp) with
+        | Ok ce1, Ok se1 ->
+            Handshake.setConnectionNowMs ce1 1000
+            Handshake.setConnectionNowMs se1 1000
+            let res =
+                if not (completeHandshakePair61 ce1 se1 640) then false
+                elif not (Handshake.connPeerCertValidated se1) then false
+                else
+                    match issueTicketOnConnectedPair61 ce1 se1 645 with
+                    | None -> false
+                    | Some tExp ->
+                        let populatedDer = not (Handshake.serverTicketStorePeerLeafDerAllZeroed storeExp)
+                        let r2 =
+                            if not populatedDer then false
+                            else
+                            match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) cli65Id (Some tExp),
+                                  Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthRequired (toRo emptyArr) (toRo s61Sigs) (Some (AuthX509AllowEmptyHost (anchorsA, tNow))) (toRo emptyArr) (Some storeExp) with
+                            | Ok ce2, Ok se2 ->
+                                Handshake.setConnectionNowMs ce2 2000
+                                Handshake.setConnectionNowMs se2 5000000
+                                let hsExpOk = completeHandshakePair61 ce2 se2 650
+                                let notResumed = not (Handshake.connIsPskResumed se2)
+                                let derWiped = Handshake.serverTicketStorePeerLeafDerAllZeroed storeExp
+                                if hsExpOk && notResumed && not derWiped then
+                                    Console.writeln "FAIL_REASON: expired_mtls_leaf_der_not_wiped"
+                                let ok2 = hsExpOk && notResumed && derWiped
+                                Handshake.retireConnection ce2
+                                Handshake.retireConnection se2
+                                ok2
+                            | _ -> false
+                        Handshake.retirePskTicket tExp
+                        r2
+            Handshake.retireConnection ce1
+            Handshake.retireConnection se1
+            res
+        | _ -> false
+    Handshake.retireServerTicketStore storeExp
+    ok && expWipeOk && Handshake.serverTicketStoreAllZeroed store && Handshake.serverTicketStoreAllZeroed storeExp
 
 let testMtlsPskDeclinedRejectsUnauth61
     (anchorsA: ParsedCertificate array)

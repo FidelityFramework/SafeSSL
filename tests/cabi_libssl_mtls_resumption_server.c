@@ -10,6 +10,7 @@
 #include <openssl/ssl.h>
 #include <openssl/crypto.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
 #include <openssl/x509.h>
 
 #include <arpa/inet.h>
@@ -129,8 +130,9 @@ static void handle_one_connection(int idx,
         int se = SSL_get_error(ssl, ar);
         long vr = SSL_get_verify_result(ssl);
         int al = SAFRSSL_SSL_get_quic_alert(ssl);
-        printf("CONN idx=%d ok=0 err=%d read_rc=-99 write_rc=-99 shutdown_rc=-99 verify_result=%ld peer_cert=0 alert=0x%x\n",
-               idx, se, vr, (unsigned int)(al < 0 ? 0 : al));
+        unsigned long err_q = ERR_get_error();
+        printf("CONN idx=%d ok=0 err=%d read_rc=-99 write_rc=-99 shutdown_rc=-99 verify_result=%ld peer_cert=0 alert=0x%x err_q=0x%lx\n",
+               idx, se, vr, (unsigned int)(al < 0 ? 0 : al), err_q);
         fflush(stdout);
         drain_errors();
         SSL_free(ssl);
@@ -140,7 +142,29 @@ static void handle_one_connection(int idx,
 
     X509 *peer = SSL_get1_peer_certificate(ssl);
     int has_peer = peer ? 1 : 0;
-    if (peer) X509_free(peer);
+    int peer_der_len = 0;
+    char peer_sha[65];
+    peer_sha[0] = '-';
+    peer_sha[1] = '\0';
+    if (peer) {
+        unsigned char *der = NULL;
+        int dlen = i2d_X509(peer, &der);
+        if (dlen > 0 && der != NULL) {
+            unsigned char md[32];
+            unsigned int md_len = 0;
+            if (EVP_Digest(der, (size_t)dlen, md, &md_len, EVP_sha256(), NULL) == 1 && md_len == 32) {
+                static const char hex[] = "0123456789abcdef";
+                for (unsigned int i = 0; i < 32; i++) {
+                    peer_sha[i * 2] = hex[(md[i] >> 4) & 0xf];
+                    peer_sha[i * 2 + 1] = hex[md[i] & 0xf];
+                }
+                peer_sha[64] = '\0';
+                peer_der_len = dlen;
+            }
+            OPENSSL_free(der);
+        }
+        X509_free(peer);
+    }
 
     long vr = SSL_get_verify_result(ssl);
     unsigned char buf[4096];
@@ -167,18 +191,97 @@ static void handle_one_connection(int idx,
     int al = SAFRSSL_SSL_get_quic_alert(ssl);
     int ok = (read_rc > 0 && (rlen == 0 || write_rc == (int)rlen) && sd == 1 && err_code == 0) ? 1 : 0;
     drain_errors();
-    printf("CONN idx=%d ok=%d err=%d read_rc=%d write_rc=%d shutdown_rc=%d verify_result=%ld peer_cert=%d alert=0x%x\n",
-           idx, ok, err_code, read_rc, write_rc, sd, vr, has_peer, (unsigned int)(al < 0 ? 0 : al));
+    printf("CONN idx=%d ok=%d err=%d read_rc=%d write_rc=%d shutdown_rc=%d verify_result=%ld peer_cert=%d alert=0x%x peer_der_len=%d peer_sha256=%s\n",
+           idx, ok, err_code, read_rc, write_rc, sd, vr, has_peer, (unsigned int)(al < 0 ? 0 : al), peer_der_len, peer_sha);
     fflush(stdout);
     SSL_free(ssl);
     close(cfd);
 }
 
-static void handle_reconnect_fault_conn(int idx,
-                                        int cfd,
-                                        SSL_CTX *ctx,
-                                        const char *reply,
-                                        int fault_kind) {
+static int eval_reconnect_fault_ok(int fault_kind,
+                                   int read_rc,
+                                   size_t rlen,
+                                   int write_rc,
+                                   int sd,
+                                   int sd_err) {
+    if (fault_kind == 0) {
+        return (read_rc > 0 && (rlen == 0 || write_rc == (int)rlen) && sd == 1) ? 1 : 0;
+    } else if (fault_kind == 1) {
+        int sd_ok = (sd == 0 || sd == 1 || (sd < 0 && sd_err == SSL_ERROR_SYSCALL)) ? 1 : 0;
+        return (read_rc > 0 && write_rc == 0 && sd_ok) ? 1 : 0;
+    } else if (fault_kind == 2) {
+        return (read_rc > 0 && write_rc == 0 && sd >= 0) ? 1 : 0;
+    }
+    return 0;
+}
+
+static int eval_client_nst_shutdown_ok(int sd) {
+    return (sd == 1) ? 1 : 0;
+}
+
+static int mode_selftest_i5(void) {
+    if (eval_reconnect_fault_ok(1, 10, 8, 0, -1, SSL_ERROR_SSL) != 0) {
+        fprintf(stderr, "FAIL: i5_timeout_ssl_error accepted as ok\n");
+        return 1;
+    }
+    if (eval_reconnect_fault_ok(1, 10, 8, 0, -1, SSL_ERROR_SYSCALL) != 1) {
+        fprintf(stderr, "FAIL: i5_timeout_syscall rejected\n");
+        return 1;
+    }
+    if (eval_reconnect_fault_ok(1, 10, 8, 0, 0, SSL_ERROR_NONE) != 1) {
+        fprintf(stderr, "FAIL: i5_timeout_sd0 rejected\n");
+        return 1;
+    }
+    if (eval_reconnect_fault_ok(0, 10, 8, 8, 0, SSL_ERROR_NONE) != 0) {
+        fprintf(stderr, "FAIL: i5_normal_sd0 accepted\n");
+        return 1;
+    }
+    if (eval_reconnect_fault_ok(0, 0, 8, 8, 1, SSL_ERROR_NONE) != 0) {
+        fprintf(stderr, "FAIL: i5_normal_read0 accepted\n");
+        return 1;
+    }
+    if (eval_reconnect_fault_ok(0, -1, 8, 8, 1, SSL_ERROR_NONE) != 0) {
+        fprintf(stderr, "FAIL: i5_normal_readneg accepted\n");
+        return 1;
+    }
+    if (eval_reconnect_fault_ok(0, 10, 8, 4, 1, SSL_ERROR_NONE) != 0) {
+        fprintf(stderr, "FAIL: i5_normal_short_write accepted\n");
+        return 1;
+    }
+    if (eval_reconnect_fault_ok(1, 0, 8, 0, 0, SSL_ERROR_NONE) != 0) {
+        fprintf(stderr, "FAIL: i5_timeout_read0 accepted\n");
+        return 1;
+    }
+    if (eval_reconnect_fault_ok(2, 0, 8, 0, 0, SSL_ERROR_NONE) != 0) {
+        fprintf(stderr, "FAIL: i5_close_read0 accepted\n");
+        return 1;
+    }
+    if (eval_reconnect_fault_ok(0, 10, 8, 8, 1, SSL_ERROR_NONE) != 1) {
+        fprintf(stderr, "FAIL: i5_normal_ok rejected\n");
+        return 1;
+    }
+    if (eval_client_nst_shutdown_ok(0) != 0) {
+        fprintf(stderr, "FAIL: i5_client_nst_sd0 accepted\n");
+        return 1;
+    }
+    if (eval_client_nst_shutdown_ok(-1) != 0) {
+        fprintf(stderr, "FAIL: i5_client_nst_sdneg accepted\n");
+        return 1;
+    }
+    if (eval_client_nst_shutdown_ok(1) != 1) {
+        fprintf(stderr, "FAIL: i5_client_nst_sd1 rejected\n");
+        return 1;
+    }
+    printf("SELFTEST_I5 ok=1\n");
+    fflush(stdout);
+    return 0;
+}
+
+static int handle_reconnect_fault_conn(int idx,
+                                       int cfd,
+                                       SSL_CTX *ctx,
+                                       const char *reply,
+                                       int fault_kind) {
     /* fault_kind: 0=normal, 1=idle_timeout_no_reply, 2=close_notify_no_reply */
     drain_errors();
     SSL *ssl = SSL_new(ctx);
@@ -187,7 +290,7 @@ static void handle_reconnect_fault_conn(int idx,
         fflush(stdout);
         if (ssl) SSL_free(ssl);
         close(cfd);
-        return;
+        return 0;
     }
     int ar = SSL_accept(ssl);
     if (ar != 1) {
@@ -200,13 +303,13 @@ static void handle_reconnect_fault_conn(int idx,
         drain_errors();
         SSL_free(ssl);
         close(cfd);
-        return;
+        return 0;
     }
     unsigned char buf[4096];
     int read_rc = SSL_read(ssl, buf, (int)sizeof(buf));
     int write_rc = 0;
+    size_t rlen = strlen(reply);
     if (fault_kind == 0 && read_rc > 0) {
-        size_t rlen = strlen(reply);
         if (rlen > 0) write_rc = SSL_write(ssl, reply, (int)rlen);
     } else if (fault_kind == 1) {
         struct timespec ts;
@@ -218,12 +321,15 @@ static void handle_reconnect_fault_conn(int idx,
     if (sd == 0 && fault_kind == 0) {
         sd = SSL_shutdown(ssl);
     }
+    int sd_err = (sd < 0) ? SSL_get_error(ssl, sd) : SSL_ERROR_NONE;
+    int ok = eval_reconnect_fault_ok(fault_kind, read_rc, rlen, write_rc, sd, sd_err);
     drain_errors();
-    printf("CONN idx=%d ok=1 fault=%d read_rc=%d write_rc=%d shutdown_rc=%d\n",
-           idx, fault_kind, read_rc, write_rc, sd);
+    printf("CONN idx=%d ok=%d fault=%d read_rc=%d write_rc=%d shutdown_rc=%d shutdown_err=%d\n",
+           idx, ok, fault_kind, read_rc, write_rc, sd, sd_err);
     fflush(stdout);
     SSL_free(ssl);
     close(cfd);
+    return ok;
 }
 
 static int mode_serve_reconnect_fault(int port,
@@ -256,7 +362,9 @@ static int mode_serve_reconnect_fault(int port,
             rc = 1;
             break;
         }
-        handle_reconnect_fault_conn(i, cfd, ctx, reply, i == target_idx ? fk : 0);
+        if (!handle_reconnect_fault_conn(i, cfd, ctx, reply, i == target_idx ? fk : 0)) {
+            rc = 1;
+        }
     }
     close(lfd);
     SSL_CTX_free(ctx);
@@ -490,10 +598,8 @@ static int mode_ctx_lifecycle_check(int n, int check_heap) {
         }
         SSL_CTX_free(ctx);
     }
-    size_t u0 = 0, u1 = 0, u2 = 0;
-    if (check_heap) {
-        u0 = mallinfo2().uordblks;
-    }
+    struct mallinfo2 m0 = {0}, m1 = {0}, m2 = {0};
+    if (check_heap) m0 = mallinfo2();
     for (int i = 0; i < n; i++) {
         SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
         if (!ctx) {
@@ -502,9 +608,7 @@ static int mode_ctx_lifecycle_check(int n, int check_heap) {
         }
         SSL_CTX_free(ctx);
     }
-    if (check_heap) {
-        u1 = mallinfo2().uordblks;
-    }
+    if (check_heap) m1 = mallinfo2();
     for (int i = 0; i < n; i++) {
         SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
         if (!ctx) {
@@ -514,14 +618,21 @@ static int mode_ctx_lifecycle_check(int n, int check_heap) {
         SSL_CTX_free(ctx);
     }
     if (check_heap) {
-        u2 = mallinfo2().uordblks;
-        long d1 = (long)(u1 - u0);
-        long d2 = (long)(u2 - u1);
-        printf("CTX_LIFECYCLE n=%d u0=%zu u1=%zu u2=%zu d1=%ld d2=%ld\n",
-               n, u0, u1, u2, d1, d2);
+        m2 = mallinfo2();
+        long d1 = (long)(m1.uordblks - m0.uordblks);
+        long d2 = (long)(m2.uordblks - m1.uordblks);
+        long dh1 = (long)(m1.hblkhd - m0.hblkhd);
+        long dh2 = (long)(m2.hblkhd - m1.hblkhd);
+        long db1 = (long)(m1.hblks - m0.hblks);
+        long db2 = (long)(m2.hblks - m1.hblks);
+        printf("CTX_LIFECYCLE n=%d u0=%zu u1=%zu u2=%zu d1=%ld d2=%ld h0=%zu h1=%zu h2=%zu dh1=%ld dh2=%ld hblks=%zu/%zu/%zu db1=%ld db2=%ld\n",
+               n, m0.uordblks, m1.uordblks, m2.uordblks, d1, d2,
+               m0.hblkhd, m1.hblkhd, m2.hblkhd, dh1, dh2,
+               m0.hblks, m1.hblks, m2.hblks, db1, db2);
         fflush(stdout);
-        if (d1 != 0 || d2 != 0) {
-            fprintf(stderr, "FAIL: non-zero SSL_CTX lifecycle heap slope (d1=%ld d2=%ld)\n", d1, d2);
+        if (d1 != 0 || d2 != 0 || dh1 != 0 || dh2 != 0 || db1 != 0 || db2 != 0) {
+            fprintf(stderr, "FAIL: non-zero SSL_CTX lifecycle heap slope (d1=%ld d2=%ld dh1=%ld dh2=%ld db1=%ld db2=%ld)\n",
+                    d1, d2, dh1, dh2, db1, db2);
             return 1;
         }
     } else {
@@ -544,29 +655,36 @@ static int mode_ssl_lifecycle_check(int n, int check_heap) {
         if (!s) { SSL_CTX_free(ctx); return 1; }
         SSL_free(s);
     }
-    size_t u0 = 0, u1 = 0, u2 = 0;
-    if (check_heap) u0 = mallinfo2().uordblks;
+    struct mallinfo2 m0 = {0}, m1 = {0}, m2 = {0};
+    if (check_heap) m0 = mallinfo2();
     for (int i = 0; i < n; i++) {
         SSL *s = SSL_new(ctx);
         if (!s) { SSL_CTX_free(ctx); return 1; }
         SSL_free(s);
     }
-    if (check_heap) u1 = mallinfo2().uordblks;
+    if (check_heap) m1 = mallinfo2();
     for (int i = 0; i < n; i++) {
         SSL *s = SSL_new(ctx);
         if (!s) { SSL_CTX_free(ctx); return 1; }
         SSL_free(s);
     }
     if (check_heap) {
-        u2 = mallinfo2().uordblks;
-        long d1 = (long)(u1 - u0);
-        long d2 = (long)(u2 - u1);
-        printf("SSL_LIFECYCLE n=%d u0=%zu u1=%zu u2=%zu d1=%ld d2=%ld\n",
-               n, u0, u1, u2, d1, d2);
+        m2 = mallinfo2();
+        long d1 = (long)(m1.uordblks - m0.uordblks);
+        long d2 = (long)(m2.uordblks - m1.uordblks);
+        long dh1 = (long)(m1.hblkhd - m0.hblkhd);
+        long dh2 = (long)(m2.hblkhd - m1.hblkhd);
+        long db1 = (long)(m1.hblks - m0.hblks);
+        long db2 = (long)(m2.hblks - m1.hblks);
+        printf("SSL_LIFECYCLE n=%d u0=%zu u1=%zu u2=%zu d1=%ld d2=%ld h0=%zu h1=%zu h2=%zu dh1=%ld dh2=%ld hblks=%zu/%zu/%zu db1=%ld db2=%ld\n",
+               n, m0.uordblks, m1.uordblks, m2.uordblks, d1, d2,
+               m0.hblkhd, m1.hblkhd, m2.hblkhd, dh1, dh2,
+               m0.hblks, m1.hblks, m2.hblks, db1, db2);
         fflush(stdout);
         SSL_CTX_free(ctx);
-        if (d1 != 0 || d2 != 0) {
-            fprintf(stderr, "FAIL: non-zero SSL lifecycle heap slope (d1=%ld d2=%ld)\n", d1, d2);
+        if (d1 != 0 || d2 != 0 || dh1 != 0 || dh2 != 0 || db1 != 0 || db2 != 0) {
+            fprintf(stderr, "FAIL: non-zero SSL lifecycle heap slope (d1=%ld d2=%ld dh1=%ld dh2=%ld db1=%ld db2=%ld)\n",
+                    d1, d2, dh1, dh2, db1, db2);
             return 1;
         }
     } else {
@@ -613,7 +731,8 @@ static int one_client_nst_cycle(SSL_CTX *cctx, int port) {
         SSL_free(ssl); close(fd); return -1;
     }
     int sd = SSL_shutdown(ssl);
-    if (sd == 0) (void)SSL_shutdown(ssl);
+    if (sd == 0) sd = SSL_shutdown(ssl);
+    if (!eval_client_nst_shutdown_ok(sd)) { SSL_free(ssl); close(fd); return -1; }
     SSL_free(ssl);
     close(fd);
     return 0;
@@ -671,6 +790,7 @@ static ssize_t (*g_real_read)(int, void *, size_t) = NULL;
 static int g_hook_fd = -1;
 static int g_hook_state = 0; /* 0=wait_sh, 1=saw_sh, 2=wait_nst_send, 3=captured_nst */
 static int g_inject_epipe = 0;
+static int g_nst_hook_errno = EAGAIN;
 static unsigned char g_captured_nst[4096];
 static size_t g_captured_nst_len = 0;
 
@@ -703,7 +823,7 @@ ssize_t send(int sockfd, const void *buf, size_t len, int flags) {
             memcpy(g_captured_nst, buf, len);
             g_captured_nst_len = len;
             g_hook_state = 3;
-            errno = EAGAIN;
+            errno = g_nst_hook_errno;
             return -1;
         }
     }
@@ -727,8 +847,10 @@ static int mode_serve_deferred_nst_rollback(int port,
                                             const char *srv_key,
                                             const char *mode,
                                             const char *reply) {
-    int is_flush_fail = strcmp(mode, "flush_fail") == 0 ? 1 : (strcmp(mode, "free_abandon") == 0 ? 0 : -1);
-    if (is_flush_fail < 0) return 2;
+    int is_flush_fail = strcmp(mode, "flush_fail") == 0 ? 1 : 0;
+    int is_free_abandon = strcmp(mode, "free_abandon") == 0 ? 1 : 0;
+    int is_immediate_epipe = strcmp(mode, "immediate_epipe") == 0 ? 1 : 0;
+    if (!is_flush_fail && !is_free_abandon && !is_immediate_epipe) return 2;
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
     if (!configure_server_ctx(ctx, srv_chain, srv_key, "-", SSL_VERIFY_NONE, 0)) {
         if (ctx) SSL_CTX_free(ctx);
@@ -753,6 +875,7 @@ static int mode_serve_deferred_nst_rollback(int port,
     g_hook_fd = cfd1;
     g_hook_state = 0;
     g_inject_epipe = 0;
+    g_nst_hook_errno = is_immediate_epipe ? EPIPE : EAGAIN;
     g_captured_nst_len = 0;
 
     drain_errors();
@@ -777,7 +900,13 @@ static int mode_serve_deferred_nst_rollback(int port,
         g_inject_epipe = 0;
     }
     g_hook_fd = -1;
-    SSL_free(srv1);
+    /* For free_abandon, free srv1 before conn2 to test abandon-on-free rollback.
+       For flush_fail and immediate_epipe, keep srv1 ALIVE until AFTER conn2 completes
+       so rollback is proven strictly prior to SSL_free. */
+    if (is_free_abandon) {
+        SSL_free(srv1);
+        srv1 = NULL;
+    }
     drain_errors();
 
     /* Deliver exact captured NST bytes to client so OpenSSL saves the exact ticket into -sess_out */
@@ -791,25 +920,83 @@ static int mode_serve_deferred_nst_rollback(int port,
     }
     close(cfd1);
 
-    printf("DEFERRED_NST mode=%s accept_rc=%d accept_err=%d captured_len=%zu sent_len=%zu flush_rc=%d flush_err=%d\n",
-           mode, ar, ae, g_captured_nst_len, sent_total, flush_rc, flush_err);
+    printf("DEFERRED_NST mode=%s accept_rc=%d accept_err=%d captured_len=%zu sent_len=%zu flush_rc=%d flush_err=%d srv1_freed_early=%d\n",
+           mode, ar, ae, g_captured_nst_len, sent_total, flush_rc, flush_err, is_free_abandon);
     fflush(stdout);
 
     int cfd2 = accept_with_timeout(lfd, ACCEPT_TIMEOUT_MS);
     if (cfd2 < 0) {
+        if (srv1) SSL_free(srv1);
         close(lfd);
         SSL_CTX_free(ctx);
         return 1;
     }
     handle_one_connection(1, cfd2, ctx, 0, 0, reply);
+    if (srv1) {
+        SSL_free(srv1);
+        srv1 = NULL;
+    }
     close(lfd);
     SSL_CTX_free(ctx);
-    return (ar == -1 && ae == SSL_ERROR_WANT_WRITE && g_captured_nst_len > 0 && sent_total == g_captured_nst_len &&
-            (!is_flush_fail || (flush_rc == -1 && flush_err == SSL_ERROR_SYSCALL))) ? 0 : 1;
+    int mode_ok = 0;
+    if (is_flush_fail) {
+        mode_ok = (ar == -1 && ae == SSL_ERROR_WANT_WRITE && flush_rc == -1 && flush_err == SSL_ERROR_SYSCALL);
+    } else if (is_free_abandon) {
+        mode_ok = (ar == -1 && ae == SSL_ERROR_WANT_WRITE);
+    } else if (is_immediate_epipe) {
+        mode_ok = (ar == -1 && ae == SSL_ERROR_SYSCALL);
+    }
+    return (mode_ok && g_captured_nst_len > 0 && sent_total == g_captured_nst_len) ? 0 : 1;
+}
+
+static int mode_serve_no_ticket_resume(int port,
+                                       const char *srv_chain,
+                                       const char *srv_key,
+                                       const char *reply) {
+    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+    if (!configure_server_ctx(ctx, srv_chain, srv_key, "-", SSL_VERIFY_NONE, 0)) {
+        if (ctx) SSL_CTX_free(ctx);
+        return 1;
+    }
+    int actual_port = 0;
+    int lfd = create_listener(port, &actual_port);
+    if (lfd < 0) {
+        SSL_CTX_free(ctx);
+        return 1;
+    }
+    printf("READY port=%d\n", actual_port);
+    fflush(stdout);
+
+    int rc = 0;
+    int cfd0 = accept_with_timeout(lfd, ACCEPT_TIMEOUT_MS);
+    if (cfd0 < 0) {
+        rc = 1;
+    } else {
+        handle_one_connection(0, cfd0, ctx, 0, 0, reply);
+        if ((SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET) & SSL_OP_NO_TICKET) == 0) {
+            rc = 1;
+        } else {
+            int cfd1 = accept_with_timeout(lfd, ACCEPT_TIMEOUT_MS);
+            if (cfd1 < 0) {
+                rc = 1;
+            } else {
+                handle_one_connection(1, cfd1, ctx, 0, 0, reply);
+            }
+        }
+    }
+    close(lfd);
+    SSL_CTX_free(ctx);
+    return rc;
 }
 
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
+    if (argc >= 2 && strcmp(argv[1], "--selftest-i5") == 0) {
+        return mode_selftest_i5();
+    }
+    if (argc >= 6 && strcmp(argv[1], "--serve-no-ticket-resume") == 0) {
+        return mode_serve_no_ticket_resume(atoi(argv[2]), argv[3], argv[4], argv[5]);
+    }
     if (argc >= 7 && strcmp(argv[1], "--serve-deferred-nst-rollback") == 0) {
         return mode_serve_deferred_nst_rollback(atoi(argv[2]), argv[3], argv[4], argv[5], argv[6]);
     }
