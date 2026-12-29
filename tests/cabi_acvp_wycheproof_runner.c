@@ -1369,6 +1369,63 @@ static void run_cabi_boundary_controls(const char *dir) {
     unsigned long pb_e = ERR_get_error();
     if (pb_over == 0 && ERR_GET_REASON(pb_e) == ERR_R_PASSED_INVALID_ARGUMENT) pass++;
     else { fprintf(stderr, "FAIL boundary PBKDF2 4097 rc=%d r=%d\n", pb_over, ERR_GET_REASON(pb_e)); fail++; }
+
+    /* SafrSSL#78 M1: explicit 4096/4097 EVP_KDF_derive controls for PBKDF2, SCRYPT, ARGON2ID */
+    {
+        char pw2[3] = "pw";
+        char dsha256[7] = "SHA256";
+        unsigned char s16[16];
+        memcpy(s16, salt, 16);
+        uint32_t pb_iter = 1000;
+        OSSL_PARAM pb_params[5] = {
+            OSSL_PARAM_utf8_string("digest", dsha256, 6),
+            OSSL_PARAM_octet_string("pass", pw2, 2),
+            OSSL_PARAM_octet_string("salt", s16, 16),
+            OSSL_PARAM_uint32("iter", &pb_iter),
+            OSSL_PARAM_END
+        };
+        uint32_t sc_n = 32768, sc_r = 1, sc_p = 1;
+        OSSL_PARAM sc_params[6] = {
+            OSSL_PARAM_octet_string("pass", pw2, 2),
+            OSSL_PARAM_octet_string("salt", s16, 16),
+            OSSL_PARAM_uint32("n", &sc_n),
+            OSSL_PARAM_uint32("r", &sc_r),
+            OSSL_PARAM_uint32("p", &sc_p),
+            OSSL_PARAM_END
+        };
+        uint32_t ar_iter = 2, ar_mem = 64, ar_lanes = 1, ar_threads = 1;
+        OSSL_PARAM ar_params[7] = {
+            OSSL_PARAM_octet_string("pass", pw2, 2),
+            OSSL_PARAM_octet_string("salt", s16, 16),
+            OSSL_PARAM_uint32("iter", &ar_iter),
+            OSSL_PARAM_uint32("memcost", &ar_mem),
+            OSSL_PARAM_uint32("lanes", &ar_lanes),
+            OSSL_PARAM_uint32("threads", &ar_threads),
+            OSSL_PARAM_END
+        };
+        const char *kdf_names[3] = { "PBKDF2", "SCRYPT", "ARGON2ID" };
+        OSSL_PARAM *kdf_params[3] = { pb_params, sc_params, ar_params };
+        for (int ki = 0; ki < 3; ki++) {
+            EVP_KDF *kf = EVP_KDF_fetch(lctx, kdf_names[ki], NULL);
+            EVP_KDF_CTX *kc = kf ? EVP_KDF_CTX_new(kf) : NULL;
+            if (!kf || !kc) {
+                fprintf(stderr, "FAIL boundary EVP_KDF %s setup\n", kdf_names[ki]);
+                fail += 2;
+            } else {
+                ERR_clear_error();
+                int ok_rc = EVP_KDF_derive(kc, kbuf, 4096, kdf_params[ki]);
+                if (ok_rc == 1) pass++;
+                else { fprintf(stderr, "FAIL boundary EVP_KDF %s 4096 rc=%d r=%d\n", kdf_names[ki], ok_rc, ERR_GET_REASON(ERR_get_error())); fail++; }
+                ERR_clear_error();
+                int over_rc = EVP_KDF_derive(kc, kbuf, 4097, kdf_params[ki]);
+                unsigned long over_e = ERR_get_error();
+                if (over_rc == 0 && ERR_GET_REASON(over_e) == ERR_R_PASSED_INVALID_ARGUMENT) pass++;
+                else { fprintf(stderr, "FAIL boundary EVP_KDF %s 4097 rc=%d r=%d\n", kdf_names[ki], over_rc, ERR_GET_REASON(over_e)); fail++; }
+            }
+            if (kc) EVP_KDF_CTX_free(kc);
+            if (kf) EVP_KDF_free(kf);
+        }
+    }
     free(kbuf);
 
     /* M2: Raw-key caller-buffer snapshot isolation + repeated rejection leak check */

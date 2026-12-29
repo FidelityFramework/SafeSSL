@@ -113,6 +113,42 @@ INPUT_HASHES_JSON="$(
     } | jq -s 'map({key: .name, value: .sha256}) | from_entries'
 )"
 
+MANIFEST_PATH="$ROOT_DIR/tests/acvp_wycheproof_manifest.sha256"
+if [[ ! -f "$MANIFEST_PATH" ]]; then
+    echo "FATAL: missing approved input digest manifest: $MANIFEST_PATH" >&2
+    exit 2
+fi
+MANIFEST_HASHES_JSON="$(
+    awk '
+        NF == 0 || $1 ~ /^#/ { next }
+        NF != 2 || length($1) != 64 || $1 !~ /^[0-9a-f]{64}$/ {
+            print "FATAL: malformed manifest line: " $0 > "/dev/stderr"
+            exit 2
+        }
+        { printf "{\"name\":\"%s\",\"sha256\":\"%s\"}\n", $2, $1 }
+    ' "$MANIFEST_PATH" | jq -s '
+        if (length != (map(.name) | unique | length)) then
+            error("duplicate entry in manifest")
+        else
+            map({key: .name, value: .sha256}) | from_entries
+        end
+    '
+)"
+if ! jq -e -n --argjson got "$INPUT_HASHES_JSON" --argjson want "$MANIFEST_HASHES_JSON" '
+    ($got | keys | sort) == ($want | keys | sort) and ($got == $want)
+' >/dev/null; then
+    echo "FATAL: input SHA-256 digests do not match approved manifest: $MANIFEST_PATH" >&2
+    jq -n --argjson got "$INPUT_HASHES_JSON" --argjson want "$MANIFEST_HASHES_JSON" '
+        {
+            missing: (($want | keys) - ($got | keys)),
+            extra: (($got | keys) - ($want | keys)),
+            mismatch: [($want | keys[]) as $k | select($got[$k] != null and $got[$k] != $want[$k]) | {name: $k, want: $want[$k], got: $got[$k]}]
+        }
+    ' >&2
+    exit 1
+fi
+echo "  [PASS] all $(jq 'length' <<<"$MANIFEST_HASHES_JSON") input digests matched $MANIFEST_PATH"
+
 echo "=== 2. Extract flat TAB-delimited hex streams (jq + awk, zero Python) ==="
 # Wycheproof AES-GCM (316)
 jq -r '.testGroups[].tests[] | [(.tcId|tostring), .result, (if .key=="" then "-" else .key end), (if .iv=="" then "-" else .iv end), (if .aad=="" then "-" else .aad end), (if .msg=="" then "-" else .msg end), (if .ct=="" then "-" else .ct end), (if .tag=="" then "-" else .tag end)] | @tsv' \
@@ -594,7 +630,7 @@ jq -e \
         "acvp_mlkem_val_cabi": {"p": 90, "s": 0},
         "acvp_pq_sigver_emptyctx_cabi": {"p": 17, "s": 0},
         "local_asn1_x509_controls_cabi": {"p": 14, "s": 0},
-        "cabi_boundary_controls": {"p": 18, "s": 0},
+        "cabi_boundary_controls": {"p": 24, "s": 0},
         "acvp_mlkem_keygen_clef": {"p": 75, "s": 0},
         "acvp_mlkem_encap_clef": {"p": 75, "s": 0},
         "acvp_mlkem_val_clef": {"p": 90, "s": 0},
@@ -607,7 +643,7 @@ jq -e \
         "falcon_r3_kat_clef": {"p": 199, "s": 0},
         "acvp_sp800_90a_drbg_clef": {"p": 150, "s": 0},
         "wycheproof_x25519_clef": {"p": 518, "s": 0},
-        "local_asn1_x509_controls_clef": {"p": 11, "s": 0},
+        "local_asn1_x509_controls_clef": {"p": 12, "s": 0},
         "openssl_4x_hash_mac_kdf_oracle": {"p": 6, "s": 0}
     };
     (.suites | length) == 27 and
