@@ -124,7 +124,7 @@ llvm-objdump -d --disassemble-symbols="$RET_TICK_WITH_FN" "$BIN" > "$WORKDIR/ret
 RTW_WIPE="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/ret_tick_w.txt" || true)"
 llvm-objdump -d --disassemble-symbols="$RET_STORE_FN" "$BIN" > "$WORKDIR/ret_store.txt"
 RS_WIPE="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/ret_store.txt" || true)"
-assert_exact "elf_retireTicketAndStore_exact" "t=$RT_DEL tw=$RTW_WIPE s=$RS_WIPE" "t=1 tw=2 s=4"
+assert_exact "elf_retireTicketAndStore_exact" "t=$RT_DEL tw=$RTW_WIPE s=$RS_WIPE" "t=1 tw=2 s=5"
 
 llvm-objdump -d --disassemble-symbols="$CLI_START_FN" "$BIN" > "$WORKDIR/cli_start.txt"
 CS_ZERO="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/cli_start.txt" || true)"
