@@ -1,36 +1,67 @@
 # SafrSSL
 
-SafrSSL is a clean-room, post-quantum replacement for OpenSSL (`libcrypto`, `libssl`, and the `safrssl` CLI), written in Pure-NTU [Clef](https://clef-lang.com/) over [`Fidelity.Cryptography`](https://github.com/FidelityFramework/Fidelity.Cryptography) and compiled natively for Linux, Windows, macOS, and embedded targets. SafrSSL is dual-licensed under **GNU AGPLv3 (`AGPL-3.0-only`)** and the **Braidpoint Commercial License**.
+Post-quantum TLS 1.3 in [Clef](https://clef-lang.com/). SafrSSL brings a native Clef interface, the `safrssl` command line and OpenSSL-compatible `libssl` and `libcrypto` interfaces into one project.
 
-## Why SafrSSL Exists
+**In development** · [Architecture](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Architecture-and-Cross-Platform-Distribution) · [Qualification](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Public-Proof-Dossier-and-OpenSSL-Test-Qualification) · [Decision ledger](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Architectural-Decision-Ledger) · [Roadmap](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Implementation-Roadmap) · [Issues](https://forge.brdpt.dev/Braidpoint/SafrSSL/issues)
 
-Cryptography is not a monolith. As outlined in Braidpoint's [*Not Everything Will Be Broken*](https://braidpoint.tech/blog/not-everything-will-be-broken/) and [*The Mosca Moment: Quantum Y2K*](https://braidpoint.tech/blog/the-mosca-moment-quantum-y2k/), quantum algorithms and AI-assisted cryptanalysis target a specific, bounded set of classical public-key assumptions (RSA, finite-field Diffie-Hellman, and classical elliptic curves including NIST P-256), while strong modern symmetric ciphers, hashes, MACs, and KDFs remain sound when assessed by algorithm, parameters, and security property.
+## Start here
 
-Legacy TLS stacks carry decades of protocol negotiation, ASN.1 parser complexity, and classical fallback paths that can neither be audited cleanly nor safely pruned without breaking compatibility assumptions. SafrSSL takes a differentiated, primitive-level stance: replace the broken and threatened public-key layers with standardized post-quantum cryptography, retain the full suite of strong classical symmetric and hash primitives (including BLAKE3, BLAKE2, SHA-2, SHA-3/SHAKE, AES-GCM, ChaCha20-Poly1305, HMAC, HKDF, and Argon2id), gate reduced-margin or property-limited forms behind explicit opt-in warnings, and build the entire TLS 1.3 and PKIX stack over bounded flat state, active boundary validation, and deterministic secret erasure.
+| I work with | First stop | What to check |
+|---|---|---|
+| 🟦 **Clef** | [TLS 1.3](src/Tls13) · [Certificate validation](src/Pkix) | Follow the handshake, certificate policy and typed errors. |
+| 🟪 **C and C++** | [Headers](include/openssl) · [Exports](exports) | Compare the symbols your application needs with the [compatibility scope](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Architectural-Decision-Ledger). |
+| 🟩 **Command line** | [CLI](src/Cli) · [Packaging work](https://forge.brdpt.dev/Braidpoint/SafrSSL/issues/20) | Check the command surface and target before choosing an artifact. |
+| 🟧 **Verification** | [Tests](tests) · [Qualification matrix](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Public-Proof-Dossier-and-OpenSSL-Test-Qualification) | Match the result to its exact build, target and declared exclusions. |
 
-Every SafrSSL release ships with two public verification artifacts:
-- **Public Verification Dossier:** machine-checked proofs spanning compiler structural bounds, constant-time observation checks, secret-erasure lowering checks, and TLS 1.3 protocol and key-schedule derivations.
-- **OpenSSL Compatibility & Qualification Matrix:** reproducible results across all in-scope OpenSSL `test/recipes/*` suites, RFC 8448 vectors, NIST ACVP, Wycheproof, BoGo, and TLS-Anvil, with explicit accounting for warned opt-in profiles and retired classical tests.
+## How the policy works
 
-## What SafrSSL Builds
+```mermaid
+flowchart LR
+    accTitle: SafrSSL policy decisions
+    accDescr: The selected profile and intended operation determine whether a request is eligible, requires explicit opt-in, or is refused.
+    A["Operation and profile"] --> B{"Policy"}
+    B --> G["Green · eligible"]
+    B --> Y["Amber · restricted"]
+    B --> R["Red · refuse"]
+    Y --> C{"Allowed and opted in?"}
+    C -->|Yes| D["Proceed with warning"]
+    C -->|No| R
+    classDef base fill:#dbeafe,stroke:#2563eb,color:#172554
+    classDef green fill:#ccfbf1,stroke:#0f766e,color:#134e4a
+    classDef amber fill:#fef3c7,stroke:#b45309,color:#78350f
+    classDef red fill:#ffe4e6,stroke:#be123c,color:#881337
+    class A,B base
+    class G green
+    class Y,C,D amber
+    class R red
+```
 
-- **Post-Quantum Public-Key (via [`Fidelity.Cryptography`](https://github.com/FidelityFramework/Fidelity.Cryptography)):** ML-KEM (FIPS 203), ML-DSA (FIPS 204), SLH-DSA (FIPS 205), FN-DSA (FIPS 206, see [*Fixing on Falcon*](https://clef-lang.com/blog/fixing-on-falcon/)), X25519+ML-KEM-768 hybrid key exchange (RFC 10024), and Merkle Tree Certificates (PLANTS).
-- **Retained Strong Classical Symmetric, Hash, MAC & KDF Primitives:** BLAKE3 (hashing, keyed MAC, KDF/XOF), BLAKE2b/BLAKE2s, SHA-256/384/512, SHA-3/SHAKE/KMAC, AES-256-GCM, AES-192-GCM, AES-256-GCM-SIV/CCM/XTS/KW, ChaCha20-Poly1305, XChaCha20-Poly1305, HMAC, HKDF, AES-256-CMAC, Argon2id, scrypt, PBKDF2-HMAC-SHA2, and SP 800-90A/B DRBGs.
-- **Explicitly Warned Opt-In Forms:** reduced-margin or property-limited classical forms permitted by NIST general guidance (such as `AES-128-GCM` / `TLS_AES_128_GCM_SHA256` outside CNSA 2.0 profiles, authenticated `AES-256-CTR`, or strictly non-signature checksum digests) are never silent defaults; they require explicit opt-in, emit structured security advisories, and are barred from profiles or properties they do not satisfy.
-- **PKIX, TLS 1.3 & Distribution:** strict canonical ASN.1 DER/PEM codec, LAMPS PQ X.509v3 (RFC 9881, RFC 9909), PLANTS Merkle Tree Certificates, TLS 1.3 (RFC 8446) and QUIC hooks, native OS trust-store integration, a drop-in C-ABI facade (`libcrypto` / `libssl`) for Linux, Windows, and macOS, and the `safrssl` CLI.
+An operation can be eligible under one profile and unavailable under another. Restricted operations require both policy permission and explicit opt-in. An excluded operation fails without a downgrade. See the [policy tables](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Post-Quantum-Relevancy-and-P256-Retirement) for the precise rules.
 
-## What SafrSSL Omits by Design
+## Follow the boundaries
 
-SafrSSL refuses to carry broken or Shor-vulnerable public-key and legacy protocol attack surface forward. The following are permanently excluded from SafrSSL core:
+- [Fidelity.Cryptography](https://forge.brdpt.dev/FidelityFramework/Fidelity.Cryptography/wiki/Architecture-and-Package-Ownership) owns reusable cryptographic operations. [Fidelity.Platform](https://forge.brdpt.dev/FidelityFramework/Fidelity.Platform) supplies target facilities.
+- [Fidelity.Transport](https://forge.brdpt.dev/FidelityFramework/Fidelity.Transport/wiki/Network-Sockets-Unikernel-IP-PQ-TLS-1.3-and-QUIC) has its own native TLS path. Its TR-013 decision keeps SafrSSL outside the dependency graph.
+- [Fidelity.Storage](https://forge.brdpt.dev/FidelityFramework/Fidelity.Storage/wiki/Storage-and-transport-security) describes how a separately built SafrSSL peer could exercise a remote storage service. Permission to open a file and permission to use its sealing key are separate decisions.
 
-- **Legacy Protocols:** SSLv2, SSLv3, TLS 1.0, TLS 1.1, TLS 1.2, DTLS 1.0/1.2, static RSA key transport, TLS renegotiation, and TLS compression.
-- **Weakened & Classical Public-Key Primitives:** RSA, DSA, finite-field DH, and classical elliptic-curve key generation, signing, or classical-only key exchange (including NIST P-256, P-384, P-521, and Ed25519). `X25519` exists strictly inside hybrid wire slots paired with `ML-KEM-768` and can never negotiate a classical-only handshake.
-- **Broken Ciphers, Unsafe Modes & Weak Key Generation:** DES, 3DES, RC4, RC2, Blowfish, IDEA, AES-ECB, unauthenticated TLS CBC modes, arbitrary weak key-length generation, and any use of MD5 or SHA-1 in digital signatures, certificates, CSRs, or TLS transcripts.
-- **Dynamic Engine & Parser Bloat:** runtime `dlopen` cryptographic engine loading, permissive non-canonical BER/DER decoding, and unbounded heap-linked parser structures.
+## Moving an existing checkout
+
+The project has moved from `FidelityFramework/SafeSSL` to [Braidpoint/SafrSSL](https://forge.brdpt.dev/Braidpoint/SafrSSL). From the existing checkout, update the standard SSH remote.
+
+```sh
+git remote set-url origin ssh://forge.brdpt.dev:2222/Braidpoint/SafrSSL.git
+git remote -v
+```
+
+This form uses your configured SSH username. If you normally supply one explicitly, keep it before the host. For HTTPS use `https://forge.brdpt.dev/Braidpoint/SafrSSL.git`. Update project-owned identifiers to `SafrSSL`, the command and header to `safrssl` and `<openssl/safrssl.h>`, and the extension symbol prefix to `SAFRSSL_`. The compatibility library names remain `libssl` and `libcrypto`.
+
+## Release evidence
+
+A release needs a build-specific [proof dossier and compatibility matrix](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Public-Proof-Dossier-and-OpenSSL-Test-Qualification). Check the [milestones](https://forge.brdpt.dev/Braidpoint/SafrSSL/milestones) for current work on qualification, hardware and packages. The [security review guide](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Structural-Non-Exploitability-and-OpenSSL-Vulnerability-Classes) explains the limits of structural claims.
 
 ## Licensing
 
-SafrSSL is a commercial software product built with the Fidelity Framework and is dual-licensed (`SAFRSSL-ADL-19`):
+SafrSSL is a commercial software product built with the Fidelity Framework and is dual-licensed under [SAFRSSL-ADL-19](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Architectural-Decision-Ledger).
 
 - **Open Source:** [GNU Affero General Public License v3.0 (`AGPL-3.0-only`)](LICENSE) for open-source projects, evaluation, research, and AGPL-compatible deployments.
 - **Commercial:** [Braidpoint Commercial License](LICENSE-COMMERCIAL.md) for proprietary software, OEM/embedded devices, commercial SaaS/cloud deployments, enterprise warranty/indemnification, multi-year LTS security branches, SLAs, FIPS 140-3 / CNSA 2.0 compliance builds, and **KeyStation** / **Post-Quantum Credential** ensemble deployments.
@@ -40,5 +71,5 @@ SafrSSL is a commercial software product built with the Fidelity Framework and i
 ## Background & References
 
 - **Braidpoint:** [*Not Everything Will Be Broken*](https://braidpoint.tech/blog/not-everything-will-be-broken/) | [*The Mosca Moment: Quantum Y2K*](https://braidpoint.tech/blog/the-mosca-moment-quantum-y2k/) | [*Quantum-Resistant WireGuard with PSKs*](https://braidpoint.tech/blog/quantum-wireguard-with-psks/)
-- **Clef & Fidelity:** [*Fixing on Falcon*](https://clef-lang.com/blog/fixing-on-falcon/) | [`Fidelity.Cryptography` (GitHub Mirror)](https://github.com/FidelityFramework/Fidelity.Cryptography)
-- **Governance & Planning:** [SafrSSL Wiki & Architectural Decision Ledger](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Home) | [Milestones & Issues](https://forge.brdpt.dev/Braidpoint/SafrSSL/issues)
+- **Clef & Fidelity:** [*Fixing on Falcon*](https://clef-lang.com/blog/fixing-on-falcon/) | [`Fidelity.Cryptography`](https://forge.brdpt.dev/FidelityFramework/Fidelity.Cryptography)
+- [SafrSSL wiki](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Home) · [Decision ledger](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Architectural-Decision-Ledger) · [Issues](https://forge.brdpt.dev/Braidpoint/SafrSSL/issues) · [Milestones](https://forge.brdpt.dev/Braidpoint/SafrSSL/milestones)
