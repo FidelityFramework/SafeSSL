@@ -1,5 +1,5 @@
 /*
- * SafeSSL#16 Tranche 1: ISO C11 libssl.so.3 TCP server for TLS 1.3 ticket
+ * SafrSSL#16 Tranche 1: ISO C11 libssl.so.3 TCP server for TLS 1.3 ticket
  * resumption, mTLS resumption, SSL_OP_NO_TICKET negative control, and all
  * three wolfSSL-class mTLS negative controls (#16#issuecomment-16115, #61).
  *
@@ -128,7 +128,7 @@ static void handle_one_connection(int idx,
     if (ar != 1) {
         int se = SSL_get_error(ssl, ar);
         long vr = SSL_get_verify_result(ssl);
-        int al = SAFESSL_SSL_get_quic_alert(ssl);
+        int al = SAFRSSL_SSL_get_quic_alert(ssl);
         printf("CONN idx=%d ok=0 err=%d read_rc=-99 write_rc=-99 shutdown_rc=-99 verify_result=%ld peer_cert=0 alert=0x%x\n",
                idx, se, vr, (unsigned int)(al < 0 ? 0 : al));
         fflush(stdout);
@@ -164,7 +164,7 @@ static void handle_one_connection(int idx,
     if (sd < 0 && err_code == 0) {
         err_code = SSL_get_error(ssl, sd);
     }
-    int al = SAFESSL_SSL_get_quic_alert(ssl);
+    int al = SAFRSSL_SSL_get_quic_alert(ssl);
     int ok = (read_rc > 0 && (rlen == 0 || write_rc == (int)rlen) && sd == 1 && err_code == 0) ? 1 : 0;
     drain_errors();
     printf("CONN idx=%d ok=%d err=%d read_rc=%d write_rc=%d shutdown_rc=%d verify_result=%ld peer_cert=%d alert=0x%x\n",
@@ -193,7 +193,7 @@ static void handle_reconnect_fault_conn(int idx,
     if (ar != 1) {
         int se = SSL_get_error(ssl, ar);
         long vr = SSL_get_verify_result(ssl);
-        int al = SAFESSL_SSL_get_quic_alert(ssl);
+        int al = SAFRSSL_SSL_get_quic_alert(ssl);
         printf("CONN idx=%d ok=0 err=%d read_rc=-99 write_rc=-99 shutdown_rc=-99 verify_result=%ld peer_cert=0 alert=0x%x\n",
                idx, se, vr, (unsigned int)(al < 0 ? 0 : al));
         fflush(stdout);
@@ -597,7 +597,7 @@ static int one_client_nst_cycle(SSL_CTX *cctx, int port) {
     if (fd < 0) return -1;
     SSL *ssl = SSL_new(cctx);
     if (!ssl) { close(fd); return -1; }
-    SSL_set_tlsext_host_name(ssl, "server.safessl.test");
+    SSL_set_tlsext_host_name(ssl, "server.safrssl.test");
     if (SSL_set_fd(ssl, fd) != 1) { SSL_free(ssl); close(fd); return -1; }
     if (SSL_connect(ssl) != 1) { SSL_free(ssl); close(fd); return -1; }
     const char *req = "GET / HTTP/1.0\r\n\r\n";

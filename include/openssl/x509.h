@@ -1,10 +1,10 @@
 /*
- * SafeSSL curated OpenSSL 3.5+ C ABI header: x509.h
- * License: Apache-2.0 (SAFESSL-ADL-03)
- * Strict zero-classical PQ X.509v3 verification (SAFESSL-ADL-01).
+ * SafrSSL curated OpenSSL 3.5+ C ABI header: x509.h
+ * License: Apache-2.0 (SAFRSSL-ADL-03)
+ * Strict zero-classical PQ X.509v3 verification (SAFRSSL-ADL-01).
  */
-#ifndef SAFESSL_OPENSSL_X509_H
-#define SAFESSL_OPENSSL_X509_H
+#ifndef SAFRSSL_OPENSSL_X509_H
+#define SAFRSSL_OPENSSL_X509_H
 
 #include <openssl/types.h>
 
@@ -66,4 +66,4 @@ int X509_STORE_CTX_get_error(const X509_STORE_CTX *ctx);
 }
 #endif
 
-#endif /* SAFESSL_OPENSSL_X509_H */
+#endif /* SAFRSSL_OPENSSL_X509_H */

@@ -1,14 +1,14 @@
 /*
- * SafeSSL curated OpenSSL 3.5+ C ABI header: TLS 1.3 & RFC 9001 QUIC (ssl.h)
- * License: Apache-2.0 (SAFESSL-ADL-02, SAFESSL-ADL-03, SAFESSL-ADL-04, SAFESSL-ADL-08, SAFESSL-ADL-10)
+ * SafrSSL curated OpenSSL 3.5+ C ABI header: TLS 1.3 & RFC 9001 QUIC (ssl.h)
+ * License: Apache-2.0 (SAFRSSL-ADL-02, SAFRSSL-ADL-03, SAFRSSL-ADL-04, SAFRSSL-ADL-08, SAFRSSL-ADL-10)
  *
  * Strictly TLS 1.3 (0x0304) with post-quantum key exchange (X25519MLKEM768,
  * MLKEM1024, MLKEM768) and post-quantum authentication (ML-DSA, SLH-DSA).
  * TLS <= 1.2, SSLv3, DTLS, classical key exchange, and classical cipher suites
  * are omitted or fail closed with ERR_R_UNSUPPORTED.
  */
-#ifndef SAFESSL_OPENSSL_SSL_H
-#define SAFESSL_OPENSSL_SSL_H
+#ifndef SAFRSSL_OPENSSL_SSL_H
+#define SAFRSSL_OPENSSL_SSL_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -18,7 +18,7 @@
 #include <openssl/bio.h>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
-#include <openssl/safessl.h>
+#include <openssl/safrssl.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -84,10 +84,10 @@ extern "C" {
 
 #define TLSEXT_NAMETYPE_host_name         0
 
-/* RFC 9001 QUIC encryption levels (SafeSSL pure-buffer QUIC interface) */
-#define SAFESSL_QUIC_LEVEL_INITIAL        0
-#define SAFESSL_QUIC_LEVEL_HANDSHAKE      1
-#define SAFESSL_QUIC_LEVEL_APPLICATION    2
+/* RFC 9001 QUIC encryption levels (SafrSSL pure-buffer QUIC interface) */
+#define SAFRSSL_QUIC_LEVEL_INITIAL        0
+#define SAFRSSL_QUIC_LEVEL_HANDSHAKE      1
+#define SAFRSSL_QUIC_LEVEL_APPLICATION    2
 
 /* OpenSSL 3.5+ verify callback typedef (non-NULL callbacks fail closed in Layer 2) */
 typedef int (*SSL_verify_cb)(int preverify_ok, X509_STORE_CTX *x509_ctx);
@@ -192,27 +192,27 @@ X509 *SSL_get1_peer_certificate(const SSL *s);
 #define SSL_get_cipher(s) \
     SSL_CIPHER_get_name(SSL_get_current_cipher(s))
 
-/* SafeSSL explicit policy & Tier Amber extensions on SSL_CTX / SSL */
-int SAFESSL_SSL_CTX_set_security_profile(SSL_CTX *ctx, int profile);
-int SAFESSL_SSL_CTX_set_amber_opt_in(SSL_CTX *ctx, unsigned int mask);
-int SAFESSL_SSL_CTX_get_last_warning(const SSL_CTX *ctx);
-int SAFESSL_SSL_get_last_warning(const SSL *ssl);
+/* SafrSSL explicit policy & Tier Amber extensions on SSL_CTX / SSL */
+int SAFRSSL_SSL_CTX_set_security_profile(SSL_CTX *ctx, int profile);
+int SAFRSSL_SSL_CTX_set_amber_opt_in(SSL_CTX *ctx, unsigned int mask);
+int SAFRSSL_SSL_CTX_get_last_warning(const SSL_CTX *ctx);
+int SAFRSSL_SSL_get_last_warning(const SSL *ssl);
 
-/* SafeSSL RFC 9001 QUIC pure-buffer flight & traffic-secret C-ABI hooks (zero C callbacks) */
-int SAFESSL_SSL_CTX_set_quic_mode(SSL_CTX *ctx, int enable);
-int SAFESSL_SSL_set_quic_transport_params(SSL *ssl, const unsigned char *params, size_t len);
-int SAFESSL_SSL_get_peer_quic_transport_params(const SSL *ssl, unsigned char *out, size_t out_cap, size_t *out_len);
-int SAFESSL_SSL_provide_quic_flight(SSL *ssl, int level, const unsigned char *in_flight, size_t in_len);
-int SAFESSL_SSL_pop_quic_flight(SSL *ssl, int *out_level, unsigned char *out_flight, size_t out_cap, size_t *out_len);
-int SAFESSL_SSL_export_quic_traffic_secret(const SSL *ssl, int level, int is_server, unsigned char *out_secret, size_t out_cap, size_t *out_len);
-int SAFESSL_SSL_quic_key_update(SSL *ssl, int is_write);
-int SAFESSL_SSL_quic_read_level(const SSL *ssl);
-int SAFESSL_SSL_quic_write_level(const SSL *ssl);
+/* SafrSSL RFC 9001 QUIC pure-buffer flight & traffic-secret C-ABI hooks (zero C callbacks) */
+int SAFRSSL_SSL_CTX_set_quic_mode(SSL_CTX *ctx, int enable);
+int SAFRSSL_SSL_set_quic_transport_params(SSL *ssl, const unsigned char *params, size_t len);
+int SAFRSSL_SSL_get_peer_quic_transport_params(const SSL *ssl, unsigned char *out, size_t out_cap, size_t *out_len);
+int SAFRSSL_SSL_provide_quic_flight(SSL *ssl, int level, const unsigned char *in_flight, size_t in_len);
+int SAFRSSL_SSL_pop_quic_flight(SSL *ssl, int *out_level, unsigned char *out_flight, size_t out_cap, size_t *out_len);
+int SAFRSSL_SSL_export_quic_traffic_secret(const SSL *ssl, int level, int is_server, unsigned char *out_secret, size_t out_cap, size_t *out_len);
+int SAFRSSL_SSL_quic_key_update(SSL *ssl, int is_write);
+int SAFRSSL_SSL_quic_read_level(const SSL *ssl);
+int SAFRSSL_SSL_quic_write_level(const SSL *ssl);
 /* Returns RFC 9001 §4.8 CRYPTO_ERROR (0x0100 | tls_alert_desc) preserved across retirement, 0 if none, -1 on invalid handle */
-int SAFESSL_SSL_get_quic_alert(const SSL *ssl);
+int SAFRSSL_SSL_get_quic_alert(const SSL *ssl);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* SAFESSL_OPENSSL_SSL_H */
+#endif /* SAFRSSL_OPENSSL_SSL_H */

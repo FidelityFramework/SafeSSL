@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-BIN="$REPO_ROOT/tests/build/SafeSSL.Tls13KeyScheduleTests"
+BIN="$REPO_ROOT/tests/build/SafrSSL.Tls13KeyScheduleTests"
 OPENSSL_BIN="${OPENSSL_BIN:-$(command -v openssl)}"
 CC_BIN="${CC_BIN:-$(command -v cc)}"
 ACVP_FILE="${ACVP_TLS13_FILE:-$REPO_ROOT/../openssl-oracle/test/recipes/30-test_evp_data/evpkdf_tls13_kdf.txt}"
@@ -41,7 +41,7 @@ OSSL_CLI_VER="$("$OPENSSL_BIN" version)"
 echo "OPENSSL_BIN=$OPENSSL_BIN"
 echo "$OSSL_CLI_VER"
 
-# 1. Strict Zone A / libc-only linkage check on SafeSSL.Tls13KeyScheduleTests (zero libcrypto/libssl!)
+# 1. Strict Zone A / libc-only linkage check on SafrSSL.Tls13KeyScheduleTests (zero libcrypto/libssl!)
 readelf -d "$BIN" | grep "(NEEDED)" > "$WORKDIR/needed.txt"
 NEEDED_COUNT="$(wc -l < "$WORKDIR/needed.txt")"
 if [[ "$NEEDED_COUNT" -ne 1 ]] || ! grep -Fq "Shared library: [libc.so.6]" "$WORKDIR/needed.txt"; then
@@ -52,7 +52,7 @@ fi
 PASS=$((PASS + 1))
 echo "PASS [elf_no_host_tls_link]"
 
-# 2. Exact indexed-store ELF zeroize-retention checks (SAFESSL-ADL-08):
+# 2. Exact indexed-store ELF zeroize-retention checks (SAFRSSL-ADL-08):
 #    Matches indexed array store `movq $0x0, (%r*,%r*,8)` in Octets.zeroize (not scalar init!)
 #    and exact <clef_m*_zeroize> call counts in KeySchedule secret teardown and epoch transitions.
 ZERO_FN="$(sym_of_suffix zeroize)"
@@ -544,7 +544,7 @@ TNONCE="0001"
 compare_session "ossl_aes256_sha384_1rtt" "cnsa20" "aes256gcm" "NONE" "EMPTY" "$SS_PQ" "$CH1" "NONE" "NONE" "$SH" "$EETOCV" "$EXPLBL" "$EXPCTX" "$TNONCE"
 compare_session "ossl_aes256_sha384_hrr" "cnsa20" "aes256gcm" "NONE" "EMPTY" "$SS_PQ" "$CH1" "$HRR" "$CH2" "$SH" "$EETOCV" "$EXPLBL" "EMPTY" "$TNONCE"
 compare_session "ossl_chacha20_sha256_hrr_psk" "default" "chacha20" "NONE" "$PSK_32" "$SS_PQ" "$CH1" "$HRR" "$CH2" "$SH" "$EETOCV" "$EXPLBL" "$EXPCTX" "$TNONCE"
-compare_session "ossl_amber_aes128_sha256_1rtt" "amber128" "aes128gcm" "SAFESSL_WARN_REDUCED_SYMMETRIC_MARGIN" "EMPTY" "$SS_PQ" "$CH1" "NONE" "NONE" "$SH" "$EETOCV" "$EXPLBL" "$EXPCTX" "$TNONCE"
+compare_session "ossl_amber_aes128_sha256_1rtt" "amber128" "aes128gcm" "SAFRSSL_WARN_REDUCED_SYMMETRIC_MARGIN" "EMPTY" "$SS_PQ" "$CH1" "NONE" "NONE" "$SH" "$EETOCV" "$EXPLBL" "$EXPCTX" "$TNONCE"
 
 # 5. Execute ALL 561 RFC-8446-conformant approved NIST ACVP TLS 1.3 KDF vectors from OpenSSL evpkdf_tls13_kdf.txt
 #    (286 SHA2-256 + 275 SHA2-384, flushing END block cleanly; parsed purely via awk, zero Python!)

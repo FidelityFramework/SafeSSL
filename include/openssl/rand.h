@@ -1,9 +1,9 @@
 /*
- * SafeSSL curated OpenSSL 3.5+ C ABI header: rand.h
- * License: Apache-2.0 (SAFESSL-ADL-03)
+ * SafrSSL curated OpenSSL 3.5+ C ABI header: rand.h
+ * License: Apache-2.0 (SAFRSSL-ADL-03)
  */
-#ifndef SAFESSL_OPENSSL_RAND_H
-#define SAFESSL_OPENSSL_RAND_H
+#ifndef SAFRSSL_OPENSSL_RAND_H
+#define SAFRSSL_OPENSSL_RAND_H
 
 #include <openssl/types.h>
 
@@ -20,4 +20,4 @@ int RAND_bytes_ex(OSSL_LIB_CTX *ctx, unsigned char *buf, size_t num, unsigned in
 }
 #endif
 
-#endif /* SAFESSL_OPENSSL_RAND_H */
+#endif /* SAFRSSL_OPENSSL_RAND_H */

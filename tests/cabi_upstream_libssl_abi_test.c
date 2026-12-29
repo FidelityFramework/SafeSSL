@@ -1,5 +1,5 @@
 /*
- * SafeSSL#12 Zero-Recompile Upstream OpenSSL 3.5 Binary Drop-In Compatibility Test
+ * SafrSSL#12 Zero-Recompile Upstream OpenSSL 3.5 Binary Drop-In Compatibility Test
  *
  * Compiled STRICTLY against STOCK system OpenSSL 3.5 headers (/usr/include/openssl-3)
  * and linked STRICTLY against STOCK /usr/lib/libssl.so.3 + /usr/lib/libcrypto.so.3:
@@ -8,7 +8,7 @@
  *
  * The EXACT SAME UNMODIFIED ELF BINARY is executed twice:
  *   1. Against stock OpenSSL 3.5.10 (/usr/lib/libssl.so.3 + /usr/lib/libcrypto.so.3)
- *   2. Against SafeSSL (LD_LIBRARY_PATH=<SafeSSL>/build)
+ *   2. Against SafrSSL (LD_LIBRARY_PATH=<SafrSSL>/build)
  *
  * Proves binary-level symbol, OPENSSL_3.0.0 symver, struct-opaque handle, macro ctrl,
  * and TLS 1.3 handshake/EKM/KeyUpdate/X509/shutdown drop-in compatibility without
@@ -105,7 +105,7 @@ int main(int argc, char **argv) {
     SSL *cli = SSL_new(cctx);
     SSL *srv = SSL_new(sctx);
     if (!cli || !srv) { fprintf(stderr, "SSL_new failed\n"); return 16; }
-    if (SSL_set_tlsext_host_name(cli, "server.safessl.test") != 1) {
+    if (SSL_set_tlsext_host_name(cli, "server.safrssl.test") != 1) {
         fprintf(stderr, "set_tlsext_host_name failed\n");
         return 17;
     }
@@ -145,7 +145,7 @@ int main(int argc, char **argv) {
         return 21;
     }
     const char *sni = SSL_get_servername(srv, TLSEXT_NAMETYPE_host_name);
-    if (!sni || strcmp(sni, "server.safessl.test") != 0) {
+    if (!sni || strcmp(sni, "server.safrssl.test") != 0) {
         fprintf(stderr, "SNI mismatch\n");
         return 22;
     }

@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-BIN="$REPO_ROOT/tests/build/SafeSSL.Tls13RecordTests"
+BIN="$REPO_ROOT/tests/build/SafrSSL.Tls13RecordTests"
 OPENSSL_BIN="${OPENSSL_BIN:-$(command -v openssl)}"
 CC_BIN="${CC_BIN:-$(command -v cc)}"
 WORKDIR="$REPO_ROOT/tests/build/tls13-record-oracle-work"
@@ -39,7 +39,7 @@ assert_exact() {
 echo "OPENSSL_BIN=$OPENSSL_BIN"
 "$OPENSSL_BIN" version
 
-# 1. Strict Zone A / libc-only linkage check on SafeSSL.Tls13RecordTests (zero libcrypto/libssl!)
+# 1. Strict Zone A / libc-only linkage check on SafrSSL.Tls13RecordTests (zero libcrypto/libssl!)
 readelf -d "$BIN" | grep "(NEEDED)" > "$WORKDIR/needed.txt"
 NEEDED_COUNT="$(wc -l < "$WORKDIR/needed.txt")"
 if [[ "$NEEDED_COUNT" -ne 1 ]] || ! grep -Fq "Shared library: [libc.so.6]" "$WORKDIR/needed.txt"; then
@@ -50,7 +50,7 @@ fi
 PASS=$((PASS + 1))
 echo "PASS [elf_no_host_tls_link]"
 
-# 1b. Emitted ELF zeroize-retention checks (SAFESSL-ADL-08, SafeSSL#34):
+# 1b. Emitted ELF zeroize-retention checks (SAFRSSL-ADL-08, SafrSSL#34):
 #     Confirm Octets.zeroize retains its exact indexed store-zero loop (movq $0x0, (%r*,%r*,8)),
 #     rejecting broad non-indexed movq $0x0 instructions, and confirm defaultRecordWipe calls
 #     Octets.zeroize while every RecordLayer key/scratch teardown boundary retains exact minimum
@@ -142,7 +142,7 @@ fi
 PASS=$((PASS + 1))
 echo "PASS [elf_decryptRecordInto_zeroizes]"
 
-# 2. Build test-only live OpenSSL 4.1.1 EVP AEAD record oracle helper (NEVER linked into SafeSSL!)
+# 2. Build test-only live OpenSSL 4.1.1 EVP AEAD record oracle helper (NEVER linked into SafrSSL!)
 cat > "$WORKDIR/ossl_tls13_oracle.c" <<'EOF'
 #include <openssl/evp.h>
 #include <stdint.h>
@@ -289,60 +289,60 @@ K16="88b96ad686c84be55ace18a59cce5c87"
 IV12="b99dc58cd5ff5ab082fdad19"
 PT_HELLO="48656c6c6f205361666553534c20544c5320312e33"
 
-# 3. SafeSSL -> OpenSSL 4.1.1 live cross-verify: AES-256-GCM (CNSA-2.0, seq=0, pad=5)
+# 3. SafrSSL -> OpenSSL 4.1.1 live cross-verify: AES-256-GCM (CNSA-2.0, seq=0, pad=5)
 OUT="$("$BIN" --encrypt cnsa20 aes256gcm "$K32" "$IV12" 0 0 appdata "$PT_HELLO" 5)"
 WIRE="$(awk '{print $4}' <<< "$OUT")"
 WTAG="$(awk '{print $3}' <<< "$OUT")"
-assert_exact "safessl_aes256_warn_none" "$WTAG" "NONE"
+assert_exact "safrssl_aes256_warn_none" "$WTAG" "NONE"
 OSSL_DEC="$(printf '%s\n' "$WIRE" | "$WORKDIR/ossl_tls13_oracle" open aes256gcm "$K32" "$IV12" 0 0 || true)"
-assert_exact "ossl_opens_safessl_aes256_seq0" "$OSSL_DEC" "OSSL_OPEN_OK 27 ${PT_HELLO}170000000000"
+assert_exact "ossl_opens_safrssl_aes256_seq0" "$OSSL_DEC" "OSSL_OPEN_OK 27 ${PT_HELLO}170000000000"
 
-# 4. SafeSSL -> OpenSSL 4.1.1 live cross-verify: ChaCha20-Poly1305 (DefaultPq, 32-bit carry seq=(1,0), pad=3)
+# 4. SafrSSL -> OpenSSL 4.1.1 live cross-verify: ChaCha20-Poly1305 (DefaultPq, 32-bit carry seq=(1,0), pad=3)
 OUT="$("$BIN" --encrypt default chacha20 "$K32" "$IV12" 1 0 handshake "$PT_HELLO" 3)"
 WIRE="$(awk '{print $4}' <<< "$OUT")"
 OSSL_DEC="$(printf '%s\n' "$WIRE" | "$WORKDIR/ossl_tls13_oracle" open chacha20 "$K32" "$IV12" 1 0 || true)"
-assert_exact "ossl_opens_safessl_chacha20_seq_carry" "$OSSL_DEC" "OSSL_OPEN_OK 25 ${PT_HELLO}16000000"
+assert_exact "ossl_opens_safrssl_chacha20_seq_carry" "$OSSL_DEC" "OSSL_OPEN_OK 25 ${PT_HELLO}16000000"
 
-# 5. SafeSSL -> OpenSSL 4.1.1 live cross-verify: AES-256-GCM at max valid sequence (2^64 - 2)
+# 5. SafrSSL -> OpenSSL 4.1.1 live cross-verify: AES-256-GCM at max valid sequence (2^64 - 2)
 OUT="$("$BIN" --encrypt cnsa20 aes256gcm "$K32" "$IV12" 4294967295 4294967294 appdata "$PT_HELLO" 0)"
 WIRE="$(awk '{print $4}' <<< "$OUT")"
 OSSL_DEC="$(printf '%s\n' "$WIRE" | "$WORKDIR/ossl_tls13_oracle" open aes256gcm "$K32" "$IV12" 4294967295 4294967294 || true)"
-assert_exact "ossl_opens_safessl_seq_max_minus_1" "$OSSL_DEC" "OSSL_OPEN_OK 22 ${PT_HELLO}17"
+assert_exact "ossl_opens_safrssl_seq_max_minus_1" "$OSSL_DEC" "OSSL_OPEN_OK 22 ${PT_HELLO}17"
 
-# 6. SafeSSL -> OpenSSL 4.1.1 live cross-verify: RFC 8446 §5.4 max TLSInnerPlaintext = 16385
+# 6. SafrSSL -> OpenSSL 4.1.1 live cross-verify: RFC 8446 §5.4 max TLSInnerPlaintext = 16385
 #    (16384B plaintext + 0B pad -> 16406B wire, and 16000B plaintext + 384B pad -> 16406B wire)
 OUT="$("$BIN" --encrypt-max cnsa20 aes256gcm "$K32" "$IV12" 16384 0)"
 WLEN="$(awk '{print $2}' <<< "$OUT")"
 WIRE="$(awk '{print $3}' <<< "$OUT")"
-assert_exact "safessl_max_wire_16406" "$WLEN" "16406"
+assert_exact "safrssl_max_wire_16406" "$WLEN" "16406"
 OSSL_MAX_LEN="$(printf '%s\n' "$WIRE" | ("$WORKDIR/ossl_tls13_oracle" open aes256gcm "$K32" "$IV12" 0 0 || true) | awk '{print $1 " " $2}')"
-assert_exact "ossl_opens_safessl_max_16384_plus_0_pad" "$OSSL_MAX_LEN" "OSSL_OPEN_OK 16385"
+assert_exact "ossl_opens_safrssl_max_16384_plus_0_pad" "$OSSL_MAX_LEN" "OSSL_OPEN_OK 16385"
 
 OUT_MID="$("$BIN" --encrypt-max cnsa20 aes256gcm "$K32" "$IV12" 16000 384)"
 WIRE_MID="$(awk '{print $3}' <<< "$OUT_MID")"
 OSSL_MID_LEN="$(printf '%s\n' "$WIRE_MID" | ("$WORKDIR/ossl_tls13_oracle" open aes256gcm "$K32" "$IV12" 0 0 || true) | awk '{print $1 " " $2}')"
-assert_exact "ossl_opens_safessl_max_16000_plus_384_pad" "$OSSL_MID_LEN" "OSSL_OPEN_OK 16385"
+assert_exact "ossl_opens_safrssl_max_16000_plus_384_pad" "$OSSL_MID_LEN" "OSSL_OPEN_OK 16385"
 
-# 7. SafeSSL -> OpenSSL 4.1.1 live cross-verify: Tier Amber AES-128-GCM opt-in + exact SAFESSL_WARN_REDUCED_SYMMETRIC_MARGIN
+# 7. SafrSSL -> OpenSSL 4.1.1 live cross-verify: Tier Amber AES-128-GCM opt-in + exact SAFRSSL_WARN_REDUCED_SYMMETRIC_MARGIN
 OUT="$("$BIN" --encrypt amber128 aes128gcm "$K16" "$IV12" 0 7 appdata "" 4)"
 WTAG="$(awk '{print $3}' <<< "$OUT")"
 WIRE="$(awk '{print $4}' <<< "$OUT")"
-assert_exact "safessl_amber_aes128_warn_tag" "$WTAG" "SAFESSL_WARN_REDUCED_SYMMETRIC_MARGIN"
+assert_exact "safrssl_amber_aes128_warn_tag" "$WTAG" "SAFRSSL_WARN_REDUCED_SYMMETRIC_MARGIN"
 OSSL_DEC="$(printf '%s\n' "$WIRE" | "$WORKDIR/ossl_tls13_oracle" open aes128gcm "$K16" "$IV12" 0 7 || true)"
-assert_exact "ossl_opens_safessl_amber_empty_appdata" "$OSSL_DEC" "OSSL_OPEN_OK 5 1700000000"
+assert_exact "ossl_opens_safrssl_amber_empty_appdata" "$OSSL_DEC" "OSSL_OPEN_OK 5 1700000000"
 
-# 8. OpenSSL 4.1.1 -> SafeSSL bidirectional decrypt for ALL THREE suites (AES-256-GCM, ChaCha20-Poly1305, AES-128-GCM)
+# 8. OpenSSL 4.1.1 -> SafrSSL bidirectional decrypt for ALL THREE suites (AES-256-GCM, ChaCha20-Poly1305, AES-128-GCM)
 OSSL_WIRE_256="$("$WORKDIR/ossl_tls13_oracle" seal_inner aes256gcm "$K32" "$IV12" 0 42 "${PT_HELLO}170000")"
 SAFE_DEC_256="$("$BIN" --decrypt cnsa20 aes256gcm "$K32" "$IV12" 0 42 "$OSSL_WIRE_256")"
-assert_exact "safessl_opens_ossl_aes256gcm" "$SAFE_DEC_256" "DEC_OK 23 21 2 NONE $PT_HELLO"
+assert_exact "safrssl_opens_ossl_aes256gcm" "$SAFE_DEC_256" "DEC_OK 23 21 2 NONE $PT_HELLO"
 
 OSSL_WIRE_CC="$("$WORKDIR/ossl_tls13_oracle" seal_inner chacha20 "$K32" "$IV12" 9 13 "${PT_HELLO}1600")"
 SAFE_DEC_CC="$("$BIN" --decrypt default chacha20 "$K32" "$IV12" 9 13 "$OSSL_WIRE_CC")"
-assert_exact "safessl_opens_ossl_chacha20" "$SAFE_DEC_CC" "DEC_OK 22 21 1 NONE $PT_HELLO"
+assert_exact "safrssl_opens_ossl_chacha20" "$SAFE_DEC_CC" "DEC_OK 22 21 1 NONE $PT_HELLO"
 
 OSSL_WIRE_128="$("$WORKDIR/ossl_tls13_oracle" seal_inner aes128gcm "$K16" "$IV12" 0 1 "010015")"
 SAFE_DEC_128="$("$BIN" --decrypt amber128 aes128gcm "$K16" "$IV12" 0 1 "$OSSL_WIRE_128")"
-assert_exact "safessl_opens_ossl_aes128_closenotify" "$SAFE_DEC_128" "DEC_OK 21 2 0 SAFESSL_WARN_REDUCED_SYMMETRIC_MARGIN 0100"
+assert_exact "safrssl_opens_ossl_aes128_closenotify" "$SAFE_DEC_128" "DEC_OK 21 2 0 SAFRSSL_WARN_REDUCED_SYMMETRIC_MARGIN 0100"
 
 # 9. Policy negative controls via CLI (Tier Amber without opt-in, CNSA-2.0 / PQ-STRICT with opt-in)
 set +e

@@ -1,9 +1,9 @@
 /*
- * SafeSSL curated OpenSSL 3.5+ C ABI header: bio.h (90-test_bio_*)
- * License: Apache-2.0 (SAFESSL-ADL-03)
+ * SafrSSL curated OpenSSL 3.5+ C ABI header: bio.h (90-test_bio_*)
+ * License: Apache-2.0 (SAFRSSL-ADL-03)
  */
-#ifndef SAFESSL_OPENSSL_BIO_H
-#define SAFESSL_OPENSSL_BIO_H
+#ifndef SAFRSSL_OPENSSL_BIO_H
+#define SAFRSSL_OPENSSL_BIO_H
 
 #include <openssl/types.h>
 
@@ -62,4 +62,4 @@ int BIO_test_flags(const BIO *b, int flags);
 }
 #endif
 
-#endif /* SAFESSL_OPENSSL_BIO_H */
+#endif /* SAFRSSL_OPENSSL_BIO_H */

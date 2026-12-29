@@ -2,14 +2,14 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-THREAD_BIN="$REPO_ROOT/tests/build/SafeSSL.CAbiThreadTests"
+THREAD_BIN="$REPO_ROOT/tests/build/SafrSSL.CAbiThreadTests"
 PASS=0
 FAIL=0
 
 pass() { PASS=$((PASS + 1)); echo "  [PASS] $1"; }
 fail() { FAIL=$((FAIL + 1)); echo "  [FAIL] $1" >&2; exit 1; }
 
-echo "=== SafeSSL#22 Hardware Atomics, 90-test_threads, & Compile-Fail Sealing Gate ==="
+echo "=== SafrSSL#22 Hardware Atomics, 90-test_threads, & Compile-Fail Sealing Gate ==="
 echo "THREAD_BIN=$THREAD_BIN"
 echo "THREAD_BIN_SHA256=$(sha256sum "$THREAD_BIN" | awk '{print $1}')"
 
@@ -79,8 +79,8 @@ target = "executable"
 word_size = 64
 
 [dependencies]
-SafeSSL.CAbi = { path = "$REPO_ROOT/src/CAbi/SafeSSL.CAbi.fidproj" }
-SafeSSL.Asn1 = { path = "$REPO_ROOT/src/Asn1/SafeSSL.Asn1.fidproj" }
+SafrSSL.CAbi = { path = "$REPO_ROOT/src/CAbi/SafrSSL.CAbi.fidproj" }
+SafrSSL.Asn1 = { path = "$REPO_ROOT/src/Asn1/SafrSSL.Asn1.fidproj" }
 
 [build]
 output_kind = "executable"
@@ -107,8 +107,8 @@ EOF
 # Positive control: external caller using public sealed APIs + writable Atomic.SeqCst.compareExchangeAt
 run_sealing_fixture "PosSealedApi" '
 module PosSealedApi
-open SafeSSL.CAbi.CAbi
-open SafeSSL.Asn1.Asn1
+open SafrSSL.CAbi.CAbi
+open SafrSSL.Asn1.Asn1
 
 [<EntryPoint>]
 let main (_args: string array) : int =
@@ -130,7 +130,7 @@ let main (_args: string array) : int =
 # Negative S1: direct field access t.TableId on sealed HandleTable -> CCS8461
 run_sealing_fixture "NegHandleTableId" '
 module NegHandleTableId
-open SafeSSL.CAbi.CAbi
+open SafrSSL.CAbi.CAbi
 
 [<EntryPoint>]
 let main (_args: string array) : int =
@@ -142,7 +142,7 @@ let main (_args: string array) : int =
 # Negative S2: direct field access t.SlotWords on sealed HandleTable -> CCS8461
 run_sealing_fixture "NegHandleSlotWords" '
 module NegHandleSlotWords
-open SafeSSL.CAbi.CAbi
+open SafrSSL.CAbi.CAbi
 
 [<EntryPoint>]
 let main (_args: string array) : int =
@@ -154,7 +154,7 @@ let main (_args: string array) : int =
 # Negative S3: fabricating zeroed HandleTable array outside defining module -> CCS8461
 run_sealing_fixture "NegHandleZeroCreate" '
 module NegHandleZeroCreate
-open SafeSSL.CAbi.CAbi
+open SafrSSL.CAbi.CAbi
 
 [<EntryPoint>]
 let main (_args: string array) : int =
@@ -165,7 +165,7 @@ let main (_args: string array) : int =
 # Negative S4: direct field access dec.Slot on sealed Asn1.FlatDecoder -> CCS8461
 run_sealing_fixture "NegFlatDecoderSlot" '
 module NegFlatDecoderSlot
-open SafeSSL.Asn1.Asn1
+open SafrSSL.Asn1.Asn1
 
 [<EntryPoint>]
 let main (_args: string array) : int =
@@ -178,7 +178,7 @@ let main (_args: string array) : int =
 # Negative S5: direct field access dec.Lifecycle on sealed Asn1.FlatDecoder -> CCS8461
 run_sealing_fixture "NegFlatDecoderLifecycle" '
 module NegFlatDecoderLifecycle
-open SafeSSL.Asn1.Asn1
+open SafrSSL.Asn1.Asn1
 
 [<EntryPoint>]
 let main (_args: string array) : int =
@@ -191,7 +191,7 @@ let main (_args: string array) : int =
 # Negative S6: fabricating zeroed FlatDecoder array outside defining module -> CCS8461
 run_sealing_fixture "NegFlatDecoderZeroCreate" '
 module NegFlatDecoderZeroCreate
-open SafeSSL.Asn1.Asn1
+open SafrSSL.Asn1.Asn1
 
 [<EntryPoint>]
 let main (_args: string array) : int =
@@ -335,20 +335,20 @@ let main (_args: string array) : int = 0
 
 # 5. Live OpenSSL 4.1.1 TCP wire-rejection oracle for newly classified retired TLS 1.3 groups
 OPENSSL_BIN="$(command -v openssl)"
-SAFESSL_BIN="$REPO_ROOT/src/Cli/build/SafeSSL.Cli"
+SAFRSSL_BIN="$REPO_ROOT/src/Cli/build/SafrSSL.Cli"
 echo "OPENSSL_BIN=$OPENSSL_BIN"
 echo "OPENSSL_BIN_SHA256=$(sha256sum "$OPENSSL_BIN" | awk '{print $1}')"
 echo "OPENSSL_VERSION=$("$OPENSSL_BIN" version)"
-echo "SAFESSL_CLI_BIN_SHA256=$(sha256sum "$SAFESSL_BIN" | awk '{print $1}')"
+echo "SAFRSSL_CLI_BIN_SHA256=$(sha256sum "$SAFRSSL_BIN" | awk '{print $1}')"
 
-"$SAFESSL_BIN" genpkey -algorithm ML-DSA-65 -out "$WORKDIR/ca65.key"
-"$SAFESSL_BIN" genpkey -algorithm ML-DSA-65 -out "$WORKDIR/leaf65.key"
-"$OPENSSL_BIN" req -x509 -new -key "$WORKDIR/ca65.key" -subj "/CN=SafeSSL22CA" -not_before 20260101000000Z -not_after 20301231235959Z -out "$WORKDIR/ca65.pem" 2>/dev/null
-"$OPENSSL_BIN" req -new -key "$WORKDIR/leaf65.key" -subj "/CN=safessl.local" -out "$WORKDIR/leaf65.csr" 2>/dev/null
+"$SAFRSSL_BIN" genpkey -algorithm ML-DSA-65 -out "$WORKDIR/ca65.key"
+"$SAFRSSL_BIN" genpkey -algorithm ML-DSA-65 -out "$WORKDIR/leaf65.key"
+"$OPENSSL_BIN" req -x509 -new -key "$WORKDIR/ca65.key" -subj "/CN=SafrSSL22CA" -not_before 20260101000000Z -not_after 20301231235959Z -out "$WORKDIR/ca65.pem" 2>/dev/null
+"$OPENSSL_BIN" req -new -key "$WORKDIR/leaf65.key" -subj "/CN=safrssl.local" -out "$WORKDIR/leaf65.csr" 2>/dev/null
 "$OPENSSL_BIN" x509 -req -in "$WORKDIR/leaf65.csr" -CA "$WORKDIR/ca65.pem" -CAkey "$WORKDIR/ca65.key" -CAcreateserial -not_before 20260101000000Z -not_after 20301231235959Z -out "$WORKDIR/leaf65.pem" 2>/dev/null
 
 for grp in P-521 X448 ffdhe2048 SecP384r1MLKEM1024; do
-    "$SAFESSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORKDIR/leaf65.pem" -key "$WORKDIR/leaf65.key" -naccept 1 > "$WORKDIR/srv_$grp.log" 2>&1 &
+    "$SAFRSSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORKDIR/leaf65.pem" -key "$WORKDIR/leaf65.key" -naccept 1 > "$WORKDIR/srv_$grp.log" 2>&1 &
     SRVPID=$!
     PORT=""
     for _ in $(seq 1 40); do
@@ -371,5 +371,5 @@ for grp in P-521 X448 ffdhe2048 SecP384r1MLKEM1024; do
 done
 
 EXPECTED_PASS=31
-echo "=== SafeSSL#22 Gate Summary: $PASS passed, $FAIL failed (expected=$EXPECTED_PASS) ==="
+echo "=== SafrSSL#22 Gate Summary: $PASS passed, $FAIL failed (expected=$EXPECTED_PASS) ==="
 [ "$FAIL" -eq 0 ] && [ "$PASS" -eq "$EXPECTED_PASS" ]

@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# SafeSSL#16 Tranche 1: Live OpenSSL 4.1.1 bidirectional PQ TLS 1.3 interop matrix,
+# SafrSSL#16 Tranche 1: Live OpenSSL 4.1.1 bidirectional PQ TLS 1.3 interop matrix,
 # libssl.so.3 TCP ticket resumption + wolfSSL-class mTLS negative controls (#61)
 # under both normal and ASan+LSan builds (0 bytes leaked), and live Cloudflare PQ edge check.
 # Zero Python anywhere in this harness.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SAFESSL_BIN="${SAFESSL_BIN:-$ROOT_DIR/src/Cli/build/SafeSSL.Cli}"
+SAFRSSL_BIN="${SAFRSSL_BIN:-$ROOT_DIR/src/Cli/build/SafrSSL.Cli}"
 OSSL_BIN="${OSSL_BIN:-$(command -v openssl)}"
 BUILD_DIR="$ROOT_DIR/build"
 
-[ -x "$SAFESSL_BIN" ] || { echo "FAIL: SAFESSL_BIN not executable: $SAFESSL_BIN" >&2; exit 1; }
+[ -x "$SAFRSSL_BIN" ] || { echo "FAIL: SAFRSSL_BIN not executable: $SAFRSSL_BIN" >&2; exit 1; }
 [ -x "$OSSL_BIN" ] || { echo "FAIL: openssl not found" >&2; exit 1; }
 [ -f "$BUILD_DIR/libssl.so.3" ] || { echo "FAIL: missing $BUILD_DIR/libssl.so.3" >&2; exit 1; }
 [ -f "$BUILD_DIR/libcrypto.so.3" ] || { echo "FAIL: missing $BUILD_DIR/libcrypto.so.3" >&2; exit 1; }
@@ -249,8 +249,8 @@ client_cert_chain_info() {
 
 echo "=== 0. Environment & Provenance ==="
 echo "  OPENSSL_BIN=$OSSL_BIN ($("$OSSL_BIN" version))"
-echo "  SAFESSL_BIN=$SAFESSL_BIN"
-echo "  SAFESSL_BIN_SHA256=$(sha256sum "$SAFESSL_BIN" | awk '{print $1}')"
+echo "  SAFRSSL_BIN=$SAFRSSL_BIN"
+echo "  SAFRSSL_BIN_SHA256=$(sha256sum "$SAFRSSL_BIN" | awk '{print $1}')"
 echo "  LIBSSL_SHA256=$(sha256sum "$BUILD_DIR/libssl.so.3" | awk '{print $1}')"
 echo "  LIBCRYPTO_SHA256=$(sha256sum "$BUILD_DIR/libcrypto.so.3" | awk '{print $1}')"
 
@@ -259,29 +259,29 @@ cat > "$WORK/srv_ext.cnf" << 'EOF'
 basicConstraints=critical,CA:FALSE
 keyUsage=critical,digitalSignature
 extendedKeyUsage=serverAuth
-subjectAltName=DNS:server.safessl.test,DNS:localhost,IP:127.0.0.1
+subjectAltName=DNS:server.safrssl.test,DNS:localhost,IP:127.0.0.1
 EOF
 cat > "$WORK/cli_ext.cnf" << 'EOF'
 basicConstraints=critical,CA:FALSE
 keyUsage=critical,digitalSignature
 extendedKeyUsage=clientAuth
-subjectAltName=DNS:client.safessl.test
+subjectAltName=DNS:client.safrssl.test
 EOF
 
 gen_pki() {
     local tag="$1"
     local alg="$2"
     "$OSSL_BIN" genpkey -algorithm "$alg" -out "$WORK/ca_${tag}.key" 2>/dev/null
-    "$OSSL_BIN" req -x509 -new -key "$WORK/ca_${tag}.key" -subj "/CN=SafeSSL-Root-${tag}" -days 365 \
+    "$OSSL_BIN" req -x509 -new -key "$WORK/ca_${tag}.key" -subj "/CN=SafrSSL-Root-${tag}" -days 365 \
         -addext "basicConstraints=critical,CA:TRUE" \
         -addext "keyUsage=critical,keyCertSign,cRLSign" \
         -out "$WORK/ca_${tag}.pem" 2>/dev/null
     "$OSSL_BIN" genpkey -algorithm "$alg" -out "$WORK/srv_${tag}.key" 2>/dev/null
-    "$OSSL_BIN" req -new -key "$WORK/srv_${tag}.key" -subj "/CN=server.safessl.test" -out "$WORK/srv_${tag}.csr" 2>/dev/null
+    "$OSSL_BIN" req -new -key "$WORK/srv_${tag}.key" -subj "/CN=server.safrssl.test" -out "$WORK/srv_${tag}.csr" 2>/dev/null
     "$OSSL_BIN" x509 -req -in "$WORK/srv_${tag}.csr" -CA "$WORK/ca_${tag}.pem" -CAkey "$WORK/ca_${tag}.key" \
         -CAcreateserial -days 365 -extfile "$WORK/srv_ext.cnf" -out "$WORK/srv_${tag}.pem" 2>/dev/null
     "$OSSL_BIN" genpkey -algorithm "$alg" -out "$WORK/cli_${tag}.key" 2>/dev/null
-    "$OSSL_BIN" req -new -key "$WORK/cli_${tag}.key" -subj "/CN=client.safessl.test" -out "$WORK/cli_${tag}.csr" 2>/dev/null
+    "$OSSL_BIN" req -new -key "$WORK/cli_${tag}.key" -subj "/CN=client.safrssl.test" -out "$WORK/cli_${tag}.csr" 2>/dev/null
     "$OSSL_BIN" x509 -req -in "$WORK/cli_${tag}.csr" -CA "$WORK/ca_${tag}.pem" -CAkey "$WORK/ca_${tag}.key" \
         -CAcreateserial -days 365 -extfile "$WORK/cli_ext.cnf" -out "$WORK/cli_${tag}.pem" 2>/dev/null
 }
@@ -295,7 +295,7 @@ gen_pki ca_b    ML-DSA-65
 
 # Client cert signed by server's OWN CA (ca_mldsa65) while mTLS server trusts only ca_b (WolfSSL Control 2)
 "$OSSL_BIN" genpkey -algorithm ML-DSA-65 -out "$WORK/cli_srvca.key" 2>/dev/null
-"$OSSL_BIN" req -new -key "$WORK/cli_srvca.key" -subj "/CN=srvchain-client.safessl.test" -out "$WORK/cli_srvca.csr" 2>/dev/null
+"$OSSL_BIN" req -new -key "$WORK/cli_srvca.key" -subj "/CN=srvchain-client.safrssl.test" -out "$WORK/cli_srvca.csr" 2>/dev/null
 "$OSSL_BIN" x509 -req -in "$WORK/cli_srvca.csr" -CA "$WORK/ca_mldsa65.pem" -CAkey "$WORK/ca_mldsa65.key" \
     -CAcreateserial -days 365 -extfile "$WORK/cli_ext.cnf" -out "$WORK/cli_srvca.pem" 2>/dev/null
 cat "$WORK/srv_mldsa65.pem" "$WORK/ca_mldsa65.pem" > "$WORK/srv_mldsa65_fullchain.pem"
@@ -315,41 +315,41 @@ echo "=== 3. Bidirectional CLI Matrix: Groups (X25519MLKEM768, MLKEM768, MLKEM10
 for GRP in X25519MLKEM768 MLKEM768 MLKEM1024; do
     PURE_FLAG=""
     [[ "$GRP" != "X25519MLKEM768" ]] && PURE_FLAG="--pq-pure"
-    # safessl s_client -> openssl s_server
+    # safrssl s_client -> openssl s_server
     "$OSSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
         -tls1_3 -groups "$GRP" -msg -www -naccept 1 > "$WORK/ossl_grp_${GRP}.log" 2>&1 &
     SPID=$!; BG_PIDS+=("$SPID")
     PORT="$(wait_port_from_log "$WORK/ossl_grp_${GRP}.log" '^ACCEPT ')"
     set +e
     if [[ -n "$PURE_FLAG" ]]; then
-        "$SAFESSL_BIN" s_client "$PURE_FLAG" -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+        "$SAFRSSL_BIN" s_client "$PURE_FLAG" -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
             -CAfile "$WORK/ca_mldsa65.pem" -groups "$GRP" -send $'GET / HTTP/1.0\r\n\r\n' > "$WORK/sc_grp_${GRP}.out" 2> "$WORK/sc_grp_${GRP}.err"
     else
-        "$SAFESSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+        "$SAFRSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
             -CAfile "$WORK/ca_mldsa65.pem" -groups "$GRP" -send $'GET / HTTP/1.0\r\n\r\n' > "$WORK/sc_grp_${GRP}.out" 2> "$WORK/sc_grp_${GRP}.err"
     fi
     CRC=$?; wait "$SPID" 2>/dev/null; SRC=$?; drop_pid "$SPID"
     set -e
     check "$([[ "$CRC" -eq 0 && "$SRC" -eq 0 ]] && grep -q "Peer key exchange group: $GRP" "$WORK/sc_grp_${GRP}.out" && grep -q "HTTP/1.0 200 ok" "$WORK/sc_grp_${GRP}.out" && grep -q "ClientHello" "$WORK/ossl_grp_${GRP}.log" && echo 1 || echo 0)" \
-        "safessl s_client -> openssl s_server group=$GRP"
+        "safrssl s_client -> openssl s_server group=$GRP"
 
-    # openssl s_client -> safessl s_server
+    # openssl s_client -> safrssl s_server
     if [[ -n "$PURE_FLAG" ]]; then
-        "$SAFESSL_BIN" s_server "$PURE_FLAG" -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
+        "$SAFRSSL_BIN" s_server "$PURE_FLAG" -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
             -groups "$GRP" -reply $'MAT_OK\n' -naccept 1 > "$WORK/ss_grp_${GRP}.log" 2>&1 &
     else
-        "$SAFESSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
+        "$SAFRSSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
             -groups "$GRP" -reply $'MAT_OK\n' -naccept 1 > "$WORK/ss_grp_${GRP}.log" 2>&1 &
     fi
     SPID=$!; BG_PIDS+=("$SPID")
     PORT="$(wait_port_from_log "$WORK/ss_grp_${GRP}.log" '^ACCEPT ')"
     set +e
-    printf 'PING\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    printf 'PING\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -CAfile "$WORK/ca_mldsa65.pem" -tls1_3 -groups "$GRP" -verify_return_error -ign_eof > "$WORK/oc_grp_${GRP}.out" 2> "$WORK/oc_grp_${GRP}.err"
     ORC=$?; wait "$SPID" 2>/dev/null; SRC=$?
     set -e
     check "$([[ "$ORC" -eq 0 && "$SRC" -eq 0 ]] && grep -q "MAT_OK" "$WORK/oc_grp_${GRP}.out" && grep -q "SERVER CONNECTED: TLSv1.3 .* $GRP" "$WORK/ss_grp_${GRP}.log" && echo 1 || echo 0)" \
-        "openssl s_client -> safessl s_server group=$GRP"
+        "openssl s_client -> safrssl s_server group=$GRP"
 done
 
 echo "=== 4. Bidirectional CLI Matrix: Signature Algorithms (ML-DSA-44/65/87, SLH-DSA-SHA2-128f) ==="
@@ -359,24 +359,24 @@ for TAG in mldsa44 mldsa65 mldsa87 slh128f; do
     SPID=$!; BG_PIDS+=("$SPID")
     PORT="$(wait_port_from_log "$WORK/ossl_sig_${TAG}.log" '^ACCEPT ')"
     set +e
-    "$SAFESSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    "$SAFRSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -CAfile "$WORK/ca_${TAG}.pem" -send $'GET / HTTP/1.0\r\n\r\n' > "$WORK/sc_sig_${TAG}.out" 2> "$WORK/sc_sig_${TAG}.err"
     CRC=$?; wait "$SPID" 2>/dev/null; SRC=$?
     set -e
     check "$([[ "$CRC" -eq 0 && "$SRC" -eq 0 ]] && grep -q "HTTP/1.0 200 ok" "$WORK/sc_sig_${TAG}.out" && echo 1 || echo 0)" \
-        "safessl s_client -> openssl s_server sig=$TAG"
+        "safrssl s_client -> openssl s_server sig=$TAG"
 
-    "$SAFESSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_${TAG}.pem" -key "$WORK/srv_${TAG}.key" \
+    "$SAFRSSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_${TAG}.pem" -key "$WORK/srv_${TAG}.key" \
         -reply $'SIG_OK\n' -naccept 1 > "$WORK/ss_sig_${TAG}.log" 2>&1 &
     SPID=$!; BG_PIDS+=("$SPID")
     PORT="$(wait_port_from_log "$WORK/ss_sig_${TAG}.log" '^ACCEPT ')"
     set +e
-    printf 'PING\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    printf 'PING\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -CAfile "$WORK/ca_${TAG}.pem" -tls1_3 -groups X25519MLKEM768 -verify_return_error -ign_eof > "$WORK/oc_sig_${TAG}.out" 2> "$WORK/oc_sig_${TAG}.err"
     ORC=$?; wait "$SPID" 2>/dev/null; SRC=$?
     set -e
     check "$([[ "$ORC" -eq 0 && "$SRC" -eq 0 ]] && grep -q "SIG_OK" "$WORK/oc_sig_${TAG}.out" && echo 1 || echo 0)" \
-        "openssl s_client -> safessl s_server sig=$TAG"
+        "openssl s_client -> safrssl s_server sig=$TAG"
 done
 
 echo "=== 5. Bidirectional CLI Matrix: Cipher Suites (AES-256-GCM-SHA384, ChaCha20-Poly1305-SHA256) ==="
@@ -386,89 +386,89 @@ for SUITE in TLS_AES_256_GCM_SHA384 TLS_CHACHA20_POLY1305_SHA256; do
     SPID=$!; BG_PIDS+=("$SPID")
     PORT="$(wait_port_from_log "$WORK/ossl_cs_${SUITE}.log" '^ACCEPT ')"
     set +e
-    "$SAFESSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    "$SAFRSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -CAfile "$WORK/ca_mldsa65.pem" -ciphersuites "$SUITE" -send $'GET / HTTP/1.0\r\n\r\n' > "$WORK/sc_cs_${SUITE}.out" 2> "$WORK/sc_cs_${SUITE}.err"
     CRC=$?; wait "$SPID" 2>/dev/null; SRC=$?
     set -e
     check "$([[ "$CRC" -eq 0 && "$SRC" -eq 0 ]] && grep -q "Ciphersuite: $SUITE" "$WORK/sc_cs_${SUITE}.out" && grep -q "HTTP/1.0 200 ok" "$WORK/sc_cs_${SUITE}.out" && echo 1 || echo 0)" \
-        "safessl s_client -> openssl s_server suite=$SUITE"
+        "safrssl s_client -> openssl s_server suite=$SUITE"
 
-    "$SAFESSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
+    "$SAFRSSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
         -ciphersuites "$SUITE" -reply $'CS_OK\n' -naccept 1 > "$WORK/ss_cs_${SUITE}.log" 2>&1 &
     SPID=$!; BG_PIDS+=("$SPID")
     PORT="$(wait_port_from_log "$WORK/ss_cs_${SUITE}.log" '^ACCEPT ')"
     set +e
-    printf 'PING\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    printf 'PING\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -CAfile "$WORK/ca_mldsa65.pem" -tls1_3 -groups X25519MLKEM768 -ciphersuites "$SUITE" -verify_return_error -ign_eof > "$WORK/oc_cs_${SUITE}.out" 2> "$WORK/oc_cs_${SUITE}.err"
     ORC=$?; wait "$SPID" 2>/dev/null; SRC=$?
     set -e
     check "$([[ "$ORC" -eq 0 && "$SRC" -eq 0 ]] && grep -q "CS_OK" "$WORK/oc_cs_${SUITE}.out" && grep -q "SERVER CONNECTED: TLSv1.3 $SUITE" "$WORK/ss_cs_${SUITE}.log" && echo 1 || echo 0)" \
-        "openssl s_client -> safessl s_server suite=$SUITE"
+        "openssl s_client -> safrssl s_server suite=$SUITE"
 done
 
 echo "=== 6. Bidirectional HelloRetryRequest & KeyUpdate ==="
-# HRR: safessl offers X25519MLKEM768 first, openssl accepts only MLKEM1024 -> forces HelloRetryRequest
+# HRR: safrssl offers X25519MLKEM768 first, openssl accepts only MLKEM1024 -> forces HelloRetryRequest
 "$OSSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
     -tls1_3 -groups MLKEM1024 -msg -www -naccept 1 > "$WORK/ossl_hrr.log" 2>&1 &
 SPID=$!; BG_PIDS+=("$SPID")
 PORT="$(wait_port_from_log "$WORK/ossl_hrr.log" '^ACCEPT ')"
 set +e
-"$SAFESSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+"$SAFRSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
     -CAfile "$WORK/ca_mldsa65.pem" -groups X25519MLKEM768:MLKEM1024 -send $'GET / HTTP/1.0\r\n\r\n' > "$WORK/sc_hrr.out" 2> "$WORK/sc_hrr.err"
 CRC=$?; wait "$SPID" 2>/dev/null; SRC=$?; drop_pid "$SPID"
 set -e
 check "$([[ "$CRC" -eq 0 && "$SRC" -eq 0 ]] && [[ "$(has_hrr_server_hello "$WORK/ossl_hrr.log" || true)" == "HRR_MAGIC=1" ]] && grep -q "Peer key exchange group: MLKEM1024" "$WORK/sc_hrr.out" && grep -q "HTTP/1.0 200 ok" "$WORK/sc_hrr.out" && echo 1 || echo 0)" \
-    "HRR: safessl s_client -> openssl s_server (RFC 8446 HRR magic random, X25519MLKEM768 -> MLKEM1024)"
+    "HRR: safrssl s_client -> openssl s_server (RFC 8446 HRR magic random, X25519MLKEM768 -> MLKEM1024)"
 
-# HRR: openssl offers X25519MLKEM768 first, safessl accepts only MLKEM1024 -> forces HelloRetryRequest
-"$SAFESSL_BIN" s_server --pq-pure -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
+# HRR: openssl offers X25519MLKEM768 first, safrssl accepts only MLKEM1024 -> forces HelloRetryRequest
+"$SAFRSSL_BIN" s_server --pq-pure -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
     -groups MLKEM1024 -reply $'HRR_OK\n' -naccept 1 > "$WORK/ss_hrr.log" 2>&1 &
 SPID=$!; BG_PIDS+=("$SPID")
 PORT="$(wait_port_from_log "$WORK/ss_hrr.log" '^ACCEPT ')"
 set +e
-printf 'PING\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+printf 'PING\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
     -CAfile "$WORK/ca_mldsa65.pem" -tls1_3 -groups X25519MLKEM768:MLKEM1024 -msg -verify_return_error -ign_eof > "$WORK/oc_hrr.out" 2> "$WORK/oc_hrr.err"
 ORC=$?; wait "$SPID" 2>/dev/null; SRC=$?; drop_pid "$SPID"
 set -e
 check "$([[ "$ORC" -eq 0 && "$SRC" -eq 0 ]] && [[ "$(has_hrr_server_hello "$WORK/oc_hrr.out" || true)" == "HRR_MAGIC=1" ]] && grep -q "HRR_OK" "$WORK/oc_hrr.out" && grep -q "SERVER CONNECTED: TLSv1.3 .* MLKEM1024" "$WORK/ss_hrr.log" && echo 1 || echo 0)" \
-    "HRR: openssl s_client -> safessl s_server (RFC 8446 HRR magic random, X25519MLKEM768 -> MLKEM1024)"
+    "HRR: openssl s_client -> safrssl s_server (RFC 8446 HRR magic random, X25519MLKEM768 -> MLKEM1024)"
 
-# KeyUpdate: safessl s_client -keyupdate -send -> openssl s_server (-msg confirms bidirectional KeyUpdate)
+# KeyUpdate: safrssl s_client -keyupdate -send -> openssl s_server (-msg confirms bidirectional KeyUpdate)
 "$OSSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
     -tls1_3 -groups X25519MLKEM768 -msg -www -naccept 1 > "$WORK/ossl_ku.log" 2>&1 &
 SPID=$!; BG_PIDS+=("$SPID")
 PORT="$(wait_port_from_log "$WORK/ossl_ku.log" '^ACCEPT ')"
 set +e
-"$SAFESSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+"$SAFRSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
     -CAfile "$WORK/ca_mldsa65.pem" -keyupdate -send $'GET / HTTP/1.0\r\n\r\n' > "$WORK/sc_ku.out" 2> "$WORK/sc_ku.err"
 CRC=$?; wait "$SPID" 2>/dev/null; SRC=$?
 set -e
 KU_MSG_CNT="$(grep -c 'KeyUpdate' "$WORK/ossl_ku.log" || true)"
 check "$([[ "$CRC" -eq 0 && "$SRC" -eq 0 && "$KU_MSG_CNT" -eq 2 ]] && grep -q "KEY_UPDATE_SENT=1" "$WORK/sc_ku.out" && grep -q "KEY_UPDATE_COMPLETED=1" "$WORK/sc_ku.out" && grep -q "HTTP/1.0 200 ok" "$WORK/sc_ku.out" && echo 1 || echo 0)" \
-    "KeyUpdate bidirectional: safessl s_client -keyupdate -send -> openssl s_server -msg (msg_count=$KU_MSG_CNT)"
+    "KeyUpdate bidirectional: safrssl s_client -keyupdate -send -> openssl s_server -msg (msg_count=$KU_MSG_CNT)"
 
-# KeyUpdate positive (no -send): safessl s_client -keyupdate -> safessl s_server (immediate KeyUpdate reply)
-"$SAFESSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
+# KeyUpdate positive (no -send): safrssl s_client -keyupdate -> safrssl s_server (immediate KeyUpdate reply)
+"$SAFRSSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
     -reply $'KU_NOSEND_OK\n' -naccept 1 > "$WORK/ss_ku_ns.log" 2>&1 &
 SPID=$!; BG_PIDS+=("$SPID")
 PORT="$(wait_port_from_log "$WORK/ss_ku_ns.log" '^ACCEPT ')"
 set +e
-timeout -k 2 15 "$SAFESSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+timeout -k 2 15 "$SAFRSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
     -CAfile "$WORK/ca_mldsa65.pem" -keyupdate > "$WORK/sc_ku_ns.out" 2> "$WORK/sc_ku_ns.err"
 CRC=$?
 if [[ "$CRC" -ne 0 ]]; then kill "$SPID" 2>/dev/null || true; fi
 wait "$SPID" 2>/dev/null; SRC=$?
 set -e
 check "$([[ "$CRC" -eq 0 && "$SRC" -eq 0 ]] && grep -q "KEY_UPDATE_SENT=1" "$WORK/sc_ku_ns.out" && grep -q "KEY_UPDATE_COMPLETED=1" "$WORK/sc_ku_ns.out" && echo 1 || echo 0)" \
-    "KeyUpdate positive (no -send): safessl s_client -keyupdate -> safessl s_server (KEY_UPDATE_COMPLETED=1)"
+    "KeyUpdate positive (no -send): safrssl s_client -keyupdate -> safrssl s_server (KEY_UPDATE_COMPLETED=1)"
 
-# KeyUpdate negative (fail-closed): safessl s_client -keyupdate (no -send) -> openssl s_server -www (no KeyUpdate reply emitted)
+# KeyUpdate negative (fail-closed): safrssl s_client -keyupdate (no -send) -> openssl s_server -www (no KeyUpdate reply emitted)
 "$OSSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
     -tls1_3 -groups X25519MLKEM768 -msg -www -naccept 1 > "$WORK/ossl_ku_neg.log" 2>&1 &
 SPID=$!; BG_PIDS+=("$SPID")
 PORT="$(wait_port_from_log "$WORK/ossl_ku_neg.log" '^ACCEPT ')"
 set +e
-timeout -k 2 15 "$SAFESSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+timeout -k 2 15 "$SAFRSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
     -CAfile "$WORK/ca_mldsa65.pem" -keyupdate > "$WORK/sc_ku_neg.out" 2> "$WORK/sc_ku_neg.err"
 CRC=$?
 kill "$SPID" 2>/dev/null || true
@@ -476,87 +476,87 @@ wait "$SPID" 2>/dev/null || true
 set -e
 KU_NEG_CNT="$(grep -c 'KeyUpdate' "$WORK/ossl_ku_neg.log" || true)"
 check "$([[ "$CRC" -ne 0 && "$KU_NEG_CNT" -eq 1 ]] && grep -q "no peer KeyUpdate response received" "$WORK/sc_ku_neg.err" && ! grep -q "KEY_UPDATE_COMPLETED=1" "$WORK/sc_ku_neg.out" && echo 1 || echo 0)" \
-    "KeyUpdate negative (fail-closed): safessl s_client -keyupdate (no -send) rejects missing peer reply (rc=$CRC, msg_count=$KU_NEG_CNT)"
+    "KeyUpdate negative (fail-closed): safrssl s_client -keyupdate (no -send) rejects missing peer reply (rc=$CRC, msg_count=$KU_NEG_CNT)"
 
-# KeyUpdate: openssl s_client (K command) -> safessl s_server (do NOT pass -ign_eof, which disables interactive K)
-"$SAFESSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
+# KeyUpdate: openssl s_client (K command) -> safrssl s_server (do NOT pass -ign_eof, which disables interactive K)
+"$SAFRSSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
     -reply $'KU_SRV_OK\n' -naccept 1 > "$WORK/ss_ku.log" 2>&1 &
 SPID=$!; BG_PIDS+=("$SPID")
 PORT="$(wait_port_from_log "$WORK/ss_ku.log" '^ACCEPT ')"
 set +e
-(sleep 0.3; printf 'K\n'; sleep 0.3; printf 'AFTER_KU\n'; sleep 0.4) | timeout -k 2 15 "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+(sleep 0.3; printf 'K\n'; sleep 0.3; printf 'AFTER_KU\n'; sleep 0.4) | timeout -k 2 15 "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
     -CAfile "$WORK/ca_mldsa65.pem" -tls1_3 -groups X25519MLKEM768 -msg -verify_return_error > "$WORK/oc_ku.out" 2> "$WORK/oc_ku.err"
 ORC=$?; wait "$SPID" 2>/dev/null; SRC=$?; drop_pid "$SPID"
 set -e
 KU_REV_CNT="$(grep -c 'KeyUpdate' "$WORK/oc_ku.out" || true)"
 check "$([[ "$ORC" -eq 0 && "$SRC" -eq 0 && "$KU_REV_CNT" -eq 2 ]] && grep -q "KU_SRV_OK" "$WORK/oc_ku.out" && echo 1 || echo 0)" \
-    "KeyUpdate bidirectional: openssl s_client (K) -> safessl s_server (msg_count=$KU_REV_CNT)"
+    "KeyUpdate bidirectional: openssl s_client (K) -> safrssl s_server (msg_count=$KU_REV_CNT)"
 
 echo "=== 7. Bidirectional mTLS (Positive + Negative) ==="
-# safessl s_client (valid cert) -> openssl s_server -Verify 1
+# safrssl s_client (valid cert) -> openssl s_server -Verify 1
 "$OSSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
     -CAfile "$WORK/ca_mldsa65.pem" -Verify 1 -verify_return_error -tls1_3 -groups X25519MLKEM768 -www -naccept 1 > "$WORK/ossl_mtls_pos.log" 2>&1 &
 SPID=$!; BG_PIDS+=("$SPID")
 PORT="$(wait_port_from_log "$WORK/ossl_mtls_pos.log" '^ACCEPT ')"
 set +e
-"$SAFESSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+"$SAFRSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
     -CAfile "$WORK/ca_mldsa65.pem" -cert "$WORK/cli_mldsa65.pem" -key "$WORK/cli_mldsa65.key" \
     -send $'GET / HTTP/1.0\r\n\r\n' > "$WORK/sc_mtls_pos.out" 2> "$WORK/sc_mtls_pos.err"
 CRC=$?; wait "$SPID" 2>/dev/null; SRC=$?
 set -e
 check "$([[ "$CRC" -eq 0 && "$SRC" -eq 0 ]] && grep -q "HTTP/1.0 200 ok" "$WORK/sc_mtls_pos.out" && echo 1 || echo 0)" \
-    "mTLS positive: safessl s_client (valid cert) -> openssl s_server -Verify 1"
+    "mTLS positive: safrssl s_client (valid cert) -> openssl s_server -Verify 1"
 
-# safessl s_client (rogue cert) -> openssl s_server -Verify 1 (MUST reject)
+# safrssl s_client (rogue cert) -> openssl s_server -Verify 1 (MUST reject)
 "$OSSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
     -CAfile "$WORK/ca_mldsa65.pem" -Verify 1 -verify_return_error -tls1_3 -groups X25519MLKEM768 -www -naccept 1 > "$WORK/ossl_mtls_neg.log" 2>&1 &
 SPID=$!; BG_PIDS+=("$SPID")
 PORT="$(wait_port_from_log "$WORK/ossl_mtls_neg.log" '^ACCEPT ')"
 set +e
-"$SAFESSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+"$SAFRSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
     -CAfile "$WORK/ca_mldsa65.pem" -cert "$WORK/cli_rogue.pem" -key "$WORK/cli_rogue.key" \
     -send $'GET / HTTP/1.0\r\n\r\n' > "$WORK/sc_mtls_neg.out" 2> "$WORK/sc_mtls_neg.err"
 CRC=$?; wait "$SPID" 2>/dev/null; SRC=$?; drop_pid "$SPID"
 set -e
 check "$([[ "$CRC" -eq 1 ]] && grep -q "unable to get local issuer certificate" "$WORK/ossl_mtls_neg.log" && grep -q "certificate verify failed" "$WORK/ossl_mtls_neg.log" && echo 1 || echo 0)" \
-    "mTLS negative: safessl s_client (rogue cert) rejected by openssl s_server -Verify 1 (rc=$CRC)"
+    "mTLS negative: safrssl s_client (rogue cert) rejected by openssl s_server -Verify 1 (rc=$CRC)"
 
-# openssl s_client (valid cert) -> safessl s_server -Verify 1
-"$SAFESSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
+# openssl s_client (valid cert) -> safrssl s_server -Verify 1
+"$SAFRSSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
     -CAfile "$WORK/ca_mldsa65.pem" -Verify 1 -reply $'MTLS_CLI_OK\n' -naccept 1 > "$WORK/ss_mtls_pos.log" 2>&1 &
 SPID=$!; BG_PIDS+=("$SPID")
 PORT="$(wait_port_from_log "$WORK/ss_mtls_pos.log" '^ACCEPT ')"
 set +e
-printf 'PING\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+printf 'PING\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
     -CAfile "$WORK/ca_mldsa65.pem" -cert "$WORK/cli_mldsa65.pem" -key "$WORK/cli_mldsa65.key" \
     -tls1_3 -groups X25519MLKEM768 -verify_return_error -ign_eof > "$WORK/oc_mtls_pos.out" 2> "$WORK/oc_mtls_pos.err"
 ORC=$?; wait "$SPID" 2>/dev/null; SRC=$?
 set -e
 check "$([[ "$ORC" -eq 0 && "$SRC" -eq 0 ]] && grep -q "MTLS_CLI_OK" "$WORK/oc_mtls_pos.out" && echo 1 || echo 0)" \
-    "mTLS positive: openssl s_client (valid cert) -> safessl s_server -Verify 1"
+    "mTLS positive: openssl s_client (valid cert) -> safrssl s_server -Verify 1"
 
-# openssl s_client (rogue cert) -> safessl s_server -Verify 1 (MUST reject)
-"$SAFESSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
+# openssl s_client (rogue cert) -> safrssl s_server -Verify 1 (MUST reject)
+"$SAFRSSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
     -CAfile "$WORK/ca_mldsa65.pem" -Verify 1 -reply $'MTLS_BAD\n' -naccept 1 > "$WORK/ss_mtls_neg.log" 2>&1 &
 SPID=$!; BG_PIDS+=("$SPID")
 PORT="$(wait_port_from_log "$WORK/ss_mtls_neg.log" '^ACCEPT ')"
 set +e
-printf 'PING\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+printf 'PING\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
     -CAfile "$WORK/ca_mldsa65.pem" -cert "$WORK/cli_rogue.pem" -key "$WORK/cli_rogue.key" \
     -tls1_3 -groups X25519MLKEM768 -verify_return_error -ign_eof > "$WORK/oc_mtls_neg.out" 2> "$WORK/oc_mtls_neg.err"
 ORC=$?; wait "$SPID" 2>/dev/null; SRC=$?; drop_pid "$SPID"
 set -e
 check "$([[ "$SRC" -eq 1 ]] && ! grep -q "MTLS_BAD" "$WORK/oc_mtls_neg.out" && grep -q "handshake rejected (HS_PKIX_ERROR, alert=48)" "$WORK/ss_mtls_neg.log" && echo 1 || echo 0)" \
-    "mTLS negative: openssl s_client (rogue cert) rejected by safessl s_server -Verify 1 (exact alert=48, src=$SRC)"
+    "mTLS negative: openssl s_client (rogue cert) rejected by safrssl s_server -Verify 1 (exact alert=48, src=$SRC)"
 
 echo "=== 8. Bidirectional Session Resumption (CLI -reconnect & OpenSSL -sess_out/-sess_in) ==="
-# safessl s_client -reconnect -> openssl s_server
+# safrssl s_client -reconnect -> openssl s_server
 timeout -k 2 20 "$OSSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
     -tls1_3 -groups X25519MLKEM768 -num_tickets 2 -www -naccept 2 > "$WORK/ossl_res.log" 2>&1 &
 SPID=$!; BG_PIDS+=("$SPID")
 PORT="$(wait_port_from_log "$WORK/ossl_res.log" '^ACCEPT ')"
 set +e
-timeout -k 2 15 "$SAFESSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+timeout -k 2 15 "$SAFRSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
     -CAfile "$WORK/ca_mldsa65.pem" -reconnect -send $'GET / HTTP/1.0\r\n\r\n' > "$WORK/sc_res.out" 2> "$WORK/sc_res.err"
 CRC=$?
 if [[ "$CRC" -ne 0 ]]; then kill "$SPID" 2>/dev/null || true; fi
@@ -566,34 +566,34 @@ if [[ "$CRC" -ne 0 || "$SRC" -ne 0 ]]; then
     echo "  DEBUG 8a crc=$CRC src=$SRC err=$(tr '\n' ' ' < "$WORK/sc_res.err")" >&2
 fi
 check "$([[ "$CRC" -eq 0 && "$SRC" -eq 0 ]] && grep -q "PSK_RESUMED=1" "$WORK/sc_res.out" && [[ "$(grep -c 'HTTP/1.0 200 ok' "$WORK/sc_res.out")" -eq 2 ]] && echo 1 || echo 0)" \
-    "Resumption: safessl s_client -reconnect -> openssl s_server (PSK_RESUMED=1 + 2x HTTP 200)"
+    "Resumption: safrssl s_client -reconnect -> openssl s_server (PSK_RESUMED=1 + 2x HTTP 200)"
 
-# safessl s_client -reconnect -> safessl s_server -num_tickets 1 (16-byte ticket ID <= MAX_TICKET_ID_LEN=128)
-timeout -k 2 20 "$SAFESSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
+# safrssl s_client -reconnect -> safrssl s_server -num_tickets 1 (16-byte ticket ID <= MAX_TICKET_ID_LEN=128)
+timeout -k 2 20 "$SAFRSSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
     -num_tickets 1 -reply $'S_RECONN_OK\n' -naccept 2 > "$WORK/ss_reconn.log" 2>&1 &
 SPID=$!; BG_PIDS+=("$SPID")
 PORT="$(wait_port_from_log "$WORK/ss_reconn.log" '^ACCEPT ')"
 set +e
-timeout -k 2 15 "$SAFESSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+timeout -k 2 15 "$SAFRSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
     -CAfile "$WORK/ca_mldsa65.pem" -reconnect -send $'HELLO\n' > "$WORK/sc_reconn.out" 2> "$WORK/sc_reconn.err"
 CRC=$?
 if [[ "$CRC" -ne 0 ]]; then kill "$SPID" 2>/dev/null || true; fi
 wait "$SPID" 2>/dev/null; SRC=$?
 set -e
 check "$([[ "$CRC" -eq 0 && "$SRC" -eq 0 ]] && grep -q "PSK_RESUMED=1" "$WORK/sc_reconn.out" && [[ "$(grep -c 'S_RECONN_OK' "$WORK/sc_reconn.out")" -eq 2 ]] && grep -q "SERVER PSK_RESUMED=true" "$WORK/ss_reconn.log" && echo 1 || echo 0)" \
-    "Resumption: safessl s_client -reconnect -> safessl s_server -num_tickets 1 (PSK_RESUMED=1 + 2x reply)"
+    "Resumption: safrssl s_client -reconnect -> safrssl s_server -num_tickets 1 (PSK_RESUMED=1 + 2x reply)"
 
-# openssl s_client (-sess_out/-sess_in) -> safessl s_server -num_tickets 1
-timeout -k 2 20 "$SAFESSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
+# openssl s_client (-sess_out/-sess_in) -> safrssl s_server -num_tickets 1
+timeout -k 2 20 "$SAFRSSL_BIN" s_server -accept 127.0.0.1:0 -cert "$WORK/srv_mldsa65.pem" -key "$WORK/srv_mldsa65.key" \
     -num_tickets 1 -reply $'RES_SRV_OK\n' -naccept 2 > "$WORK/ss_res.log" 2>&1 &
 SPID=$!; BG_PIDS+=("$SPID")
 PORT="$(wait_port_from_log "$WORK/ss_res.log" '^ACCEPT ')"
 set +e
-printf 'PING1\n' | timeout -k 2 10 "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+printf 'PING1\n' | timeout -k 2 10 "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
     -CAfile "$WORK/ca_mldsa65.pem" -tls1_3 -groups X25519MLKEM768 -sess_out "$WORK/cli.sess" \
     -verify_return_error -ign_eof > "$WORK/oc_res1.out" 2> "$WORK/oc_res1.err"
 ORC1=$?
-printf 'PING2\n' | timeout -k 2 10 "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+printf 'PING2\n' | timeout -k 2 10 "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
     -CAfile "$WORK/ca_mldsa65.pem" -tls1_3 -groups X25519MLKEM768 -sess_in "$WORK/cli.sess" \
     -verify_return_error -ign_eof > "$WORK/oc_res2.out" 2> "$WORK/oc_res2.err"
 ORC2=$?
@@ -604,7 +604,7 @@ if [[ "$ORC1" -ne 0 || "$ORC2" -ne 0 || "$SRC" -ne 0 ]]; then
     echo "  DEBUG 8b orc1=$ORC1 orc2=$ORC2 src=$SRC srv=$(tr '\n' ' ' < "$WORK/ss_res.log")" >&2
 fi
 check "$([[ "$ORC1" -eq 0 && "$ORC2" -eq 0 && "$SRC" -eq 0 ]] && grep -q "Reused, TLSv1.3" "$WORK/oc_res2.out" && grep -q "SERVER PSK_RESUMED=true" "$WORK/ss_res.log" && echo 1 || echo 0)" \
-    "Resumption: openssl s_client (-sess_out/-sess_in) -> safessl s_server (Reused, TLSv1.3)"
+    "Resumption: openssl s_client (-sess_out/-sess_in) -> safrssl s_server (Reused, TLSv1.3)"
 
 # PQ mTLS -reconnect against OpenSSL 4.1.1 s_server -Verify 1 (stateless NSTs 4.2 KB to 17.6 KB, incl. >16 KB fragmented SLH-DSA)
 for TAG in mldsa44 mldsa65 mldsa87 slh128f; do
@@ -614,7 +614,7 @@ for TAG in mldsa44 mldsa65 mldsa87 slh128f; do
     SPID=$!; BG_PIDS+=("$SPID")
     PORT="$(wait_port_from_log "$WORK/ossl_mtls_res_${TAG}.log" '^ACCEPT ')"
     set +e
-    timeout -k 2 35 "$SAFESSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    timeout -k 2 35 "$SAFRSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -CAfile "$WORK/ca_${TAG}.pem" -cert "$WORK/cli_${TAG}.pem" -key "$WORK/cli_${TAG}.key" \
         -reconnect -send $'GET / HTTP/1.0\r\n\r\n' > "$WORK/sc_mtls_res_${TAG}.out" 2> "$WORK/sc_mtls_res_${TAG}.err"
     CRC=$?
@@ -625,7 +625,7 @@ for TAG in mldsa44 mldsa65 mldsa87 slh128f; do
         echo "  DEBUG 8d_${TAG} crc=$CRC src=$SRC err=$(tr '\n' ' ' < "$WORK/sc_mtls_res_${TAG}.err")" >&2
     fi
     check "$([[ "$CRC" -eq 0 && "$SRC" -eq 0 ]] && grep -q "PSK_RESUMED=1" "$WORK/sc_mtls_res_${TAG}.out" && [[ "$(grep -c 'HTTP/1.0 200 ok' "$WORK/sc_mtls_res_${TAG}.out")" -eq 2 ]] && echo 1 || echo 0)" \
-        "mTLS Resumption: safessl s_client -reconnect ($TAG) -> openssl s_server -Verify 1 (PSK_RESUMED=1 + 2x HTTP 200)"
+        "mTLS Resumption: safrssl s_client -reconnect ($TAG) -> openssl s_server -Verify 1 (PSK_RESUMED=1 + 2x HTTP 200)"
 done
 
 echo "=== 9. Live libssl.so.3 TCP Resumption + WolfSSL mTLS Controls (#61) + ASan/LSan (0 B leaked) ==="
@@ -658,11 +658,11 @@ run_libssl_controls() {
     PORT="$(wait_port_from_log "$WORK/ls_${ltag}_pos.log" '^READY port=')"
     rm -f "$WORK/ls_${ltag}_pos.sess"
     set +e
-    printf 'P1\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    printf 'P1\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -CAfile "$WORK/ca_mldsa65.pem" -tls1_3 -groups X25519MLKEM768 -sess_out "$WORK/ls_${ltag}_pos.sess" \
         -verify_return_error -ign_eof > "$WORK/ls_${ltag}_pos1.out" 2>&1
     RC1=$?
-    printf 'P2\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    printf 'P2\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -CAfile "$WORK/ca_mldsa65.pem" -tls1_3 -groups X25519MLKEM768 -sess_in "$WORK/ls_${ltag}_pos.sess" \
         -verify_return_error -ign_eof > "$WORK/ls_${ltag}_pos2.out" 2>&1
     RC2=$?
@@ -677,12 +677,12 @@ run_libssl_controls() {
     PORT="$(wait_port_from_log "$WORK/ls_${ltag}_mtls.log" '^READY port=')"
     rm -f "$WORK/ls_${ltag}_mtls.sess"
     set +e
-    printf 'M1\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    printf 'M1\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -CAfile "$WORK/ca_mldsa65.pem" -cert "$WORK/cli_mldsa65.pem" -key "$WORK/cli_mldsa65.key" \
         -tls1_3 -groups X25519MLKEM768 -sess_out "$WORK/ls_${ltag}_mtls.sess" \
         -verify_return_error -ign_eof > "$WORK/ls_${ltag}_mtls1.out" 2>&1
     RC1=$?
-    printf 'M2\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    printf 'M2\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -CAfile "$WORK/ca_mldsa65.pem" -cert "$WORK/cli_mldsa65.pem" -key "$WORK/cli_mldsa65.key" \
         -tls1_3 -groups X25519MLKEM768 -sess_in "$WORK/ls_${ltag}_mtls.sess" \
         -verify_return_error -ign_eof > "$WORK/ls_${ltag}_mtls2.out" 2>&1
@@ -698,7 +698,7 @@ run_libssl_controls() {
     PORT="$(wait_port_from_log "$WORK/ls_${ltag}_notick.log" '^READY port=')"
     rm -f "$WORK/ls_${ltag}_notick.sess"
     set +e
-    printf 'N1\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    printf 'N1\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -CAfile "$WORK/ca_mldsa65.pem" -tls1_3 -groups X25519MLKEM768 -sess_out "$WORK/ls_${ltag}_notick.sess" \
         -verify_return_error -ign_eof > "$WORK/ls_${ltag}_notick1.out" 2>&1
     RC1=$?
@@ -717,10 +717,10 @@ run_libssl_controls() {
     SPID="$LAST_SPID"
     PORT="$(wait_port_from_log "$WORK/ls_${ltag}_w1.log" '^READY port=')"
     set +e
-    printf 'X1\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    printf 'X1\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -verifyCAfile "$WORK/ca_mldsa65.pem" -cert "$WORK/cli_rogue.pem" -key "$WORK/cli_rogue.key" -cert_chain "$WORK/ca_rogue.pem" \
         -tls1_3 -groups X25519MLKEM768 -msg -verify_return_error -ign_eof > "$WORK/ls_${ltag}_w1a.out" 2>&1
-    printf 'X2\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    printf 'X2\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -verifyCAfile "$WORK/ca_mldsa65.pem" -cert "$WORK/cli_rogue.pem" -key "$WORK/cli_rogue.key" \
         -tls1_3 -groups X25519MLKEM768 -msg -verify_return_error -ign_eof > "$WORK/ls_${ltag}_w1b.out" 2>&1
     wait "$SPID" 2>/dev/null; SRC=$?; drop_pid "$SPID"
@@ -736,7 +736,7 @@ run_libssl_controls() {
     SPID="$LAST_SPID"
     PORT="$(wait_port_from_log "$WORK/ls_${ltag}_w2.log" '^READY port=')"
     set +e
-    printf 'X3\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    printf 'X3\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -verifyCAfile "$WORK/ca_mldsa65.pem" -cert "$WORK/cli_srvca.pem" -key "$WORK/cli_srvca.key" \
         -tls1_3 -groups X25519MLKEM768 -msg -verify_return_error -ign_eof > "$WORK/ls_${ltag}_w2.out" 2>&1
     wait "$SPID" 2>/dev/null; SRC=$?; drop_pid "$SPID"
@@ -752,11 +752,11 @@ run_libssl_controls() {
     PORT="$(wait_port_from_log "$WORK/ls_${ltag}_w3a.log" '^READY port=')"
     rm -f "$WORK/ls_${ltag}_w3a.sess"
     set +e
-    printf 'A1\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    printf 'A1\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -verifyCAfile "$WORK/ca_mldsa65.pem" -tls1_3 -groups X25519MLKEM768 -msg -sess_out "$WORK/ls_${ltag}_w3a.sess" \
         -verify_return_error -ign_eof > "$WORK/ls_${ltag}_w3a1.out" 2>&1
     RC1=$?
-    printf 'A2\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    printf 'A2\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -verifyCAfile "$WORK/ca_mldsa65.pem" -tls1_3 -groups X25519MLKEM768 -sess_in "$WORK/ls_${ltag}_w3a.sess" \
         -msg -verify_return_error -ign_eof > "$WORK/ls_${ltag}_w3a2.out" 2>&1
     RC2=$?
@@ -775,11 +775,11 @@ run_libssl_controls() {
     PORT="$(wait_port_from_log "$WORK/ls_${ltag}_w3b.log" '^READY port=')"
     rm -f "$WORK/ls_${ltag}_w3b.sess"
     set +e
-    printf 'B1\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    printf 'B1\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -verifyCAfile "$WORK/ca_mldsa65.pem" -tls1_3 -groups X25519MLKEM768 -msg -sess_out "$WORK/ls_${ltag}_w3b.sess" \
         -verify_return_error -ign_eof > "$WORK/ls_${ltag}_w3b1.out" 2>&1
     RC1=$?
-    printf 'B2\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    printf 'B2\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -verifyCAfile "$WORK/ca_mldsa65.pem" -cert "$WORK/cli_mldsa65.pem" -key "$WORK/cli_mldsa65.key" \
         -tls1_3 -groups X25519MLKEM768 -sess_in "$WORK/ls_${ltag}_w3b.sess" \
         -msg -verify_return_error -ign_eof > "$WORK/ls_${ltag}_w3b2.out" 2>&1
@@ -799,12 +799,12 @@ run_libssl_controls() {
     PORT="$(wait_port_from_log "$WORK/ls_${ltag}_w3c.log" '^READY port=')"
     rm -f "$WORK/ls_${ltag}_w3c.sess"
     set +e
-    printf 'C1\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    printf 'C1\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -verifyCAfile "$WORK/ca_mldsa65.pem" -cert "$WORK/cli_mldsa65.pem" -key "$WORK/cli_mldsa65.key" \
         -tls1_3 -groups X25519MLKEM768 -msg -sess_out "$WORK/ls_${ltag}_w3c.sess" \
         -verify_return_error -ign_eof > "$WORK/ls_${ltag}_w3c1.out" 2>&1
     RC1=$?
-    printf 'C2\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    printf 'C2\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -verifyCAfile "$WORK/ca_mldsa65.pem" -cert "$WORK/cli_mldsa65.pem" -key "$WORK/cli_mldsa65.key" \
         -tls1_3 -groups X25519MLKEM768 -sess_in "$WORK/ls_${ltag}_w3c.sess" \
         -msg -verify_return_error -ign_eof > "$WORK/ls_${ltag}_w3c2.out" 2>&1
@@ -825,12 +825,12 @@ run_libssl_controls() {
     PORT="$(wait_port_from_log "$WORK/ls_${ltag}_w3d.log" '^READY port=')"
     rm -f "$WORK/ls_${ltag}_w3d.sess"
     set +e
-    printf 'D1\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    printf 'D1\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -verifyCAfile "$WORK/ca_mldsa65.pem" -cert "$WORK/cli_mldsa65.pem" -key "$WORK/cli_mldsa65.key" \
         -tls1_3 -groups X25519MLKEM768 -msg -sess_out "$WORK/ls_${ltag}_w3d.sess" \
         -verify_return_error -ign_eof > "$WORK/ls_${ltag}_w3d1.out" 2>&1
     RC1=$?
-    printf 'D2\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    printf 'D2\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -verifyCAfile "$WORK/ca_mldsa65.pem" -cert "$WORK/cli_ca_b.pem" -key "$WORK/cli_ca_b.key" \
         -tls1_3 -groups X25519MLKEM768 -sess_in "$WORK/ls_${ltag}_w3d.sess" \
         -msg -verify_return_error -ign_eof > "$WORK/ls_${ltag}_w3d2.out" 2>&1
@@ -868,7 +868,7 @@ for TGT in conn1 conn2; do
         SPID=$!; BG_PIDS+=("$SPID")
         PORT="$(wait_port_from_log "$WORK/rf_${TGT}_${FMODE}.log" '^READY port=')"
         set +e
-        timeout -k 2 15 "$SAFESSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+        timeout -k 2 15 "$SAFRSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
             -CAfile "$WORK/ca_mldsa65.pem" -reconnect -send $'GET / HTTP/1.0\r\n\r\n' > "$WORK/rf_${TGT}_${FMODE}.out" 2> "$WORK/rf_${TGT}_${FMODE}.err"
         CRC=$?
         wait "$SPID" 2>/dev/null; SRC=$?; drop_pid "$SPID"
@@ -896,11 +896,11 @@ for DMODE in flush_fail free_abandon; do
     PORT="$(wait_port_from_log "$WORK/dnst_${DMODE}.log" '^READY port=')"
     rm -f "$WORK/dnst_${DMODE}.sess"
     set +e
-    printf 'D1\n' | timeout -k 2 15 "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    printf 'D1\n' | timeout -k 2 15 "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -CAfile "$WORK/ca_mldsa65.pem" -tls1_3 -groups X25519MLKEM768 -msg -sess_out "$WORK/dnst_${DMODE}.sess" \
         -verify_return_error -ign_eof > "$WORK/dnst_${DMODE}_1.out" 2>&1
     RC1=$?
-    printf 'D2\n' | timeout -k 2 15 "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safessl.test \
+    printf 'D2\n' | timeout -k 2 15 "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" -servername server.safrssl.test \
         -CAfile "$WORK/ca_mldsa65.pem" -tls1_3 -groups X25519MLKEM768 -msg -sess_in "$WORK/dnst_${DMODE}.sess" \
         -verify_return_error -ign_eof > "$WORK/dnst_${DMODE}_2.out" 2>&1
     RC2=$?
@@ -922,21 +922,21 @@ if [[ -n "$CF_IPV4" ]]; then
         "$OSSL_BIN" s_client -connect "${CF_IPV4}:443" -servername cloudflare.com \
         -tls1_3 -groups X25519MLKEM768 -ign_eof > "$WORK/cf_ossl.out" 2> "$WORK/cf_ossl.err"
     CF_ORC=$?
-    "$SAFESSL_BIN" s_client -connect "${CF_IPV4}:443" -servername cloudflare.com \
-        -CAfile "$WORK/ca_mldsa65.pem" -groups X25519MLKEM768 -timeout 8000 > "$WORK/cf_safessl.out" 2> "$WORK/cf_safessl.err"
+    "$SAFRSSL_BIN" s_client -connect "${CF_IPV4}:443" -servername cloudflare.com \
+        -CAfile "$WORK/ca_mldsa65.pem" -groups X25519MLKEM768 -timeout 8000 > "$WORK/cf_safrssl.out" 2> "$WORK/cf_safrssl.err"
     CF_SRC=$?
     set -e
-    echo "  cloudflare ipv4=$CF_IPV4 ossl_rc=$CF_ORC safessl_rc=$CF_SRC"
+    echo "  cloudflare ipv4=$CF_IPV4 ossl_rc=$CF_ORC safrssl_rc=$CF_SRC"
     echo "  openssl negotiated: $(grep -E 'Negotiated TLS1\.3 group:|Peer signature type:' "$WORK/cf_ossl.out" | tr '\n' ' ')"
-    echo "  safessl stderr: $(tail -n 3 "$WORK/cf_safessl.err" | tr '\n' ' ')"
+    echo "  safrssl stderr: $(tail -n 3 "$WORK/cf_safrssl.err" | tr '\n' ' ')"
     check "$([[ "$CF_ORC" -eq 0 ]] && grep -qF "Negotiated TLS1.3 group: X25519MLKEM768" "$WORK/cf_ossl.out" && grep -qF "Peer signature type: ecdsa_secp256r1_sha256" "$WORK/cf_ossl.out" && echo 1 || echo 0)" \
         "Cloudflare PQ edge (OpenSSL 4.1.1): negotiated exact X25519MLKEM768 + ecdsa_secp256r1_sha256"
-    check "$([[ "$CF_SRC" -eq 1 ]] && grep -qxF "safessl s_client: handshake failed (HS_PKIX_ERROR, alert=71) [code=102]" "$WORK/cf_safessl.err" && echo 1 || echo 0)" \
-        "Cloudflare PQ edge (SafeSSL): exact rc=1 and HS_PKIX_ERROR, alert=71 [code=102]"
+    check "$([[ "$CF_SRC" -eq 1 ]] && grep -qxF "safrssl s_client: handshake failed (HS_PKIX_ERROR, alert=71) [code=102]" "$WORK/cf_safrssl.err" && echo 1 || echo 0)" \
+        "Cloudflare PQ edge (SafrSSL): exact rc=1 and HS_PKIX_ERROR, alert=71 [code=102]"
 else
     check "0" "Cloudflare IPv4 DNS resolution failed"
 fi
 
 echo ""
-echo "=== SafeSSL#16 Tranche 1 Interop Matrix Summary: $PASS passed, $FAIL failed ==="
+echo "=== SafrSSL#16 Tranche 1 Interop Matrix Summary: $PASS passed, $FAIL failed ==="
 [[ "$FAIL" -eq 0 ]]

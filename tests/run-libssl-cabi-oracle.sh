@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SafeSSL#12 end-to-end verification gate (SAFESSL-ADL-02, ADL-04, ADL-07, ADL-08, ADL-10, ADL-13):
+# SafrSSL#12 end-to-end verification gate (SAFRSSL-ADL-02, ADL-04, ADL-07, ADL-08, ADL-10, ADL-13):
 #   1. Regenerates Farscape export thin-shim from curated include/openssl/ssl.h and checks zero drift
 #   2. Rebuilds libcrypto & libssl (PIC ELF + OPENSSL_3.0.0/3.2.0 version script) & sealed libssl.a (74 globals, 0 leaks)
 #   3. Symbol presence, ELF hardening, Zone-A hygiene (signature-sealed gradeZero), zero marshal_raw,
@@ -12,13 +12,13 @@
 #      MLKEM768, MLKEM1024, AND live mutual-TLS (mTLS) client-cert interop
 #   7. Zero-recompile upstream OpenSSL 3.5.10 binary drop-in verification (compiled strictly against
 #      /usr/include/openssl-3 + /usr/lib/openssl-3/libssl.so.3 + libcrypto.so.3, verifying identical
-#      SSL_get_negotiated_group NID 0x010011ec on stock OpenSSL 3.5.10 and SafeSSL via LD_LIBRARY_PATH)
+#      SSL_get_negotiated_group NID 0x010011ec on stock OpenSSL 3.5.10 and SafrSSL via LD_LIBRARY_PATH)
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FARSCAPE_BIN="${FARSCAPE_BIN:-/home/hhh/repos/Farscape/clef/build/Farscape}"
 OSSL_BIN="${OSSL_BIN:-$(command -v openssl)}"
-LOG_DIR="${SAFESSL_ORACLE_LOG_DIR:-}"
+LOG_DIR="${SAFRSSL_ORACLE_LOG_DIR:-}"
 EXPECTED_CONSUMER_PASSES=258
 
 PASS=0
@@ -35,7 +35,7 @@ check() {
     fi
 }
 
-WORK="$(mktemp -d /tmp/safessl-12-oracle.XXXXXX)"
+WORK="$(mktemp -d /tmp/safrssl-12-oracle.XXXXXX)"
 BG_PIDS=()
 cleanup() {
     for p in "${BG_PIDS[@]}"; do
@@ -56,8 +56,8 @@ echo "=== 1. Farscape libssl export thin-shim reproducibility & zero-drift check
     --ver-out "$WORK/libssl.ver" \
     --def-out "$WORK/libssl.def" \
     --macho-out "$WORK/libssl.exports" \
-    --impl-module SafeSSL.CAbi.LibSslCore \
-    --marshal-module SafeSSL.CAbi.SslBoundaryMem \
+    --impl-module SafrSSL.CAbi.LibSslCore \
+    --marshal-module SafrSSL.CAbi.SslBoundaryMem \
     --symver OPENSSL_3.0.0 \
     --dll-name libssl-3-x64.dll >/dev/null
 check "$(cmp -s "$WORK/LibSslExports.clef" src/CAbi/LibSslExports.clef && echo 1 || echo 0)" "Farscape generated LibSslExports.clef reproducible byte-for-byte"
@@ -73,12 +73,12 @@ clef compile --no-cache \
     --soname libcrypto.so.3 \
     --version-script exports/libcrypto.ver \
     --export-bare exports/libcrypto.fbare \
-    src/CAbi/SafeSSL.LibCrypto.fidproj \
+    src/CAbi/SafrSSL.LibCrypto.fidproj \
     -o build/libcrypto.so.3
 clef compile --no-cache \
     --static \
     --export-bare exports/libcrypto.fbare \
-    src/CAbi/SafeSSL.LibCrypto.fidproj \
+    src/CAbi/SafrSSL.LibCrypto.fidproj \
     -o "$WORK/libcrypto_raw.a"
 mkdir -p "$WORK/seal_crypto"
 (cd "$WORK/seal_crypto" && llvm-ar x "$WORK/libcrypto_raw.a")
@@ -94,14 +94,14 @@ clef compile --no-cache --analysis \
     --soname libssl.so.3 \
     --version-script exports/libssl.ver \
     --export-bare exports/libssl.fbare \
-    src/CAbi/SafeSSL.LibSsl.fidproj \
+    src/CAbi/SafrSSL.LibSsl.fidproj \
     -o build/libssl.so.3
 ln -sf libssl.so.3 build/libssl.so
 
 clef compile --no-cache \
     --static \
     --export-bare exports/libssl.fbare \
-    src/CAbi/SafeSSL.LibSsl.fidproj \
+    src/CAbi/SafrSSL.LibSsl.fidproj \
     -o "$WORK/libssl_raw.a"
 mkdir -p "$WORK/seal"
 (cd "$WORK/seal" && llvm-ar x "$WORK/libssl_raw.a")
@@ -115,8 +115,8 @@ echo "=== 3. Symbol presence, ELF hardening, Zone-A hygiene & OpenSSL 3.5 header
 EXP_CNT="$(nm -D --defined-only build/libssl.so.3 | grep -c ' T ')"
 VER_300="$(nm -D --defined-only build/libssl.so.3 | grep ' T ' | grep -c '@@OPENSSL_3\.0\.0$' || true)"
 VER_320="$(nm -D --defined-only build/libssl.so.3 | grep ' T ' | grep -c 'SSL_is_quic@@OPENSSL_3\.2\.0$' || true)"
-VER_SAFE="$(nm -D --defined-only build/libssl.so.3 | grep ' T ' | grep -c '@@SAFESSL_1\.0\.0$' || true)"
-NON_VER="$(nm -D --defined-only build/libssl.so.3 | grep ' T ' | grep -vcE '@@(OPENSSL_3\.(0|2)\.0|SAFESSL_1\.0\.0)$' || true)"
+VER_SAFE="$(nm -D --defined-only build/libssl.so.3 | grep ' T ' | grep -c '@@SAFRSSL_1\.0\.0$' || true)"
+NON_VER="$(nm -D --defined-only build/libssl.so.3 | grep ' T ' | grep -vcE '@@(OPENSSL_3\.(0|2)\.0|SAFRSSL_1\.0\.0)$' || true)"
 INTERNAL_LEAK="$(nm -D --defined-only build/libssl.so.3 | grep -cE 'clef_|__phg_' || true)"
 STATIC_EXP_CNT="$(nm --defined-only -g build/libssl.a | grep -c ' T ')"
 STATIC_ALL_CNT="$(nm --defined-only -g build/libssl.a | awk 'NF>=3' | wc -l)"
@@ -124,11 +124,11 @@ STATIC_LEAK="$(nm --defined-only -g build/libssl.a | grep -cE 'clef_|__phg_' || 
 CRYPTO_STATIC_EXP_CNT="$(nm --defined-only -g build/libcrypto.a | grep -c ' T ')"
 CRYPTO_STATIC_ALL_CNT="$(nm --defined-only -g build/libcrypto.a | awk 'NF>=3' | wc -l)"
 CRYPTO_STATIC_LEAK="$(nm --defined-only -g build/libcrypto.a | grep -cE 'clef_|__phg_' || true)"
-nm -D --defined-only build/libssl.so.3 | awk '$2=="T" && $3 ~ /@@SAFESSL_1\.0\.0$/ { sub(/@@SAFESSL_1\.0\.0$/, "", $3); print $3 }' | sort > "$WORK/syms_ssl_safe.txt"
-awk '/^SAFESSL_1\.0\.0 \{/{in_s=1; next} in_s && /^\}/{in_s=0} in_s && /^        [A-Za-z0-9_]+;$/{gsub(/^        |;$/, ""); print}' exports/libssl.ver | sort > "$WORK/syms_ssl_ver_safe.txt"
+nm -D --defined-only build/libssl.so.3 | awk '$2=="T" && $3 ~ /@@SAFRSSL_1\.0\.0$/ { sub(/@@SAFRSSL_1\.0\.0$/, "", $3); print $3 }' | sort > "$WORK/syms_ssl_safe.txt"
+awk '/^SAFRSSL_1\.0\.0 \{/{in_s=1; next} in_s && /^\}/{in_s=0} in_s && /^        [A-Za-z0-9_]+;$/{gsub(/^        |;$/, ""); print}' exports/libssl.ver | sort > "$WORK/syms_ssl_ver_safe.txt"
 SSL_SAFE_VER_EQ="$(cmp -s "$WORK/syms_ssl_safe.txt" "$WORK/syms_ssl_ver_safe.txt" && echo 1 || echo 0)"
-SSL_VERNEED_SAFE="$(readelf -V build/libssl.so.3 | awk '/Version needs section/{in_vn=1} in_vn && /Name: SAFESSL_1\.0\.0/{c++} END{print c+0}')"
-SSL_IMP_SAFE="$(nm -D -u build/libssl.so.3 | grep -c '@SAFESSL_1\.0\.0$' || true)"
+SSL_VERNEED_SAFE="$(readelf -V build/libssl.so.3 | awk '/Version needs section/{in_vn=1} in_vn && /Name: SAFRSSL_1\.0\.0/{c++} END{print c+0}')"
+SSL_IMP_SAFE="$(nm -D -u build/libssl.so.3 | grep -c '@SAFRSSL_1\.0\.0$' || true)"
 SONAME_OK="$(readelf -d build/libssl.so.3 | grep -c 'Library soname: \[libssl.so.3\]' || true)"
 NEEDED_CNT="$(readelf -d build/libssl.so.3 | grep -c '(NEEDED)' || true)"
 NEEDED_CRYPTO="$(readelf -d build/libssl.so.3 | grep -c 'Shared library: \[libcrypto.so.3\]' || true)"
@@ -140,7 +140,7 @@ DEF_CNT="$(grep -cE '^    [A-Za-z0-9_]+$' exports/libssl.def)"
 MACHO_CNT="$(wc -l < exports/libssl.exports)"
 
 check "$([[ "$EXP_CNT" -eq 74 ]] && echo 1 || echo 0)" "libssl.so.3: exact 74 exported T symbols ($EXP_CNT)"
-check "$([[ "$NON_VER" -eq 0 && "$VER_300" -eq 59 && "$VER_320" -eq 1 && "$VER_SAFE" -eq 14 && "$SSL_SAFE_VER_EQ" -eq 1 && "$SSL_VERNEED_SAFE" -ge 1 && "$SSL_IMP_SAFE" -ge 1 ]] && echo 1 || echo 0)" "libssl.so.3: exact ELF versions (59 OPENSSL_3.0.0 + SSL_is_quic@@OPENSSL_3.2.0 + 14 SAFESSL_1.0.0, set_eq=$SSL_SAFE_VER_EQ, verneed_safe=$SSL_VERNEED_SAFE, imp_safe=$SSL_IMP_SAFE, unversioned=$NON_VER)"
+check "$([[ "$NON_VER" -eq 0 && "$VER_300" -eq 59 && "$VER_320" -eq 1 && "$VER_SAFE" -eq 14 && "$SSL_SAFE_VER_EQ" -eq 1 && "$SSL_VERNEED_SAFE" -ge 1 && "$SSL_IMP_SAFE" -ge 1 ]] && echo 1 || echo 0)" "libssl.so.3: exact ELF versions (59 OPENSSL_3.0.0 + SSL_is_quic@@OPENSSL_3.2.0 + 14 SAFRSSL_1.0.0, set_eq=$SSL_SAFE_VER_EQ, verneed_safe=$SSL_VERNEED_SAFE, imp_safe=$SSL_IMP_SAFE, unversioned=$NON_VER)"
 check "$([[ "$INTERNAL_LEAK" -eq 0 ]] && echo 1 || echo 0)" "libssl.so.3: zero leaked clef_/__phg_ symbols ($INTERNAL_LEAK)"
 check "$([[ "$STATIC_EXP_CNT" -eq 74 && "$STATIC_ALL_CNT" -eq 74 && "$STATIC_LEAK" -eq 0 ]] && echo 1 || echo 0)" "libssl.a: sealed static archive exposes exact 74 globals (T=$STATIC_EXP_CNT, all=$STATIC_ALL_CNT) & 0 leaks ($STATIC_LEAK)"
 check "$([[ "$CRYPTO_STATIC_EXP_CNT" -eq 192 && "$CRYPTO_STATIC_ALL_CNT" -eq 192 && "$CRYPTO_STATIC_LEAK" -eq 0 ]] && echo 1 || echo 0)" "libcrypto.a: sealed static archive exposes exact 192 globals (T=$CRYPTO_STATIC_EXP_CNT, all=$CRYPTO_STATIC_ALL_CNT) & 0 leaks ($CRYPTO_STATIC_LEAK)"
@@ -171,7 +171,7 @@ ZINT_VOL_CALLS="$(awk '/<clef_zeroizeIntBuf>:/{p=1; next} /^[0-9a-f]+ </{p=0} p 
 VOL_CHK_CALLS="$(awk '/<clef_m[0-9]+_zeroizeArrayVolatile>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<clef_m[0-9]+_explicitBzeroWordsChecked>/{c++} END{print c+0}' "$WORK/libssl.disasm")"
 CHK_W_CALLS="$(awk '/<clef_m[0-9]+_explicitBzeroWordsChecked>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<clef_c_explicit_bzero_words>/{c++} END{print c+0}' "$WORK/libssl.disasm")"
 W_PLT_CALLS="$(awk '/<clef_c_explicit_bzero_words>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<explicit_bzero@plt>/{c++} END{print c+0}' "$WORK/libssl.disasm")"
-# Codex B1-B3 + SafeSSL#44: BOTH zero non-volatile clef_m0_zeroize AND positive volatile-wipe (__clef_apply_* / WithWipe)
+# Codex B1-B3 + SafrSSL#44: BOTH zero non-volatile clef_m0_zeroize AND positive volatile-wipe (__clef_apply_* / WithWipe)
 # counts in intermediate TLS 1.3 transitions, PSK ticket retirement, key-share encapsulation/error cleanup,
 # half-close direction traffic secret wipe, and cross-library PKCS#8/ASN.1/PEM decoding in BOTH .so and .a!
 SO_INTERMED_NONVOL="$(awk '/<clef_m[0-9]+_(advanceToHandshakeSecret|advanceToMasterSecret|deriveResumptionMasterSecret|rekeyRecordState|retirePskTicketWith|decodePkcs8PemIntoWithWipe|retireDecoderWith|zeroizeDirectionAppSecret)>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<clef_m0_zeroize>/{c++} END{print c+0}' "$WORK/libssl.disasm")"
@@ -186,7 +186,7 @@ SO_PKCS8_WIRE="$(awk -v want="$SO_ZTAG" '/<clef_m[0-9]+_loadPrivKeyBytesIntoCtx>
 A_PKCS8_WIRE="$(awk -v want="$A_ZTAG" '/<clef_m[0-9]+_loadPrivKeyBytesIntoCtx>:/{p=1; tag=""; next} /^[0-9a-f]+ </{p=0} p && /movq[[:space:]]+\$0x[0-9a-f]+,-0x10\(/{ match($0, /\$0x[0-9a-f]+/); tag=substr($0, RSTART, RLENGTH) } p && /R_X86_64_PLT32[[:space:]]+clef_m[0-9]+_(decodePkcs8PemIntoWithWipe|decodePkcs8DerIntoWithWipe)/{ if (want != "" && tag == want) c++; tag="" } END{print c+0}' "$WORK/libssl_a.disasm")"
 SO_PKCS8_INNER="$(awk '/<clef_m[0-9]+_decodePkcs8DerIntoWithWipe>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<clef_m[0-9]+_(dispatchInnerDecodeIntoWithWipe|retireDecoderWith)>/{c++} END{print c+0}' "$WORK/libssl.disasm")"
 A_PKCS8_INNER="$(awk '/<clef_m[0-9]+_decodePkcs8DerIntoWithWipe>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /R_X86_64_PLT32[[:space:]]+clef_m[0-9]+_(dispatchInnerDecodeIntoWithWipe|retireDecoderWith)/{c++} END{print c+0}' "$WORK/libssl_a.disasm")"
-# SafeSSL#44 item 1 (Codex Cycle-2 B1): per-function inner-decoder ELF volatile erasure checks (exact symbol def == 1, exact vol count, 0 nonvol) on BOTH .so and .a
+# SafrSSL#44 item 1 (Codex Cycle-2 B1): per-function inner-decoder ELF volatile erasure checks (exact symbol def == 1, exact vol count, 0 nonvol) on BOTH .so and .a
 check_inner_fn_elf() {
     local dis="$1" mode="$2" fn="$3" want_vol="$4"
     awk -v fn="$fn" -v mode="$mode" -v wv="$want_vol" '
@@ -245,7 +245,7 @@ check "1" "include/openssl/ssl.h: all 60 stock prototypes match /usr/include/ope
 
 echo "=== 4. Generate live OpenSSL 4.1.1 ML-DSA-65 PKI fixtures ($("$OSSL_BIN" version)) ==="
 "$OSSL_BIN" genpkey -algorithm ML-DSA-65 -out "$WORK/ca.key" 2>/dev/null
-"$OSSL_BIN" req -x509 -new -key "$WORK/ca.key" -subj "/CN=SafeSSL-TLS13-Root" -days 365 \
+"$OSSL_BIN" req -x509 -new -key "$WORK/ca.key" -subj "/CN=SafrSSL-TLS13-Root" -days 365 \
     -addext "basicConstraints=critical,CA:TRUE" \
     -addext "keyUsage=critical,keyCertSign,cRLSign" \
     -out "$WORK/ca.pem" 2>/dev/null
@@ -254,10 +254,10 @@ cat > "$WORK/srv_ext.cnf" << 'EOF'
 basicConstraints=critical,CA:FALSE
 keyUsage=critical,digitalSignature
 extendedKeyUsage=serverAuth
-subjectAltName=DNS:server.safessl.test,DNS:localhost,IP:127.0.0.1
+subjectAltName=DNS:server.safrssl.test,DNS:localhost,IP:127.0.0.1
 EOF
 "$OSSL_BIN" genpkey -algorithm ML-DSA-65 -out "$WORK/srv.key" 2>/dev/null
-"$OSSL_BIN" req -new -key "$WORK/srv.key" -subj "/CN=server.safessl.test" -out "$WORK/srv.csr" 2>/dev/null
+"$OSSL_BIN" req -new -key "$WORK/srv.key" -subj "/CN=server.safrssl.test" -out "$WORK/srv.csr" 2>/dev/null
 "$OSSL_BIN" x509 -req -in "$WORK/srv.csr" -CA "$WORK/ca.pem" -CAkey "$WORK/ca.key" \
     -CAcreateserial -days 365 -extfile "$WORK/srv_ext.cnf" -out "$WORK/srv.pem" 2>/dev/null
 
@@ -265,10 +265,10 @@ cat > "$WORK/cli_ext.cnf" << 'EOF'
 basicConstraints=critical,CA:FALSE
 keyUsage=critical,digitalSignature
 extendedKeyUsage=clientAuth
-subjectAltName=DNS:client.safessl.test
+subjectAltName=DNS:client.safrssl.test
 EOF
 "$OSSL_BIN" genpkey -algorithm ML-DSA-65 -out "$WORK/cli.key" 2>/dev/null
-"$OSSL_BIN" req -new -key "$WORK/cli.key" -subj "/CN=client.safessl.test" -out "$WORK/cli.csr" 2>/dev/null
+"$OSSL_BIN" req -new -key "$WORK/cli.key" -subj "/CN=client.safrssl.test" -out "$WORK/cli.csr" 2>/dev/null
 "$OSSL_BIN" x509 -req -in "$WORK/cli.csr" -CA "$WORK/ca.pem" -CAkey "$WORK/ca.key" \
     -CAcreateserial -days 365 -extfile "$WORK/cli_ext.cnf" -out "$WORK/cli.pem" 2>/dev/null
 
@@ -277,7 +277,7 @@ EOF
 
 # Large (>16 KiB DER) SLH-DSA-SHA2-256f Root CA + SLH-DSA-256f-signed ML-DSA-65 server leaf for peer-cert retention control
 "$OSSL_BIN" genpkey -algorithm SLH-DSA-SHA2-256f -out "$WORK/slh_ca.key" 2>/dev/null
-"$OSSL_BIN" req -x509 -new -key "$WORK/slh_ca.key" -subj "/CN=SafeSSL-SLH-DSA-256f-Root" -days 365 \
+"$OSSL_BIN" req -x509 -new -key "$WORK/slh_ca.key" -subj "/CN=SafrSSL-SLH-DSA-256f-Root" -days 365 \
     -addext "basicConstraints=critical,CA:TRUE" \
     -addext "keyUsage=critical,keyCertSign,cRLSign" \
     -out "$WORK/slh_ca.pem" 2>/dev/null
@@ -286,11 +286,11 @@ EOF
 
 # Untrusted rogue ML-DSA-65 CA + client cert for Codex B8 negative mTLS refusal control
 "$OSSL_BIN" genpkey -algorithm ML-DSA-65 -out "$WORK/rogue_ca.key" 2>/dev/null
-"$OSSL_BIN" req -x509 -new -key "$WORK/rogue_ca.key" -subj "/CN=SafeSSL-Rogue-CA" -days 365 \
+"$OSSL_BIN" req -x509 -new -key "$WORK/rogue_ca.key" -subj "/CN=SafrSSL-Rogue-CA" -days 365 \
     -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
     -out "$WORK/rogue_ca.pem" 2>/dev/null
 "$OSSL_BIN" genpkey -algorithm ML-DSA-65 -out "$WORK/rogue_cli.key" 2>/dev/null
-"$OSSL_BIN" req -new -key "$WORK/rogue_cli.key" -subj "/CN=rogue.safessl.test" -out "$WORK/rogue_cli.csr" 2>/dev/null
+"$OSSL_BIN" req -new -key "$WORK/rogue_cli.key" -subj "/CN=rogue.safrssl.test" -out "$WORK/rogue_cli.csr" 2>/dev/null
 "$OSSL_BIN" x509 -req -in "$WORK/rogue_cli.csr" -CA "$WORK/rogue_ca.pem" -CAkey "$WORK/rogue_ca.key" \
     -CAcreateserial -days 365 -extfile "$WORK/cli_ext.cnf" -out "$WORK/rogue_cli.pem" 2>/dev/null
 
@@ -353,9 +353,9 @@ check "$([[ "$STAT_RC" -eq 0 && "$STAT_PASS_CNT" -eq "$EXPECTED_CONSUMER_PASSES"
 check "$([[ "$ASAN_RC" -eq 0 && "$ASAN_PASS_CNT" -eq "$EXPECTED_CONSUMER_PASSES" && "$ASAN_SUM" == "SUMMARY: $EXPECTED_CONSUMER_PASSES passed, 0 failed" ]] && echo 1 || echo 0)" \
     "AddressSanitizer consumer passed exact $EXPECTED_CONSUMER_PASSES/0 assertions with 0 memory errors (rc=$ASAN_RC)"
 check "$([[ "$LSAN_RC" -eq 0 && "$LSAN_PASS_CNT" -eq "$EXPECTED_CONSUMER_PASSES" && "$LSAN_PASS_LINE" == "SUMMARY: $EXPECTED_CONSUMER_PASSES passed, 0 failed" && "$LSAN_TOTAL_GROUPS" -eq 0 && "$LSAN_CONSUMER_LEAKS" -eq 0 && "$LSAN_ZONEB_LEAKS" -eq 0 && "$LSAN_UNCLASSIFIED_LEAKS" -eq 0 ]] && echo 1 || echo 0)" \
-    "LeakSanitizer confirmed EXACT 0 bytes leaked (rc=$LSAN_RC, total_groups=$LSAN_TOTAL_GROUPS, 0 consumer/Zone-B/Clef leaks across $LSAN_PASS_CNT/0 assertions, Composer#221 + SafeSSL#44)"
+    "LeakSanitizer confirmed EXACT 0 bytes leaked (rc=$LSAN_RC, total_groups=$LSAN_TOTAL_GROUPS, 0 consumer/Zone-B/Clef leaks across $LSAN_PASS_CNT/0 assertions, Composer#221 + SafrSSL#44)"
 
-# Steady-state N vs 2N heap-delta & LSan=0 control (Composer#221 + SafeSSL#44 item 4)
+# Steady-state N vs 2N heap-delta & LSan=0 control (Composer#221 + SafrSSL#44 item 4)
 set +e
 "$WORK/cabi_libssl_dyn" --steady-loop 50 "$WORK/ca.pem" "$WORK/srv.pem" "$WORK/srv.key" > "$WORK/steady_n.log" 2>&1
 STN_RC=$?
@@ -400,23 +400,23 @@ for GRP in X25519MLKEM768 MLKEM768 MLKEM1024; do
     SPID=$!
     BG_PIDS+=("$SPID")
     set +e
-    "$WORK/cabi_libssl_dyn" --client "$PORT" "$WORK/ca.pem" "server.safessl.test" "$GRP" > "$WORK/cli_${GRP}.log" 2>&1
+    "$WORK/cabi_libssl_dyn" --client "$PORT" "$WORK/ca.pem" "server.safrssl.test" "$GRP" > "$WORK/cli_${GRP}.log" 2>&1
     CRC=$?
     wait "$SPID" 2>/dev/null || true
     set -e
     cat "$WORK/cli_${GRP}.log"
     check "$([[ "$CRC" -eq 0 ]] && grep -q 'INTEROP_CLIENT_OK' "$WORK/cli_${GRP}.log" && echo 1 || echo 0)" \
-        "Live TCP interop: SafeSSL libssl C11 client <-> OpenSSL 4.1.1 s_server ($GRP)"
+        "Live TCP interop: SafrSSL libssl C11 client <-> OpenSSL 4.1.1 s_server ($GRP)"
 done
 
-# Live mTLS interop (Codex B8): SafeSSL client with ML-DSA-65 client cert <-> OpenSSL 4.1.1 s_server -Verify 1 -verify_return_error
+# Live mTLS interop (Codex B8): SafrSSL client with ML-DSA-65 client cert <-> OpenSSL 4.1.1 s_server -Verify 1 -verify_return_error
 PORT="$(pick_port)"
 "$OSSL_BIN" s_server -accept "127.0.0.1:$PORT" -cert "$WORK/srv.pem" -key "$WORK/srv.key" \
     -CAfile "$WORK/ca.pem" -Verify 1 -verify_return_error -tls1_3 -groups X25519MLKEM768 -www -naccept 1 > "$WORK/ossl_srv_mtls.log" 2>&1 &
 SPID=$!
 BG_PIDS+=("$SPID")
 set +e
-"$WORK/cabi_libssl_dyn" --client "$PORT" "$WORK/ca.pem" "server.safessl.test" "X25519MLKEM768" "$WORK/cli.pem" "$WORK/cli.key" > "$WORK/cli_mtls.log" 2>&1
+"$WORK/cabi_libssl_dyn" --client "$PORT" "$WORK/ca.pem" "server.safrssl.test" "X25519MLKEM768" "$WORK/cli.pem" "$WORK/cli.key" > "$WORK/cli_mtls.log" 2>&1
 MCRC=$?
 wait "$SPID" 2>/dev/null
 MSRC=$?
@@ -425,16 +425,16 @@ cat "$WORK/cli_mtls.log"
 MTLS_SRV_VERIFY_ERR="$(grep -c 'verify error:' "$WORK/ossl_srv_mtls.log" || true)"
 MTLS_SRV_VERIFY_OK="$(grep -c 'verify return:1' "$WORK/ossl_srv_mtls.log" || true)"
 check "$([[ "$MCRC" -eq 0 && "$MSRC" -eq 0 && "$MTLS_SRV_VERIFY_ERR" -eq 0 && "$MTLS_SRV_VERIFY_OK" -ge 1 ]] && grep -q 'INTEROP_CLIENT_OK' "$WORK/cli_mtls.log" && echo 1 || echo 0)" \
-    "Live mTLS TCP interop: SafeSSL libssl C11 client (ML-DSA-65 client cert) <-> OpenSSL 4.1.1 s_server (-Verify 1 -verify_return_error, client_rc=$MCRC, server_rc=$MSRC, verify_ok=$MTLS_SRV_VERIFY_OK, verify_err=$MTLS_SRV_VERIFY_ERR)"
+    "Live mTLS TCP interop: SafrSSL libssl C11 client (ML-DSA-65 client cert) <-> OpenSSL 4.1.1 s_server (-Verify 1 -verify_return_error, client_rc=$MCRC, server_rc=$MSRC, verify_ok=$MTLS_SRV_VERIFY_OK, verify_err=$MTLS_SRV_VERIFY_ERR)"
 
-# Negative mTLS control (Codex B8): SafeSSL client presenting ROGUE-CA client cert MUST be rejected by OpenSSL 4.1.1 s_server -Verify 1 -verify_return_error
+# Negative mTLS control (Codex B8): SafrSSL client presenting ROGUE-CA client cert MUST be rejected by OpenSSL 4.1.1 s_server -Verify 1 -verify_return_error
 PORT="$(pick_port)"
 "$OSSL_BIN" s_server -accept "127.0.0.1:$PORT" -cert "$WORK/srv.pem" -key "$WORK/srv.key" \
     -CAfile "$WORK/ca.pem" -Verify 1 -verify_return_error -tls1_3 -groups X25519MLKEM768 -www -naccept 1 > "$WORK/ossl_srv_mtls_neg.log" 2>&1 &
 SPID=$!
 BG_PIDS+=("$SPID")
 set +e
-"$WORK/cabi_libssl_dyn" --client "$PORT" "$WORK/ca.pem" "server.safessl.test" "X25519MLKEM768" "$WORK/rogue_cli.pem" "$WORK/rogue_cli.key" > "$WORK/cli_mtls_neg.log" 2>&1
+"$WORK/cabi_libssl_dyn" --client "$PORT" "$WORK/ca.pem" "server.safrssl.test" "X25519MLKEM768" "$WORK/rogue_cli.pem" "$WORK/rogue_cli.key" > "$WORK/cli_mtls_neg.log" 2>&1
 NEG_MCRC=$?
 wait "$SPID" 2>/dev/null
 NEG_MSRC=$?
@@ -445,46 +445,46 @@ check "$([[ "$NEG_MCRC" -ne 0 && "$NEG_SRV_ERR" -ge 1 ]] && ! grep -q 'INTEROP_C
 
 for GRP in X25519MLKEM768 MLKEM768 MLKEM1024; do
     PORT="$(pick_port)"
-    "$WORK/cabi_libssl_dyn" --server "$PORT" "$WORK/srv.pem" "$WORK/srv.key" > "$WORK/safessl_srv_${GRP}.log" 2>&1 &
+    "$WORK/cabi_libssl_dyn" --server "$PORT" "$WORK/srv.pem" "$WORK/srv.key" > "$WORK/safrssl_srv_${GRP}.log" 2>&1 &
     SPID=$!
     BG_PIDS+=("$SPID")
     for _ in $(seq 1 40); do
-        grep -q 'INTEROP_SERVER_READY' "$WORK/safessl_srv_${GRP}.log" 2>/dev/null && break
+        grep -q 'INTEROP_SERVER_READY' "$WORK/safrssl_srv_${GRP}.log" 2>/dev/null && break
         sleep 0.05
     done
     set +e
     printf 'HELLO_FROM_OPENSSL_411\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" \
-        -servername "server.safessl.test" -CAfile "$WORK/ca.pem" -tls1_3 -groups "$GRP" \
+        -servername "server.safrssl.test" -CAfile "$WORK/ca.pem" -tls1_3 -groups "$GRP" \
         -verify_return_error -ign_eof > "$WORK/ossl_cli_${GRP}.log" 2>&1
     ORC=$?
     wait "$SPID" 2>/dev/null
     SRC=$?
     set -e
-    cat "$WORK/safessl_srv_${GRP}.log"
-    check "$([[ "$ORC" -eq 0 && "$SRC" -eq 0 ]] && grep -q 'SAFESSL_LIBSSL_SERVER_OK' "$WORK/ossl_cli_${GRP}.log" && echo 1 || echo 0)" \
-        "Live TCP interop: OpenSSL 4.1.1 s_client <-> SafeSSL libssl C11 server ($GRP)"
+    cat "$WORK/safrssl_srv_${GRP}.log"
+    check "$([[ "$ORC" -eq 0 && "$SRC" -eq 0 ]] && grep -q 'SAFRSSL_LIBSSL_SERVER_OK' "$WORK/ossl_cli_${GRP}.log" && echo 1 || echo 0)" \
+        "Live TCP interop: OpenSSL 4.1.1 s_client <-> SafrSSL libssl C11 server ($GRP)"
 done
 
-# Live mTLS interop: OpenSSL 4.1.1 s_client (ML-DSA-65 client cert) <-> SafeSSL libssl C11 server (VERIFY_PEER|FAIL_IF_NO_PEER_CERT)
+# Live mTLS interop: OpenSSL 4.1.1 s_client (ML-DSA-65 client cert) <-> SafrSSL libssl C11 server (VERIFY_PEER|FAIL_IF_NO_PEER_CERT)
 PORT="$(pick_port)"
-"$WORK/cabi_libssl_dyn" --server "$PORT" "$WORK/srv.pem" "$WORK/srv.key" "$WORK/ca.pem" > "$WORK/safessl_srv_mtls.log" 2>&1 &
+"$WORK/cabi_libssl_dyn" --server "$PORT" "$WORK/srv.pem" "$WORK/srv.key" "$WORK/ca.pem" > "$WORK/safrssl_srv_mtls.log" 2>&1 &
 SPID=$!
 BG_PIDS+=("$SPID")
 for _ in $(seq 1 40); do
-    grep -q 'INTEROP_SERVER_READY' "$WORK/safessl_srv_mtls.log" 2>/dev/null && break
+    grep -q 'INTEROP_SERVER_READY' "$WORK/safrssl_srv_mtls.log" 2>/dev/null && break
     sleep 0.05
 done
 set +e
 printf 'HELLO_MTLS_OPENSSL_411\n' | "$OSSL_BIN" s_client -connect "127.0.0.1:$PORT" \
-    -servername "server.safessl.test" -CAfile "$WORK/ca.pem" -cert "$WORK/cli.pem" -key "$WORK/cli.key" \
+    -servername "server.safrssl.test" -CAfile "$WORK/ca.pem" -cert "$WORK/cli.pem" -key "$WORK/cli.key" \
     -tls1_3 -groups X25519MLKEM768 -verify_return_error -ign_eof > "$WORK/ossl_cli_mtls.log" 2>&1
 MORC=$?
 wait "$SPID" 2>/dev/null
 MSRC=$?
 set -e
-cat "$WORK/safessl_srv_mtls.log"
-check "$([[ "$MORC" -eq 0 && "$MSRC" -eq 0 ]] && grep -q 'SAFESSL_LIBSSL_SERVER_OK' "$WORK/ossl_cli_mtls.log" && echo 1 || echo 0)" \
-    "Live mTLS TCP interop: OpenSSL 4.1.1 s_client (ML-DSA-65 client cert) <-> SafeSSL libssl C11 server (mTLS)"
+cat "$WORK/safrssl_srv_mtls.log"
+check "$([[ "$MORC" -eq 0 && "$MSRC" -eq 0 ]] && grep -q 'SAFRSSL_LIBSSL_SERVER_OK' "$WORK/ossl_cli_mtls.log" && echo 1 || echo 0)" \
+    "Live mTLS TCP interop: OpenSSL 4.1.1 s_client (ML-DSA-65 client cert) <-> SafrSSL libssl C11 server (mTLS)"
 
 echo "=== 7. Zero-recompile upstream OpenSSL 3.5.10 binary drop-in verification ==="
 cc -std=c11 -Wall -Wextra -Werror -O2 -I/usr/include/openssl-3 \
@@ -494,23 +494,23 @@ cc -std=c11 -Wall -Wextra -Werror -O2 -I/usr/include/openssl-3 \
 set +e
 "$WORK/upstream_libssl_bin" "$WORK/ca.pem" "$WORK/srv.pem" "$WORK/srv.key" > "$WORK/dropin_stock.log" 2>&1
 STOCK_RC=$?
-LD_LIBRARY_PATH="$ROOT_DIR/build" "$WORK/upstream_libssl_bin" "$WORK/ca.pem" "$WORK/srv.pem" "$WORK/srv.key" > "$WORK/dropin_safessl.log" 2>&1
-SAFESSL_RC=$?
+LD_LIBRARY_PATH="$ROOT_DIR/build" "$WORK/upstream_libssl_bin" "$WORK/ca.pem" "$WORK/srv.pem" "$WORK/srv.key" > "$WORK/dropin_safrssl.log" 2>&1
+SAFRSSL_RC=$?
 set -e
 LDD_SSL="$(LD_LIBRARY_PATH="$ROOT_DIR/build" ldd "$WORK/upstream_libssl_bin" | grep 'libssl.so.3' || true)"
 LDD_CRYPTO="$(LD_LIBRARY_PATH="$ROOT_DIR/build" ldd "$WORK/upstream_libssl_bin" | grep 'libcrypto.so.3' || true)"
 echo "  stock run:   $(tr '\n' ' ' < "$WORK/dropin_stock.log")"
-echo "  safessl run: $(tr '\n' ' ' < "$WORK/dropin_safessl.log")"
+echo "  safrssl run: $(tr '\n' ' ' < "$WORK/dropin_safrssl.log")"
 echo "  ldd ssl:     $LDD_SSL"
 echo "  ldd crypto:  $LDD_CRYPTO"
 check "$([[ "$STOCK_RC" -eq 0 ]] && grep -q 'UPSTREAM_LIBSSL_DROPIN_PASS' "$WORK/dropin_stock.log" && echo 1 || echo 0)" \
     "zero-recompile ELF binary passes on stock OpenSSL 3.5.10 (including exact NID 0x010011ec)"
-check "$([[ "$SAFESSL_RC" -eq 0 ]] && grep -q 'UPSTREAM_LIBSSL_DROPIN_PASS' "$WORK/dropin_safessl.log" && echo 1 || echo 0)" \
-    "EXACT SAME unmodified ELF binary passes via LD_LIBRARY_PATH on SafeSSL libssl.so.3 + libcrypto.so.3"
+check "$([[ "$SAFRSSL_RC" -eq 0 ]] && grep -q 'UPSTREAM_LIBSSL_DROPIN_PASS' "$WORK/dropin_safrssl.log" && echo 1 || echo 0)" \
+    "EXACT SAME unmodified ELF binary passes via LD_LIBRARY_PATH on SafrSSL libssl.so.3 + libcrypto.so.3"
 check "$(echo "$LDD_SSL" | grep -q "$ROOT_DIR/build/libssl.so.3" && echo "$LDD_CRYPTO" | grep -q "$ROOT_DIR/build/libcrypto.so.3" && echo 1 || echo 0)" \
-    "ldd confirms zero-recompile binary resolved BOTH libssl.so.3 and libcrypto.so.3 from SafeSSL build/"
+    "ldd confirms zero-recompile binary resolved BOTH libssl.so.3 and libcrypto.so.3 from SafrSSL build/"
 
-# SafeSSL#55: Differential pre-SSL_CTX_new / SSL_CTX_new(NULL) / post-SSL_CTX_new SSL_R_UNKNOWN_COMMAND parity against stock OpenSSL 3.5.10
+# SafrSSL#55: Differential pre-SSL_CTX_new / SSL_CTX_new(NULL) / post-SSL_CTX_new SSL_R_UNKNOWN_COMMAND parity against stock OpenSSL 3.5.10
 cat > "$WORK/ssl_errstr_diff.c" << 'EOF'
 #include <stdio.h>
 #include <openssl/err.h>
@@ -557,13 +557,13 @@ cc -std=c11 -Wall -Wextra -Werror -O2 -I/usr/include/openssl-3 \
 SSL_ERR_STOCK="$("$WORK/ssl_errstr_diff")"
 SSL_ERR_SAFE="$(LD_LIBRARY_PATH="$ROOT_DIR/build" "$WORK/ssl_errstr_diff")"
 echo "  ssl_errstr stock:   $(echo "$SSL_ERR_STOCK" | tr '\n' ' ')"
-echo "  ssl_errstr safessl: $(echo "$SSL_ERR_SAFE" | tr '\n' ' ')"
+echo "  ssl_errstr safrssl: $(echo "$SSL_ERR_SAFE" | tr '\n' ' ')"
 check "$(echo "$SSL_ERR_STOCK" | grep -q '^pre_init:lib=SSL routines|rsn=(null)|' && \
     echo "$SSL_ERR_STOCK" | grep -q '^after_null_ctx:lib=SSL routines|rsn=(null)|' && \
     echo "$SSL_ERR_STOCK" | grep -q '^post_init:lib=SSL routines|rsn=unknown command|' && \
     echo "$SSL_ERR_STOCK" | grep -q '^post_init_flag:lib=SSL routines|rsn=(null)|' && \
     [[ "$SSL_ERR_SAFE" == "$SSL_ERR_STOCK" ]] && echo 1 || echo 0)" \
-    "SafeSSL#55: Differential pre/null/post-SSL_CTX_new SSL_R_UNKNOWN_COMMAND (0x0A00008B & 0x0A04008B) matches stock OpenSSL 3.5 byte-exact"
+    "SafrSSL#55: Differential pre/null/post-SSL_CTX_new SSL_R_UNKNOWN_COMMAND (0x0A00008B & 0x0A04008B) matches stock OpenSSL 3.5 byte-exact"
 
 echo "=== 8. Live LD_PRELOAD CLOCK_MONOTONIC exact-reason single-queue fault injection ==="
 set +e
@@ -577,5 +577,5 @@ check "$([[ "$CLK_RC" -eq 0 ]] && grep -q 'LIBSSL_CLOCK_FAULTS: 5 passed, 0 fail
 echo ""
 echo "=== Artifact SHA-256 Binding ==="
 sha256sum build/libssl.so.3 build/libssl.a exports/libssl.fbare
-echo "=== SafeSSL#12 Gate Summary: $PASS passed, $FAIL failed ==="
+echo "=== SafrSSL#12 Gate Summary: $PASS passed, $FAIL failed ==="
 [[ "$FAIL" -eq 0 ]]

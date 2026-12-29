@@ -1,5 +1,5 @@
 /*
- * SafeSSL#12 C11 libssl C-ABI Consumer & Adversarial Test Suite
+ * SafrSSL#12 C11 libssl C-ABI Consumer & Adversarial Test Suite
  * Compiled with: cc -std=c11 -Wall -Wextra -Werror
  * Executed dynamically (-lssl -lcrypto), statically (libssl.a + libcrypto.a),
  * and under AddressSanitizer + LeakSanitizer (-fsanitize=address,leak),
@@ -12,7 +12,7 @@
 #include <openssl/bio.h>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
-#include <openssl/safessl.h>
+#include <openssl/safrssl.h>
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -112,10 +112,10 @@ static int dummy_verify_cb(int preverify_ok, X509_STORE_CTX *ctx) {
 }
 
 /* =========================================================================
- * Test 0: SafeSSL#55 pre/post-SSL_CTX_new SSL_R_UNKNOWN_COMMAND loading
+ * Test 0: SafrSSL#55 pre/post-SSL_CTX_new SSL_R_UNKNOWN_COMMAND loading
  * ========================================================================= */
 static void test_ssl_errstr_loading(void) {
-    printf("=== Test 0: SafeSSL#55 SSL_R_UNKNOWN_COMMAND pre/post-SSL_CTX_new ===\n");
+    printf("=== Test 0: SafrSSL#55 SSL_R_UNKNOWN_COMMAND pre/post-SSL_CTX_new ===\n");
     unsigned long e_ssl = (((unsigned long)ERR_LIB_SSL & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | 139UL;
     unsigned long e_ssl_flag = e_ssl | (unsigned long)ERR_RFLAG_FATAL;
     char pre41[41], pre42[42];
@@ -124,7 +124,7 @@ static void test_ssl_errstr_loading(void) {
     check(ERR_reason_error_string(e_ssl) == NULL &&
           strcmp(pre41, "err:a00008b:14:0:8b") == 0 &&
           strcmp(pre42, "error:0A00008B:SSL routines::reason(139)") == 0,
-          "SafeSSL#55: pre-SSL_CTX_new 0x0A00008B returns NULL / reason(139) (41B/42B)");
+          "SafrSSL#55: pre-SSL_CTX_new 0x0A00008B returns NULL / reason(139) (41B/42B)");
 
     SSL_CTX *bad = SSL_CTX_new(NULL);
     char null42[42];
@@ -132,7 +132,7 @@ static void test_ssl_errstr_loading(void) {
     check(bad == NULL &&
           ERR_reason_error_string(e_ssl) == NULL &&
           strcmp(null42, "error:0A00008B:SSL routines::reason(139)") == 0,
-          "SafeSSL#55: failed SSL_CTX_new(NULL) leaves SSL error strings unloaded (NULL / reason(139))");
+          "SafrSSL#55: failed SSL_CTX_new(NULL) leaves SSL error strings unloaded (NULL / reason(139))");
     drain_errors();
 
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
@@ -144,7 +144,7 @@ static void test_ssl_errstr_loading(void) {
           post_rsn != NULL && strcmp(post_rsn, "unknown command") == 0 &&
           strcmp(post45, "err:a00008b:14:0:8b") == 0 &&
           strcmp(post46, "error:0A00008B:SSL routines::unknown command") == 0,
-          "SafeSSL#55: post-SSL_CTX_new 0x0A00008B loads unknown command (45B/46B exact-fit)");
+          "SafrSSL#55: post-SSL_CTX_new 0x0A00008B loads unknown command (45B/46B exact-fit)");
 
     char fl41[41], fl42[42];
     ERR_error_string_n(e_ssl_flag, fl41, sizeof(fl41));
@@ -152,7 +152,7 @@ static void test_ssl_errstr_loading(void) {
     check(ERR_reason_error_string(e_ssl_flag) == NULL &&
           strcmp(fl41, "err:a04008b:14:0:4008b") == 0 &&
           strcmp(fl42, "error:0A04008B:SSL routines::reason(139)") == 0,
-          "SafeSSL#55: post-SSL_CTX_new flagged 0x0A04008B stays NULL / reason(139) (41B/42B)");
+          "SafrSSL#55: post-SSL_CTX_new flagged 0x0A04008B stays NULL / reason(139) (41B/42B)");
 
     if (ctx) SSL_CTX_free(ctx);
 }
@@ -206,17 +206,17 @@ static void test_policy_and_downgrade_refusal(const char *p256_cert, const char 
     drain_errors();
     check(SSL_CTX_set_ciphersuites(ctx, "TLS_AES_128_GCM_SHA256") == 0,
           "TLS_AES_128_GCM_SHA256 refused without Tier Amber opt-in");
-    check(ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_AMBER_OPT_IN_REQUIRED,
-          "AES-128-GCM refusal reason == SAFESSL_ERR_R_AMBER_OPT_IN_REQUIRED");
-    check(SAFESSL_SSL_CTX_set_amber_opt_in(ctx, SAFESSL_OPT_ALLOW_AES_128_GCM) == 1,
-          "SAFESSL_SSL_CTX_set_amber_opt_in(AES_128_GCM) succeeds");
+    check(ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_AMBER_OPT_IN_REQUIRED,
+          "AES-128-GCM refusal reason == SAFRSSL_ERR_R_AMBER_OPT_IN_REQUIRED");
+    check(SAFRSSL_SSL_CTX_set_amber_opt_in(ctx, SAFRSSL_OPT_ALLOW_AES_128_GCM) == 1,
+          "SAFRSSL_SSL_CTX_set_amber_opt_in(AES_128_GCM) succeeds");
     check(SSL_CTX_set_ciphersuites(ctx, "TLS_AES_128_GCM_SHA256") == 1,
           "TLS_AES_128_GCM_SHA256 admitted after Tier Amber opt-in");
-    check(SAFESSL_SSL_CTX_get_last_warning(ctx) == SAFESSL_WARN_GROVER_128_MARGIN,
+    check(SAFRSSL_SSL_CTX_get_last_warning(ctx) == SAFRSSL_WARN_GROVER_128_MARGIN,
           "Tier Amber Grover warning recorded on SSL_CTX");
 
-    check(SAFESSL_SSL_CTX_set_security_profile(ctx, SAFESSL_PROFILE_CNSA_2_0) == 1,
-          "SAFESSL_SSL_CTX_set_security_profile(CNSA_2_0) succeeds");
+    check(SAFRSSL_SSL_CTX_set_security_profile(ctx, SAFRSSL_PROFILE_CNSA_2_0) == 1,
+          "SAFRSSL_SSL_CTX_set_security_profile(CNSA_2_0) succeeds");
     check(SSL_CTX_set1_groups_list(ctx, "X25519MLKEM768") == 0,
           "CNSA-2.0 profile rejects hybrid X25519MLKEM768");
     check(SSL_CTX_set1_groups_list(ctx, "MLKEM1024") == 1,
@@ -234,8 +234,8 @@ static void test_policy_and_downgrade_refusal(const char *p256_cert, const char 
     drain_errors();
     check(SSL_CTX_use_certificate_file(ctx, p256_cert, SSL_FILETYPE_PEM) == 0,
           "SSL_CTX_use_certificate_file rejects classical P-256 certificate");
-    check(ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_LEGACY_KEY_RETIRED,
-          "P-256 certificate refusal reason == SAFESSL_ERR_R_LEGACY_KEY_RETIRED");
+    check(ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_LEGACY_KEY_RETIRED,
+          "P-256 certificate refusal reason == SAFRSSL_ERR_R_LEGACY_KEY_RETIRED");
 
     SSL_CTX *kctx = SSL_CTX_new(TLS_server_method());
     check(kctx != NULL, "SSL_CTX_new(TLS_server_method()) succeeds");
@@ -287,8 +287,8 @@ static void test_handle_safety_and_callback_poison(const char *ca_pem, const cha
     SSL *forged = (SSL *)(uintptr_t)0x00000000deadbeefULL;
     unsigned char tmp[16];
     check(SSL_read(forged, tmp, 16) == -1, "forged SSL* rejected by SSL_read in Layer 2");
-    check(ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_INVALID,
-          "forged SSL* reason == SAFESSL_ERR_R_HANDLE_INVALID");
+    check(ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_INVALID,
+          "forged SSL* reason == SAFRSSL_ERR_R_HANDLE_INVALID");
     check(SSL_get_error(forged, -1) == SSL_ERROR_SSL, "SSL_get_error(forged) == SSL_ERROR_SSL");
     check(SSL_get_verify_result(forged) != X509_V_OK, "SSL_get_verify_result(forged) != X509_V_OK");
     check(SSL_get_verify_result(NULL) != X509_V_OK, "SSL_get_verify_result(NULL) != X509_V_OK");
@@ -298,7 +298,7 @@ static void test_handle_safety_and_callback_poison(const char *ca_pem, const cha
     SSL *ssl = SSL_new(ctx);
     check(SSL_get_SSL_CTX(ssl) == ctx, "SSL_get_SSL_CTX returns parent SSL_CTX*");
     check(SSL_is_quic(ssl) == 0, "SSL_is_quic == 0 on TLS 1.3 connection");
-    /* Codex B6 + SafeSSL#44: uninitialized SSL_shutdown fails closed (-1 / SSL_ERROR_SSL / SSL_R_UNINITIALIZED=276) without fabricating shutdown flags */
+    /* Codex B6 + SafrSSL#44: uninitialized SSL_shutdown fails closed (-1 / SSL_ERROR_SSL / SSL_R_UNINITIALIZED=276) without fabricating shutdown flags */
     drain_errors();
     int uninit_sd = SSL_shutdown(ssl);
     unsigned long uninit_err = ERR_get_error();
@@ -316,22 +316,22 @@ static void test_handle_safety_and_callback_poison(const char *ca_pem, const cha
 
     drain_errors();
     check(SSL_version((const SSL *)ctx) == 0, "type-confused SSL_CTX* rejected by SSL_version");
-    check(ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH,
-          "cross-family handle reason == SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH");
+    check(ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_TYPE_MISMATCH,
+          "cross-family handle reason == SAFRSSL_ERR_R_HANDLE_TYPE_MISMATCH");
 
     drain_errors();
     check(SSL_CTX_new_ex((OSSL_LIB_CTX *)(uintptr_t)0xdeadbeefULL, NULL, TLS_client_method()) == NULL &&
-          ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_INVALID,
+          ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_INVALID,
           "forged OSSL_LIB_CTX* rejected in Layer 2 by SSL_CTX_new_ex");
     drain_errors();
     check(SSL_CTX_use_certificate(ctx, (X509 *)ssl) == 0 &&
-          ERR_GET_REASON(ERR_peek_last_error()) == SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH &&
-          ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH,
+          ERR_GET_REASON(ERR_peek_last_error()) == SAFRSSL_ERR_R_HANDLE_TYPE_MISMATCH &&
+          ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_TYPE_MISMATCH,
           "type-confused SSL* passed to SSL_CTX_use_certificate rejected in Layer 2");
     drain_errors();
     check(SSL_CTX_use_PrivateKey(ctx, (EVP_PKEY *)ctx) == 0 &&
-          ERR_GET_REASON(ERR_peek_last_error()) == SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH &&
-          ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH,
+          ERR_GET_REASON(ERR_peek_last_error()) == SAFRSSL_ERR_R_HANDLE_TYPE_MISMATCH &&
+          ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_TYPE_MISMATCH,
           "type-confused SSL_CTX* passed to SSL_CTX_use_PrivateKey rejected in Layer 2");
 
     drain_errors();
@@ -351,7 +351,7 @@ static void test_handle_safety_and_callback_poison(const char *ca_pem, const cha
           ERR_GET_REASON(ERR_get_error()) == ERR_R_UNSUPPORTED,
           "per-SSL SSL_set1_groups_list(X25519) refused with ERR_R_UNSUPPORTED");
     /* B6: SSL_CTX_set_default_verify_paths fails closed when SSL_CERT_FILE points to nonexistent or classical P-256 cert */
-    setenv("SSL_CERT_FILE", "/nonexistent/safessl_missing_ca.pem", 1);
+    setenv("SSL_CERT_FILE", "/nonexistent/safrssl_missing_ca.pem", 1);
     drain_errors();
     check(SSL_CTX_set_default_verify_paths(ctx) == 0 &&
           ERR_GET_REASON(ERR_get_error()) == ERR_R_OPERATION_FAIL,
@@ -359,14 +359,14 @@ static void test_handle_safety_and_callback_poison(const char *ca_pem, const cha
     setenv("SSL_CERT_FILE", p256_cert, 1);
     drain_errors();
     check(SSL_CTX_set_default_verify_paths(ctx) == 0 &&
-          ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_LEGACY_KEY_RETIRED,
-          "SSL_CTX_set_default_verify_paths rejects classical P-256 SSL_CERT_FILE with SAFESSL_ERR_R_LEGACY_KEY_RETIRED");
+          ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_LEGACY_KEY_RETIRED,
+          "SSL_CTX_set_default_verify_paths rejects classical P-256 SSL_CERT_FILE with SAFRSSL_ERR_R_LEGACY_KEY_RETIRED");
     /* Codex B2: oversize (>4096 B) SSL_CERT_FILE MUST fail closed instead of falling through to a valid SSL_CERT_DIR */
     {
         char big_env[4200];
         memset(big_env, 'A', sizeof(big_env) - 1);
         big_env[sizeof(big_env) - 1] = '\0';
-        char ca_dir_buf[128] = "/tmp/safessl_b2_dir_XXXXXX";
+        char ca_dir_buf[128] = "/tmp/safrssl_b2_dir_XXXXXX";
         if (mkdtemp(ca_dir_buf) != NULL) {
             char dst_pem[256];
             snprintf(dst_pem, sizeof(dst_pem), "%s/ca.pem", ca_dir_buf);
@@ -432,7 +432,7 @@ static void test_handle_safety_and_callback_poison(const char *ca_pem, const cha
     SSL_CTX_set_verify(psctx, SSL_VERIFY_NONE, NULL);
     SSL *pcli = SSL_new(pcctx);
     SSL *psrv = SSL_new(psctx);
-    SSL_set_tlsext_host_name(pcli, "server.safessl.test");
+    SSL_set_tlsext_host_name(pcli, "server.safrssl.test");
     BIO *pcr = BIO_new(BIO_s_mem()), *pcw = BIO_new(BIO_s_mem());
     BIO *psr = BIO_new(BIO_s_mem()), *psw = BIO_new(BIO_s_mem());
     SSL_set_bio(pcli, pcr, pcw);
@@ -450,14 +450,14 @@ static void test_handle_safety_and_callback_poison(const char *ca_pem, const cha
     SSL_CTX *eq_ctx = SSL_CTX_new(TLS_client_method());
     SSL *sni_a = SSL_new(eq_ctx);
     SSL *sni_b = SSL_new(eq_ctx);
-    SSL_set_tlsext_host_name(sni_a, "shared.safessl.test");
-    SSL_set_tlsext_host_name(sni_b, "shared.safessl.test");
+    SSL_set_tlsext_host_name(sni_a, "shared.safrssl.test");
+    SSL_set_tlsext_host_name(sni_b, "shared.safrssl.test");
     const char *pa = SSL_get_servername(sni_a, TLSEXT_NAMETYPE_host_name);
     const char *pb = SSL_get_servername(sni_b, TLSEXT_NAMETYPE_host_name);
-    check(pa != NULL && pb != NULL && pa != pb && strcmp(pa, "shared.safessl.test") == 0,
+    check(pa != NULL && pb != NULL && pa != pb && strcmp(pa, "shared.safrssl.test") == 0,
           "equal SNI across two live SSL handles returns distinct per-owner C buffers");
     SSL_free(sni_a);
-    check(pb != NULL && strcmp(pb, "shared.safessl.test") == 0,
+    check(pb != NULL && strcmp(pb, "shared.safrssl.test") == 0,
           "freeing first equal-SNI SSL leaves second SSL borrowed SNI pointer valid (zero UAF)");
     SSL_free(sni_b);
     SSL_CTX_free(eq_ctx);
@@ -468,8 +468,8 @@ static void test_handle_safety_and_callback_poison(const char *ca_pem, const cha
     drain_errors();
     check(SSL_CTX_new_ex(lc, NULL, TLS_client_method()) == NULL,
           "stale freed OSSL_LIB_CTX* rejected by SSL_CTX_new_ex in Layer 2");
-    check(ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_STALE,
-          "stale OSSL_LIB_CTX* reason == SAFESSL_ERR_R_HANDLE_STALE");
+    check(ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_STALE,
+          "stale OSSL_LIB_CTX* reason == SAFRSSL_ERR_R_HANDLE_STALE");
     drain_errors();
     check(SSL_CTX_new_ex(NULL, "fips=yes", TLS_client_method()) == NULL &&
           ERR_GET_REASON(ERR_get_error()) == ERR_R_UNSUPPORTED,
@@ -483,16 +483,16 @@ static void test_handle_safety_and_callback_poison(const char *ca_pem, const cha
           "parent SSL_CTX stays alive via refcount while child SSL is live");
     SSL_free(rc_ssl);
     drain_errors();
-    check(SSL_new(rc_ctx) == NULL && ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_STALE,
+    check(SSL_new(rc_ctx) == NULL && ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_STALE,
           "parent SSL_CTX retires cleanly once last child SSL is freed");
 
     /* Codex B6c: per-SSL SSL_set_ciphersuites preserves structured Tier Amber warning */
     SSL_CTX *aw_ctx = SSL_CTX_new(TLS_client_method());
-    SAFESSL_SSL_CTX_set_amber_opt_in(aw_ctx, SAFESSL_OPT_ALLOW_AES_128_GCM);
+    SAFRSSL_SSL_CTX_set_amber_opt_in(aw_ctx, SAFRSSL_OPT_ALLOW_AES_128_GCM);
     SSL *aw_ssl = SSL_new(aw_ctx);
     check(SSL_set_ciphersuites(aw_ssl, "TLS_AES_128_GCM_SHA256") == 1 &&
-          SAFESSL_SSL_get_last_warning(aw_ssl) == SAFESSL_WARN_GROVER_128_MARGIN,
-          "per-SSL SSL_set_ciphersuites(AES-128-GCM) records SAFESSL_WARN_GROVER_128_MARGIN");
+          SAFRSSL_SSL_get_last_warning(aw_ssl) == SAFRSSL_WARN_GROVER_128_MARGIN,
+          "per-SSL SSL_set_ciphersuites(AES-128-GCM) records SAFRSSL_WARN_GROVER_128_MARGIN");
     SSL_free(aw_ssl);
     SSL_CTX_free(aw_ctx);
 
@@ -505,8 +505,8 @@ static void test_handle_safety_and_callback_poison(const char *ca_pem, const cha
     BIO_free_all(stale_bio);
     drain_errors();
     SSL_set_bio(bio_ssl, stale_bio, wb0);
-    check(ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_STALE,
-          "SSL_set_bio rejects stale freed BIO* with SAFESSL_ERR_R_HANDLE_STALE");
+    check(ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_STALE,
+          "SSL_set_bio rejects stale freed BIO* with SAFRSSL_ERR_R_HANDLE_STALE");
     check(SSL_get_rbio(bio_ssl) == rb0 && SSL_get_wbio(bio_ssl) == wb0,
           "SSL_set_bio preserves existing live BIO bindings on stale-handle rejection");
     SSL_free(bio_ssl);
@@ -527,9 +527,9 @@ static void test_handle_safety_and_callback_poison(const char *ca_pem, const cha
         X509_free(tmp_x);
         drain_errors();
         check(SSL_CTX_use_certificate(cred_ctx, tmp_x) == 0 &&
-              ERR_GET_REASON(ERR_peek_last_error()) == SAFESSL_ERR_R_HANDLE_STALE &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_STALE,
-              "SSL_CTX_use_certificate rejects stale freed X509* in Layer 2 with SAFESSL_ERR_R_HANDLE_STALE");
+              ERR_GET_REASON(ERR_peek_last_error()) == SAFRSSL_ERR_R_HANDLE_STALE &&
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_STALE,
+              "SSL_CTX_use_certificate rejects stale freed X509* in Layer 2 with SAFRSSL_ERR_R_HANDLE_STALE");
 
         EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_from_name(NULL, "ML-DSA-65", NULL);
         EVP_PKEY *tmp_pk = NULL;
@@ -539,9 +539,9 @@ static void test_handle_safety_and_callback_poison(const char *ca_pem, const cha
         EVP_PKEY_free(tmp_pk);
         drain_errors();
         check(SSL_CTX_use_PrivateKey(cred_ctx, tmp_pk) == 0 &&
-              ERR_GET_REASON(ERR_peek_last_error()) == SAFESSL_ERR_R_HANDLE_STALE &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_STALE,
-              "SSL_CTX_use_PrivateKey rejects stale freed EVP_PKEY* in Layer 2 with SAFESSL_ERR_R_HANDLE_STALE");
+              ERR_GET_REASON(ERR_peek_last_error()) == SAFRSSL_ERR_R_HANDLE_STALE &&
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_STALE,
+              "SSL_CTX_use_PrivateKey rejects stale freed EVP_PKEY* in Layer 2 with SAFRSSL_ERR_R_HANDLE_STALE");
         SSL_CTX_free(cred_ctx);
     }
 
@@ -550,7 +550,7 @@ static void test_handle_safety_and_callback_poison(const char *ca_pem, const cha
     int sni_all_ok = 1;
     for (int i = 0; i < 1100; i++) {
         char host[64];
-        snprintf(host, sizeof(host), "host-%04d.safessl.test", i);
+        snprintf(host, sizeof(host), "host-%04d.safrssl.test", i);
         SSL *ts = SSL_new(sni_ctx);
         if (!ts || SSL_set_tlsext_host_name(ts, host) != 1) { sni_all_ok = 0; break; }
         const char *got = SSL_get_servername(ts, TLSEXT_NAMETYPE_host_name);
@@ -564,14 +564,14 @@ static void test_handle_safety_and_callback_poison(const char *ca_pem, const cha
     SSL_free(ssl);
     drain_errors();
     check(SSL_do_handshake(ssl) == -1, "stale freed SSL* rejected by SSL_do_handshake");
-    check(ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_STALE,
-          "stale SSL* reason == SAFESSL_ERR_R_HANDLE_STALE");
+    check(ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_STALE,
+          "stale SSL* reason == SAFRSSL_ERR_R_HANDLE_STALE");
 
     SSL_CTX_free(ctx);
     drain_errors();
     check(SSL_new(ctx) == NULL, "stale freed SSL_CTX* rejected by SSL_new");
-    check(ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_STALE,
-          "stale SSL_CTX* reason == SAFESSL_ERR_R_HANDLE_STALE");
+    check(ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_STALE,
+          "stale SSL_CTX* reason == SAFRSSL_ERR_R_HANDLE_STALE");
 
     SSL_free(NULL);
     SSL_CTX_free(NULL);
@@ -619,7 +619,7 @@ static void test_mutual_bio_handshake(const char *ca_pem, const char *srv_chain_
 
     SSL *cli = SSL_new(cctx);
     SSL *srv = SSL_new(sctx);
-    check(SSL_set_tlsext_host_name(cli, "server.safessl.test") == 1, "SNI set on client");
+    check(SSL_set_tlsext_host_name(cli, "server.safrssl.test") == 1, "SNI set on client");
     check(SSL_in_init(cli) == 1 && SSL_is_init_finished(cli) == 0, "pre-handshake SSL_in_init==1");
 
     BIO *cli_r = BIO_new(BIO_s_mem());
@@ -643,8 +643,8 @@ static void test_mutual_bio_handshake(const char *ca_pem, const char *srv_chain_
           "mTLS SSL_get_verify_result == X509_V_OK on both endpoints");
 
     const char *srv_sni = SSL_get_servername(srv, TLSEXT_NAMETYPE_host_name);
-    check(srv_sni != NULL && strcmp(srv_sni, "server.safessl.test") == 0,
-          "server received SNI == 'server.safessl.test'");
+    check(srv_sni != NULL && strcmp(srv_sni, "server.safrssl.test") == 0,
+          "server received SNI == 'server.safrssl.test'");
 
     const unsigned char *calpn = NULL, *salpn = NULL;
     unsigned int calpn_len = 0, salpn_len = 0;
@@ -666,7 +666,7 @@ static void test_mutual_bio_handshake(const char *ca_pem, const char *srv_chain_
         X509_free(peer_cli_cert);
     }
 
-    const char *msg = "Hello PQ-TLS 1.3 via SafeSSL!";
+    const char *msg = "Hello PQ-TLS 1.3 via SafrSSL!";
     size_t msg_len = strlen(msg);
     size_t written = 0;
     check(SSL_write_ex(cli, msg, msg_len, &written) == 1 && written == msg_len, "SSL_write_ex sends message");
@@ -683,7 +683,7 @@ static void test_mutual_bio_handshake(const char *ca_pem, const char *srv_chain_
           "SSL_read_ex drains remaining plaintext without clobbering canary tail");
 
     unsigned char ekm_c[32], ekm_s[32], ekm_diff[32];
-    const char *ekm_lbl = "EXPERIMENTAL-safessl-ekm";
+    const char *ekm_lbl = "EXPERIMENTAL-safrssl-ekm";
     const unsigned char ekm_ctx[] = "ctx-12";
     const unsigned char ekm_ctx2[] = "ctx-99";
     check(SSL_export_keying_material(cli, ekm_c, sizeof(ekm_c), ekm_lbl, strlen(ekm_lbl), ekm_ctx, 6, 1) == 1 &&
@@ -757,7 +757,7 @@ static void test_server_side_policy_enforcement(const char *ca_pem, const char *
 
     SSL *cli = SSL_new(cctx);
     SSL *srv = SSL_new(sctx);
-    SSL_set_tlsext_host_name(cli, "server.safessl.test");
+    SSL_set_tlsext_host_name(cli, "server.safrssl.test");
     BIO *cr = BIO_new(BIO_s_mem()), *cw = BIO_new(BIO_s_mem());
     BIO *sr = BIO_new(BIO_s_mem()), *sw = BIO_new(BIO_s_mem());
     SSL_set_bio(cli, cr, cw);
@@ -776,7 +776,7 @@ static void test_server_side_policy_enforcement(const char *ca_pem, const char *
     /* 2. Disjoint group: server only allows MLKEM1024, client only offers X25519MLKEM768 -> MUST FAIL! */
     SSL *cli2 = SSL_new(cctx);
     SSL *srv2 = SSL_new(sctx);
-    SSL_set_tlsext_host_name(cli2, "server.safessl.test");
+    SSL_set_tlsext_host_name(cli2, "server.safrssl.test");
     SSL_set1_groups_list(cli2, "X25519MLKEM768");
     BIO *cr2 = BIO_new(BIO_s_mem()), *cw2 = BIO_new(BIO_s_mem());
     BIO *sr2 = BIO_new(BIO_s_mem()), *sw2 = BIO_new(BIO_s_mem());
@@ -786,7 +786,7 @@ static void test_server_side_policy_enforcement(const char *ca_pem, const char *
     drain_errors();
     int p2 = pump_bio_handshake(cli2, srv2, cw2, sr2, sw2, cr2, &c_err2, &s_err2);
     check(p2 == 0 && SSL_get_error(srv2, s_err2) == SSL_ERROR_SSL &&
-          SAFESSL_SSL_get_quic_alert(srv2) == (0x0100 | 40),
+          SAFRSSL_SSL_get_quic_alert(srv2) == (0x0100 | 40),
           "disjoint server/client PQ group fails handshake closed with exact handshake_failure alert (0x0128)");
     SSL_free(srv2);
     SSL_free(cli2);
@@ -794,7 +794,7 @@ static void test_server_side_policy_enforcement(const char *ca_pem, const char *
     /* 3. Disjoint ciphersuite: server only allows ChaCha20, client only offers AES256 -> MUST FAIL! */
     SSL *cli3 = SSL_new(cctx);
     SSL *srv3 = SSL_new(sctx);
-    SSL_set_tlsext_host_name(cli3, "server.safessl.test");
+    SSL_set_tlsext_host_name(cli3, "server.safrssl.test");
     SSL_set1_groups_list(cli3, "MLKEM1024");
     SSL_set_ciphersuites(cli3, "TLS_AES_256_GCM_SHA384");
     BIO *cr3 = BIO_new(BIO_s_mem()), *cw3 = BIO_new(BIO_s_mem());
@@ -805,7 +805,7 @@ static void test_server_side_policy_enforcement(const char *ca_pem, const char *
     drain_errors();
     int p3 = pump_bio_handshake(cli3, srv3, cw3, sr3, sw3, cr3, &c_err3, &s_err3);
     check(p3 == 0 && SSL_get_error(srv3, s_err3) == SSL_ERROR_SSL &&
-          SAFESSL_SSL_get_quic_alert(srv3) == (0x0100 | 40),
+          SAFRSSL_SSL_get_quic_alert(srv3) == (0x0100 | 40),
           "disjoint server/client TLS 1.3 ciphersuite fails handshake closed with exact handshake_failure alert (0x0128)");
     SSL_free(srv3);
     SSL_free(cli3);
@@ -830,7 +830,7 @@ static void test_fatal_alert_and_truncation(const char *ca_pem, const char *srv_
     /* 4a. Tampered record -> bad_record_mac fatal alert + permanent retirement */
     SSL *cli = SSL_new(cctx);
     SSL *srv = SSL_new(sctx);
-    SSL_set_tlsext_host_name(cli, "server.safessl.test");
+    SSL_set_tlsext_host_name(cli, "server.safrssl.test");
     BIO *cr = BIO_new(BIO_s_mem()), *cw = BIO_new(BIO_s_mem());
     BIO *sr = BIO_new(BIO_s_mem()), *sw = BIO_new(BIO_s_mem());
     SSL_set_bio(cli, cr, cw);
@@ -850,17 +850,17 @@ static void test_fatal_alert_and_truncation(const char *ca_pem, const char *srv_
     int bad_r = SSL_read(srv, out, (int)sizeof(out));
     check(bad_r == -1 && SSL_get_error(srv, bad_r) == SSL_ERROR_SSL,
           "tampered record fails SSL_read with SSL_ERROR_SSL");
-    check(ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_AUTH_TAG_FAILED,
-          "tampered record pushes SAFESSL_ERR_R_AUTH_TAG_FAILED");
+    check(ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_AUTH_TAG_FAILED,
+          "tampered record pushes SAFRSSL_ERR_R_AUTH_TAG_FAILED");
     check(BIO_ctrl_pending(sw) > 0, "server flushed fatal alert record to peer BIO");
 
     drain_errors();
     check(SSL_read(srv, out, (int)sizeof(out)) == -1 && SSL_get_error(srv, -1) == SSL_ERROR_SSL &&
-          ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_RETIRED,
-          "post-fatal SSL_read permanently refused (SAFESSL_ERR_R_HANDLE_RETIRED)");
+          ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_RETIRED,
+          "post-fatal SSL_read permanently refused (SAFRSSL_ERR_R_HANDLE_RETIRED)");
     drain_errors();
     check(SSL_write(srv, "nope", 4) == -1 && SSL_get_error(srv, -1) == SSL_ERROR_SSL &&
-          ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_RETIRED,
+          ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_RETIRED,
           "post-fatal SSL_write permanently refused");
     drain_errors();
     check(SSL_do_handshake(srv) == -1 && SSL_get_error(srv, -1) == SSL_ERROR_SSL,
@@ -895,7 +895,7 @@ static void test_fatal_alert_and_truncation(const char *ca_pem, const char *srv_
     SSL_free(srv2);
     SSL_free(cli2);
 
-    /* 4c. SafeSSL#58: RecInvalidRecordVersion -> ERR_R_UNSUPPORTED & RecRecordOverflow -> ERR_R_OPERATION_FAIL */
+    /* 4c. SafrSSL#58: RecInvalidRecordVersion -> ERR_R_UNSUPPORTED & RecRecordOverflow -> ERR_R_OPERATION_FAIL */
     {
         const unsigned char ch_ssl3[] = {
             0x16, 0x03, 0x00, 0x00, 0x2d,
@@ -919,18 +919,18 @@ static void test_fatal_alert_and_truncation(const char *ca_pem, const char *srv_
         int al3_len = BIO_read(sw3, al3, (int)sizeof(al3));
         check(r3 <= 0 && SSL_get_error(srv3, r3) == SSL_ERROR_SSL &&
               ERR_GET_LIB(e3) == ERR_LIB_SSL && ERR_GET_REASON(e3) == ERR_R_UNSUPPORTED,
-              "SafeSSL#58: SSLv3 0x0300 ClientHello (RecInvalidRecordVersion) pushes ERR_LIB_SSL/ERR_R_UNSUPPORTED");
+              "SafrSSL#58: SSLv3 0x0300 ClientHello (RecInvalidRecordVersion) pushes ERR_LIB_SSL/ERR_R_UNSUPPORTED");
         check(al3_len == 7 && al3[0] == 0x15 && al3[5] == 0x02 && al3[6] == 0x46,
-              "SafeSSL#58: SSLv3 0x0300 ClientHello emits fatal protocol_version alert (0x46)");
+              "SafrSSL#58: SSLv3 0x0300 ClientHello emits fatal protocol_version alert (0x46)");
         drain_errors();
         int r3b = SSL_accept(srv3);
         check(r3b <= 0 && SSL_get_error(srv3, r3b) == SSL_ERROR_SSL &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_RETIRED,
-              "SafeSSL#58: post-SSLv3 handle permanently retired (SAFESSL_ERR_R_HANDLE_RETIRED)");
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_RETIRED,
+              "SafrSSL#58: post-SSLv3 handle permanently retired (SAFRSSL_ERR_R_HANDLE_RETIRED)");
         SSL_free(srv3);
 
         /* Non-MAC / non-version RecordError (Heartbeat content type 0x18 -> RecUnexpectedMessage)
-         * MUST map to ERR_LIB_SSL/ERR_R_OPERATION_FAIL, never SAFESSL_ERR_R_AUTH_TAG_FAILED */
+         * MUST map to ERR_LIB_SSL/ERR_R_OPERATION_FAIL, never SAFRSSL_ERR_R_AUTH_TAG_FAILED */
         const unsigned char hb_rec[6] = { 0x18, 0x03, 0x03, 0x00, 0x01, 0x00 };
         SSL *srv4 = SSL_new(sctx);
         BIO *sr4 = BIO_new(BIO_s_mem()), *sw4 = BIO_new(BIO_s_mem());
@@ -941,7 +941,7 @@ static void test_fatal_alert_and_truncation(const char *ca_pem, const char *srv_
         unsigned long e4 = ERR_get_error();
         check(r4 <= 0 && SSL_get_error(srv4, r4) == SSL_ERROR_SSL &&
               ERR_GET_LIB(e4) == ERR_LIB_SSL && ERR_GET_REASON(e4) == ERR_R_OPERATION_FAIL,
-              "SafeSSL#58: RecUnexpectedMessage maps to ERR_LIB_SSL/ERR_R_OPERATION_FAIL (not SAFESSL_ERR_R_AUTH_TAG_FAILED)");
+              "SafrSSL#58: RecUnexpectedMessage maps to ERR_LIB_SSL/ERR_R_OPERATION_FAIL (not SAFRSSL_ERR_R_AUTH_TAG_FAILED)");
         SSL_free(srv4);
     }
 
@@ -1021,7 +1021,7 @@ static void test_tcp_fd_loopback_and_truncation(const char *ca_pem, const char *
     SSL_CTX_set1_groups_list(cctx, "MLKEM1024");
     SSL_CTX_set_ciphersuites(cctx, "TLS_CHACHA20_POLY1305_SHA256");
     SSL *cli = SSL_new(cctx);
-    SSL_set_tlsext_host_name(cli, "server.safessl.test");
+    SSL_set_tlsext_host_name(cli, "server.safrssl.test");
     check(SSL_set_fd(cli, cfd) == 1 && SSL_get_fd(cli) == cfd, "SSL_set_fd/SSL_get_fd succeed");
     check(SSL_connect(cli) == 1, "TCP SSL_connect succeeds with MLKEM1024 + ChaCha20-Poly1305");
     check(SSL_get_negotiated_group(cli) == EXPECTED_NID_MLKEM1024, "negotiated group == MLKEM1024 (NID 0x01000202)");
@@ -1044,7 +1044,7 @@ static void test_tcp_fd_loopback_and_truncation(const char *ca_pem, const char *
     int cfd2 = socket(AF_INET, SOCK_STREAM, 0);
     check(cfd2 >= 0 && connect(cfd2, (struct sockaddr *)&sin, sizeof(sin)) == 0, "TCP truncation client connected");
     SSL *cli2 = SSL_new(cctx);
-    SSL_set_tlsext_host_name(cli2, "server.safessl.test");
+    SSL_set_tlsext_host_name(cli2, "server.safrssl.test");
     SSL_set_fd(cli2, cfd2);
     check(SSL_connect(cli2) == 1, "TCP truncation pre-EOF handshake succeeded");
     int trunc_r = SSL_read(cli2, rep, (int)sizeof(rep));
@@ -1065,7 +1065,7 @@ static void test_tcp_fd_loopback_and_truncation(const char *ca_pem, const char *
     SSL_CTX_use_PrivateKey_file(b_sctx, srv_key, SSL_FILETYPE_PEM);
     SSL *bcli = SSL_new(cctx);
     SSL *bsrv = SSL_new(b_sctx);
-    SSL_set_tlsext_host_name(bcli, "server.safessl.test");
+    SSL_set_tlsext_host_name(bcli, "server.safrssl.test");
     BIO *bcr = BIO_new(BIO_s_mem()), *bcw = BIO_new(BIO_s_mem());
     BIO *bsr = BIO_new(BIO_s_mem()), *bsw = BIO_new(BIO_s_mem());
     SSL_set_bio(bcli, bcr, bcw);
@@ -1081,10 +1081,10 @@ static void test_tcp_fd_loopback_and_truncation(const char *ca_pem, const char *
           "SSL_write on broken transport returns -1 with SSL_ERROR_SYSCALL (never masks error)");
     drain_errors();
     unsigned char dead_b[8] = { 0 };
-    check(SSL_read(bcli, dead_b, 8) == -1 && ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_RETIRED &&
-          SSL_write(bcli, dead_b, 1) == -1 && ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_RETIRED &&
-          SSL_shutdown(bcli) == -1 && ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_RETIRED,
-          "SSL_ERROR_SYSCALL permanently retires SSL handle against subsequent read/write/shutdown (SAFESSL-ADL-07)");
+    check(SSL_read(bcli, dead_b, 8) == -1 && ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_RETIRED &&
+          SSL_write(bcli, dead_b, 1) == -1 && ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_RETIRED &&
+          SSL_shutdown(bcli) == -1 && ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_RETIRED,
+          "SSL_ERROR_SYSCALL permanently retires SSL handle against subsequent read/write/shutdown (SAFRSSL-ADL-07)");
 
     /* Switch bsrv (still live!) to a closed socketpair fd so SSL_shutdown hits SSL_ERROR_SYSCALL with SSL_SENT_SHUTDOWN set and retires bsrv */
     int sp2[2];
@@ -1109,7 +1109,7 @@ static void test_tcp_fd_loopback_and_truncation(const char *ca_pem, const char *
         setsockopt(nb[1], SOL_SOCKET, SO_RCVBUF, &sndbuf, sizeof(sndbuf));
         SSL *ncli = SSL_new(cctx);
         SSL *nsrv = SSL_new(b_sctx);
-        SSL_set_tlsext_host_name(ncli, "server.safessl.test");
+        SSL_set_tlsext_host_name(ncli, "server.safrssl.test");
         BIO *ncr = BIO_new(BIO_s_mem()), *ncw = BIO_new(BIO_s_mem());
         BIO *nsr = BIO_new(BIO_s_mem()), *nsw = BIO_new(BIO_s_mem());
         SSL_set_bio(ncli, ncr, ncw);
@@ -1309,7 +1309,7 @@ static void test_tcp_fd_loopback_and_truncation(const char *ca_pem, const char *
             if (socketpair(AF_UNIX, SOCK_STREAM, 0, dp) == 0) {
                 SSL *dcli = SSL_new(cctx);
                 SSL *dsrv = SSL_new(b_sctx);
-                SSL_set_tlsext_host_name(dcli, "server.safessl.test");
+                SSL_set_tlsext_host_name(dcli, "server.safrssl.test");
                 BIO *dcr = BIO_new(BIO_s_mem()), *dcw = BIO_new(BIO_s_mem());
                 BIO *dsr = BIO_new(BIO_s_mem()), *dsw = BIO_new(BIO_s_mem());
                 SSL_set_bio(dcli, dcr, dcw);
@@ -1338,7 +1338,7 @@ static void test_tcp_fd_loopback_and_truncation(const char *ca_pem, const char *
             if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp_r) == 0) {
                 SSL *icli = SSL_new(cctx);
                 SSL *isrv = SSL_new(b_sctx);
-                SSL_set_tlsext_host_name(icli, "server.safessl.test");
+                SSL_set_tlsext_host_name(icli, "server.safrssl.test");
                 BIO *icr = BIO_new(BIO_s_mem()), *icw = BIO_new(BIO_s_mem());
                 BIO *isr = BIO_new(BIO_s_mem()), *isw = BIO_new(BIO_s_mem());
                 SSL_set_bio(icli, icr, icw);
@@ -1377,7 +1377,7 @@ static void test_tcp_fd_loopback_and_truncation(const char *ca_pem, const char *
                 socketpair(AF_UNIX, SOCK_STREAM, 0, sp_w2) == 0) {
                 SSL *ocli = SSL_new(cctx);
                 SSL *osrv = SSL_new(b_sctx);
-                SSL_set_tlsext_host_name(ocli, "server.safessl.test");
+                SSL_set_tlsext_host_name(ocli, "server.safrssl.test");
                 BIO *ocr = BIO_new(BIO_s_mem()), *ocw = BIO_new(BIO_s_mem());
                 BIO *osr = BIO_new(BIO_s_mem()), *osw = BIO_new(BIO_s_mem());
                 SSL_set_bio(ocli, ocr, ocw);
@@ -1442,7 +1442,7 @@ static void test_tcp_fd_loopback_and_truncation(const char *ca_pem, const char *
                 setsockopt(pb[1], SOL_SOCKET, SO_RCVBUF, &sndbuf, sizeof(sndbuf));
                 SSL *pcli = SSL_new(cctx);
                 SSL *psrv = SSL_new(b_sctx);
-                SSL_set_tlsext_host_name(pcli, "server.safessl.test");
+                SSL_set_tlsext_host_name(pcli, "server.safrssl.test");
                 BIO *pcr = BIO_new(BIO_s_mem()), *pcw = BIO_new(BIO_s_mem());
                 BIO *psr = BIO_new(BIO_s_mem()), *psw = BIO_new(BIO_s_mem());
                 SSL_set_bio(pcli, pcr, pcw);
@@ -1501,7 +1501,7 @@ static void test_tcp_fd_loopback_and_truncation(const char *ca_pem, const char *
         setsockopt(nb2[1], SOL_SOCKET, SO_RCVBUF, &sndbuf, sizeof(sndbuf));
         SSL *scli = SSL_new(cctx);
         SSL *ssrv = SSL_new(b_sctx);
-        SSL_set_tlsext_host_name(scli, "server.safessl.test");
+        SSL_set_tlsext_host_name(scli, "server.safrssl.test");
         BIO *scr = BIO_new(BIO_s_mem()), *scw = BIO_new(BIO_s_mem());
         BIO *ssr = BIO_new(BIO_s_mem()), *ssw = BIO_new(BIO_s_mem());
         SSL_set_bio(scli, scr, scw);
@@ -1524,12 +1524,12 @@ static void test_tcp_fd_loopback_and_truncation(const char *ca_pem, const char *
               "shorter SSL_write retry during pending WANT_WRITE rejected fail-closed with SSL_ERROR_SSL");
         drain_errors();
         check(SSL_write(scli, big_tx, (int)sizeof(big_tx)) == -1 &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_RETIRED,
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_RETIRED,
               "fatal SSL_ERROR_SSL short-retry permanently retires handle (cannot resume original write)");
         drain_errors();
         check(SSL_get1_peer_certificate(scli) == NULL &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_RETIRED,
-              "SSL_get1_peer_certificate refuses permanently retired handle with SAFESSL_ERR_R_HANDLE_RETIRED");
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_RETIRED,
+              "SSL_get1_peer_certificate refuses permanently retired handle with SAFRSSL_ERR_R_HANDLE_RETIRED");
         SSL_free(scli);
         SSL_free(ssrv);
         close(nb2[0]);
@@ -1538,7 +1538,7 @@ static void test_tcp_fd_loopback_and_truncation(const char *ca_pem, const char *
         /* Codex B2: 65 consecutive post-handshake KeyUpdate records exceed 64-step SSL_read budget -> returns -1/SSL_ERROR_WANT_READ (NEVER false 0 EOF), then resumes cleanly */
         SSL *kcli = SSL_new(cctx);
         SSL *ksrv = SSL_new(b_sctx);
-        SSL_set_tlsext_host_name(kcli, "server.safessl.test");
+        SSL_set_tlsext_host_name(kcli, "server.safrssl.test");
         BIO *kcr = BIO_new(BIO_s_mem()), *kcw = BIO_new(BIO_s_mem());
         BIO *ksr = BIO_new(BIO_s_mem()), *ksw = BIO_new(BIO_s_mem());
         SSL_set_bio(kcli, kcr, kcw);
@@ -1589,8 +1589,8 @@ static void test_quic_flights(const char *ca_pem, const char *srv_cert, const ch
     SSL_CTX_load_verify_locations(cctx, ca_pem, NULL);
     SSL_CTX_use_certificate_file(sctx, srv_cert, SSL_FILETYPE_PEM);
     SSL_CTX_use_PrivateKey_file(sctx, srv_key, SSL_FILETYPE_PEM);
-    check(SAFESSL_SSL_CTX_set_quic_mode(cctx, 1) == 1 && SAFESSL_SSL_CTX_set_quic_mode(sctx, 1) == 1,
-          "SAFESSL_SSL_CTX_set_quic_mode(1) enabled on client & server");
+    check(SAFRSSL_SSL_CTX_set_quic_mode(cctx, 1) == 1 && SAFRSSL_SSL_CTX_set_quic_mode(sctx, 1) == 1,
+          "SAFRSSL_SSL_CTX_set_quic_mode(1) enabled on client & server");
     const unsigned char alpn_h3[] = { 2, 'h', '3' };
     SSL_CTX_set_alpn_protos(cctx, alpn_h3, sizeof(alpn_h3));
     SSL_CTX_set_alpn_protos(sctx, alpn_h3, sizeof(alpn_h3));
@@ -1598,91 +1598,91 @@ static void test_quic_flights(const char *ca_pem, const char *srv_cert, const ch
     SSL *cli = SSL_new(cctx);
     SSL *srv = SSL_new(sctx);
     check(SSL_is_quic(cli) == 1 && SSL_is_quic(srv) == 1, "SSL_is_quic == 1 on QUIC-mode connections");
-    SSL_set_tlsext_host_name(cli, "server.safessl.test");
+    SSL_set_tlsext_host_name(cli, "server.safrssl.test");
     const unsigned char cli_tp[] = { 0x04, 0x02, 0x40, 0x64 };
     const unsigned char srv_tp[] = { 0x05, 0x02, 0x40, 0xc8 };
-    check(SAFESSL_SSL_set_quic_transport_params(cli, cli_tp, sizeof(cli_tp)) == 1 &&
-          SAFESSL_SSL_set_quic_transport_params(srv, srv_tp, sizeof(srv_tp)) == 1,
+    check(SAFRSSL_SSL_set_quic_transport_params(cli, cli_tp, sizeof(cli_tp)) == 1 &&
+          SAFRSSL_SSL_set_quic_transport_params(srv, srv_tp, sizeof(srv_tp)) == 1,
           "QUIC transport parameters configured on both endpoints");
-    check(SAFESSL_SSL_quic_read_level(cli) == SAFESSL_QUIC_LEVEL_INITIAL &&
-          SAFESSL_SSL_quic_write_level(cli) == SAFESSL_QUIC_LEVEL_INITIAL,
+    check(SAFRSSL_SSL_quic_read_level(cli) == SAFRSSL_QUIC_LEVEL_INITIAL &&
+          SAFRSSL_SSL_quic_write_level(cli) == SAFRSSL_QUIC_LEVEL_INITIAL,
           "initial QUIC levels == INITIAL (0)");
 
     unsigned char fbuf[65536];
     int lvl = -1;
     size_t flen = 0;
 
-    check(SAFESSL_SSL_provide_quic_flight(cli, SAFESSL_QUIC_LEVEL_INITIAL, NULL, 0) == 1,
+    check(SAFRSSL_SSL_provide_quic_flight(cli, SAFRSSL_QUIC_LEVEL_INITIAL, NULL, 0) == 1,
           "QUIC client initiates ClientHello flight");
-    check(SAFESSL_SSL_pop_quic_flight(cli, &lvl, fbuf, sizeof(fbuf), &flen) == 1 &&
-          lvl == SAFESSL_QUIC_LEVEL_INITIAL && flen > 0,
+    check(SAFRSSL_SSL_pop_quic_flight(cli, &lvl, fbuf, sizeof(fbuf), &flen) == 1 &&
+          lvl == SAFRSSL_QUIC_LEVEL_INITIAL && flen > 0,
           "QUIC client popped Initial ClientHello flight");
 
-    check(SAFESSL_SSL_provide_quic_flight(srv, SAFESSL_QUIC_LEVEL_INITIAL, fbuf, flen) == 1,
+    check(SAFRSSL_SSL_provide_quic_flight(srv, SAFRSSL_QUIC_LEVEL_INITIAL, fbuf, flen) == 1,
           "QUIC server processed Initial ClientHello");
     unsigned char srv_init[16384], srv_hs[65536];
     int slvl1 = -1, slvl2 = -1;
     size_t slen1 = 0, slen2 = 0;
-    check(SAFESSL_SSL_pop_quic_flight(srv, &slvl1, srv_init, sizeof(srv_init), &slen1) == 1 &&
-          slvl1 == SAFESSL_QUIC_LEVEL_INITIAL && slen1 > 0,
+    check(SAFRSSL_SSL_pop_quic_flight(srv, &slvl1, srv_init, sizeof(srv_init), &slen1) == 1 &&
+          slvl1 == SAFRSSL_QUIC_LEVEL_INITIAL && slen1 > 0,
           "QUIC server popped Initial ServerHello flight");
-    check(SAFESSL_SSL_pop_quic_flight(srv, &slvl2, srv_hs, sizeof(srv_hs), &slen2) == 1 &&
-          slvl2 == SAFESSL_QUIC_LEVEL_HANDSHAKE && slen2 > 0,
+    check(SAFRSSL_SSL_pop_quic_flight(srv, &slvl2, srv_hs, sizeof(srv_hs), &slen2) == 1 &&
+          slvl2 == SAFRSSL_QUIC_LEVEL_HANDSHAKE && slen2 > 0,
           "QUIC server popped Handshake EE+Cert+CV+Finished flight");
 
-    check(SAFESSL_SSL_provide_quic_flight(cli, SAFESSL_QUIC_LEVEL_INITIAL, srv_init, slen1) == 1,
+    check(SAFRSSL_SSL_provide_quic_flight(cli, SAFRSSL_QUIC_LEVEL_INITIAL, srv_init, slen1) == 1,
           "QUIC client processed Initial ServerHello");
     unsigned char c_hs_c[64], s_hs_c[64], c_hs_s[64], s_hs_s[64];
     size_t l1 = 0, l2 = 0, l3 = 0, l4 = 0;
-    check(SAFESSL_SSL_export_quic_traffic_secret(cli, SAFESSL_QUIC_LEVEL_HANDSHAKE, 0, c_hs_c, 64, &l1) == 1 &&
-          SAFESSL_SSL_export_quic_traffic_secret(srv, SAFESSL_QUIC_LEVEL_HANDSHAKE, 0, s_hs_c, 64, &l2) == 1 &&
+    check(SAFRSSL_SSL_export_quic_traffic_secret(cli, SAFRSSL_QUIC_LEVEL_HANDSHAKE, 0, c_hs_c, 64, &l1) == 1 &&
+          SAFRSSL_SSL_export_quic_traffic_secret(srv, SAFRSSL_QUIC_LEVEL_HANDSHAKE, 0, s_hs_c, 64, &l2) == 1 &&
           l1 == 48 && l2 == 48 && memcmp(c_hs_c, s_hs_c, 48) == 0 &&
-          SAFESSL_SSL_export_quic_traffic_secret(cli, SAFESSL_QUIC_LEVEL_HANDSHAKE, 1, c_hs_s, 64, &l3) == 1 &&
-          SAFESSL_SSL_export_quic_traffic_secret(srv, SAFESSL_QUIC_LEVEL_HANDSHAKE, 1, s_hs_s, 64, &l4) == 1 &&
+          SAFRSSL_SSL_export_quic_traffic_secret(cli, SAFRSSL_QUIC_LEVEL_HANDSHAKE, 1, c_hs_s, 64, &l3) == 1 &&
+          SAFRSSL_SSL_export_quic_traffic_secret(srv, SAFRSSL_QUIC_LEVEL_HANDSHAKE, 1, s_hs_s, 64, &l4) == 1 &&
           l3 == 48 && l4 == 48 && memcmp(c_hs_s, s_hs_s, 48) == 0,
           "QUIC Handshake client & server traffic secrets match byte-for-byte (48 B)");
 
-    check(SAFESSL_SSL_provide_quic_flight(cli, SAFESSL_QUIC_LEVEL_HANDSHAKE, srv_hs, slen2) == 1,
+    check(SAFRSSL_SSL_provide_quic_flight(cli, SAFRSSL_QUIC_LEVEL_HANDSHAKE, srv_hs, slen2) == 1,
           "QUIC client processed Handshake flight");
-    check(SAFESSL_SSL_pop_quic_flight(cli, &lvl, fbuf, sizeof(fbuf), &flen) == 1 &&
-          lvl == SAFESSL_QUIC_LEVEL_HANDSHAKE && flen > 0,
+    check(SAFRSSL_SSL_pop_quic_flight(cli, &lvl, fbuf, sizeof(fbuf), &flen) == 1 &&
+          lvl == SAFRSSL_QUIC_LEVEL_HANDSHAKE && flen > 0,
           "QUIC client popped Handshake ClientFinished flight");
 
-    check(SAFESSL_SSL_provide_quic_flight(srv, SAFESSL_QUIC_LEVEL_HANDSHAKE, fbuf, flen) == 1,
+    check(SAFRSSL_SSL_provide_quic_flight(srv, SAFRSSL_QUIC_LEVEL_HANDSHAKE, fbuf, flen) == 1,
           "QUIC server processed Handshake ClientFinished");
     check(SSL_is_init_finished(cli) == 1 && SSL_is_init_finished(srv) == 1 &&
-          SAFESSL_SSL_quic_read_level(cli) == SAFESSL_QUIC_LEVEL_APPLICATION &&
-          SAFESSL_SSL_quic_write_level(cli) == SAFESSL_QUIC_LEVEL_APPLICATION &&
-          SAFESSL_SSL_quic_read_level(srv) == SAFESSL_QUIC_LEVEL_APPLICATION &&
-          SAFESSL_SSL_quic_write_level(srv) == SAFESSL_QUIC_LEVEL_APPLICATION,
+          SAFRSSL_SSL_quic_read_level(cli) == SAFRSSL_QUIC_LEVEL_APPLICATION &&
+          SAFRSSL_SSL_quic_write_level(cli) == SAFRSSL_QUIC_LEVEL_APPLICATION &&
+          SAFRSSL_SSL_quic_read_level(srv) == SAFRSSL_QUIC_LEVEL_APPLICATION &&
+          SAFRSSL_SSL_quic_write_level(srv) == SAFRSSL_QUIC_LEVEL_APPLICATION,
           "both QUIC endpoints reached APPLICATION encryption level (2)");
 
     unsigned char peer_tp_c[64], peer_tp_s[64];
     size_t ptl_c = 0, ptl_s = 0;
-    check(SAFESSL_SSL_get_peer_quic_transport_params(cli, peer_tp_c, sizeof(peer_tp_c), &ptl_c) == 1 &&
+    check(SAFRSSL_SSL_get_peer_quic_transport_params(cli, peer_tp_c, sizeof(peer_tp_c), &ptl_c) == 1 &&
           ptl_c == sizeof(srv_tp) && memcmp(peer_tp_c, srv_tp, sizeof(srv_tp)) == 0 &&
-          SAFESSL_SSL_get_peer_quic_transport_params(srv, peer_tp_s, sizeof(peer_tp_s), &ptl_s) == 1 &&
+          SAFRSSL_SSL_get_peer_quic_transport_params(srv, peer_tp_s, sizeof(peer_tp_s), &ptl_s) == 1 &&
           ptl_s == sizeof(cli_tp) && memcmp(peer_tp_s, cli_tp, sizeof(cli_tp)) == 0,
           "QUIC peer transport parameters match exactly on both endpoints");
 
     unsigned char c_ap_c[64], s_ap_c[64], c_ap_s[64], s_ap_s[64];
     size_t l5 = 0, l6 = 0, l7 = 0, l8 = 0;
-    check(SAFESSL_SSL_export_quic_traffic_secret(cli, SAFESSL_QUIC_LEVEL_APPLICATION, 0, c_ap_c, 64, &l5) == 1 &&
-          SAFESSL_SSL_export_quic_traffic_secret(srv, SAFESSL_QUIC_LEVEL_APPLICATION, 0, s_ap_c, 64, &l6) == 1 &&
+    check(SAFRSSL_SSL_export_quic_traffic_secret(cli, SAFRSSL_QUIC_LEVEL_APPLICATION, 0, c_ap_c, 64, &l5) == 1 &&
+          SAFRSSL_SSL_export_quic_traffic_secret(srv, SAFRSSL_QUIC_LEVEL_APPLICATION, 0, s_ap_c, 64, &l6) == 1 &&
           l5 == 48 && l6 == 48 && memcmp(c_ap_c, s_ap_c, 48) == 0 &&
-          SAFESSL_SSL_export_quic_traffic_secret(cli, SAFESSL_QUIC_LEVEL_APPLICATION, 1, c_ap_s, 64, &l7) == 1 &&
-          SAFESSL_SSL_export_quic_traffic_secret(srv, SAFESSL_QUIC_LEVEL_APPLICATION, 1, s_ap_s, 64, &l8) == 1 &&
+          SAFRSSL_SSL_export_quic_traffic_secret(cli, SAFRSSL_QUIC_LEVEL_APPLICATION, 1, c_ap_s, 64, &l7) == 1 &&
+          SAFRSSL_SSL_export_quic_traffic_secret(srv, SAFRSSL_QUIC_LEVEL_APPLICATION, 1, s_ap_s, 64, &l8) == 1 &&
           l7 == 48 && l8 == 48 && memcmp(c_ap_s, s_ap_s, 48) == 0,
           "QUIC Application client & server traffic secrets match byte-for-byte (48 B)");
-    check(SAFESSL_SSL_export_quic_traffic_secret(cli, SAFESSL_QUIC_LEVEL_HANDSHAKE, 0, c_hs_c, 64, &l1) == 0 &&
-          SAFESSL_SSL_export_quic_traffic_secret(srv, SAFESSL_QUIC_LEVEL_HANDSHAKE, 1, s_hs_s, 64, &l4) == 0,
+    check(SAFRSSL_SSL_export_quic_traffic_secret(cli, SAFRSSL_QUIC_LEVEL_HANDSHAKE, 0, c_hs_c, 64, &l1) == 0 &&
+          SAFRSSL_SSL_export_quic_traffic_secret(srv, SAFRSSL_QUIC_LEVEL_HANDSHAKE, 1, s_hs_s, 64, &l4) == 0,
           "QUIC Handshake secrets deterministically erased after advancing to EpochMaster");
 
     /* RFC 9001 §6.1 QUIC key update ("quic ku"): independent HKDF-Expand-Label(HMAC-SHA384) oracle verification */
     unsigned char c_ap1_c[64], s_ap1_c[64];
     size_t l9 = 0, l10 = 0;
-    check(SAFESSL_SSL_quic_key_update(cli, 1) == 1 && SAFESSL_SSL_quic_key_update(srv, 0) == 1,
-          "SAFESSL_SSL_quic_key_update succeeds on both QUIC endpoints (RFC 9001 §6.1)");
+    check(SAFRSSL_SSL_quic_key_update(cli, 1) == 1 && SAFRSSL_SSL_quic_key_update(srv, 0) == 1,
+          "SAFRSSL_SSL_quic_key_update succeeds on both QUIC endpoints (RFC 9001 §6.1)");
     const unsigned char quic_ku_info[18] = {
         0x00, 0x30, 0x0d,
         't', 'l', 's', '1', '3', ' ', 'q', 'u', 'i', 'c', ' ', 'k', 'u',
@@ -1696,33 +1696,33 @@ static void test_quic_flights(const char *ca_pem, const char *srv_cert, const ch
     unsigned char c_ap1_s_check[64];
     size_t l11 = 0;
     check(mac_ok != NULL && expected_ku_len == 48 &&
-          SAFESSL_SSL_export_quic_traffic_secret(cli, SAFESSL_QUIC_LEVEL_APPLICATION, 0, c_ap1_c, 64, &l9) == 1 &&
-          SAFESSL_SSL_export_quic_traffic_secret(srv, SAFESSL_QUIC_LEVEL_APPLICATION, 0, s_ap1_c, 64, &l10) == 1 &&
+          SAFRSSL_SSL_export_quic_traffic_secret(cli, SAFRSSL_QUIC_LEVEL_APPLICATION, 0, c_ap1_c, 64, &l9) == 1 &&
+          SAFRSSL_SSL_export_quic_traffic_secret(srv, SAFRSSL_QUIC_LEVEL_APPLICATION, 0, s_ap1_c, 64, &l10) == 1 &&
           l9 == 48 && l10 == 48 &&
           memcmp(c_ap1_c, expected_ku, 48) == 0 &&
           memcmp(s_ap1_c, expected_ku, 48) == 0 &&
           memcmp(c_ap1_c, c_ap_c, 48) != 0 &&
-          SAFESSL_SSL_export_quic_traffic_secret(cli, SAFESSL_QUIC_LEVEL_APPLICATION, 1, c_ap1_s_check, 64, &l11) == 1 &&
+          SAFRSSL_SSL_export_quic_traffic_secret(cli, SAFRSSL_QUIC_LEVEL_APPLICATION, 1, c_ap1_s_check, 64, &l11) == 1 &&
           l11 == 48 && memcmp(c_ap1_s_check, c_ap_s, 48) == 0,
           "QUIC phase-1 key update matches independent RFC 9001 §6.1 HKDF-Expand-Label('quic ku') oracle and leaves opposite direction unchanged (48 B)");
 
     SSL *bad_srv = SSL_new(sctx);
-    SAFESSL_SSL_set_quic_transport_params(bad_srv, srv_tp, sizeof(srv_tp));
+    SAFRSSL_SSL_set_quic_transport_params(bad_srv, srv_tp, sizeof(srv_tp));
     unsigned char junk[8] = { 1, 0, 0, 4, 0x03, 0x03, 0, 0 };
-    check(SAFESSL_SSL_provide_quic_flight(bad_srv, SAFESSL_QUIC_LEVEL_HANDSHAKE, junk, sizeof(junk)) == 0,
+    check(SAFRSSL_SSL_provide_quic_flight(bad_srv, SAFRSSL_QUIC_LEVEL_HANDSHAKE, junk, sizeof(junk)) == 0,
           "QUIC wrong encryption level fails closed");
-    check(SAFESSL_SSL_quic_read_level(bad_srv) == -1, "QUIC connection retired after level violation");
+    check(SAFRSSL_SSL_quic_read_level(bad_srv) == -1, "QUIC connection retired after level violation");
     /* Codex B4: RFC 9001 §4.8 CRYPTO_ERROR (0x0100 | 10 unexpected_message) preserved across retirement */
-    check(SAFESSL_SSL_get_quic_alert(bad_srv) == (0x0100 | 10),
-          "SAFESSL_SSL_get_quic_alert preserves RFC 9001 §4.8 CRYPTO_ERROR (0x010a unexpected_message) across retirement");
+    check(SAFRSSL_SSL_get_quic_alert(bad_srv) == (0x0100 | 10),
+          "SAFRSSL_SSL_get_quic_alert preserves RFC 9001 §4.8 CRYPTO_ERROR (0x010a unexpected_message) across retirement");
     SSL_free(bad_srv);
 
     /* Codex B4: RFC 9001 §8.1 disjoint QUIC ALPN fails with CRYPTO_ERROR 0x0178 (no_application_protocol = 120) */
     {
         SSL_CTX *qc2 = SSL_CTX_new(TLS_client_method());
         SSL_CTX *qs2 = SSL_CTX_new(TLS_server_method());
-        SAFESSL_SSL_CTX_set_quic_mode(qc2, 1);
-        SAFESSL_SSL_CTX_set_quic_mode(qs2, 1);
+        SAFRSSL_SSL_CTX_set_quic_mode(qc2, 1);
+        SAFRSSL_SSL_CTX_set_quic_mode(qs2, 1);
         SSL_CTX_load_verify_locations(qc2, ca_pem, NULL);
         SSL_CTX_use_certificate_chain_file(qs2, srv_cert);
         SSL_CTX_use_PrivateKey_file(qs2, srv_key, SSL_FILETYPE_PEM);
@@ -1732,16 +1732,16 @@ static void test_quic_flights(const char *ca_pem, const char *srv_cert, const ch
         SSL_CTX_set_alpn_protos(qs2, alpn_b, sizeof(alpn_b));
         SSL *q2c = SSL_new(qc2);
         SSL *q2s = SSL_new(qs2);
-        SSL_set_tlsext_host_name(q2c, "server.safessl.test");
-        SAFESSL_SSL_set_quic_transport_params(q2c, cli_tp, sizeof(cli_tp));
-        SAFESSL_SSL_set_quic_transport_params(q2s, srv_tp, sizeof(srv_tp));
+        SSL_set_tlsext_host_name(q2c, "server.safrssl.test");
+        SAFRSSL_SSL_set_quic_transport_params(q2c, cli_tp, sizeof(cli_tp));
+        SAFRSSL_SSL_set_quic_transport_params(q2s, srv_tp, sizeof(srv_tp));
         unsigned char qch[8192];
         int qlvl = -1;
         size_t qlen = 0;
-        int start_ok = (SAFESSL_SSL_provide_quic_flight(q2c, SAFESSL_QUIC_LEVEL_INITIAL, NULL, 0) == 1 &&
-                        SAFESSL_SSL_pop_quic_flight(q2c, &qlvl, qch, sizeof(qch), &qlen) == 1 && qlen > 0);
-        int srv_rej = (start_ok && SAFESSL_SSL_provide_quic_flight(q2s, SAFESSL_QUIC_LEVEL_INITIAL, qch, qlen) == 0);
-        check(srv_rej == 1 && SAFESSL_SSL_get_quic_alert(q2s) == (0x0100 | 120),
+        int start_ok = (SAFRSSL_SSL_provide_quic_flight(q2c, SAFRSSL_QUIC_LEVEL_INITIAL, NULL, 0) == 1 &&
+                        SAFRSSL_SSL_pop_quic_flight(q2c, &qlvl, qch, sizeof(qch), &qlen) == 1 && qlen > 0);
+        int srv_rej = (start_ok && SAFRSSL_SSL_provide_quic_flight(q2s, SAFRSSL_QUIC_LEVEL_INITIAL, qch, qlen) == 0);
+        check(srv_rej == 1 && SAFRSSL_SSL_get_quic_alert(q2s) == (0x0100 | 120),
               "QUIC disjoint ALPN fails closed with RFC 9001 §8.1 CRYPTO_ERROR 0x0178 (no_application_protocol) across retirement");
         SSL_free(q2c);
         SSL_free(q2s);
@@ -1751,8 +1751,8 @@ static void test_quic_flights(const char *ca_pem, const char *srv_cert, const ch
         /* Codex B4: RFC 9001 §8.1 client-side QUIC ALPN mismatch (rogue server selects unoffered ALPN "h4" in EE) fails with CRYPTO_ERROR 0x0178 */
         SSL_CTX *qc3 = SSL_CTX_new(TLS_client_method());
         SSL_CTX *qs3 = SSL_CTX_new(TLS_server_method());
-        SAFESSL_SSL_CTX_set_quic_mode(qc3, 1);
-        SAFESSL_SSL_CTX_set_quic_mode(qs3, 1);
+        SAFRSSL_SSL_CTX_set_quic_mode(qc3, 1);
+        SAFRSSL_SSL_CTX_set_quic_mode(qs3, 1);
         SSL_CTX_load_verify_locations(qc3, ca_pem, NULL);
         SSL_CTX_use_certificate_chain_file(qs3, srv_cert);
         SSL_CTX_use_PrivateKey_file(qs3, srv_key, SSL_FILETYPE_PEM);
@@ -1760,19 +1760,19 @@ static void test_quic_flights(const char *ca_pem, const char *srv_cert, const ch
         SSL_CTX_set_alpn_protos(qs3, alpn_a, sizeof(alpn_a));
         SSL *q3c = SSL_new(qc3);
         SSL *q3s = SSL_new(qs3);
-        SSL_set_tlsext_host_name(q3c, "server.safessl.test");
-        SAFESSL_SSL_set_quic_transport_params(q3c, cli_tp, sizeof(cli_tp));
-        SAFESSL_SSL_set_quic_transport_params(q3s, srv_tp, sizeof(srv_tp));
+        SSL_set_tlsext_host_name(q3c, "server.safrssl.test");
+        SAFRSSL_SSL_set_quic_transport_params(q3c, cli_tp, sizeof(cli_tp));
+        SAFRSSL_SSL_set_quic_transport_params(q3s, srv_tp, sizeof(srv_tp));
         unsigned char q3buf[32768];
         int q3lvl = -1;
         size_t q3len = 0;
         int q3_cli_rej = 0;
-        if (SAFESSL_SSL_provide_quic_flight(q3c, SAFESSL_QUIC_LEVEL_INITIAL, NULL, 0) == 1 &&
-            SAFESSL_SSL_pop_quic_flight(q3c, &q3lvl, q3buf, sizeof(q3buf), &q3len) == 1 &&
-            SAFESSL_SSL_provide_quic_flight(q3s, q3lvl, q3buf, q3len) == 1) {
+        if (SAFRSSL_SSL_provide_quic_flight(q3c, SAFRSSL_QUIC_LEVEL_INITIAL, NULL, 0) == 1 &&
+            SAFRSSL_SSL_pop_quic_flight(q3c, &q3lvl, q3buf, sizeof(q3buf), &q3len) == 1 &&
+            SAFRSSL_SSL_provide_quic_flight(q3s, q3lvl, q3buf, q3len) == 1) {
             /* Feed server Initial (SH) cleanly, then tamper ALPN "h3" -> "h4" inside server Handshake EncryptedExtensions */
-            while (SAFESSL_SSL_pop_quic_flight(q3s, &q3lvl, q3buf, sizeof(q3buf), &q3len) == 1) {
-                if (q3lvl == SAFESSL_QUIC_LEVEL_HANDSHAKE && q3len > 8 && q3buf[0] == 0x08) {
+            while (SAFRSSL_SSL_pop_quic_flight(q3s, &q3lvl, q3buf, sizeof(q3buf), &q3len) == 1) {
+                if (q3lvl == SAFRSSL_QUIC_LEVEL_HANDSHAKE && q3len > 8 && q3buf[0] == 0x08) {
                     size_t ee_len = ((size_t)q3buf[1] << 16) | ((size_t)q3buf[2] << 8) | (size_t)q3buf[3];
                     for (size_t k = 4; k + 3 < 4 + ee_len && k + 3 < q3len; k++) {
                         if (q3buf[k] == 0x02 && q3buf[k + 1] == 'h' && q3buf[k + 2] == '3') {
@@ -1781,13 +1781,13 @@ static void test_quic_flights(const char *ca_pem, const char *srv_cert, const ch
                         }
                     }
                 }
-                if (SAFESSL_SSL_provide_quic_flight(q3c, q3lvl, q3buf, q3len) == 0) {
+                if (SAFRSSL_SSL_provide_quic_flight(q3c, q3lvl, q3buf, q3len) == 0) {
                     q3_cli_rej = 1;
                     break;
                 }
             }
         }
-        check(q3_cli_rej == 1 && SAFESSL_SSL_get_quic_alert(q3c) == (0x0100 | 120),
+        check(q3_cli_rej == 1 && SAFRSSL_SSL_get_quic_alert(q3c) == (0x0100 | 120),
               "QUIC client rejects unoffered server ALPN with RFC 9001 §8.1 CRYPTO_ERROR 0x0178 (no_application_protocol) across retirement");
         SSL_free(q3c);
         SSL_free(q3s);
@@ -1817,7 +1817,7 @@ static void *concurrent_handshake_worker(void *arg) {
     SSL *cli = SSL_new(a->cctx);
     SSL *srv = SSL_new(a->sctx);
     if (!cli || !srv) return NULL;
-    SSL_set_tlsext_host_name(cli, "server.safessl.test");
+    SSL_set_tlsext_host_name(cli, "server.safrssl.test");
     BIO *cr = BIO_new(BIO_s_mem()), *cw = BIO_new(BIO_s_mem());
     BIO *sr = BIO_new(BIO_s_mem()), *sw = BIO_new(BIO_s_mem());
     SSL_set_bio(cli, cr, cw);
@@ -1920,7 +1920,7 @@ static int run_interop_client(int port, const char *ca_pem, const char *sni, con
         close(fd);
         return 5;
     }
-    const char *req = "GET / HTTP/1.0\r\nHost: server.safessl.test\r\n\r\n";
+    const char *req = "GET / HTTP/1.0\r\nHost: server.safrssl.test\r\n\r\n";
     if (SSL_write(ssl, req, (int)strlen(req)) != (int)strlen(req)) {
         SSL_free(ssl);
         SSL_CTX_free(ctx);
@@ -1992,7 +1992,7 @@ static int run_interop_server(int port, const char *cert_pem, const char *key_pe
     unsigned char buf[256];
     int n = SSL_read(ssl, buf, (int)sizeof(buf) - 1);
     if (n > 0) {
-        const char *rep = "SAFESSL_LIBSSL_SERVER_OK\n";
+        const char *rep = "SAFRSSL_LIBSSL_SERVER_OK\n";
         SSL_write(ssl, rep, (int)strlen(rep));
     }
     printf("INTEROP_SERVER_OK group=0x%lx cipher=%s sni=%s\n",
@@ -2022,7 +2022,7 @@ static void test_large_slhdsa_peer_cert(const char *ca_pem, const char *slh_ca, 
     /* Codex B6: SSL_CTX_load_verify_locations fails closed on invalid CApath even when CAfile is valid, and merges BOTH CAfile + CApath when both are valid */
     char capath_dir[128];
     char capath_file[192];
-    snprintf(capath_dir, sizeof(capath_dir), "/tmp/safessl-capath-%ld", (long)getpid());
+    snprintf(capath_dir, sizeof(capath_dir), "/tmp/safrssl-capath-%ld", (long)getpid());
     snprintf(capath_file, sizeof(capath_file), "%s/slh_ca.pem", capath_dir);
     mkdir(capath_dir, 0700);
     FILE *src_f = fopen(slh_ca, "rb");
@@ -2037,7 +2037,7 @@ static void test_large_slhdsa_peer_cert(const char *ca_pem, const char *slh_ca, 
 
     SSL_CTX *bad_loc_ctx = SSL_CTX_new(TLS_client_method());
     drain_errors();
-    check(SSL_CTX_load_verify_locations(bad_loc_ctx, ca_pem, "/nonexistent/safessl_capath_dir") == 0,
+    check(SSL_CTX_load_verify_locations(bad_loc_ctx, ca_pem, "/nonexistent/safrssl_capath_dir") == 0,
           "SSL_CTX_load_verify_locations fails closed when CApath is invalid even with valid CAfile");
     SSL_CTX_free(bad_loc_ctx);
 
@@ -2053,7 +2053,7 @@ static void test_large_slhdsa_peer_cert(const char *ca_pem, const char *slh_ca, 
           "large (>16 KiB) SLH-DSA-256f-signed server cert & key loaded");
     SSL *cli = SSL_new(cctx);
     SSL *srv = SSL_new(sctx);
-    SSL_set_tlsext_host_name(cli, "server.safessl.test");
+    SSL_set_tlsext_host_name(cli, "server.safrssl.test");
     BIO *cr = BIO_new(BIO_s_mem()), *cw = BIO_new(BIO_s_mem());
     BIO *sr = BIO_new(BIO_s_mem()), *sw = BIO_new(BIO_s_mem());
     SSL_set_bio(cli, cr, cw);
@@ -2071,7 +2071,7 @@ static void test_large_slhdsa_peer_cert(const char *ca_pem, const char *slh_ca, 
     SSL_CTX_free(sctx);
     SSL_CTX_free(cctx);
 
-    /* Claude B2: SafeSSL C-ABI mTLS server negative controls (SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT) */
+    /* Claude B2: SafrSSL C-ABI mTLS server negative controls (SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT) */
     {
         SSL_CTX *m_sctx = SSL_CTX_new(TLS_server_method());
         SSL_CTX_use_certificate_file(m_sctx, slh_srv_cert, SSL_FILETYPE_PEM);
@@ -2080,12 +2080,12 @@ static void test_large_slhdsa_peer_cert(const char *ca_pem, const char *slh_ca, 
         SSL_CTX_load_verify_locations(m_sctx, ca_pem, NULL);
         SSL_CTX_set_verify(m_sctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
 
-        /* Negative 1: Anonymous client (no client cert) MUST be rejected by SafeSSL mTLS server with certificate_required (116) */
+        /* Negative 1: Anonymous client (no client cert) MUST be rejected by SafrSSL mTLS server with certificate_required (116) */
         SSL_CTX *anon_cctx = SSL_CTX_new(TLS_client_method());
         SSL_CTX_load_verify_locations(anon_cctx, slh_ca, NULL);
         SSL *acli = SSL_new(anon_cctx);
         SSL *asrv = SSL_new(m_sctx);
-        SSL_set_tlsext_host_name(acli, "server.safessl.test");
+        SSL_set_tlsext_host_name(acli, "server.safrssl.test");
         BIO *acr = BIO_new(BIO_s_mem()), *acw = BIO_new(BIO_s_mem());
         BIO *asr = BIO_new(BIO_s_mem()), *asw = BIO_new(BIO_s_mem());
         SSL_set_bio(acli, acr, acw);
@@ -2093,12 +2093,12 @@ static void test_large_slhdsa_peer_cert(const char *ca_pem, const char *slh_ca, 
         int ace = 0, ase = 0;
         int ap = pump_bio_handshake(acli, asrv, acw, asr, asw, acr, &ace, &ase);
         check(ap == 0 && SSL_get_error(asrv, ase) == SSL_ERROR_SSL &&
-              SAFESSL_SSL_get_quic_alert(asrv) == (0x0100 | 116),
-              "SafeSSL mTLS server (FAIL_IF_NO_PEER_CERT) rejects anonymous client with certificate_required (0x0174)");
+              SAFRSSL_SSL_get_quic_alert(asrv) == (0x0100 | 116),
+              "SafrSSL mTLS server (FAIL_IF_NO_PEER_CERT) rejects anonymous client with certificate_required (0x0174)");
         drain_errors();
         unsigned char abuf[4] = { 0 };
-        check(SSL_read(asrv, abuf, 4) == -1 && ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_RETIRED,
-              "SafeSSL mTLS server permanently retires after rejecting anonymous client");
+        check(SSL_read(asrv, abuf, 4) == -1 && ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_RETIRED,
+              "SafrSSL mTLS server permanently retires after rejecting anonymous client");
         SSL_free(asrv);
         SSL_free(acli);
         SSL_CTX_free(anon_cctx);
@@ -2110,7 +2110,7 @@ static void test_large_slhdsa_peer_cert(const char *ca_pem, const char *slh_ca, 
         SSL_CTX_use_PrivateKey_file(rogue_cctx, rogue_cli_key ? rogue_cli_key : slh_srv_key, SSL_FILETYPE_PEM);
         SSL *rcli = SSL_new(rogue_cctx);
         SSL *rsrv = SSL_new(m_sctx);
-        SSL_set_tlsext_host_name(rcli, "server.safessl.test");
+        SSL_set_tlsext_host_name(rcli, "server.safrssl.test");
         BIO *rcr = BIO_new(BIO_s_mem()), *rcw = BIO_new(BIO_s_mem());
         BIO *rsr = BIO_new(BIO_s_mem()), *rsw = BIO_new(BIO_s_mem());
         SSL_set_bio(rcli, rcr, rcw);
@@ -2119,17 +2119,17 @@ static void test_large_slhdsa_peer_cert(const char *ca_pem, const char *slh_ca, 
         int rp = pump_bio_handshake(rcli, rsrv, rcw, rsr, rsw, rcr, &rce, &rse);
         check(rp == 0 && SSL_get_error(rsrv, rse) == SSL_ERROR_SSL &&
               SSL_get_verify_result(rsrv) == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY,
-              "SafeSSL mTLS server rejects untrusted-CA clientAuth cert with exact X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY");
+              "SafrSSL mTLS server rejects untrusted-CA clientAuth cert with exact X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY");
         drain_errors();
-        check(SSL_read(rsrv, abuf, 4) == -1 && ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_RETIRED,
-              "SafeSSL mTLS server permanently retires after rejecting untrusted client certificate");
+        check(SSL_read(rsrv, abuf, 4) == -1 && ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_RETIRED,
+              "SafrSSL mTLS server permanently retires after rejecting untrusted client certificate");
         SSL_free(rsrv);
         SSL_free(rcli);
         SSL_CTX_free(rogue_cctx);
         SSL_CTX_free(m_sctx);
     }
 
-    /* SafeSSL#44 item 2c: Encrypted record_overflow alert controls over live C-ABI (RFC 8446 §6) */
+    /* SafrSSL#44 item 2c: Encrypted record_overflow alert controls over live C-ABI (RFC 8446 §6) */
     {
         SSL_CTX *ov_cctx = SSL_CTX_new(TLS_client_method());
         SSL_CTX *ov_sctx = SSL_CTX_new(TLS_server_method());
@@ -2142,7 +2142,7 @@ static void test_large_slhdsa_peer_cert(const char *ca_pem, const char *slh_ca, 
            SSL_read decrypts exact fatal alert 22 (record_overflow). */
         SSL *ocli = SSL_new(ov_cctx);
         SSL *osrv = SSL_new(ov_sctx);
-        SSL_set_tlsext_host_name(ocli, "server.safessl.test");
+        SSL_set_tlsext_host_name(ocli, "server.safrssl.test");
         BIO *ocr = BIO_new(BIO_s_mem()), *ocw = BIO_new(BIO_s_mem());
         BIO *osr = BIO_new(BIO_s_mem()), *osw = BIO_new(BIO_s_mem());
         SSL_set_bio(ocli, ocr, ocw);
@@ -2156,15 +2156,15 @@ static void test_large_slhdsa_peer_cert(const char *ca_pem, const char *slh_ca, 
         unsigned char alert_wire[256] = { 0 };
         int alen = BIO_read(osw, alert_wire, (int)sizeof(alert_wire));
         check(oh == 1 && orr == -1 && SSL_get_error(osrv, orr) == SSL_ERROR_SSL &&
-              SAFESSL_SSL_get_quic_alert(osrv) == (0x0100 | 22) &&
+              SAFRSSL_SSL_get_quic_alert(osrv) == (0x0100 | 22) &&
               alen >= 24 && alert_wire[0] == 0x17,
-              "SafeSSL#44: post-handshake record_overflow emits encrypted TLS 1.3 alert (outer 0x17, len>=24, not plaintext 0x15)");
+              "SafrSSL#44: post-handshake record_overflow emits encrypted TLS 1.3 alert (outer 0x17, len>=24, not plaintext 0x15)");
         drain_errors();
         if (alen > 0) BIO_write(ocr, alert_wire, alen);
         int crr = SSL_read(ocli, obuf, (int)sizeof(obuf));
         check(crr == -1 && SSL_get_error(ocli, crr) == SSL_ERROR_SSL &&
-              SAFESSL_SSL_get_quic_alert(ocli) == (0x0100 | 22),
-              "SafeSSL#44: peer client decrypts encrypted record_overflow alert as exact fatal alert 22 (0x0116)");
+              SAFRSSL_SSL_get_quic_alert(ocli) == (0x0100 | 22),
+              "SafrSSL#44: peer client decrypts encrypted record_overflow alert as exact fatal alert 22 (0x0116)");
         drain_errors();
         SSL_free(osrv);
         SSL_free(ocli);
@@ -2174,7 +2174,7 @@ static void test_large_slhdsa_peer_cert(const char *ca_pem, const char *slh_ca, 
            calls on the retired slot MUST also emit 0 alert bytes. */
         SSL *hcli = SSL_new(ov_cctx);
         SSL *hsrv = SSL_new(ov_sctx);
-        SSL_set_tlsext_host_name(hcli, "server.safessl.test");
+        SSL_set_tlsext_host_name(hcli, "server.safrssl.test");
         BIO *hcr = BIO_new(BIO_s_mem()), *hcw = BIO_new(BIO_s_mem());
         BIO *hsr = BIO_new(BIO_s_mem()), *hsw = BIO_new(BIO_s_mem());
         SSL_set_bio(hcli, hcr, hcw);
@@ -2188,15 +2188,15 @@ static void test_large_slhdsa_peer_cert(const char *ca_pem, const char *slh_ca, 
         int sd1 = SSL_shutdown(hsrv);
         size_t pend_after_halfclose = BIO_ctrl_pending(hsw);
         check(hh == 1 && sd0 == 0 && cn_len >= 24 && sd1 == -1 &&
-              SAFESSL_SSL_get_quic_alert(hsrv) == (0x0100 | 22) && pend_after_halfclose == 0,
-              "SafeSSL#44: record_overflow after write half-close (WriteRecOpt retired) emits 0 bytes (no plaintext 0x15 downgrade)");
+              SAFRSSL_SSL_get_quic_alert(hsrv) == (0x0100 | 22) && pend_after_halfclose == 0,
+              "SafrSSL#44: record_overflow after write half-close (WriteRecOpt retired) emits 0 bytes (no plaintext 0x15 downgrade)");
         drain_errors();
         BIO_write(hsr, oversize_hdr, (int)sizeof(oversize_hdr));
         int post_ret = SSL_read(hsrv, obuf, (int)sizeof(obuf));
         size_t pend_after_retired = BIO_ctrl_pending(hsw);
-        check(post_ret == -1 && ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_RETIRED &&
+        check(post_ret == -1 && ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_RETIRED &&
               pend_after_retired == 0,
-              "SafeSSL#44: retired encrypted slot emits 0 bytes on subsequent oversize input");
+              "SafrSSL#44: retired encrypted slot emits 0 bytes on subsequent oversize input");
         drain_errors();
         SSL_free(hsrv);
         SSL_free(hcli);
@@ -2217,7 +2217,7 @@ static int run_steady_loop(int iters, const char *ca_pem, const char *srv_chain,
 
     SSL *cli = SSL_new(cctx);
     SSL *srv = SSL_new(sctx);
-    SSL_set_tlsext_host_name(cli, "server.safessl.test");
+    SSL_set_tlsext_host_name(cli, "server.safrssl.test");
     BIO *cr = BIO_new(BIO_s_mem()), *cw = BIO_new(BIO_s_mem());
     BIO *sr = BIO_new(BIO_s_mem()), *sw = BIO_new(BIO_s_mem());
     SSL_set_bio(cli, cr, cw);
@@ -2228,7 +2228,7 @@ static int run_steady_loop(int iters, const char *ca_pem, const char *srv_chain,
     /* Warmup 2 iterations before measuring steady-state uordblks */
     const unsigned char msg[32] = "STEADY-STATE-DMM-LOOP-PAYLOAD!!";
     unsigned char rbuf[64], ekm_c[32], ekm_s[32];
-    const char *ekm_lbl = "EXPORTER-SafeSSL-Steady";
+    const char *ekm_lbl = "EXPORTER-SafrSSL-Steady";
     const unsigned char ekm_ctx[4] = { 1, 2, 3, 4 };
     for (int i = 0; i < 2; i++) {
         if (SSL_write(cli, msg, (int)sizeof(msg)) != (int)sizeof(msg)) return 1;
@@ -2238,7 +2238,7 @@ static int run_steady_loop(int iters, const char *ca_pem, const char *srv_chain,
         forward_bio(sw, cr);
         if (SSL_read(cli, rbuf, (int)sizeof(rbuf)) != (int)sizeof(msg)) return 1;
         const char *sni = SSL_get_servername(srv, TLSEXT_NAMETYPE_host_name);
-        if (!sni || strcmp(sni, "server.safessl.test") != 0) return 1;
+        if (!sni || strcmp(sni, "server.safrssl.test") != 0) return 1;
         if (SSL_export_keying_material(cli, ekm_c, sizeof(ekm_c), ekm_lbl, strlen(ekm_lbl), ekm_ctx, sizeof(ekm_ctx), 1) != 1) return 1;
         if (SSL_export_keying_material(srv, ekm_s, sizeof(ekm_s), ekm_lbl, strlen(ekm_lbl), ekm_ctx, sizeof(ekm_ctx), 1) != 1) return 1;
         if (memcmp(ekm_c, ekm_s, sizeof(ekm_c)) != 0) return 1;
@@ -2255,7 +2255,7 @@ static int run_steady_loop(int iters, const char *ca_pem, const char *srv_chain,
         if (SSL_read(cli, rbuf, (int)sizeof(rbuf)) != (int)sizeof(msg)) return 1;
         if (memcmp(rbuf, msg, sizeof(msg)) != 0) return 1;
         const char *sni = SSL_get_servername(srv, TLSEXT_NAMETYPE_host_name);
-        if (!sni || strcmp(sni, "server.safessl.test") != 0) return 1;
+        if (!sni || strcmp(sni, "server.safrssl.test") != 0) return 1;
         if (SSL_export_keying_material(cli, ekm_c, sizeof(ekm_c), ekm_lbl, strlen(ekm_lbl), ekm_ctx, sizeof(ekm_ctx), 1) != 1) return 1;
         if (SSL_export_keying_material(srv, ekm_s, sizeof(ekm_s), ekm_lbl, strlen(ekm_lbl), ekm_ctx, sizeof(ekm_ctx), 1) != 1) return 1;
         if (memcmp(ekm_c, ekm_s, sizeof(ekm_c)) != 0) return 1;

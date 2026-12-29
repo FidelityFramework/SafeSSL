@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-BIN="$REPO_ROOT/tests/build/SafeSSL.Tls13HandshakeTests"
+BIN="$REPO_ROOT/tests/build/SafrSSL.Tls13HandshakeTests"
 OPENSSL_BIN="${OPENSSL_BIN:-$(command -v openssl)}"
 CC_BIN="${CC_BIN:-$(command -v cc)}"
 FNDSA_KAT="$(realpath "$SCRIPT_DIR/../../Fidelity.Cryptography/artifacts/upstream-cache/fixed-point-fndsa-fxp-falcon-py/84002969906f4ec97964bc1eccc3f252e29b77d8/scripts/sign_KAT.py")"
@@ -164,7 +164,7 @@ done
 assert_exact "elf_handshake_zero_malloc0" "$HOT_M0" "0"
 
 # =========================================================================
-# 2. SafeSSL Local 70-test_sslrecords.t Encrypted Controls (5)
+# 2. SafrSSL Local 70-test_sslrecords.t Encrypted Controls (5)
 # =========================================================================
 assert_exact "sslrecords_test9_unrecognized_inner_and_outer" "$("$BIN" --sslrecords test9)" "SSLREC_TEST9_OK alert=10"
 assert_exact "sslrecords_test12_finished_record_boundary" "$("$BIN" --sslrecords test12)" "SSLREC_TEST12_OK alert=10"
@@ -229,7 +229,7 @@ cat > "$WORKDIR/srv_pq_ext.cnf" << 'EOF'
 basicConstraints = critical, CA:FALSE
 keyUsage = critical, digitalSignature
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:pq.safessl.example
+subjectAltName = DNS:pq.safrssl.example
 EOF
 
 cat > "$WORKDIR/srv_m44_ext.cnf" << 'EOF'
@@ -237,7 +237,7 @@ cat > "$WORKDIR/srv_m44_ext.cnf" << 'EOF'
 basicConstraints = critical, CA:FALSE
 keyUsage = critical, digitalSignature
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:mldsa44.safessl.example
+subjectAltName = DNS:mldsa44.safrssl.example
 EOF
 
 cat > "$WORKDIR/srv_cnsa_ext.cnf" << 'EOF'
@@ -245,7 +245,7 @@ cat > "$WORKDIR/srv_cnsa_ext.cnf" << 'EOF'
 basicConstraints = critical, CA:FALSE
 keyUsage = critical, digitalSignature
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:cnsa.safessl.example
+subjectAltName = DNS:cnsa.safrssl.example
 EOF
 
 cat > "$WORKDIR/srv_slh_ext.cnf" << 'EOF'
@@ -253,7 +253,7 @@ cat > "$WORKDIR/srv_slh_ext.cnf" << 'EOF'
 basicConstraints = critical, CA:FALSE
 keyUsage = critical, digitalSignature
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:slh.safessl.example
+subjectAltName = DNS:slh.safrssl.example
 EOF
 
 cat > "$WORKDIR/cli_mtls_ext.cnf" << 'EOF'
@@ -261,11 +261,11 @@ cat > "$WORKDIR/cli_mtls_ext.cnf" << 'EOF'
 basicConstraints = critical, CA:FALSE
 keyUsage = critical, digitalSignature
 extendedKeyUsage = clientAuth
-subjectAltName = DNS:client.safessl.example
+subjectAltName = DNS:client.safrssl.example
 EOF
 
 "$OPENSSL_BIN" genpkey -algorithm ML-DSA-87 -out "$WORKDIR/ca.key" >/dev/null 2>&1
-"$OPENSSL_BIN" req -new -x509 -key "$WORKDIR/ca.key" -subj "/CN=SafeSSL Oracle Root CA" \
+"$OPENSSL_BIN" req -new -x509 -key "$WORKDIR/ca.key" -subj "/CN=SafrSSL Oracle Root CA" \
     -not_before 20260101000000Z -not_after 20301231235959Z -set_serial 1 -config "$WORKDIR/ca_ext.cnf" -extensions v3_ca \
     -out "$WORKDIR/ca.pem" >/dev/null 2>&1
 "$OPENSSL_BIN" x509 -in "$WORKDIR/ca.pem" -outform DER -out "$WORKDIR/ca.der"
@@ -281,11 +281,11 @@ make_leaf_cert() {
     "$OPENSSL_BIN" x509 -in "$WORKDIR/${name}.pem" -outform DER -out "$WORKDIR/${name}.der"
 }
 
-make_leaf_cert ML-DSA-65 srv65 pq.safessl.example "$WORKDIR/srv_pq_ext.cnf" v3_srv 2
-make_leaf_cert ML-DSA-44 srv44 mldsa44.safessl.example "$WORKDIR/srv_m44_ext.cnf" v3_srv 3
-make_leaf_cert ML-DSA-87 srv87 cnsa.safessl.example "$WORKDIR/srv_cnsa_ext.cnf" v3_srv 4
-make_leaf_cert SLH-DSA-SHA2-128f srvslh slh.safessl.example "$WORKDIR/srv_slh_ext.cnf" v3_srv 5
-make_leaf_cert ML-DSA-65 cli65 client.safessl.example "$WORKDIR/cli_mtls_ext.cnf" v3_cli 6
+make_leaf_cert ML-DSA-65 srv65 pq.safrssl.example "$WORKDIR/srv_pq_ext.cnf" v3_srv 2
+make_leaf_cert ML-DSA-44 srv44 mldsa44.safrssl.example "$WORKDIR/srv_m44_ext.cnf" v3_srv 3
+make_leaf_cert ML-DSA-87 srv87 cnsa.safrssl.example "$WORKDIR/srv_cnsa_ext.cnf" v3_srv 4
+make_leaf_cert SLH-DSA-SHA2-128f srvslh slh.safrssl.example "$WORKDIR/srv_slh_ext.cnf" v3_srv 5
+make_leaf_cert ML-DSA-65 cli65 client.safrssl.example "$WORKDIR/cli_mtls_ext.cnf" v3_cli 6
 
 cat > "$WORKDIR/ossl_tls13_interop.c" << 'EOF'
 #include <stdio.h>
@@ -625,7 +625,7 @@ static int cmd_extract_key(const char *pem_path) {
     return 2;
 }
 
-/* Mode 1: OpenSSL 4.1.1 SSL_accept <-> SafeSSL Client (with optional live 70-test_sslrecords.t wire filters: NONE|test8|test10|test11|test16) */
+/* Mode 1: OpenSSL 4.1.1 SSL_accept <-> SafrSSL Client (with optional live 70-test_sslrecords.t wire filters: NONE|test8|test10|test11|test16) */
 static int cmd_ossl_server(int argc, char **argv) {
     if (argc != 24) { fprintf(stderr, "usage: ossl-server (22 args)\n"); return 2; }
     const char *bin = argv[2];
@@ -679,7 +679,7 @@ static int cmd_ossl_server(int argc, char **argv) {
                    (char *)hrr_flag, "EMPTY", "EMPTY", "EMPTY", "0", NULL };
     CmdOut c1 = run_child(a1);
     if (c1.exit_code != 0 || strlen(c1.flight) == 0) {
-        fprintf(stderr, "SafeSSL CH1 failed: %s\n", c1.hs_err);
+        fprintf(stderr, "SafrSSL CH1 failed: %s\n", c1.hs_err);
         return 3;
     }
 
@@ -798,7 +798,7 @@ static int cmd_ossl_server(int argc, char **argv) {
                        (char *)hrr_flag, s1_hex, s2_hex, (char *)app_send, "0", NULL };
         CmdOut c3 = run_child(a3);
         if (c3.exit_code != 0 || strstr(c3.state, "done=true") == NULL) {
-            fprintf(stderr, "SafeSSL HRR flight2 failed: %s %s\n", c3.hs_err, c3.state);
+            fprintf(stderr, "SafrSSL HRR flight2 failed: %s %s\n", c3.hs_err, c3.state);
             return 6;
         }
         feed_rbio_hex(rbio, c3.flight);
@@ -839,7 +839,7 @@ static int cmd_ossl_server(int argc, char **argv) {
                            (char *)sni, (char *)ca_der_hex, (char *)cli_alg, (char *)cli_cert_hex, (char *)cli_sk_hex,
                            (char *)hrr_flag, s1_hex, s2_hex, (char *)app_send, "1", NULL };
             CmdOut c3 = run_child(a3);
-            if (c3.exit_code != 0) { fprintf(stderr, "SafeSSL KU failed: %s\n", c3.hs_err); return 8; }
+            if (c3.exit_code != 0) { fprintf(stderr, "SafrSSL KU failed: %s\n", c3.hs_err); return 8; }
             size_t alen = 0;
             unsigned char *adec = hex_to_bytes(c3.appdata, &alen);
             if (alen != strlen(reply) || memcmp(adec, reply, alen) != 0) {
@@ -866,7 +866,7 @@ static int cmd_ossl_server(int argc, char **argv) {
                            (char *)sni, (char *)ca_der_hex, (char *)cli_alg, (char *)cli_cert_hex, (char *)cli_sk_hex,
                            (char *)hrr_flag, s1_hex, s2_hex, (char *)app_send, "0", NULL };
             CmdOut c3 = run_child(a3);
-            if (c3.exit_code != 0) { fprintf(stderr, "SafeSSL app read failed: %s\n", c3.hs_err); return 8; }
+            if (c3.exit_code != 0) { fprintf(stderr, "SafrSSL app read failed: %s\n", c3.hs_err); return 8; }
             size_t alen = 0;
             unsigned char *adec = hex_to_bytes(c3.appdata, &alen);
             if (alen != strlen(reply) || memcmp(adec, reply, alen) != 0) {
@@ -884,7 +884,7 @@ static int cmd_ossl_server(int argc, char **argv) {
     return 0;
 }
 
-/* Mode 2: OpenSSL 4.1.1 SSL_connect <-> SafeSSL Server (with optional HRR, mTLS, PSK resumption+replay, AND live 70-test_sslrecords.t AEAD filters!) */
+/* Mode 2: OpenSSL 4.1.1 SSL_connect <-> SafrSSL Server (with optional HRR, mTLS, PSK resumption+replay, AND live 70-test_sslrecords.t AEAD filters!) */
 static int cmd_ossl_client(int argc, char **argv) {
     if (argc != 22) { fprintf(stderr, "usage: ossl-client (20 args)\n"); return 2; }
     const char *bin = argv[2];
@@ -986,7 +986,7 @@ static int cmd_ossl_client(int argc, char **argv) {
                             (char *)mtls_ca_hex, (char *)hrr_ck_hex, ch1_hex, c2_hex, "EMPTY",
                             "EMPTY", "0", NULL };
         CmdOut s2 = run_child(s2_args);
-        if (s2.exit_code != 0) { fprintf(stderr, "SafeSSL HRR CH2 failed: %s\n", s2.hs_err); return 6; }
+        if (s2.exit_code != 0) { fprintf(stderr, "SafrSSL HRR CH2 failed: %s\n", s2.hs_err); return 6; }
 
         feed_rbio_hex(rbio, s2.flight);
         if (SSL_connect(ssl) != 1) die_ossl("SSL_connect_hrr_complete");
@@ -1000,7 +1000,7 @@ static int cmd_ossl_client(int argc, char **argv) {
                             (char *)mtls_ca_hex, (char *)hrr_ck_hex, ch1_hex, c2_hex, c3_hex,
                             (char *)app_reply, "0", NULL };
         CmdOut s3 = run_child(s3_args);
-        if (s3.exit_code != 0) { fprintf(stderr, "SafeSSL HRR fin failed: %s\n", s3.hs_err); return 6; }
+        if (s3.exit_code != 0) { fprintf(stderr, "SafrSSL HRR fin failed: %s\n", s3.hs_err); return 6; }
         size_t alen = 0;
         unsigned char *adec = hex_to_bytes(s3.appdata, &alen);
         if (alen != strlen(cmsg) || memcmp(adec, cmsg, alen) != 0) {
@@ -1016,7 +1016,7 @@ static int cmd_ossl_client(int argc, char **argv) {
         printf("OK_HRR cipher=%s reply=%s %s\n", SSL_get_cipher_name(ssl), rbuf, s3.state);
         free_cmd_out(&s2); free_cmd_out(&s3);
     } else if (strcmp(rec_filter, "NONE") != 0) {
-        /* Live 70-test_sslrecords.t AEAD MITM proxy over OpenSSL 4.1.1 SSL_connect <-> SafeSSL Server! */
+        /* Live 70-test_sslrecords.t AEAD MITM proxy over OpenSSL 4.1.1 SSL_connect <-> SafrSSL Server! */
         feed_rbio_hex(rbio, s1.flight);
         if (SSL_connect(ssl) != 1) die_ossl("SSL_connect_recfilter");
         if (SSL_get_verify_result(ssl) != X509_V_OK) die_ossl("verify_result_recfilter");
@@ -1058,7 +1058,7 @@ static int cmd_ossl_client(int argc, char **argv) {
             CmdOut s2 = run_child(t12_args);
             int pa_lvl = 0, pa_desc = 0;
             if (strlen(s2.alert) > 0 && g_srv_hs_secret_len == 48) {
-                /* Decrypt SafeSSL Server's Handshake-epoch wire alert using OpenSSL's keylogged SERVER_HANDSHAKE_TRAFFIC_SECRET (seq=4 after EE/Cert/CV/SF) */
+                /* Decrypt SafrSSL Server's Handshake-epoch wire alert using OpenSSL's keylogged SERVER_HANDSHAKE_TRAFFIC_SECRET (seq=4 after EE/Cert/CV/SF) */
                 unsigned char shs_k[32], shs_iv[12];
                 hkdf_expand_label_sha384(g_srv_hs_secret, 48, "key", shs_k, 32);
                 hkdf_expand_label_sha384(g_srv_hs_secret, 48, "iv", shs_iv, 12);
@@ -1141,7 +1141,7 @@ static int cmd_ossl_client(int argc, char **argv) {
                             (char *)mtls_ca_hex, (char *)hrr_ck_hex, ch1_hex, c2_hex, "EMPTY",
                             (char *)app_reply, tflag, NULL };
         CmdOut s2 = run_child(s2_args);
-        if (s2.exit_code != 0) { fprintf(stderr, "SafeSSL server fin failed: %s\n", s2.hs_err); return 6; }
+        if (s2.exit_code != 0) { fprintf(stderr, "SafrSSL server fin failed: %s\n", s2.hs_err); return 6; }
         size_t alen = 0;
         unsigned char *adec = hex_to_bytes(s2.appdata, &alen);
         if (alen != strlen(cmsg) || memcmp(adec, cmsg, alen) != 0) {
@@ -1176,7 +1176,7 @@ static int cmd_ossl_client(int argc, char **argv) {
                                 ch1_hex, c2_hex, res_ch1, "EMPTY", "EMPTY", "EMPTY", NULL };
             CmdOut rs1 = run_child(r_args1);
             if (rs1.exit_code != 0 || strstr(rs1.state, "psk=true") == NULL) {
-                fprintf(stderr, "SafeSSL server resume SH failed: %s %s\n", rs1.hs_err, rs1.state); return 9;
+                fprintf(stderr, "SafrSSL server resume SH failed: %s %s\n", rs1.hs_err, rs1.state); return 9;
             }
             feed_rbio_hex(r2, rs1.flight);
             if (SSL_connect(ssl2) != 1) die_ossl("SSL_connect_res_complete");
@@ -1203,7 +1203,7 @@ static int cmd_ossl_client(int argc, char **argv) {
                                 ch1_hex, c2_hex, res_ch1, res_c2, rep_ch1, "RES_REPLY", NULL };
             CmdOut rs2 = run_child(r_args2);
             if (rs2.exit_code != 0 || strstr(rs2.state, "replay=REPLAY_REJECTED_47") == NULL) {
-                fprintf(stderr, "SafeSSL server resume/replay failed: %s %s\n", rs2.hs_err, rs2.state); return 9;
+                fprintf(stderr, "SafrSSL server resume/replay failed: %s %s\n", rs2.hs_err, rs2.state); return 9;
             }
             size_t ralen = 0;
             unsigned char *rad = hex_to_bytes(rs2.appdata, &ralen);
@@ -1265,122 +1265,122 @@ SRVSLH_SK_HEX="$("$WORKDIR/ossl_tls13_interop" extract-key "$WORKDIR/srvslh.key"
 CLI65_SK_HEX="$("$WORKDIR/ossl_tls13_interop" extract-key "$WORKDIR/cli65.key")"
 
 # =========================================================================
-# 5. Live Bidirectional Interop: SafeSSL Client <-> OpenSSL 4.1.1 SSL_accept (11)
+# 5. Live Bidirectional Interop: SafrSSL Client <-> OpenSSL 4.1.1 SSL_accept (11)
 # =========================================================================
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-server "$BIN" "$WORKDIR/srv65.pem" "$WORKDIR/srv65.key" "$WORKDIR/ca.pem" \
     "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "h2" 13 13 0 \
-    "default" "x25519mlkem768" "h2" "pq.safessl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "HELLO_OSSL_SRV" 0 "NONE")"
+    "default" "x25519mlkem768" "h2" "pq.safrssl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "HELLO_OSSL_SRV" 0 "NONE")"
 assert_contains "ossl_srv_x25519mlkem768_mldsa65_h2" "$OUT" "OK_1RTT cipher=TLS_AES_256_GCM_SHA384 recv=HELLO_OSSL_SRV"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-server "$BIN" "$WORKDIR/srv44.pem" "$WORKDIR/srv44.key" "$WORKDIR/ca.pem" \
     "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" 13 13 0 \
-    "default" "x25519mlkem768" "NONE" "mldsa44.safessl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "HELLO_MLDSA44" 0 "NONE")"
+    "default" "x25519mlkem768" "NONE" "mldsa44.safrssl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "HELLO_MLDSA44" 0 "NONE")"
 assert_contains "ossl_srv_x25519mlkem768_mldsa44" "$OUT" "OK_1RTT cipher=TLS_AES_256_GCM_SHA384 recv=HELLO_MLDSA44"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-server "$BIN" "$WORKDIR/srv87.pem" "$WORKDIR/srv87.key" "$WORKDIR/ca.pem" \
     "MLKEM1024" "TLS_AES_256_GCM_SHA384" "NONE" 13 13 0 \
-    "cnsa20" "mlkem1024" "NONE" "cnsa.safessl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "HELLO_CNSA_SRV" 0 "NONE")"
+    "cnsa20" "mlkem1024" "NONE" "cnsa.safrssl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "HELLO_CNSA_SRV" 0 "NONE")"
 assert_contains "ossl_srv_cnsa20_mlkem1024_mldsa87" "$OUT" "OK_1RTT cipher=TLS_AES_256_GCM_SHA384 recv=HELLO_CNSA_SRV"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-server "$BIN" "$WORKDIR/srvslh.pem" "$WORKDIR/srvslh.key" "$WORKDIR/ca.pem" \
     "MLKEM768" "TLS_CHACHA20_POLY1305_SHA256" "NONE" 13 13 0 \
-    "default" "mlkem768" "NONE" "slh.safessl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "HELLO_SLH_SRV" 0 "NONE")"
+    "default" "mlkem768" "NONE" "slh.safrssl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "HELLO_SLH_SRV" 0 "NONE")"
 assert_contains "ossl_srv_mlkem768_slhdsa_chacha20" "$OUT" "OK_1RTT cipher=TLS_CHACHA20_POLY1305_SHA256 recv=HELLO_SLH_SRV"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-server "$BIN" "$WORKDIR/srv87.pem" "$WORKDIR/srv87.key" "$WORKDIR/ca.pem" \
     "MLKEM1024" "TLS_AES_256_GCM_SHA384" "NONE" 13 13 0 \
-    "default" "x25519mlkem768" "NONE" "cnsa.safessl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "1" "HELLO_HRR_OSSL" 0 "NONE")"
+    "default" "x25519mlkem768" "NONE" "cnsa.safrssl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "1" "HELLO_HRR_OSSL" 0 "NONE")"
 assert_contains "ossl_srv_live_hrr_mlkem1024" "$OUT" "OK_HRR cipher=TLS_AES_256_GCM_SHA384 recv=HELLO_HRR_OSSL"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-server "$BIN" "$WORKDIR/srv65.pem" "$WORKDIR/srv65.key" "$WORKDIR/ca.pem" \
     "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" 13 13 0 \
-    "default" "x25519mlkem768" "NONE" "pq.safessl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "KU_DATA" 1 "NONE")"
+    "default" "x25519mlkem768" "NONE" "pq.safrssl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "KU_DATA" 1 "NONE")"
 assert_contains "ossl_srv_live_keyupdate_bidirectional" "$OUT" "OK_KU cipher=TLS_AES_256_GCM_SHA384 postku=POSTKU:KU_DATA"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-server "$BIN" "$WORKDIR/srv65.pem" "$WORKDIR/srv65.key" "$WORKDIR/ca.pem" \
     "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" 13 13 1 \
-    "default" "x25519mlkem768" "NONE" "pq.safessl.example" "$CA_DER_HEX" "mldsa65" "$CLI65_DER_HEX" "$CLI65_SK_HEX" "0" "MTLS_HELLO" 0 "NONE")"
+    "default" "x25519mlkem768" "NONE" "pq.safrssl.example" "$CA_DER_HEX" "mldsa65" "$CLI65_DER_HEX" "$CLI65_SK_HEX" "0" "MTLS_HELLO" 0 "NONE")"
 assert_contains "ossl_srv_live_mtls_mldsa65" "$OUT" "OK_1RTT cipher=TLS_AES_256_GCM_SHA384 recv=MTLS_HELLO"
 
-# Exact-reason live downgrade refusals (SafeSSL Client refuses to offer TLS 1.2 or classical groups -> peer fatal alert -> SafeSSL retires & zeroes!)
+# Exact-reason live downgrade refusals (SafrSSL Client refuses to offer TLS 1.2 or classical groups -> peer fatal alert -> SafrSSL retires & zeroes!)
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-server "$BIN" "$WORKDIR/srv65.pem" "$WORKDIR/srv65.key" "$WORKDIR/ca.pem" \
     "X25519MLKEM768" "DEFAULT" "NONE" 12 12 0 \
-    "default" "x25519mlkem768" "NONE" "pq.safessl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "NO" 0 "NONE")"
+    "default" "x25519mlkem768" "NONE" "pq.safrssl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "NO" 0 "NONE")"
 assert_exact "ossl_srv_downgrade_tls12_refused" "$OUT" "REJECTED HS_ERR 911 70 HS_PEER_FATAL_ALERT retired=true zeroed=true"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-server "$BIN" "$WORKDIR/srv65.pem" "$WORKDIR/srv65.key" "$WORKDIR/ca.pem" \
     "X25519" "TLS_AES_256_GCM_SHA384" "NONE" 13 13 0 \
-    "default" "x25519mlkem768" "NONE" "pq.safessl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "NO" 0 "NONE")"
+    "default" "x25519mlkem768" "NONE" "pq.safrssl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "NO" 0 "NONE")"
 assert_exact "ossl_srv_downgrade_x25519_refused" "$OUT" "REJECTED HS_ERR 911 40 HS_PEER_FATAL_ALERT retired=true zeroed=true"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-server "$BIN" "$WORKDIR/srv65.pem" "$WORKDIR/srv65.key" "$WORKDIR/ca.pem" \
     "P-256" "TLS_AES_256_GCM_SHA384" "NONE" 13 13 0 \
-    "default" "x25519mlkem768" "NONE" "pq.safessl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "NO" 0 "NONE")"
+    "default" "x25519mlkem768" "NONE" "pq.safrssl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "NO" 0 "NONE")"
 assert_exact "ossl_srv_downgrade_p256_refused" "$OUT" "REJECTED HS_ERR 911 40 HS_PEER_FATAL_ALERT retired=true zeroed=true"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-server "$BIN" "$WORKDIR/srv65.pem" "$WORKDIR/srv65.key" "$WORKDIR/ca.pem" \
     "SecP256r1MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" 13 13 0 \
-    "default" "x25519mlkem768" "NONE" "pq.safessl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "NO" 0 "NONE")"
+    "default" "x25519mlkem768" "NONE" "pq.safrssl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "NO" 0 "NONE")"
 assert_exact "ossl_srv_downgrade_secp256r1mlkem768_refused" "$OUT" "REJECTED HS_ERR 911 40 HS_PEER_FATAL_ALERT retired=true zeroed=true"
 
 # =========================================================================
-# 6. Live Bidirectional Interop: OpenSSL 4.1.1 SSL_connect <-> SafeSSL Server (11)
+# 6. Live Bidirectional Interop: OpenSSL 4.1.1 SSL_connect <-> SafrSSL Server (11)
 # =========================================================================
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-client "$BIN" "$WORKDIR/ca.pem" "NONE" "NONE" \
-    "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "h2" "pq.safessl.example" 13 13 \
-    "default" "mldsa65" "$SRV65_DER_HEX" "$SRV65_SK_HEX" "h2" "EMPTY" "EMPTY" "SAFESSL_SRV_OK" 0 "NONE")"
-assert_contains "ossl_cli_x25519mlkem768_mldsa65_h2" "$OUT" "OK_1RTT cipher=TLS_AES_256_GCM_SHA384 reply=SAFESSL_SRV_OK"
+    "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "h2" "pq.safrssl.example" 13 13 \
+    "default" "mldsa65" "$SRV65_DER_HEX" "$SRV65_SK_HEX" "h2" "EMPTY" "EMPTY" "SAFRSSL_SRV_OK" 0 "NONE")"
+assert_contains "ossl_cli_x25519mlkem768_mldsa65_h2" "$OUT" "OK_1RTT cipher=TLS_AES_256_GCM_SHA384 reply=SAFRSSL_SRV_OK"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-client "$BIN" "$WORKDIR/ca.pem" "NONE" "NONE" \
-    "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" "mldsa44.safessl.example" 13 13 \
-    "default" "mldsa44" "$SRV44_DER_HEX" "$SRV44_SK_HEX" "NONE" "EMPTY" "EMPTY" "SAFESSL_M44_OK" 0 "NONE")"
-assert_contains "ossl_cli_x25519mlkem768_mldsa44" "$OUT" "OK_1RTT cipher=TLS_AES_256_GCM_SHA384 reply=SAFESSL_M44_OK"
+    "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" "mldsa44.safrssl.example" 13 13 \
+    "default" "mldsa44" "$SRV44_DER_HEX" "$SRV44_SK_HEX" "NONE" "EMPTY" "EMPTY" "SAFRSSL_M44_OK" 0 "NONE")"
+assert_contains "ossl_cli_x25519mlkem768_mldsa44" "$OUT" "OK_1RTT cipher=TLS_AES_256_GCM_SHA384 reply=SAFRSSL_M44_OK"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-client "$BIN" "$WORKDIR/ca.pem" "NONE" "NONE" \
-    "MLKEM1024" "TLS_AES_256_GCM_SHA384" "NONE" "cnsa.safessl.example" 13 13 \
-    "cnsa20" "mldsa87" "$SRV87_DER_HEX" "$SRV87_SK_HEX" "NONE" "EMPTY" "EMPTY" "SAFESSL_CNSA_OK" 0 "NONE")"
-assert_contains "ossl_cli_cnsa20_mlkem1024_mldsa87" "$OUT" "OK_1RTT cipher=TLS_AES_256_GCM_SHA384 reply=SAFESSL_CNSA_OK"
+    "MLKEM1024" "TLS_AES_256_GCM_SHA384" "NONE" "cnsa.safrssl.example" 13 13 \
+    "cnsa20" "mldsa87" "$SRV87_DER_HEX" "$SRV87_SK_HEX" "NONE" "EMPTY" "EMPTY" "SAFRSSL_CNSA_OK" 0 "NONE")"
+assert_contains "ossl_cli_cnsa20_mlkem1024_mldsa87" "$OUT" "OK_1RTT cipher=TLS_AES_256_GCM_SHA384 reply=SAFRSSL_CNSA_OK"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-client "$BIN" "$WORKDIR/ca.pem" "NONE" "NONE" \
-    "MLKEM768" "TLS_CHACHA20_POLY1305_SHA256" "NONE" "slh.safessl.example" 13 13 \
-    "default" "slhdsa_sha2_128f" "$SRVSLH_DER_HEX" "$SRVSLH_SK_HEX" "NONE" "EMPTY" "EMPTY" "SAFESSL_SLH_OK" 0 "NONE")"
-assert_contains "ossl_cli_mlkem768_slhdsa_chacha20" "$OUT" "OK_1RTT cipher=TLS_CHACHA20_POLY1305_SHA256 reply=SAFESSL_SLH_OK"
+    "MLKEM768" "TLS_CHACHA20_POLY1305_SHA256" "NONE" "slh.safrssl.example" 13 13 \
+    "default" "slhdsa_sha2_128f" "$SRVSLH_DER_HEX" "$SRVSLH_SK_HEX" "NONE" "EMPTY" "EMPTY" "SAFRSSL_SLH_OK" 0 "NONE")"
+assert_contains "ossl_cli_mlkem768_slhdsa_chacha20" "$OUT" "OK_1RTT cipher=TLS_CHACHA20_POLY1305_SHA256 reply=SAFRSSL_SLH_OK"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-client "$BIN" "$WORKDIR/ca.pem" "NONE" "NONE" \
-    "X25519MLKEM768:MLKEM1024" "TLS_AES_256_GCM_SHA384" "NONE" "cnsa.safessl.example" 13 13 \
-    "cnsa20" "mldsa87" "$SRV87_DER_HEX" "$SRV87_SK_HEX" "NONE" "EMPTY" "cafe010203040506" "SAFESSL_HRR_OK" 0 "NONE")"
-assert_contains "ossl_cli_live_hrr_with_cookie_cnsa20" "$OUT" "OK_HRR cipher=TLS_AES_256_GCM_SHA384 reply=SAFESSL_HRR_OK"
+    "X25519MLKEM768:MLKEM1024" "TLS_AES_256_GCM_SHA384" "NONE" "cnsa.safrssl.example" 13 13 \
+    "cnsa20" "mldsa87" "$SRV87_DER_HEX" "$SRV87_SK_HEX" "NONE" "EMPTY" "cafe010203040506" "SAFRSSL_HRR_OK" 0 "NONE")"
+assert_contains "ossl_cli_live_hrr_with_cookie_cnsa20" "$OUT" "OK_HRR cipher=TLS_AES_256_GCM_SHA384 reply=SAFRSSL_HRR_OK"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-client "$BIN" "$WORKDIR/ca.pem" "$WORKDIR/cli65.pem" "$WORKDIR/cli65.key" \
-    "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" "pq.safessl.example" 13 13 \
-    "default" "mldsa65" "$SRV65_DER_HEX" "$SRV65_SK_HEX" "NONE" "$CA_DER_HEX" "EMPTY" "SAFESSL_MTLS_OK" 0 "NONE")"
-assert_contains "ossl_cli_live_mtls_mldsa65" "$OUT" "OK_1RTT cipher=TLS_AES_256_GCM_SHA384 reply=SAFESSL_MTLS_OK"
+    "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" "pq.safrssl.example" 13 13 \
+    "default" "mldsa65" "$SRV65_DER_HEX" "$SRV65_SK_HEX" "NONE" "$CA_DER_HEX" "EMPTY" "SAFRSSL_MTLS_OK" 0 "NONE")"
+assert_contains "ossl_cli_live_mtls_mldsa65" "$OUT" "OK_1RTT cipher=TLS_AES_256_GCM_SHA384 reply=SAFRSSL_MTLS_OK"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-client "$BIN" "$WORKDIR/ca.pem" "NONE" "NONE" \
-    "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" "pq.safessl.example" 13 13 \
-    "default" "mldsa65" "$SRV65_DER_HEX" "$SRV65_SK_HEX" "NONE" "EMPTY" "EMPTY" "SAFESSL_TICK_OK" 1 "NONE")"
+    "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" "pq.safrssl.example" 13 13 \
+    "default" "mldsa65" "$SRV65_DER_HEX" "$SRV65_SK_HEX" "NONE" "EMPTY" "EMPTY" "SAFRSSL_TICK_OK" 1 "NONE")"
 assert_contains "ossl_cli_live_psk_resumption_and_replay_reject" "$OUT" "OK_RESUME cipher=TLS_AES_256_GCM_SHA384 reused=1 reply=RES_REPLY"
 
-# Exact-reason live downgrade refusals by SafeSSL Server + OpenSSL 4.1.1 independently observing SafeSSL's wire fatal alert!
+# Exact-reason live downgrade refusals by SafrSSL Server + OpenSSL 4.1.1 independently observing SafrSSL's wire fatal alert!
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-client "$BIN" "$WORKDIR/ca.pem" "NONE" "NONE" \
-    "X25519" "DEFAULT" "NONE" "pq.safessl.example" 12 12 \
+    "X25519" "DEFAULT" "NONE" "pq.safrssl.example" 12 12 \
     "default" "mldsa65" "$SRV65_DER_HEX" "$SRV65_SK_HEX" "NONE" "EMPTY" "EMPTY" "NO" 0 "NONE")"
 assert_exact "ossl_cli_downgrade_tls12_refused" "$OUT" "REJECTED HS_ERR 803 70 HS_PROTOCOL_VERSION_REJECTED retired=true zeroed=true peer_alert=2:70"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-client "$BIN" "$WORKDIR/ca.pem" "NONE" "NONE" \
-    "X25519" "TLS_AES_256_GCM_SHA384" "NONE" "pq.safessl.example" 13 13 \
+    "X25519" "TLS_AES_256_GCM_SHA384" "NONE" "pq.safrssl.example" 13 13 \
     "default" "mldsa65" "$SRV65_DER_HEX" "$SRV65_SK_HEX" "NONE" "EMPTY" "EMPTY" "NO" 0 "NONE")"
 assert_exact "ossl_cli_downgrade_x25519_refused" "$OUT" "REJECTED HS_ERR 809 71 HS_CLASSICAL_GROUP_REJECTED retired=true zeroed=true peer_alert=2:71"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-client "$BIN" "$WORKDIR/ca.pem" "NONE" "NONE" \
-    "P-256" "TLS_AES_256_GCM_SHA384" "NONE" "pq.safessl.example" 13 13 \
+    "P-256" "TLS_AES_256_GCM_SHA384" "NONE" "pq.safrssl.example" 13 13 \
     "default" "mldsa65" "$SRV65_DER_HEX" "$SRV65_SK_HEX" "NONE" "EMPTY" "EMPTY" "NO" 0 "NONE")"
 assert_exact "ossl_cli_downgrade_p256_refused" "$OUT" "REJECTED HS_ERR 809 71 HS_CLASSICAL_GROUP_REJECTED retired=true zeroed=true peer_alert=2:71"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-client "$BIN" "$WORKDIR/ca.pem" "NONE" "NONE" \
-    "SecP256r1MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" "pq.safessl.example" 13 13 \
+    "SecP256r1MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" "pq.safrssl.example" 13 13 \
     "default" "mldsa65" "$SRV65_DER_HEX" "$SRV65_SK_HEX" "NONE" "EMPTY" "EMPTY" "NO" 0 "NONE")"
 assert_exact "ossl_cli_downgrade_secp256r1mlkem768_refused" "$OUT" "REJECTED HS_ERR 809 71 HS_CLASSICAL_GROUP_REJECTED retired=true zeroed=true peer_alert=2:71"
 
@@ -1389,47 +1389,47 @@ assert_exact "ossl_cli_downgrade_secp256r1mlkem768_refused" "$OUT" "REJECTED HS_
 # =========================================================================
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-server "$BIN" "$WORKDIR/srv65.pem" "$WORKDIR/srv65.key" "$WORKDIR/ca.pem" \
     "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" 13 13 0 \
-    "default" "x25519mlkem768" "NONE" "pq.safessl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "NO" 0 "test8")"
+    "default" "x25519mlkem768" "NONE" "pq.safrssl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "NO" 0 "test8")"
 assert_exact "live_ossl_sslrecords_test8_changed_version" "$OUT" "REJECTED HS_ERR 603 70 REC_INVALID_VERSION retired=true zeroed=true peer_alert=2:70"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-client "$BIN" "$WORKDIR/ca.pem" "NONE" "NONE" \
-    "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" "pq.safessl.example" 13 13 \
+    "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" "pq.safrssl.example" 13 13 \
     "default" "mldsa65" "$SRV65_DER_HEX" "$SRV65_SK_HEX" "NONE" "EMPTY" "EMPTY" "NO" 0 "test9")"
 assert_exact "live_ossl_sslrecords_test9_unrecognized_inner_type" "$OUT" "FILTER_test9 rc=1 HS_ERR 604 10 REC_UNEXPECTED_MESSAGE retired=true zeroed=true peer_alert=2:10"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-server "$BIN" "$WORKDIR/srv65.pem" "$WORKDIR/srv65.key" "$WORKDIR/ca.pem" \
     "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" 13 13 0 \
-    "default" "x25519mlkem768" "NONE" "pq.safessl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "NO" 0 "test10")"
+    "default" "x25519mlkem768" "NONE" "pq.safrssl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "NO" 0 "test10")"
 assert_exact "live_ossl_sslrecords_test10_wrong_outer_type" "$OUT" "REJECTED HS_ERR 604 10 REC_UNEXPECTED_MESSAGE retired=true zeroed=true peer_alert=2:10"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-server "$BIN" "$WORKDIR/srv65.pem" "$WORKDIR/srv65.key" "$WORKDIR/ca.pem" \
     "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" 13 13 0 \
-    "default" "x25519mlkem768" "NONE" "pq.safessl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "NO" 0 "test11")"
+    "default" "x25519mlkem768" "NONE" "pq.safrssl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "0" "NO" 0 "test11")"
 assert_exact "live_ossl_sslrecords_test11_serverhello_boundary" "$OUT" "REJECTED HS_ERR 902 10 HS_RECORD_BOUNDARY_VIOLATION retired=true zeroed=true peer_alert=2:10"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-client "$BIN" "$WORKDIR/ca.pem" "NONE" "NONE" \
-    "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" "pq.safessl.example" 13 13 \
+    "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" "pq.safrssl.example" 13 13 \
     "default" "mldsa65" "$SRV65_DER_HEX" "$SRV65_SK_HEX" "NONE" "EMPTY" "EMPTY" "NO" 0 "test12")"
 assert_exact "live_ossl_sslrecords_test12_finished_boundary" "$OUT" "FILTER_TEST12 rc=1 HS_ERR 902 10 HS_RECORD_BOUNDARY_VIOLATION retired=true zeroed=true peer_alert=2:10"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-client "$BIN" "$WORKDIR/ca.pem" "NONE" "NONE" \
-    "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" "pq.safessl.example" 13 13 \
+    "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" "pq.safrssl.example" 13 13 \
     "default" "mldsa65" "$SRV65_DER_HEX" "$SRV65_SK_HEX" "NONE" "EMPTY" "EMPTY" "NO" 0 "test13")"
 assert_exact "live_ossl_sslrecords_test13_keyupdate_boundary" "$OUT" "FILTER_test13 rc=1 HS_ERR 902 10 HS_RECORD_BOUNDARY_VIOLATION retired=true zeroed=true peer_alert=2:10"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-client "$BIN" "$WORKDIR/ca.pem" "NONE" "NONE" \
-    "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" "pq.safessl.example" 13 13 \
+    "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" "pq.safrssl.example" 13 13 \
     "default" "mldsa65" "$SRV65_DER_HEX" "$SRV65_SK_HEX" "NONE" "EMPTY" "EMPTY" "NO" 0 "test14")"
 assert_exact "live_ossl_sslrecords_test14_data_between_keyupdate" "$OUT" "FILTER_test14 rc=1 HS_ERR 903 10 HS_INTERLEAVED_APP_DATA retired=true zeroed=true peer_alert=2:10"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-client "$BIN" "$WORKDIR/ca.pem" "NONE" "NONE" \
-    "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" "pq.safessl.example" 13 13 \
+    "X25519MLKEM768" "TLS_AES_256_GCM_SHA384" "NONE" "pq.safrssl.example" 13 13 \
     "default" "mldsa65" "$SRV65_DER_HEX" "$SRV65_SK_HEX" "NONE" "EMPTY" "EMPTY" "NO" 0 "test15")"
 assert_exact "live_ossl_sslrecords_test15_fragmented_keyupdate_ok" "$OUT" "FILTER_TEST15 rc=0 done=true hrr=0 certOk=false ku=true cgen=1"
 
 OUT="$("$WORKDIR/ossl_tls13_interop" ossl-server "$BIN" "$WORKDIR/srv87.pem" "$WORKDIR/srv87.key" "$WORKDIR/ca.pem" \
     "MLKEM1024" "TLS_AES_256_GCM_SHA384" "NONE" 13 13 0 \
-    "default" "x25519mlkem768" "NONE" "cnsa.safessl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "1" "HELLO_T16" 0 "test16")"
+    "default" "x25519mlkem768" "NONE" "cnsa.safrssl.example" "$CA_DER_HEX" "NONE" "EMPTY" "EMPTY" "1" "HELLO_T16" 0 "test16")"
 assert_contains "live_ossl_sslrecords_test16_post_hrr_0301_ok" "$OUT" "OK_HRR sh_ver_mutated=0303->0301 cipher=TLS_AES_256_GCM_SHA384 recv=HELLO_T16"
 
 echo "ALL_TLS13_HANDSHAKE_ORACLE_PASSED: $PASS/$EXPECTED"

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Reproducible Live OpenSSL 4.1.1 Oracle Cross-Check for SafeSSL#24 Phase 2 (SafeSSL.Symmetric)
-# Verifies policy-gated SafeSSL.Symmetric wrappers end-to-end against live OpenSSL 4.1.1
-# (CLI + linked libcrypto OpenSSL_version both asserted), including exact SAFESSL_WARN_* tags.
+# Reproducible Live OpenSSL 4.1.1 Oracle Cross-Check for SafrSSL#24 Phase 2 (SafrSSL.Symmetric)
+# Verifies policy-gated SafrSSL.Symmetric wrappers end-to-end against live OpenSSL 4.1.1
+# (CLI + linked libcrypto OpenSSL_version both asserted), including exact SAFRSSL_WARN_* tags.
 set -euo pipefail
 
-BIN="$(realpath "${1:-/home/hhh/repos/SafeSSL/tests/build/SafeSSL.SymmetricPolicyTests}")"
+BIN="$(realpath "${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/build/SafrSSL.SymmetricPolicyTests}")"
 echo "SYMMETRIC_BIN=$BIN"
 echo "SYMMETRIC_BIN_SHA256=$(sha256sum "$BIN" | awk '{print $1}')"
 OSSL_VER="$(openssl version)"
@@ -160,11 +160,11 @@ run_check "green_aes256_gcm" "" "\"$BIN\" --gcm256 \"$K32\" \"$IV12\" \"$AAD\" \
 run_check "green_chacha20_poly1305" "" "\"$BIN\" --chacha \"$K32\" \"$IV12\" \"$AAD\" \"$PT32\"" "\"$TMPDIR/evp_oracle\" chacha \"$K32\" \"$IV12\" \"$AAD\" \"$PT32\""
 run_check "green_aes256_kw" "" "\"$BIN\" --kw \"$K32\" \"$PT32\"" "\"$TMPDIR/evp_oracle\" kw \"$K32\" \"$PT32\""
 run_check "green_aes256_cmac" "" "\"$BIN\" --cmac \"$K32\" \"$PT32\"" "hex_to_bin \"$PT32\" | openssl mac -cipher AES-256-CBC -macopt hexkey:$K32 CMAC | tr 'A-F' 'a-f'"
-run_check "amber_aes128_gcm_optin" "SAFESSL_WARN_REDUCED_SYMMETRIC_MARGIN" "\"$BIN\" --gcm128-optin \"$K16\" \"$IV12\" \"$AAD\" \"$PT32\"" "\"$TMPDIR/evp_oracle\" gcm128 \"$K16\" \"$IV12\" \"$AAD\" \"$PT32\""
-run_check "amber_aes256_xts_optin" "SAFESSL_WARN_UNAUTHENTICATED_CIPHER_MODE" "\"$BIN\" --xts-optin \"$K64\" 00000000000000000000000000000000 \"$PT17\"" "\"$TMPDIR/evp_oracle\" xts \"$K64\" 00000000000000000000000000000000 \"$PT17\""
-run_check "amber_aes256_ctr_optin" "SAFESSL_WARN_UNAUTHENTICATED_CIPHER_MODE" "\"$BIN\" --ctr-optin \"$K32\" \"$IV16\" \"$PT32\"" "\"$TMPDIR/evp_oracle\" ctr \"$K32\" \"$IV16\" \"$PT32\""
+run_check "amber_aes128_gcm_optin" "SAFRSSL_WARN_REDUCED_SYMMETRIC_MARGIN" "\"$BIN\" --gcm128-optin \"$K16\" \"$IV12\" \"$AAD\" \"$PT32\"" "\"$TMPDIR/evp_oracle\" gcm128 \"$K16\" \"$IV12\" \"$AAD\" \"$PT32\""
+run_check "amber_aes256_xts_optin" "SAFRSSL_WARN_UNAUTHENTICATED_CIPHER_MODE" "\"$BIN\" --xts-optin \"$K64\" 00000000000000000000000000000000 \"$PT17\"" "\"$TMPDIR/evp_oracle\" xts \"$K64\" 00000000000000000000000000000000 \"$PT17\""
+run_check "amber_aes256_ctr_optin" "SAFRSSL_WARN_UNAUTHENTICATED_CIPHER_MODE" "\"$BIN\" --ctr-optin \"$K32\" \"$IV16\" \"$PT32\"" "\"$TMPDIR/evp_oracle\" ctr \"$K32\" \"$IV16\" \"$PT32\""
 CBC_CT5=$("$TMPDIR/evp_oracle" cbc-enc "$K32" "$IV16" "$PT5")
 echo "ORACLE_CBC_CT_HEX [amber_aes256_cbc_dec_optin]: $CBC_CT5"
-run_check "amber_aes256_cbc_dec_optin" "SAFESSL_WARN_CBC_PADDING_RISK" "\"$BIN\" --cbc-dec-optin \"$K32\" \"$IV16\" \"$CBC_CT5\"" "printf '%s\n' \"$PT5\""
+run_check "amber_aes256_cbc_dec_optin" "SAFRSSL_WARN_CBC_PADDING_RISK" "\"$BIN\" --cbc-dec-optin \"$K32\" \"$IV16\" \"$CBC_CT5\"" "printf '%s\n' \"$PT5\""
 
-echo "ALL_8_SAFESSL_SYMMETRIC_OPENSSL_411_ORACLE_CHECKS_PASSED"
+echo "ALL_8_SAFRSSL_SYMMETRIC_OPENSSL_411_ORACLE_CHECKS_PASSED"

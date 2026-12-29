@@ -1,11 +1,11 @@
 /*
- * SafeSSL curated OpenSSL 3.5+ C ABI header: evp.h (30-test_evp*)
- * License: Apache-2.0 (SAFESSL-ADL-03)
+ * SafrSSL curated OpenSSL 3.5+ C ABI header: evp.h (30-test_evp*)
+ * License: Apache-2.0 (SAFRSSL-ADL-03)
  * Tier Green PQ + safe classical symmetric/hash/MAC/KDF, Tier Amber opt-in,
- * Tier Red permanently excluded (SAFESSL-ADL-00, SAFESSL-ADL-01, SAFESSL-ADL-10).
+ * Tier Red permanently excluded (SAFRSSL-ADL-00, SAFRSSL-ADL-01, SAFRSSL-ADL-10).
  */
-#ifndef SAFESSL_OPENSSL_EVP_H
-#define SAFESSL_OPENSSL_EVP_H
+#ifndef SAFRSSL_OPENSSL_EVP_H
+#define SAFRSSL_OPENSSL_EVP_H
 
 #include <openssl/types.h>
 
@@ -155,4 +155,4 @@ int PEM_write_bio_PrivateKey(BIO *bp, const EVP_PKEY *x, const EVP_CIPHER *enc, 
 }
 #endif
 
-#endif /* SAFESSL_OPENSSL_EVP_H */
+#endif /* SAFRSSL_OPENSSL_EVP_H */

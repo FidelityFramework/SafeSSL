@@ -1,6 +1,6 @@
 #!/usr/bin/env perl
-# SafeSSL#60: Live Localhost TCP Perl TAP Suite Qualifying Upstream OpenSSL
-# TLSProxy Wire-Mutation Recipes Against Live OpenSSL 4.1.1 and `SafeSSL.Cli`:
+# SafrSSL#60: Live Localhost TCP Perl TAP Suite Qualifying Upstream OpenSSL
+# TLSProxy Wire-Mutation Recipes Against Live OpenSSL 4.1.1 and `SafrSSL.Cli`:
 #   - 70-test_tls13kexmodes.t (missing/empty/non-DHE/unknown psk_key_exchange_modes)
 #   - 70-test_tls13psk.t (pre_shared_key ordering, binder tamper, ticket replay)
 #   - 70-test_tls13alerts.t (unencrypted alerts after ServerHello)
@@ -17,14 +17,14 @@ use File::Temp qw(tempdir);
 use POSIX qw(:sys_wait_h);
 use Time::HiRes qw(usleep);
 
-my $safessl_bin = $ENV{SAFESSL_BIN} or die "SAFESSL_BIN env var is required\n";
+my $safrssl_bin = $ENV{SAFRSSL_BIN} or die "SAFRSSL_BIN env var is required\n";
 my $openssl_bin = $ENV{OPENSSL_BIN} or die "OPENSSL_BIN env var is required\n";
 my $proxy_bin   = $ENV{TLSPROXY_BIN} or die "TLSPROXY_BIN env var is required\n";
-my $ca_pem      = $ENV{SAFESSL_CA_PEM} or die "SAFESSL_CA_PEM env var is required\n";
-my $cert_pem    = $ENV{SAFESSL_CERT_PEM} or die "SAFESSL_CERT_PEM env var is required\n";
-my $key_pem     = $ENV{SAFESSL_KEY_PEM} or die "SAFESSL_KEY_PEM env var is required\n";
+my $ca_pem      = $ENV{SAFRSSL_CA_PEM} or die "SAFRSSL_CA_PEM env var is required\n";
+my $cert_pem    = $ENV{SAFRSSL_CERT_PEM} or die "SAFRSSL_CERT_PEM env var is required\n";
+my $key_pem     = $ENV{SAFRSSL_KEY_PEM} or die "SAFRSSL_KEY_PEM env var is required\n";
 
-my $tmpdir = tempdir("safessl-60-tlsproxy-XXXXXX", TMPDIR => 1, CLEANUP => 1);
+my $tmpdir = tempdir("safrssl-60-tlsproxy-XXXXXX", TMPDIR => 1, CLEANUP => 1);
 my %live_pids;
 
 END {
@@ -128,7 +128,7 @@ sub spawn_to_files {
     return $pid;
 }
 
-sub start_safessl_server {
+sub start_safrssl_server {
     my (%args) = @_;
     my $tag         = $args{tag};
     my $naccept     = defined($args{naccept}) ? $args{naccept} : 1;
@@ -139,12 +139,12 @@ sub start_safessl_server {
     my $srv_err = "$tmpdir/${tag}_srv.err";
 
     my @srv_cmd = (
-        $safessl_bin, 's_server',
+        $safrssl_bin, 's_server',
         '-accept', '127.0.0.1:0',
         '-cert', $cert_pem,
         '-key', $key_pem,
         '-keylogfile', $keylog,
-        '-reply', "SAFESSL_TLSPROXY_OK\n",
+        '-reply', "SAFRSSL_TLSPROXY_OK\n",
         '-naccept', "$naccept",
         '-timeout', '8000',
     );
@@ -164,7 +164,7 @@ sub start_safessl_server {
     };
 }
 
-sub run_proxy_safessl_case {
+sub run_proxy_safrssl_case {
     my (%args) = @_;
     my $tag         = $args{tag};
     my $mode        = $args{mode};
@@ -172,7 +172,7 @@ sub run_proxy_safessl_case {
     my $no_sni      = $args{no_servername} ? 1 : 0;
     my $verify_host = $args{verify_hostname};
 
-    my $srv = start_safessl_server(tag => $tag, naccept => 1, num_tickets => $num_tickets);
+    my $srv = start_safrssl_server(tag => $tag, naccept => 1, num_tickets => $num_tickets);
     my $prx_out = "$tmpdir/${tag}_prx.out";
     my $prx_err = "$tmpdir/${tag}_prx.err";
     my $cli_out = "$tmpdir/${tag}_cli.out";
@@ -185,9 +185,9 @@ sub run_proxy_safessl_case {
         unless defined $prx_port;
 
     my @cli_cmd = (
-        $safessl_bin, 's_client',
+        $safrssl_bin, 's_client',
         '-connect', "127.0.0.1:$prx_port",
-        ($no_sni ? ('-noservername') : ('-servername', 'safessl.local')),
+        ($no_sni ? ('-noservername') : ('-servername', 'safrssl.local')),
         '-CAfile', $ca_pem,
         '-send', "PING\n",
         '-timeout', '5000',
@@ -218,7 +218,7 @@ sub run_openssl_client {
     my @cmd = (
         $openssl_bin, 's_client',
         '-connect', "127.0.0.1:$port",
-        '-servername', 'safessl.local',
+        '-servername', 'safrssl.local',
         '-CAfile', $ca_pem,
         '-verify_return_error',
         '-groups', 'X25519MLKEM768',
@@ -235,7 +235,7 @@ sub run_openssl_client {
     };
 }
 
-# Helper: start safessl s_server (-naccept 2 -num_tickets 1), issue a real PQ session ticket
+# Helper: start safrssl s_server (-naccept 2 -num_tickets 1), issue a real PQ session ticket
 # via live OpenSSL 4.1.1 s_client -sess_out, then run a second OpenSSL 4.1.1 s_client -sess_in
 # connection through the TLSProxy in the requested mode. Returns structured result (never calls
 # die on missing ticket so mutants produce clean TAP assertion failures with exact plan integrity).
@@ -244,7 +244,7 @@ sub run_psk_mutation_case {
     my $sess_file = "$tmpdir/${tag}.sess";
     unlink($sess_file);
 
-    my $srv = start_safessl_server(tag => $tag, naccept => 2, num_tickets => 1);
+    my $srv = start_safrssl_server(tag => $tag, naccept => 2, num_tickets => 1);
     my $c1 = run_openssl_client("${tag}_c1", $srv->{port}, [ '-sess_out', $sess_file ]);
     my $has_sess = ($c1->{rc} == 0 && -s $sess_file) ? 1 : 0;
     if (!$has_sess) {
@@ -309,7 +309,7 @@ sub run_psk_mutation_case {
         $r->{prx_out} =~ /^PROXY_OK=1$/m &&
         $r->{srv_out} =~ /^SERVER PSK_RESUMED=false$/m &&
         $r->{srv_out} =~ /^SERVER PSK_RESUMED=true$/m &&
-        $r->{c2_out}  =~ /^SAFESSL_TLSPROXY_OK$/m
+        $r->{c2_out}  =~ /^SAFRSSL_TLSPROXY_OK$/m
     );
     ok($ok, "70-test_tls13kexmodes: positive PQ X25519MLKEM768 psk_dhe_ke ticket issuance and resumption")
         or diag("c1=$r->{c1_rc} has_sess=$r->{has_sess} c2=$r->{c2_rc} prx=$r->{prx_rc} srv=$r->{srv_rc}\nprx_out=$r->{prx_out}\nsrv_out=$r->{srv_out}\nsrv_err=$r->{srv_err}\nc2_err=$r->{c2_err}");
@@ -356,7 +356,7 @@ sub run_psk_mutation_case {
         $r->{prx_out} =~ /^PROXY_OK=1$/m &&
         $r->{srv_err} =~ /handshake rejected \(HS_ILLEGAL_PARAMETER, alert=47\)/
     );
-    ok($ok, "70-test_tls13kexmodes: NON_DHE_KEX_MODE_ONLY (psk_ke only strictly refused per SAFESSL-ADL-04 -> alert 47)")
+    ok($ok, "70-test_tls13kexmodes: NON_DHE_KEX_MODE_ONLY (psk_ke only strictly refused per SAFRSSL-ADL-04 -> alert 47)")
         or diag("c2=$r->{c2_rc} prx=$r->{prx_rc} srv=$r->{srv_rc}\nprx_out=$r->{prx_out}\nprx_err=$r->{prx_err}\nsrv_err=$r->{srv_err}");
 }
 {
@@ -409,10 +409,10 @@ sub run_psk_mutation_case {
         or diag("c2=$r->{c2_rc} prx=$r->{prx_rc} srv=$r->{srv_rc}\nprx_out=$r->{prx_out}\nprx_err=$r->{prx_err}\nsrv_err=$r->{srv_err}");
 }
 {
-    # Single-use ticket replay across 3 connections on one safessl s_server (-naccept 3 -num_tickets 1)
+    # Single-use ticket replay across 3 connections on one safrssl s_server (-naccept 3 -num_tickets 1)
     my $sess_file = "$tmpdir/psk_replay.sess";
     unlink($sess_file);
-    my $srv = start_safessl_server(tag => 'psk_replay', naccept => 3, num_tickets => 1);
+    my $srv = start_safrssl_server(tag => 'psk_replay', naccept => 3, num_tickets => 1);
     my $c1 = run_openssl_client('psk_replay_c1', $srv->{port}, [ '-sess_out', $sess_file ]);
     my $ok = 0;
     my ($c2_rc, $c3_rc, $prx_rc, $srv_rc) = (-1, -1, -1, -1);
@@ -459,7 +459,7 @@ sub run_psk_mutation_case {
 # 3. 70-test_tls13alerts.t (Tests 9..10)
 # =============================================================================
 {
-    my $r = run_proxy_safessl_case(tag => 'alert_unenc_from_cli', mode => 'alert_unenc_from_cli');
+    my $r = run_proxy_safrssl_case(tag => 'alert_unenc_from_cli', mode => 'alert_unenc_from_cli');
     my $ok = (
         $r->{cli_rc} == 1 &&
         $r->{prx_rc} == 0 &&
@@ -475,7 +475,7 @@ sub run_psk_mutation_case {
         or diag("cli=$r->{cli_rc} prx=$r->{prx_rc} srv=$r->{srv_rc}\nprx_out=$r->{prx_out}\ncli_err=$r->{cli_err}\nsrv_err=$r->{srv_err}");
 }
 {
-    my $r = run_proxy_safessl_case(tag => 'alert_unenc_to_cli', mode => 'alert_unenc_to_cli');
+    my $r = run_proxy_safrssl_case(tag => 'alert_unenc_to_cli', mode => 'alert_unenc_to_cli');
     my $ok = (
         $r->{cli_rc} == 1 &&
         $r->{prx_rc} == 0 &&
@@ -495,7 +495,7 @@ sub run_psk_mutation_case {
     # Unknown PSK identity fallback: ticket issued by server A, presented to fresh server B
     my $sess_a = "$tmpdir/pskext_a.sess";
     unlink($sess_a);
-    my $srv_a = start_safessl_server(tag => 'pskext_a', naccept => 1, num_tickets => 1);
+    my $srv_a = start_safrssl_server(tag => 'pskext_a', naccept => 1, num_tickets => 1);
     my $ca = run_openssl_client('pskext_ca', $srv_a->{port}, [ '-sess_out', $sess_a ]);
     my $srv_a_rc = reap_pid($srv_a->{pid}, 6000);
 
@@ -503,7 +503,7 @@ sub run_psk_mutation_case {
     my ($cb_rc, $prx_rc, $srv_b_rc) = (-1, -1, -1);
     my ($prx_txt, $srv_b_out, $cb_err) = ("", "", "");
     if ($ca->{rc} == 0 && -s $sess_a) {
-        my $srv_b = start_safessl_server(tag => 'pskext_b', naccept => 1, num_tickets => 1);
+        my $srv_b = start_safrssl_server(tag => 'pskext_b', naccept => 1, num_tickets => 1);
         my $prx_out = "$tmpdir/pskext_unk_prx.out";
         my $prx_err = "$tmpdir/pskext_unk_prx.err";
         my $prx_pid = spawn_to_files($prx_out, $prx_err, undef,
@@ -528,7 +528,7 @@ sub run_psk_mutation_case {
             $prx_txt =~ /^SH_HAS_PSK=0$/m &&
             $prx_txt =~ /^PROXY_OK=1$/m &&
             $srv_b_out =~ /^SERVER PSK_RESUMED=false$/m &&
-            $cb->{out} =~ /^SAFESSL_TLSPROXY_OK$/m
+            $cb->{out} =~ /^SAFRSSL_TLSPROXY_OK$/m
         );
     }
     ok($ok, "70-test_tlspskext: check_psk_in_ch/check_psk_in_sh unknown PSK identity falls back cleanly to PQ certificate auth")
@@ -550,7 +550,7 @@ sub run_psk_mutation_case {
         or diag("c2=$r->{c2_rc} prx=$r->{prx_rc} srv=$r->{srv_rc}\nprx_out=$r->{prx_out}\nsrv_err=$r->{srv_err}");
 }
 {
-    my $r = run_proxy_safessl_case(tag => 'pskext_unsolicited_sh', mode => 'pskext_unsolicited_sh');
+    my $r = run_proxy_safrssl_case(tag => 'pskext_unsolicited_sh', mode => 'pskext_unsolicited_sh');
     my $ok = (
         $r->{cli_rc} == 1 &&
         $r->{prx_rc} == 0 &&
@@ -563,7 +563,7 @@ sub run_psk_mutation_case {
         or diag("cli=$r->{cli_rc} prx=$r->{prx_rc} srv=$r->{srv_rc}\nprx_out=$r->{prx_out}\ncli_err=$r->{cli_err}");
 }
 {
-    my $r = run_proxy_safessl_case(tag => 'pskext_in_ee', mode => 'pskext_in_ee');
+    my $r = run_proxy_safrssl_case(tag => 'pskext_in_ee', mode => 'pskext_in_ee');
     my $ok = (
         $r->{cli_rc} == 1 &&
         $r->{prx_rc} == 0 &&
@@ -576,7 +576,7 @@ sub run_psk_mutation_case {
         or diag("cli=$r->{cli_rc} prx=$r->{prx_rc} srv=$r->{srv_rc}\nprx_out=$r->{prx_out}\ncli_err=$r->{cli_err}");
 }
 {
-    # SafeSSL#60 A5: malformed 4-byte ServerHello pre_shared_key on a real PSK-offering handshake -> RFC 8446 §6.2 decode_error (alert 50)
+    # SafrSSL#60 A5: malformed 4-byte ServerHello pre_shared_key on a real PSK-offering handshake -> RFC 8446 §6.2 decode_error (alert 50)
     my $r = run_psk_mutation_case('pskext_bad_sh_len', 'pskext_bad_sh_len');
     my $ok = (
         $r->{c1_rc} == 0 &&
@@ -599,7 +599,7 @@ sub run_psk_mutation_case {
 {
     # Positive control: OpenSSL 4.1.1 sends non-core extensions in ClientHello and completes PQ 1-RTT;
     # plus server accepts unassigned 0xFEFE extension in ClientHello without rejecting ClientHello.
-    my $srv1 = start_safessl_server(tag => 'ext_unk_ossl', naccept => 1);
+    my $srv1 = start_safrssl_server(tag => 'ext_unk_ossl', naccept => 1);
     my $p1_out = "$tmpdir/ext_unk_ossl_prx.out";
     my $p1_err = "$tmpdir/ext_unk_ossl_prx.err";
     my $p1_pid = spawn_to_files($p1_out, $p1_err, undef,
@@ -612,14 +612,14 @@ sub run_psk_mutation_case {
     my $s1_rc = reap_pid($srv1->{pid}, 6000);
     my $p1_txt = slurp_file($p1_out);
 
-    my $r2 = run_proxy_safessl_case(tag => 'ext_unknown_ch_srv', mode => 'ext_unknown_ch_srv');
+    my $r2 = run_proxy_safrssl_case(tag => 'ext_unknown_ch_srv', mode => 'ext_unknown_ch_srv');
     my $ok = (
         $co->{rc} == 0 &&
         $p1_rc == 0 &&
         $s1_rc == 0 &&
         $p1_txt =~ /^CH_HAS_NONCORE_EXT=1$/m &&
         $p1_txt =~ /^PROXY_OK=1$/m &&
-        $co->{out} =~ /^SAFESSL_TLSPROXY_OK$/m &&
+        $co->{out} =~ /^SAFRSSL_TLSPROXY_OK$/m &&
         $r2->{prx_rc} == 0 &&
         $r2->{cli_rc} == 1 &&
         $r2->{srv_rc} == 1 &&
@@ -630,7 +630,7 @@ sub run_psk_mutation_case {
         or diag("co=$co->{rc} p1=$p1_rc s1=$s1_rc p1_out=$p1_txt\nr2_cli=$r2->{cli_rc} r2_prx=$r2->{prx_rc} r2_srv=$r2->{srv_rc} r2_out=$r2->{prx_out}");
 }
 {
-    my $r = run_proxy_safessl_case(tag => 'ext_dup_ch', mode => 'ext_dup_ch');
+    my $r = run_proxy_safrssl_case(tag => 'ext_dup_ch', mode => 'ext_dup_ch');
     my $ok = (
         $r->{cli_rc} == 1 &&
         $r->{prx_rc} == 0 &&
@@ -643,7 +643,7 @@ sub run_psk_mutation_case {
         or diag("cli=$r->{cli_rc} prx=$r->{prx_rc} srv=$r->{srv_rc}\nprx_out=$r->{prx_out}\nsrv_err=$r->{srv_err}");
 }
 {
-    my $r = run_proxy_safessl_case(tag => 'ext_dup_sh', mode => 'ext_dup_sh');
+    my $r = run_proxy_safrssl_case(tag => 'ext_dup_sh', mode => 'ext_dup_sh');
     my $ok = (
         $r->{cli_rc} == 1 &&
         $r->{prx_rc} == 0 &&
@@ -656,7 +656,7 @@ sub run_psk_mutation_case {
         or diag("cli=$r->{cli_rc} prx=$r->{prx_rc} srv=$r->{srv_rc}\nprx_out=$r->{prx_out}\ncli_err=$r->{cli_err}");
 }
 {
-    my $r = run_proxy_safessl_case(tag => 'ext_unsolicited_sh', mode => 'ext_unsolicited_sh');
+    my $r = run_proxy_safrssl_case(tag => 'ext_unsolicited_sh', mode => 'ext_unsolicited_sh');
     my $ok = (
         $r->{cli_rc} == 1 &&
         $r->{prx_rc} == 0 &&
@@ -669,7 +669,7 @@ sub run_psk_mutation_case {
         or diag("cli=$r->{cli_rc} prx=$r->{prx_rc} srv=$r->{srv_rc}\nprx_out=$r->{prx_out}\ncli_err=$r->{cli_err}");
 }
 {
-    my $r = run_proxy_safessl_case(tag => 'ext_unsolicited_ee_unknown', mode => 'ext_unsolicited_ee_unknown');
+    my $r = run_proxy_safrssl_case(tag => 'ext_unsolicited_ee_unknown', mode => 'ext_unsolicited_ee_unknown');
     my $ok = (
         $r->{cli_rc} == 1 &&
         $r->{prx_rc} == 0 &&
@@ -682,7 +682,7 @@ sub run_psk_mutation_case {
         or diag("cli=$r->{cli_rc} prx=$r->{prx_rc} srv=$r->{srv_rc}\nprx_out=$r->{prx_out}\ncli_err=$r->{cli_err}");
 }
 {
-    my $r = run_proxy_safessl_case(tag => 'ext_unsolicited_ee_alpn', mode => 'ext_unsolicited_ee_alpn');
+    my $r = run_proxy_safrssl_case(tag => 'ext_unsolicited_ee_alpn', mode => 'ext_unsolicited_ee_alpn');
     my $ok = (
         $r->{cli_rc} == 1 &&
         $r->{prx_rc} == 0 &&
@@ -695,8 +695,8 @@ sub run_psk_mutation_case {
         or diag("cli=$r->{cli_rc} prx=$r->{prx_rc} srv=$r->{srv_rc}\nprx_out=$r->{prx_out}\ncli_err=$r->{cli_err}");
 }
 {
-    # SafeSSL#60 B3: exact live UNSOLICITED_SERVER_NAME_TLS13 control (s_client -noservername -verify_hostname safessl.local + server_name 0x0000 in EE -> alert 110)
-    my $r = run_proxy_safessl_case(tag => 'ext_unsolicited_ee_sni', mode => 'ext_unsolicited_ee_sni', no_servername => 1, verify_hostname => 'safessl.local');
+    # SafrSSL#60 B3: exact live UNSOLICITED_SERVER_NAME_TLS13 control (s_client -noservername -verify_hostname safrssl.local + server_name 0x0000 in EE -> alert 110)
+    my $r = run_proxy_safrssl_case(tag => 'ext_unsolicited_ee_sni', mode => 'ext_unsolicited_ee_sni', no_servername => 1, verify_hostname => 'safrssl.local');
     my $ok = (
         $r->{cli_rc} == 1 &&
         $r->{prx_rc} == 0 &&
@@ -725,22 +725,22 @@ sub run_cli_expect_fail {
 
 {
     my ($ok, $d) = run_cli_expect_fail('nt_missing', qr/s_server: -num_tickets requires a count between 0 and 8/,
-        $safessl_bin, 's_server', '-accept', '127.0.0.1:0', '-cert', $cert_pem, '-key', $key_pem, '-num_tickets');
+        $safrssl_bin, 's_server', '-accept', '127.0.0.1:0', '-cert', $cert_pem, '-key', $key_pem, '-num_tickets');
     ok($ok, "Negative CLI: s_server rejects missing -num_tickets argument") or diag($d);
 }
 {
     my ($ok, $d) = run_cli_expect_fail('nt_high', qr/s_server: -num_tickets must be between 0 and 8/,
-        $safessl_bin, 's_server', '-accept', '127.0.0.1:0', '-cert', $cert_pem, '-key', $key_pem, '-num_tickets', '9');
+        $safrssl_bin, 's_server', '-accept', '127.0.0.1:0', '-cert', $cert_pem, '-key', $key_pem, '-num_tickets', '9');
     ok($ok, "Negative CLI: s_server rejects -num_tickets 9 (> 8)") or diag($d);
 }
 {
-    my ($ok, $d) = run_cli_expect_fail('nt_neg', qr/^safessl s_server: Invalid non-negative integer '-1'$/m,
-        $safessl_bin, 's_server', '-accept', '127.0.0.1:0', '-cert', $cert_pem, '-key', $key_pem, '-num_tickets', '-1');
+    my ($ok, $d) = run_cli_expect_fail('nt_neg', qr/^safrssl s_server: Invalid non-negative integer '-1'$/m,
+        $safrssl_bin, 's_server', '-accept', '127.0.0.1:0', '-cert', $cert_pem, '-key', $key_pem, '-num_tickets', '-1');
     ok($ok, "Negative CLI: s_server rejects -num_tickets -1 with exact Invalid non-negative integer diagnostic") or diag($d);
 }
 {
     # Positive boundary control: explicit -num_tickets 0 emits 0 NewSessionTicket records
-    my $r = run_proxy_safessl_case(tag => 'nt_zero_pos', mode => 'nst_count_check', num_tickets => 0);
+    my $r = run_proxy_safrssl_case(tag => 'nt_zero_pos', mode => 'nst_count_check', num_tickets => 0);
     my $ok = (
         $r->{cli_rc} == 0 &&
         $r->{prx_rc} == 0 &&
@@ -749,14 +749,14 @@ sub run_cli_expect_fail {
         $r->{prx_out} =~ /^NST_DISTINCT_NONCES=0$/m &&
         $r->{prx_out} =~ /^NST_BAD_NONCE_SHAPE=0$/m &&
         $r->{prx_out} =~ /^PROXY_OK=1$/m &&
-        $r->{cli_out} =~ /^SAFESSL_TLSPROXY_OK$/m
+        $r->{cli_out} =~ /^SAFRSSL_TLSPROXY_OK$/m
     );
     ok($ok, "Positive CLI boundary: explicit -num_tickets 0 emits 0 NewSessionTicket records")
         or diag("cli=$r->{cli_rc} prx=$r->{prx_rc} srv=$r->{srv_rc}\nprx_out=$r->{prx_out}\nsrv_err=$r->{srv_err}\ncli_err=$r->{cli_err}");
 }
 {
     # Positive boundary control: explicit -num_tickets 8 emits 8 distinct NewSessionTicket records with 8 unique nonces
-    my $r = run_proxy_safessl_case(tag => 'nt_eight_pos', mode => 'nst_count_check', num_tickets => 8);
+    my $r = run_proxy_safrssl_case(tag => 'nt_eight_pos', mode => 'nst_count_check', num_tickets => 8);
     my $age_lines = () = ($r->{prx_out} =~ /^NST_AGE_ADD\[[0-7]\]=[0-9a-f]{8}$/mg);
     my $ok = (
         $r->{cli_rc} == 0 &&
@@ -767,13 +767,13 @@ sub run_cli_expect_fail {
         $r->{prx_out} =~ /^NST_BAD_NONCE_SHAPE=0$/m &&
         $age_lines == 8 &&
         $r->{prx_out} =~ /^PROXY_OK=1$/m &&
-        $r->{cli_out} =~ /^SAFESSL_TLSPROXY_OK$/m
+        $r->{cli_out} =~ /^SAFRSSL_TLSPROXY_OK$/m
     );
     ok($ok, "Positive CLI boundary: explicit -num_tickets 8 emits 8 NewSessionTicket records with 8 distinct nonces and 32-bit ticket_age_add")
         or diag("cli=$r->{cli_rc} prx=$r->{prx_rc} srv=$r->{srv_rc} age_lines=$age_lines\nprx_out=$r->{prx_out}\nsrv_err=$r->{srv_err}\ncli_err=$r->{cli_err}");
 }
 {
-    # SafeSSL#60 A2: live timeout control (both sleeping child and SIGTERM-catching child exiting 1 return -255, never 1)
+    # SafrSSL#60 A2: live timeout control (both sleeping child and SIGTERM-catching child exiting 1 return -255, never 1)
     my $sigsegv = decode_wait_status(11);
     my $sigabrt = decode_wait_status(6);
     my $ok0     = decode_wait_status(0);
@@ -787,14 +787,14 @@ sub run_cli_expect_fail {
         or diag("sigsegv=$sigsegv sigabrt=$sigabrt ok0=$ok0 ok1=$ok1 t1_rc=$t1_rc t2_rc=$t2_rc");
 }
 {
-    # SafeSSL#60 B3: conflicting -noservername + -servername fails closed
-    my ($ok, $d) = run_cli_expect_fail('nosni_conflict', qr/^safessl s_client: -noservername cannot be combined with -servername$/m,
-        $safessl_bin, 's_client', '-connect', '127.0.0.1:4433', '-noservername', '-servername', 'safessl.local');
+    # SafrSSL#60 B3: conflicting -noservername + -servername fails closed
+    my ($ok, $d) = run_cli_expect_fail('nosni_conflict', qr/^safrssl s_client: -noservername cannot be combined with -servername$/m,
+        $safrssl_bin, 's_client', '-connect', '127.0.0.1:4433', '-noservername', '-servername', 'safrssl.local');
     ok($ok, "Negative CLI: s_client rejects conflicting -noservername and -servername flags") or diag($d);
 }
 {
-    # SafeSSL#60 B3: -noservername suppresses wire SNI while preserving strict peer-certificate hostname verification
-    my $r = run_proxy_safessl_case(tag => 'nosni_wrong_host', mode => 'healthy', no_servername => 1, verify_hostname => 'wrong.example');
+    # SafrSSL#60 B3: -noservername suppresses wire SNI while preserving strict peer-certificate hostname verification
+    my $r = run_proxy_safrssl_case(tag => 'nosni_wrong_host', mode => 'healthy', no_servername => 1, verify_hostname => 'wrong.example');
     my $ok = (
         $r->{cli_rc} == 1 &&
         $r->{prx_rc} == 0 &&
@@ -807,8 +807,8 @@ sub run_cli_expect_fail {
         or diag("cli=$r->{cli_rc} prx=$r->{prx_rc} srv=$r->{srv_rc}\nprx_out=$r->{prx_out}\ncli_err=$r->{cli_err}\nsrv_err=$r->{srv_err}");
 }
 {
-    # SafeSSL#60 A-C3-1: discriminating positive control for -noservername -verify_hostname safessl.local (suppresses wire SNI while authenticating safessl.local cert & exchanging app data)
-    my $r = run_proxy_safessl_case(tag => 'nosni_good_host', mode => 'psk_inspect', no_servername => 1, verify_hostname => 'safessl.local');
+    # SafrSSL#60 A-C3-1: discriminating positive control for -noservername -verify_hostname safrssl.local (suppresses wire SNI while authenticating safrssl.local cert & exchanging app data)
+    my $r = run_proxy_safrssl_case(tag => 'nosni_good_host', mode => 'psk_inspect', no_servername => 1, verify_hostname => 'safrssl.local');
     my $ok = (
         $r->{cli_rc} == 0 &&
         $r->{prx_rc} == 0 &&
@@ -816,8 +816,8 @@ sub run_cli_expect_fail {
         $r->{prx_out} =~ /^CH_HAS_SNI=0$/m &&
         $r->{prx_out} =~ /^PROXY_OK=1$/m &&
         $r->{cli_out} =~ /Peer certificate verified: true/ &&
-        $r->{cli_out} =~ /^SAFESSL_TLSPROXY_OK$/m
+        $r->{cli_out} =~ /^SAFRSSL_TLSPROXY_OK$/m
     );
-    ok($ok, "Positive A-C3-1: s_client -noservername -verify_hostname safessl.local suppresses wire SNI (CH_HAS_SNI=0) and completes authenticated app-data exchange")
+    ok($ok, "Positive A-C3-1: s_client -noservername -verify_hostname safrssl.local suppresses wire SNI (CH_HAS_SNI=0) and completes authenticated app-data exchange")
         or diag("cli=$r->{cli_rc} prx=$r->{prx_rc} srv=$r->{srv_rc}\nprx_out=$r->{prx_out}\ncli_out=$r->{cli_out}\ncli_err=$r->{cli_err}\nsrv_err=$r->{srv_err}");
 }

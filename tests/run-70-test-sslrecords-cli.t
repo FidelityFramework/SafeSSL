@@ -1,11 +1,11 @@
 #!/usr/bin/env perl
-# SafeSSL#38 (SAFESSL-ADL-18): Live Localhost TCP Perl TAP Suite Qualifying
+# SafrSSL#38 (SAFRSSL-ADL-18): Live Localhost TCP Perl TAP Suite Qualifying
 # Upstream OpenSSL test/recipes/70-test_sslrecords.t (Tests 1..17) Against
-# `safessl s_client` and `safessl s_server`.
+# `safrssl s_client` and `safrssl s_server`.
 #
 # - Tests 1..7 and 17 exercise TLS 1.1 / TLS 1.2 / DTLS 1.x and are explicitly
-#   SKIPped under SAFESSL-ADL-04 (Tier Red legacy protocols permanently excluded).
-# - Tests 8..16 execute live over localhost TCP against SafeSSL.Cli using real
+#   SKIPped under SAFRSSL-ADL-04 (Tier Red legacy protocols permanently excluded).
+# - Tests 8..16 execute live over localhost TCP against SafrSSL.Cli using real
 #   PQ groups (X25519MLKEM768 and HRR MLKEM768) and real TLS_AES_256_GCM_SHA384
 #   AEAD via OpenSSL 4.1.1 libcrypto (`tests/tlsproxy_aead_mitm.c`, zero null
 #   cipher downgrade).
@@ -17,13 +17,13 @@ use File::Temp qw(tempdir);
 use POSIX qw(:sys_wait_h);
 use Time::HiRes qw(usleep);
 
-my $safessl_bin = $ENV{SAFESSL_BIN} or die "SAFESSL_BIN env var is required\n";
+my $safrssl_bin = $ENV{SAFRSSL_BIN} or die "SAFRSSL_BIN env var is required\n";
 my $proxy_bin   = $ENV{TLSPROXY_BIN} or die "TLSPROXY_BIN env var is required\n";
-my $ca_pem      = $ENV{SAFESSL_CA_PEM} or die "SAFESSL_CA_PEM env var is required\n";
-my $cert_pem    = $ENV{SAFESSL_CERT_PEM} or die "SAFESSL_CERT_PEM env var is required\n";
-my $key_pem     = $ENV{SAFESSL_KEY_PEM} or die "SAFESSL_KEY_PEM env var is required\n";
+my $ca_pem      = $ENV{SAFRSSL_CA_PEM} or die "SAFRSSL_CA_PEM env var is required\n";
+my $cert_pem    = $ENV{SAFRSSL_CERT_PEM} or die "SAFRSSL_CERT_PEM env var is required\n";
+my $key_pem     = $ENV{SAFRSSL_KEY_PEM} or die "SAFRSSL_KEY_PEM env var is required\n";
 
-my $tmpdir = tempdir("safessl-70-sslrecords-XXXXXX", TMPDIR => 1, CLEANUP => 1);
+my $tmpdir = tempdir("safrssl-70-sslrecords-XXXXXX", TMPDIR => 1, CLEANUP => 1);
 my @live_pids;
 my @locked_dirs;
 
@@ -139,12 +139,12 @@ sub run_proxy_case {
     unlink($keylog) if !defined($srv_keylog);
 
     my @srv_cmd = (
-        $safessl_bin, 's_server',
+        $safrssl_bin, 's_server',
         '-accept', '127.0.0.1:0',
         '-cert', $cert_pem,
         '-key', $key_pem,
         '-keylogfile', $keylog,
-        '-reply', "SAFESSL_TLSPROXY_OK\n",
+        '-reply', "SAFRSSL_TLSPROXY_OK\n",
         '-naccept', "$srv_naccept",
         '-timeout', '8000',
     );
@@ -163,9 +163,9 @@ sub run_proxy_case {
         unless defined $prx_port;
 
     my @cli_cmd = (
-        $safessl_bin, 's_client',
+        $safrssl_bin, 's_client',
         '-connect', "127.0.0.1:$prx_port",
-        '-servername', 'safessl.local',
+        '-servername', 'safrssl.local',
         '-CAfile', $ca_pem,
         '-send', "PING\n",
         '-timeout', '5000',
@@ -193,7 +193,7 @@ sub run_proxy_case {
 
 # Upstream 70-test_sslrecords.t Tests 1..7 (TLS 1.1 / TLS 1.2 / DTLS 1.x)
 SKIP: {
-    skip "SAFESSL-ADL-04 permanently excludes SSLv3/TLS 1.1/TLS 1.2/DTLS 1.x (Tier Red)", 7;
+    skip "SAFRSSL-ADL-04 permanently excludes SSLv3/TLS 1.1/TLS 1.2/DTLS 1.x (Tier Red)", 7;
     ok(1, "Test 1: Empty records in TLSv1.2");
     ok(1, "Test 2: Empty records in TLSv1.1");
     ok(1, "Test 3: Fragmented alerts in TLSv1.2");
@@ -223,7 +223,7 @@ SKIP: {
         $r->{cli_out} =~ /CONNECTION ESTABLISHED/ &&
         $r->{cli_out} =~ /Ciphersuite: TLS_AES_256_GCM_SHA384/ &&
         $r->{cli_out} =~ /Peer key exchange group: X25519MLKEM768/ &&
-        $r->{cli_out} =~ /^SAFESSL_TLSPROXY_OK$/m
+        $r->{cli_out} =~ /^SAFRSSL_TLSPROXY_OK$/m
     );
     ok($ok_healthy, "Control: Healthy live TCP PQ TLS 1.3 (X25519MLKEM768 + TLS_AES_256_GCM_SHA384)")
         or diag("cli_rc=$r->{cli_rc} prx_rc=$r->{prx_rc} srv_rc=$r->{srv_rc}\ncli_out=$r->{cli_out}\ncli_err=$r->{cli_err}\nprx_out=$r->{prx_out}\nprx_err=$r->{prx_err}\nsrv_err=$r->{srv_err}");
@@ -365,7 +365,7 @@ SKIP: {
         $r->{prx_out} =~ /PROXY_OK=1/ &&
         $r->{prx_out} =~ /SERVER_APP_REKEYED=1/ &&
         $r->{cli_out} =~ /Peer key exchange group: X25519MLKEM768/ &&
-        $r->{cli_out} =~ /^SAFESSL_TLSPROXY_OK$/m
+        $r->{cli_out} =~ /^SAFRSSL_TLSPROXY_OK$/m
     );
     ok($ok15, "Test 15: No data between fragmented KeyUpdate in TLS 1.3 (rekey + gen-1 app data OK)")
         or diag("cli_rc=$r->{cli_rc} prx_rc=$r->{prx_rc} srv_rc=$r->{srv_rc}\ncli_out=$r->{cli_out}\ncli_err=$r->{cli_err}\nprx_out=$r->{prx_out}\nprx_err=$r->{prx_err}\nsrv_err=$r->{srv_err}");
@@ -385,7 +385,7 @@ SKIP: {
         $r->{prx_out} =~ /HRR_OBSERVED=1/ &&
         $r->{prx_out} =~ /SH_AFTER_HRR_REWRITTEN=0x0301/ &&
         $r->{cli_out} =~ /Peer key exchange group: MLKEM768/ &&
-        $r->{cli_out} =~ /^SAFESSL_TLSPROXY_OK$/m &&
+        $r->{cli_out} =~ /^SAFRSSL_TLSPROXY_OK$/m &&
         $srv_kl16_txt eq $cli_kl16_txt &&
         $srv_kl16_txt =~ /^SERVER_TRAFFIC_SECRET_0 [0-9a-f]{64} [0-9a-f]{96}$/m
     );
@@ -395,7 +395,7 @@ SKIP: {
 
 # Upstream 70-test_sslrecords.t Test 17 (DTLS 1.2)
 SKIP: {
-    skip "SAFESSL-ADL-04 permanently excludes DTLS 1.2 (Tier Red)", 1;
+    skip "SAFRSSL-ADL-04 permanently excludes DTLS 1.2 (Tier Red)", 1;
     ok(1, "Test 17: Empty app data in DTLS");
 }
 
@@ -413,32 +413,32 @@ sub run_cli_expect_fail {
 
 {
     my ($ok, $d) = run_cli_expect_fail('cli_dash', qr/s_client: -keylogfile requires a non-empty file path/,
-        $safessl_bin, 's_client', '-connect', '127.0.0.1:4433', '-keylogfile', '-');
+        $safrssl_bin, 's_client', '-connect', '127.0.0.1:4433', '-keylogfile', '-');
     ok($ok, "Negative CLI: s_client rejects -keylogfile -") or diag($d);
 }
 {
     my ($ok, $d) = run_cli_expect_fail('cli_empty', qr/s_client: -keylogfile requires a non-empty file path/,
-        $safessl_bin, 's_client', '-connect', '127.0.0.1:4433', '-keylogfile', '');
+        $safrssl_bin, 's_client', '-connect', '127.0.0.1:4433', '-keylogfile', '');
     ok($ok, "Negative CLI: s_client rejects -keylogfile ''") or diag($d);
 }
 {
     my ($ok, $d) = run_cli_expect_fail('cli_missing', qr/s_client: -keylogfile requires a file path/,
-        $safessl_bin, 's_client', '-connect', '127.0.0.1:4433', '-keylogfile');
+        $safrssl_bin, 's_client', '-connect', '127.0.0.1:4433', '-keylogfile');
     ok($ok, "Negative CLI: s_client rejects missing -keylogfile arg") or diag($d);
 }
 {
     my ($ok, $d) = run_cli_expect_fail('srv_dash', qr/s_server: -keylogfile requires a non-empty file path/,
-        $safessl_bin, 's_server', '-accept', '127.0.0.1:0', '-timeout', '200', '-cert', $cert_pem, '-key', $key_pem, '-keylogfile', '-');
+        $safrssl_bin, 's_server', '-accept', '127.0.0.1:0', '-timeout', '200', '-cert', $cert_pem, '-key', $key_pem, '-keylogfile', '-');
     ok($ok, "Negative CLI: s_server rejects -keylogfile -") or diag($d);
 }
 {
     my ($ok, $d) = run_cli_expect_fail('srv_empty', qr/s_server: -keylogfile requires a non-empty file path/,
-        $safessl_bin, 's_server', '-accept', '127.0.0.1:0', '-timeout', '200', '-cert', $cert_pem, '-key', $key_pem, '-keylogfile', '');
+        $safrssl_bin, 's_server', '-accept', '127.0.0.1:0', '-timeout', '200', '-cert', $cert_pem, '-key', $key_pem, '-keylogfile', '');
     ok($ok, "Negative CLI: s_server rejects -keylogfile ''") or diag($d);
 }
 {
     my ($ok, $d) = run_cli_expect_fail('srv_missing', qr/s_server: -keylogfile requires a file path/,
-        $safessl_bin, 's_server', '-accept', '127.0.0.1:0', '-timeout', '200', '-cert', $cert_pem, '-key', $key_pem, '-keylogfile');
+        $safrssl_bin, 's_server', '-accept', '127.0.0.1:0', '-timeout', '200', '-cert', $cert_pem, '-key', $key_pem, '-keylogfile');
     ok($ok, "Negative CLI: s_server rejects missing -keylogfile arg") or diag($d);
 }
 {
@@ -476,12 +476,12 @@ sub run_cli_expect_fail {
     my $srv_out = "$tmpdir/neg_srv_n2_srv.out";
     my $srv_err = "$tmpdir/neg_srv_n2_srv.err";
     my $srv_pid = spawn_to_files($srv_out, $srv_err,
-        $safessl_bin, 's_server',
+        $safrssl_bin, 's_server',
         '-accept', '127.0.0.1:0',
         '-cert', $cert_pem,
         '-key', $key_pem,
         '-keylogfile', $bad_srv_kl2,
-        '-reply', "SAFESSL_TLSPROXY_OK\n",
+        '-reply', "SAFRSSL_TLSPROXY_OK\n",
         '-naccept', '2',
         '-timeout', '2000',
     );
@@ -489,8 +489,8 @@ sub run_cli_expect_fail {
     die "[neg_srv_write_n2] s_server did not emit ACCEPT port" unless defined $srv_port;
 
     my $c1_pid = spawn_to_files("$tmpdir/neg_srv_n2_c1.out", "$tmpdir/neg_srv_n2_c1.err",
-        $safessl_bin, 's_client', '-connect', "127.0.0.1:$srv_port",
-        '-servername', 'safessl.local', '-CAfile', $ca_pem, '-send', "PING\n", '-timeout', '2000');
+        $safrssl_bin, 's_client', '-connect', "127.0.0.1:$srv_port",
+        '-servername', 'safrssl.local', '-CAfile', $ca_pem, '-send', "PING\n", '-timeout', '2000');
     my $c1_rc = reap_pid($c1_pid, 4000);
 
     # Give s_server a brief moment to exit cleanly if finalRc was propagated; if still alive, send client #2
@@ -506,8 +506,8 @@ sub run_cli_expect_fail {
     my $c2_rc = -1;
     if (!defined $srv_rc) {
         my $c2_pid = spawn_to_files("$tmpdir/neg_srv_n2_c2.out", "$tmpdir/neg_srv_n2_c2.err",
-            $safessl_bin, 's_client', '-connect', "127.0.0.1:$srv_port",
-            '-servername', 'safessl.local', '-CAfile', $ca_pem, '-send', "PING\n", '-timeout', '2000');
+            $safrssl_bin, 's_client', '-connect', "127.0.0.1:$srv_port",
+            '-servername', 'safrssl.local', '-CAfile', $ca_pem, '-send', "PING\n", '-timeout', '2000');
         $c2_rc = reap_pid($c2_pid, 4000);
         $srv_rc = reap_pid($srv_pid, 4000);
     }
@@ -564,12 +564,12 @@ sub run_cli_expect_fail {
     my $c1_err  = "$tmpdir/neg_srv_app_c1.err";
 
     my $srv_pid = spawn_to_files($srv_out, $srv_err,
-        $safessl_bin, 's_server',
+        $safrssl_bin, 's_server',
         '-accept', '127.0.0.1:0',
         '-cert', $cert_pem,
         '-key', $key_pem,
         '-keylogfile', $srv_app_kl,
-        '-reply', "SAFESSL_TLSPROXY_OK\n",
+        '-reply', "SAFRSSL_TLSPROXY_OK\n",
         '-naccept', '2',
         '-timeout', '2000',
     );
@@ -582,8 +582,8 @@ sub run_cli_expect_fail {
     die "[neg_srv_app_write] proxy did not emit LISTEN_PORT" unless defined $prx_port;
 
     my $c1_pid = spawn_to_files($c1_out, $c1_err,
-        $safessl_bin, 's_client', '-connect', "127.0.0.1:$prx_port",
-        '-servername', 'safessl.local', '-CAfile', $ca_pem, '-send', "PING\n", '-timeout', '3000');
+        $safrssl_bin, 's_client', '-connect', "127.0.0.1:$prx_port",
+        '-servername', 'safrssl.local', '-CAfile', $ca_pem, '-send', "PING\n", '-timeout', '3000');
     my $c1_rc  = reap_pid($c1_pid, 6000);
     my $prx_rc = reap_pid($prx_pid, 5000);
 
@@ -600,8 +600,8 @@ sub run_cli_expect_fail {
     if (!defined $srv_rc) {
         chmod(0700, $srv_app_dir);
         my $c2_pid = spawn_to_files("$tmpdir/neg_srv_app_c2.out", "$tmpdir/neg_srv_app_c2.err",
-            $safessl_bin, 's_client', '-connect', "127.0.0.1:$srv_port",
-            '-servername', 'safessl.local', '-CAfile', $ca_pem, '-send', "PING\n", '-timeout', '2000');
+            $safrssl_bin, 's_client', '-connect', "127.0.0.1:$srv_port",
+            '-servername', 'safrssl.local', '-CAfile', $ca_pem, '-send', "PING\n", '-timeout', '2000');
         $c2_rc = reap_pid($c2_pid, 4000);
         $srv_rc = reap_pid($srv_pid, 4000);
     }
@@ -619,7 +619,7 @@ sub run_cli_expect_fail {
         $prx_txt =~ /PROXY_OK=1/ &&
         $srv_etxt =~ /s_server: Cannot create output file/ &&
         $c1_etxt =~ /unexpected unauthenticated TCP EOF before close_notify/ &&
-        $c1_txt !~ /^SAFESSL_TLSPROXY_OK$/m
+        $c1_txt !~ /^SAFRSSL_TLSPROXY_OK$/m
     );
     ok($ok_sa, "Negative CLI: s_server (-naccept 2) fails closed at app epoch (exit 1) when second -keylogfile flush fails")
         or diag("srv_rc=$srv_rc prx_rc=$prx_rc c1_rc=$c1_rc c2_rc=$c2_rc\nprx_out=$prx_txt\nsrv_err=$srv_etxt");
@@ -636,7 +636,7 @@ sub run_cli_expect_fail {
         $r->{prx_out} =~ /CLIENT_KEYUPDATE_REPLY=1/ &&
         $r->{prx_out} =~ /CLIENT_GEN1_CLOSE_NOTIFY=1/ &&
         $r->{cli_out} =~ /Peer key exchange group: X25519MLKEM768/ &&
-        $r->{cli_out} =~ /^SAFESSL_TLSPROXY_OK$/m
+        $r->{cli_out} =~ /^SAFRSSL_TLSPROXY_OK$/m
     );
     ok($ok_req, "Control: s_client post-handshake KeyUpdate(update_requested=1) transmits gen-0 reply and gen-1 close_notify")
         or diag("cli_rc=$r->{cli_rc} prx_rc=$r->{prx_rc} srv_rc=$r->{srv_rc}\ncli_out=$r->{cli_out}\ncli_err=$r->{cli_err}\nprx_out=$r->{prx_out}\nprx_err=$r->{prx_err}\nsrv_err=$r->{srv_err}");
@@ -650,12 +650,12 @@ sub run_cli_expect_fail {
     my $srv_err   = "$tmpdir/n2_iso_srv.err";
 
     my $srv_pid = spawn_to_files($srv_out, $srv_err,
-        $safessl_bin, 's_server',
+        $safrssl_bin, 's_server',
         '-accept', '127.0.0.1:0',
         '-cert', $cert_pem,
         '-key', $key_pem,
         '-keylogfile', $srv_n2_kl,
-        '-reply', "SAFESSL_TLSPROXY_OK\n",
+        '-reply', "SAFRSSL_TLSPROXY_OK\n",
         '-naccept', '2',
         '-timeout', '5000',
     );
@@ -663,14 +663,14 @@ sub run_cli_expect_fail {
     die "[n2_iso] s_server did not emit ACCEPT port" unless defined $srv_port;
 
     my $c1_pid = spawn_to_files("$tmpdir/n2_iso_c1.out", "$tmpdir/n2_iso_c1.err",
-        $safessl_bin, 's_client', '-connect', "127.0.0.1:$srv_port",
-        '-servername', 'safessl.local', '-CAfile', $ca_pem,
+        $safrssl_bin, 's_client', '-connect', "127.0.0.1:$srv_port",
+        '-servername', 'safrssl.local', '-CAfile', $ca_pem,
         '-keylogfile', $c1_n2_kl, '-send', "PING1\n", '-timeout', '4000');
     my $c1_rc = reap_pid($c1_pid, 6000);
 
     my $c2_pid = spawn_to_files("$tmpdir/n2_iso_c2.out", "$tmpdir/n2_iso_c2.err",
-        $safessl_bin, 's_client', '-connect', "127.0.0.1:$srv_port",
-        '-servername', 'safessl.local', '-CAfile', $ca_pem,
+        $safrssl_bin, 's_client', '-connect', "127.0.0.1:$srv_port",
+        '-servername', 'safrssl.local', '-CAfile', $ca_pem,
         '-keylogfile', $c2_n2_kl, '-send', "PING2\n", '-timeout', '4000');
     my $c2_rc  = reap_pid($c2_pid, 6000);
     my $srv_rc = reap_pid($srv_pid, 6000);
@@ -709,7 +709,7 @@ sub run_cli_expect_fail {
         or diag("sigsegv_rc=$sigsegv_rc ok_exit0=$ok_exit0 ok_exit1=$ok_exit1");
 }
 {
-    # Control: pending encrypted KeyUpdate handshake fragment across a complete TLS 1.3 record stalls until idle timeout -> s_client fails closed without close_notify (SafeSSL#40)
+    # Control: pending encrypted KeyUpdate handshake fragment across a complete TLS 1.3 record stalls until idle timeout -> s_client fails closed without close_notify (SafrSSL#40)
     my $r = run_proxy_case(tag => 'test15_stall', mode => 'test15_stall');
     my $ok_stall = (
         $r->{cli_rc} == 1 &&
@@ -749,7 +749,7 @@ sub run_cli_expect_fail {
         or diag("cli_rc=$r->{cli_rc} prx_rc=$r->{prx_rc} srv_rc=$r->{srv_rc}\ncli_err=$r->{cli_err}\nprx_out=$r->{prx_out}\nprx_err=$r->{prx_err}\nsrv_err=$r->{srv_err}");
 }
 {
-    # Control: server-side pending encrypted KeyUpdate handshake fragment across a complete TLS 1.3 record stalls until idle timeout -> s_server fails closed without close_notify (SafeSSL#53)
+    # Control: server-side pending encrypted KeyUpdate handshake fragment across a complete TLS 1.3 record stalls until idle timeout -> s_server fails closed without close_notify (SafrSSL#53)
     my $r = run_proxy_case(tag => 'test15_stall_srv', mode => 'test15_stall_srv');
     my $ok_stall_srv = (
         $r->{cli_rc} == 0 &&

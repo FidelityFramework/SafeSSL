@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SafeSSL#11 end-to-end verification gate:
+# SafrSSL#11 end-to-end verification gate:
 #   1. Regenerates Farscape export thin-shim from curated OpenSSL 3.5+ headers and checks zero drift
 #   2. Builds libcrypto.so.3 (PIC ELF + OPENSSL_3.0.0 version script) & libcrypto.a (deterministic archive)
 #   3. 01-test_symbol_presence: exact 192 versioned exports, 0 leaks, SONAME, NEEDED=libc.so.6, BIND_NOW, 0 TCP imports, .ver/.def/.exports parity
@@ -11,7 +11,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FARSCAPE_BIN="${FARSCAPE_BIN:-/home/hhh/repos/Farscape/clef/build/Farscape}"
 OSSL_BIN="${OSSL_BIN:-$(command -v openssl)}"
-LOG_DIR="${SAFESSL_ORACLE_LOG_DIR:-}"
+LOG_DIR="${SAFRSSL_ORACLE_LOG_DIR:-}"
 
 PASS=0
 FAIL=0
@@ -27,7 +27,7 @@ check() {
     fi
 }
 
-WORK="$(mktemp -d /tmp/safessl-11-oracle.XXXXXX)"
+WORK="$(mktemp -d /tmp/safrssl-11-oracle.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
 
 cd "$ROOT_DIR"
@@ -39,8 +39,8 @@ echo "=== 1. Farscape export thin-shim reproducibility & zero-drift check ==="
     --ver-out "$WORK/libcrypto.ver" \
     --def-out "$WORK/libcrypto.def" \
     --macho-out "$WORK/libcrypto.exports" \
-    --impl-module SafeSSL.CAbi.LibCryptoCore \
-    --marshal-module SafeSSL.CAbi.BoundaryMem \
+    --impl-module SafrSSL.CAbi.LibCryptoCore \
+    --marshal-module SafrSSL.CAbi.BoundaryMem \
     --symver OPENSSL_3.0.0 \
     --dll-name libcrypto-3-x64.dll >/dev/null
 check "$(cmp -s "$WORK/LibCryptoExports.clef" src/CAbi/LibCryptoExports.clef && echo 1 || echo 0)" "Farscape generated LibCryptoExports.clef reproducible byte-for-byte"
@@ -56,12 +56,12 @@ clef compile --no-cache --analysis \
     --soname libcrypto.so.3 \
     --version-script exports/libcrypto.ver \
     --export-bare exports/libcrypto.fbare \
-    src/CAbi/SafeSSL.LibCrypto.fidproj \
+    src/CAbi/SafrSSL.LibCrypto.fidproj \
     -o build/libcrypto.so.3
 clef compile --no-cache \
     --static \
     --export-bare exports/libcrypto.fbare \
-    src/CAbi/SafeSSL.LibCrypto.fidproj \
+    src/CAbi/SafrSSL.LibCrypto.fidproj \
     -o "$WORK/libcrypto_raw.a"
 mkdir -p "$WORK/seal_crypto"
 (cd "$WORK/seal_crypto" && llvm-ar x "$WORK/libcrypto_raw.a")
@@ -72,16 +72,16 @@ rm -f build/libcrypto.a
 llvm-ar rcsD build/libcrypto.a "$WORK/libcrypto_sealed.o"
 ln -sf libcrypto.so.3 build/libcrypto.so
 
-echo "=== 3. 01-test_symbol_presence: ELF dynamic symbol table, SAFESSL_1.0.0 version node & sealed libcrypto.a ==="
+echo "=== 3. 01-test_symbol_presence: ELF dynamic symbol table, SAFRSSL_1.0.0 version node & sealed libcrypto.a ==="
 EXP_CNT="$(nm -D --defined-only build/libcrypto.so.3 | grep -c ' T ')"
 VER_300="$(nm -D --defined-only build/libcrypto.so.3 | grep ' T ' | grep -c '@@OPENSSL_3\.0\.0$' || true)"
-VER_SAFE="$(nm -D --defined-only build/libcrypto.so.3 | grep ' T ' | grep -c '@@SAFESSL_1\.0\.0$' || true)"
-NON_VER="$(nm -D --defined-only build/libcrypto.so.3 | grep ' T ' | grep -vcE '@@(OPENSSL_3\.0\.0|SAFESSL_1\.0\.0)$' || true)"
+VER_SAFE="$(nm -D --defined-only build/libcrypto.so.3 | grep ' T ' | grep -c '@@SAFRSSL_1\.0\.0$' || true)"
+NON_VER="$(nm -D --defined-only build/libcrypto.so.3 | grep ' T ' | grep -vcE '@@(OPENSSL_3\.0\.0|SAFRSSL_1\.0\.0)$' || true)"
 STATIC_EXP_CNT="$(nm --defined-only -g build/libcrypto.a | grep -c ' T ')"
 STATIC_ALL_CNT="$(nm --defined-only -g build/libcrypto.a | awk 'NF>=3' | wc -l)"
 STATIC_LEAK="$(nm --defined-only -g build/libcrypto.a | grep -cE 'clef_|__phg_' || true)"
-nm -D --defined-only build/libcrypto.so.3 | awk '$2=="T" && $3 ~ /@@SAFESSL_1\.0\.0$/ { sub(/@@SAFESSL_1\.0\.0$/, "", $3); print $3 }' | sort > "$WORK/syms_so_safe.txt"
-awk '/^SAFESSL_1\.0\.0 \{/{in_s=1; next} in_s && /^\}/{in_s=0} in_s && /^        [A-Za-z0-9_]+;$/{gsub(/^        |;$/, ""); print}' exports/libcrypto.ver | sort > "$WORK/syms_ver_safe.txt"
+nm -D --defined-only build/libcrypto.so.3 | awk '$2=="T" && $3 ~ /@@SAFRSSL_1\.0\.0$/ { sub(/@@SAFRSSL_1\.0\.0$/, "", $3); print $3 }' | sort > "$WORK/syms_so_safe.txt"
+awk '/^SAFRSSL_1\.0\.0 \{/{in_s=1; next} in_s && /^\}/{in_s=0} in_s && /^        [A-Za-z0-9_]+;$/{gsub(/^        |;$/, ""); print}' exports/libcrypto.ver | sort > "$WORK/syms_ver_safe.txt"
 SAFE_VER_EQ="$(cmp -s "$WORK/syms_so_safe.txt" "$WORK/syms_ver_safe.txt" && echo 1 || echo 0)"
 INTERNAL_LEAK="$(nm -D --defined-only build/libcrypto.so.3 | grep -cE 'clef_|__phg_' || true)"
 RED_LEAK="$(nm -D --defined-only build/libcrypto.so.3 | grep -cE ' (RSA_new|EC_KEY_new|DSA_new|ENGINE_by_id)@@' || true)"
@@ -96,7 +96,7 @@ BIND_NOW_OK="$(readelf -d build/libcrypto.so.3 | grep -c 'BIND_NOW' || true)"
 TCP_LEAK="$(nm -D build/libcrypto.so.3 | grep -cE ' (socket|connect|listen|bind|accept4|poll)@' || true)"
 
 check "$([[ "$EXP_CNT" -eq 192 ]] && echo 1 || echo 0)" "01-test_symbol_presence: exact 192 exported T symbols ($EXP_CNT)"
-check "$([[ "$NON_VER" -eq 0 && "$VER_300" -eq 175 && "$VER_SAFE" -eq 17 && "$SAFE_VER_EQ" -eq 1 ]] && echo 1 || echo 0)" "01-test_symbol_presence: exact ELF version split (175 OPENSSL_3.0.0 + 17 SAFESSL_1.0.0, set_eq=$SAFE_VER_EQ, unversioned=$NON_VER)"
+check "$([[ "$NON_VER" -eq 0 && "$VER_300" -eq 175 && "$VER_SAFE" -eq 17 && "$SAFE_VER_EQ" -eq 1 ]] && echo 1 || echo 0)" "01-test_symbol_presence: exact ELF version split (175 OPENSSL_3.0.0 + 17 SAFRSSL_1.0.0, set_eq=$SAFE_VER_EQ, unversioned=$NON_VER)"
 check "$([[ "$STATIC_EXP_CNT" -eq 192 && "$STATIC_ALL_CNT" -eq 192 && "$STATIC_LEAK" -eq 0 ]] && echo 1 || echo 0)" "01-test_symbol_presence: sealed libcrypto.a exposes exact 192 globals (T=$STATIC_EXP_CNT, all=$STATIC_ALL_CNT) & 0 clef_/__phg_ leaks ($STATIC_LEAK)"
 check "$([[ "$INTERNAL_LEAK" -eq 0 ]] && echo 1 || echo 0)" "01-test_symbol_presence: zero leaked clef_/__phg_ symbols ($INTERNAL_LEAK)"
 check "$([[ "$RED_LEAK" -eq 0 ]] && echo 1 || echo 0)" "01-test_symbol_presence: Tier Red RSA/EC_KEY/DSA/ENGINE omitted ($RED_LEAK)"
@@ -113,7 +113,7 @@ check "$(cmp -s "$WORK/syms_so.txt" "$WORK/syms_ver.txt" && cmp -s "$WORK/syms_s
     "01-test_symbol_presence: exact 192-symbol set equality across ELF/.ver/.def/.exports"
 check "$([[ "$BZERO_CALLS" -ge 1 ]] && echo 1 || echo 0)" "01-test_symbol_presence: explicit_bzero volatile erasure present in ELF ($BZERO_CALLS)"
 
-# SafeSSL#44 item 1: Cross-library PKCS#8 / ASN.1 / PEM volatile erasure chain on BOTH build/libcrypto.so.3 AND build/libcrypto.a
+# SafrSSL#44 item 1: Cross-library PKCS#8 / ASN.1 / PEM volatile erasure chain on BOTH build/libcrypto.so.3 AND build/libcrypto.a
 objdump -d build/libcrypto.so.3 > "$WORK/libcrypto.disasm"
 objdump -dr build/libcrypto.a > "$WORK/libcrypto_a.disasm"
 LC_SO_ZTAG="$(awk '/<__clef_apply_[0-9]+>:/{p=1; t=""} /^[0-9a-f]+ </ && !/__clef_apply_/{p=0} p && /cmp[[:space:]]+\$0x[0-9a-f]+,%rax/{ match($0, /\$0x[0-9a-f]+/); t=substr($0, RSTART, RLENGTH) } p && /call.*<clef_zeroizeIntBuf>/{print t; exit}' "$WORK/libcrypto.disasm")"
@@ -129,7 +129,7 @@ LC_A_VOL="$(awk '/<clef_m[0-9]+_(decodePkcs8PemIntoWithWipe|decodePkcs8DerIntoWi
 LC_SO_NONVOL="$(awk '/<clef_m[0-9]+_(decodePkcs8PemIntoWithWipe|retireDecoderWith)>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<clef_m0_zeroize>/{c++} END{print c+0}' "$WORK/libcrypto.disasm")"
 LC_A_NONVOL="$(awk '/<clef_m[0-9]+_(decodePkcs8PemIntoWithWipe|retireDecoderWith)>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /R_X86_64_PLT32[[:space:]]+clef_m0_zeroize/{c++} END{print c+0}' "$WORK/libcrypto_a.disasm")"
 LC_ZINT_PLT="$(awk '/<clef_c_explicit_bzero_words>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /call.*<explicit_bzero@plt>/{c++} END{print c+0}' "$WORK/libcrypto.disasm")"
-# SafeSSL#44 item 1 (Codex Cycle-2 B1): per-function inner-decoder ELF volatile erasure checks (exact symbol def == 1, exact vol count, 0 nonvol) on BOTH .so and .a
+# SafrSSL#44 item 1 (Codex Cycle-2 B1): per-function inner-decoder ELF volatile erasure checks (exact symbol def == 1, exact vol count, 0 nonvol) on BOTH .so and .a
 check_lc_inner_fn_elf() {
     local dis="$1" mode="$2" fn="$3" want_vol="$4"
     awk -v fn="$fn" -v mode="$mode" -v wv="$want_vol" '
@@ -165,17 +165,17 @@ check "$([[ "$MARSHAL_RAW_TOTAL" -eq 15 && "$MARSHAL_RAW_NONMEM" -eq 0 ]] && ech
 
 echo "=== 4. Generate live OpenSSL oracle fixtures ($("$OSSL_BIN" version)) ==="
 "$OSSL_BIN" genpkey -algorithm ML-DSA-65 -out "$WORK/root.key" 2>/dev/null
-"$OSSL_BIN" req -x509 -new -key "$WORK/root.key" -subj "/CN=SafeSSL-CAbi-Root" -days 365 \
+"$OSSL_BIN" req -x509 -new -key "$WORK/root.key" -subj "/CN=SafrSSL-CAbi-Root" -days 365 \
     -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
     -out "$WORK/mldsa65_root.pem" 2>/dev/null
 "$OSSL_BIN" genpkey -algorithm ML-DSA-65 -out "$WORK/leaf.key" 2>/dev/null
-"$OSSL_BIN" req -new -key "$WORK/leaf.key" -subj "/CN=leaf.safessl.test" \
+"$OSSL_BIN" req -new -key "$WORK/leaf.key" -subj "/CN=leaf.safrssl.test" \
     -out "$WORK/leaf.csr" 2>/dev/null
 "$OSSL_BIN" x509 -req -in "$WORK/leaf.csr" -CA "$WORK/mldsa65_root.pem" -CAkey "$WORK/root.key" \
     -CAcreateserial -days 365 -out "$WORK/mldsa65_leaf.pem" 2>/dev/null
 # 3-cert chain (root -> inter -> leaf2) for X509_STORE_CTX_init untrusted intermediate verification (Codex B6)
 "$OSSL_BIN" genpkey -algorithm ML-DSA-65 -out "$WORK/inter.key" 2>/dev/null
-"$OSSL_BIN" req -new -key "$WORK/inter.key" -subj "/CN=SafeSSL-CAbi-Inter" \
+"$OSSL_BIN" req -new -key "$WORK/inter.key" -subj "/CN=SafrSSL-CAbi-Inter" \
     -out "$WORK/inter.csr" 2>/dev/null
 cat > "$WORK/inter_ext.cnf" << 'EOF'
 basicConstraints=critical,CA:TRUE,pathlen:0
@@ -184,7 +184,7 @@ EOF
 "$OSSL_BIN" x509 -req -in "$WORK/inter.csr" -CA "$WORK/mldsa65_root.pem" -CAkey "$WORK/root.key" \
     -CAcreateserial -days 365 -extfile "$WORK/inter_ext.cnf" -out "$WORK/mldsa65_inter.pem" 2>/dev/null
 "$OSSL_BIN" genpkey -algorithm ML-DSA-65 -out "$WORK/leaf2.key" 2>/dev/null
-"$OSSL_BIN" req -new -key "$WORK/leaf2.key" -subj "/CN=leaf2.safessl.test" \
+"$OSSL_BIN" req -new -key "$WORK/leaf2.key" -subj "/CN=leaf2.safrssl.test" \
     -out "$WORK/leaf2.csr" 2>/dev/null
 "$OSSL_BIN" x509 -req -in "$WORK/leaf2.csr" -CA "$WORK/mldsa65_inter.pem" -CAkey "$WORK/inter.key" \
     -CAcreateserial -days 365 -out "$WORK/mldsa65_leaf2.pem" 2>/dev/null
@@ -221,16 +221,16 @@ EOF
 cat "$WORK/consumer_dyn.log"
 check "$(cmp -s "$WORK/consumer.expected" "$WORK/consumer_dyn.log" && echo 1 || echo 0)" "Dynamic libcrypto.so.3 consumer suite passed exact count and socket control"
 
-# Cross-verify SafeSSL's ML-DSA-65 public key & signature with LIVE OpenSSL 4.1.1!
+# Cross-verify SafrSSL's ML-DSA-65 public key & signature with LIVE OpenSSL 4.1.1!
 printf 'abc' > "$WORK/abc.bin"
-OSSL_VER_OK="$("$OSSL_BIN" pkeyutl -verify -pubin -inkey "$WORK/safessl_mldsa65_pub.pem" -rawin -in "$WORK/abc.bin" -sigfile "$WORK/safessl_mldsa65.sig" 2>&1 | grep -c 'Signature Verified Successfully' || true)"
-check "$([[ "$OSSL_VER_OK" -eq 1 ]] && echo 1 || echo 0)" "Live OpenSSL 4.1.1 pkeyutl -verify accepts SafeSSL libcrypto.so.3 ML-DSA-65 signature"
+OSSL_VER_OK="$("$OSSL_BIN" pkeyutl -verify -pubin -inkey "$WORK/safrssl_mldsa65_pub.pem" -rawin -in "$WORK/abc.bin" -sigfile "$WORK/safrssl_mldsa65.sig" 2>&1 | grep -c 'Signature Verified Successfully' || true)"
+check "$([[ "$OSSL_VER_OK" -eq 1 ]] && echo 1 || echo 0)" "Live OpenSSL 4.1.1 pkeyutl -verify accepts SafrSSL libcrypto.so.3 ML-DSA-65 signature"
 
 "$WORK/consumer_static" "$WORK" > "$WORK/consumer_static.log"
 echo "  static:  $(tail -n 1 "$WORK/consumer_static.log")"
 check "$(cmp -s "$WORK/consumer.expected" "$WORK/consumer_static.log" && echo 1 || echo 0)" "Static libcrypto.a consumer suite passed exact count and socket control"
 
-# SafeSSL#44 + Composer#221: ASan + LSan zero-error / zero-leak gate on cabi_libcrypto_consumer
+# SafrSSL#44 + Composer#221: ASan + LSan zero-error / zero-leak gate on cabi_libcrypto_consumer
 cc -std=c11 -Wall -Wextra -Werror -g -O1 -fsanitize=address,leak -fno-omit-frame-pointer -I"$ROOT_DIR/include" \
     tests/cabi_libcrypto_consumer.c \
     "$ROOT_DIR/build/libcrypto.a" -lpthread \
@@ -247,7 +247,7 @@ LC_ASAN_SUM="$(tail -n 1 "$WORK/libcrypto_asan_lsan.log" || true)"
 LC_ASAN_LEAKS="$(grep -cE '^(Direct|Indirect) leak' "$WORK/libcrypto_asan_lsan.log" || true)"
 echo "  asan+lsan: $LC_ASAN_SUM (rc=$LC_ASAN_RC, leak_groups=$LC_ASAN_LEAKS)"
 check "$([[ "$LC_ASAN_RC" -eq 0 && "$LC_ASAN_LEAKS" -eq 0 ]] && cmp -s "$WORK/consumer.expected" "$WORK/libcrypto_asan_lsan.log" && echo 1 || echo 0)" \
-    "ASan+LSan libcrypto.a consumer passed exact 281/0 with 0 memory errors and EXACT 0 bytes leaked (rc=$LC_ASAN_RC, leak_groups=$LC_ASAN_LEAKS, Composer#221 + SafeSSL#44 + SafeSSL#54 + SafeSSL#55)"
+    "ASan+LSan libcrypto.a consumer passed exact 281/0 with 0 memory errors and EXACT 0 bytes leaked (rc=$LC_ASAN_RC, leak_groups=$LC_ASAN_LEAKS, Composer#221 + SafrSSL#44 + SafrSSL#54 + SafrSSL#55)"
 
 echo "=== 6. True binary drop-in (compiled & linked against stock OpenSSL 3.5 /usr/lib/libcrypto.so.3, swapped via LD_LIBRARY_PATH) ==="
 cc -std=c11 -Wall -Wextra -Werror \
@@ -265,24 +265,24 @@ check "$([[ "$UP_STOCK_LAST" == "cabi_upstream_openssl_abi_test: passed=151, fai
 UP_SAFE_OUT="$(LD_LIBRARY_PATH="$ROOT_DIR/build" "$WORK/upstream_abi_test" /home/hhh/repos/openssl-oracle/test/recipes/30-test_evp_data "$WORK")"
 echo "$UP_SAFE_OUT"
 UP_SAFE_LAST="$(echo "$UP_SAFE_OUT" | tail -n 1)"
-check "$([[ "$UP_SAFE_LAST" == "cabi_upstream_openssl_abi_test: passed=154, failed=0" ]] && echo 1 || echo 0)" "EXACT SAME unmodified OpenSSL 3.5 binary passes via LD_LIBRARY_PATH against SafeSSL libcrypto.so.3 ($UP_SAFE_LAST)"
+check "$([[ "$UP_SAFE_LAST" == "cabi_upstream_openssl_abi_test: passed=154, failed=0" ]] && echo 1 || echo 0)" "EXACT SAME unmodified OpenSSL 3.5 binary passes via LD_LIBRARY_PATH against SafrSSL libcrypto.so.3 ($UP_SAFE_LAST)"
 
 echo "=== 6c. Upstream OpenSSL 4.1.1 header (/usr/include/openssl) compilation & KAT execution (Farscape#242 criterion 4) ==="
-cc -std=c11 -Wall -Wextra -Werror -DSAFESSL_OSSL4_HEADERS \
+cc -std=c11 -Wall -Wextra -Werror -DSAFRSSL_OSSL4_HEADERS \
     tests/cabi_upstream_openssl_abi_test.c \
     -L"$ROOT_DIR/build" -Wl,-rpath,"$ROOT_DIR/build" -lcrypto \
     -o "$WORK/upstream_ossl4_hdr_test"
 UP4_OUT="$("$WORK/upstream_ossl4_hdr_test" /home/hhh/repos/openssl-oracle/test/recipes/30-test_evp_data "$WORK")"
 UP4_LAST="$(echo "$UP4_OUT" | tail -n 1)"
 echo "  ossl4-hdr: $UP4_LAST"
-check "$([[ "$UP4_LAST" == "cabi_upstream_openssl_abi_test: passed=152, failed=0" ]] && echo 1 || echo 0)" "Upstream OpenSSL 4.1.1 headers (/usr/include/openssl) compile & pass all 121 KAT vectors against SafeSSL libcrypto.so.3 ($UP4_LAST)"
+check "$([[ "$UP4_LAST" == "cabi_upstream_openssl_abi_test: passed=152, failed=0" ]] && echo 1 || echo 0)" "Upstream OpenSSL 4.1.1 headers (/usr/include/openssl) compile & pass all 121 KAT vectors against SafrSSL libcrypto.so.3 ($UP4_LAST)"
 
 echo "=== 6b. Verbatim upstream OpenSSL 90-test_secmem (openssl-oracle/test/secmemtest.c) binary drop-in ==="
 mkdir -p "$WORK/ossl_shim/internal"
 : > "$WORK/ossl_shim/internal/e_os.h"
 cat > "$WORK/ossl_shim/testutil.h" << 'EOF'
-#ifndef SAFESSL_OSSL_TESTUTIL_SHIM_H
-#define SAFESSL_OSSL_TESTUTIL_SHIM_H
+#ifndef SAFRSSL_OSSL_TESTUTIL_SHIM_H
+#define SAFRSSL_OSSL_TESTUTIL_SHIM_H
 #include <stdio.h>
 #include <stddef.h>
 static int g_tu_n = 0;
@@ -322,9 +322,9 @@ cc -std=c11 -Wall -Wextra \
 SECMEM_STOCK="$("$WORK/upstream_secmemtest")"
 SECMEM_SAFE="$(LD_LIBRARY_PATH="$ROOT_DIR/build" "$WORK/upstream_secmemtest")"
 echo "  stock:   $(echo "$SECMEM_STOCK" | tr '\n' ' ')"
-echo "  safessl: $(echo "$SECMEM_SAFE" | tr '\n' ' ')"
-check "$(echo "$SECMEM_STOCK" | grep -q '^secmem_loaded=OpenSSL 3\.5' && echo "$SECMEM_STOCK" | grep -q '^upstream_secmemtest: passed=2, failed=0$' && echo "$SECMEM_SAFE" | grep -q '^secmem_loaded=SafeSSL 3\.5' && echo "$SECMEM_SAFE" | grep -q '^upstream_secmemtest: passed=2, failed=0$' && echo 1 || echo 0)" \
-    "Verbatim upstream OpenSSL secmemtest.c (90-test_secmem) passes identically on stock OpenSSL 3.5 & SafeSSL via LD_LIBRARY_PATH (loaded library verified)"
+echo "  safrssl: $(echo "$SECMEM_SAFE" | tr '\n' ' ')"
+check "$(echo "$SECMEM_STOCK" | grep -q '^secmem_loaded=OpenSSL 3\.5' && echo "$SECMEM_STOCK" | grep -q '^upstream_secmemtest: passed=2, failed=0$' && echo "$SECMEM_SAFE" | grep -q '^secmem_loaded=SafrSSL 3\.5' && echo "$SECMEM_SAFE" | grep -q '^upstream_secmemtest: passed=2, failed=0$' && echo 1 || echo 0)" \
+    "Verbatim upstream OpenSSL secmemtest.c (90-test_secmem) passes identically on stock OpenSSL 3.5 & SafrSSL via LD_LIBRARY_PATH (loaded library verified)"
 
 echo "=== 6d. Live mprotect(PROT_NONE) guard-page & RLIMIT_MEMLOCK=0 rc=2 probe (dynamic & static) + EVP_R_NO_DIGEST_SET differential ==="
 cc -std=c11 -Wall -Wextra -Werror \
@@ -378,7 +378,7 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
 int mprotect(void *addr, size_t len, int prot) {
     static int (*real_mprotect)(void *, size_t, int) = NULL;
     if (!real_mprotect) real_mprotect = dlsym(RTLD_NEXT, "mprotect");
-    const char *env = getenv("SAFESSL_FAIL_MPROTECT_CALL");
+    const char *env = getenv("SAFRSSL_FAIL_MPROTECT_CALL");
     int fail_on = env ? atoi(env) : 0;
     if (prot == PROT_NONE && fail_on > 0) {
         g_mprot_calls++;
@@ -393,7 +393,7 @@ int mprotect(void *addr, size_t len, int prot) {
 int madvise(void *addr, size_t len, int advice) {
     static int (*real_madvise)(void *, size_t, int) = NULL;
     if (!real_madvise) real_madvise = dlsym(RTLD_NEXT, "madvise");
-    const char *env = getenv("SAFESSL_FAIL_MADVISE_ADVICE");
+    const char *env = getenv("SAFRSSL_FAIL_MADVISE_ADVICE");
     int fail_adv = env ? atoi(env) : 0;
     if (fail_adv > 0 && advice == fail_adv) {
         errno = EINVAL;
@@ -405,8 +405,8 @@ int madvise(void *addr, size_t len, int advice) {
 int munmap(void *addr, size_t len) {
     static int (*real_munmap)(void *, size_t) = NULL;
     if (!real_munmap) real_munmap = dlsym(RTLD_NEXT, "munmap");
-    const char *fail_cnt_env = getenv("SAFESSL_FAIL_MUNMAP_COUNT");
-    const char *fail_once_env = getenv("SAFESSL_FAIL_MUNMAP_ONCE");
+    const char *fail_cnt_env = getenv("SAFRSSL_FAIL_MUNMAP_COUNT");
+    const char *fail_once_env = getenv("SAFRSSL_FAIL_MUNMAP_ONCE");
     int fail_limit = fail_cnt_env ? atoi(fail_cnt_env) : (fail_once_env && atoi(fail_once_env) == 1 ? 1 : 0);
     static int g_munmap_failed_cnt = 0;
     if (fail_limit > 0 && g_munmap_failed_cnt < fail_limit &&
@@ -421,10 +421,10 @@ int munmap(void *addr, size_t len) {
     return real_munmap(addr, len);
 }
 
-int safessl_test_get_mmap_calls(void) { return g_mmap_calls; }
-int safessl_test_get_munmap_matched(void) { return g_munmap_matched; }
-uintptr_t safessl_test_get_last_mmap_lo(void) { return g_last_mmap == MAP_FAILED ? 0 : (uintptr_t)g_last_mmap; }
-uintptr_t safessl_test_get_last_mmap_hi(void) { return g_last_mmap == MAP_FAILED ? 0 : (uintptr_t)g_last_mmap + g_last_mmap_len; }
+int safrssl_test_get_mmap_calls(void) { return g_mmap_calls; }
+int safrssl_test_get_munmap_matched(void) { return g_munmap_matched; }
+uintptr_t safrssl_test_get_last_mmap_lo(void) { return g_last_mmap == MAP_FAILED ? 0 : (uintptr_t)g_last_mmap; }
+uintptr_t safrssl_test_get_last_mmap_hi(void) { return g_last_mmap == MAP_FAILED ? 0 : (uintptr_t)g_last_mmap + g_last_mmap_len; }
 EOF
 cc -std=c11 -Wall -Wextra -Werror -shared -fPIC "$WORK/fail_mprotect.c" -ldl -o "$WORK/fail_mprotect.so"
 
@@ -451,9 +451,9 @@ static int maps_unmapped(uintptr_t lo, uintptr_t hi) {
 }
 
 int main(void) {
-    int (*get_mm)(void) = dlsym(RTLD_DEFAULT, "safessl_test_get_munmap_matched");
-    uintptr_t (*get_lo)(void) = dlsym(RTLD_DEFAULT, "safessl_test_get_last_mmap_lo");
-    uintptr_t (*get_hi)(void) = dlsym(RTLD_DEFAULT, "safessl_test_get_last_mmap_hi");
+    int (*get_mm)(void) = dlsym(RTLD_DEFAULT, "safrssl_test_get_munmap_matched");
+    uintptr_t (*get_lo)(void) = dlsym(RTLD_DEFAULT, "safrssl_test_get_last_mmap_lo");
+    uintptr_t (*get_hi)(void) = dlsym(RTLD_DEFAULT, "safrssl_test_get_last_mmap_hi");
     int rc = CRYPTO_secure_malloc_init(65536, 16);
     int inited = CRYPTO_secure_malloc_initialized();
     int mm = get_mm ? get_mm() : -1;
@@ -467,8 +467,8 @@ EOF
 cc -std=c11 -Wall -Wextra -Werror -I"$ROOT_DIR/include" "$WORK/mprotect_fault_probe.c" \
     -L"$ROOT_DIR/build" -Wl,-rpath,"$ROOT_DIR/build" -lcrypto -ldl -o "$WORK/mprotect_fault_probe"
 
-MP_F1_OUT="$(SAFESSL_FAIL_MPROTECT_CALL=1 LD_PRELOAD="$WORK/fail_mprotect.so" "$WORK/mprotect_fault_probe")"
-MP_F2_OUT="$(SAFESSL_FAIL_MPROTECT_CALL=2 LD_PRELOAD="$WORK/fail_mprotect.so" "$WORK/mprotect_fault_probe")"
+MP_F1_OUT="$(SAFRSSL_FAIL_MPROTECT_CALL=1 LD_PRELOAD="$WORK/fail_mprotect.so" "$WORK/mprotect_fault_probe")"
+MP_F2_OUT="$(SAFRSSL_FAIL_MPROTECT_CALL=2 LD_PRELOAD="$WORK/fail_mprotect.so" "$WORK/mprotect_fault_probe")"
 echo "  mprotect fault gp1: $MP_F1_OUT"
 echo "  mprotect fault gp2: $MP_F2_OUT"
 check "$([[ "$MP_F1_OUT" == "rc=0 inited=0 munmap_matched=1 maps_unmapped=1" && "$MP_F2_OUT" == "rc=0 inited=0 munmap_matched=1 maps_unmapped=1" ]] && echo 1 || echo 0)" \
@@ -496,8 +496,8 @@ static int maps_unmapped(uintptr_t lo, uintptr_t hi) {
     return overlap ? 0 : 1;
 }
 int main(void) {
-    uintptr_t (*get_lo)(void) = dlsym(RTLD_DEFAULT, "safessl_test_get_last_mmap_lo");
-    uintptr_t (*get_hi)(void) = dlsym(RTLD_DEFAULT, "safessl_test_get_last_mmap_hi");
+    uintptr_t (*get_lo)(void) = dlsym(RTLD_DEFAULT, "safrssl_test_get_last_mmap_lo");
+    uintptr_t (*get_hi)(void) = dlsym(RTLD_DEFAULT, "safrssl_test_get_last_mmap_hi");
     int init_rc = CRYPTO_secure_malloc_init(65536, 16);
     uintptr_t lo = get_lo ? get_lo() : 0;
     uintptr_t hi = get_hi ? get_hi() : 0;
@@ -512,7 +512,7 @@ int main(void) {
 EOF
 cc -std=c11 -Wall -Wextra -Werror -I"$ROOT_DIR/include" "$WORK/munmap_fault_probe.c" \
     -L"$ROOT_DIR/build" -Wl,-rpath,"$ROOT_DIR/build" -lcrypto -ldl -o "$WORK/munmap_fault_probe"
-MM_FAIL_OUT="$(SAFESSL_FAIL_MUNMAP_ONCE=1 LD_PRELOAD="$WORK/fail_mprotect.so" "$WORK/munmap_fault_probe")"
+MM_FAIL_OUT="$(SAFRSSL_FAIL_MUNMAP_ONCE=1 LD_PRELOAD="$WORK/fail_mprotect.so" "$WORK/munmap_fault_probe")"
 echo "  munmap fault retry: $MM_FAIL_OUT"
 check "$(echo "$MM_FAIL_OUT" | grep -qE '^init=(1|2) done1=0 inited1=1 done2=1 inited2=0 gone=1$' && echo 1 || echo 0)" \
     "Live LD_PRELOAD munmap fault injection on secmemDone: retains ownership on failure (done1=0, inited1=1) and unmaps cleanly on retry (done2=1, inited2=0, gone=1)"
@@ -540,9 +540,9 @@ static int maps_unmapped(uintptr_t lo, uintptr_t hi) {
     return overlap ? 0 : 1;
 }
 int main(void) {
-    int (*get_mm)(void) = dlsym(RTLD_DEFAULT, "safessl_test_get_munmap_matched");
-    uintptr_t (*get_lo)(void) = dlsym(RTLD_DEFAULT, "safessl_test_get_last_mmap_lo");
-    uintptr_t (*get_hi)(void) = dlsym(RTLD_DEFAULT, "safessl_test_get_last_mmap_hi");
+    int (*get_mm)(void) = dlsym(RTLD_DEFAULT, "safrssl_test_get_munmap_matched");
+    uintptr_t (*get_lo)(void) = dlsym(RTLD_DEFAULT, "safrssl_test_get_last_mmap_lo");
+    uintptr_t (*get_hi)(void) = dlsym(RTLD_DEFAULT, "safrssl_test_get_last_mmap_hi");
     int init_rc = CRYPTO_secure_malloc_init(65536, 16);
     int inited0 = CRYPTO_secure_malloc_initialized();
     uintptr_t lo = get_lo ? get_lo() : 0;
@@ -559,7 +559,7 @@ int main(void) {
 EOF
 cc -std=c11 -Wall -Wextra -Werror -I"$ROOT_DIR/include" "$WORK/combined_init_cleanup_fault_probe.c" \
     -L"$ROOT_DIR/build" -Wl,-rpath,"$ROOT_DIR/build" -lcrypto -ldl -o "$WORK/combined_init_cleanup_fault_probe"
-COMB_OUT="$(SAFESSL_FAIL_MPROTECT_CALL=1 SAFESSL_FAIL_MUNMAP_ONCE=1 LD_PRELOAD="$WORK/fail_mprotect.so" "$WORK/combined_init_cleanup_fault_probe")"
+COMB_OUT="$(SAFRSSL_FAIL_MPROTECT_CALL=1 SAFRSSL_FAIL_MUNMAP_ONCE=1 LD_PRELOAD="$WORK/fail_mprotect.so" "$WORK/combined_init_cleanup_fault_probe")"
 echo "  combined mprotect+munmap fault: $COMB_OUT"
 check "$([[ "$COMB_OUT" == "init=0 inited0=0 gone0=0 done_retry=1 inited1=0 munmap_matched=1 gone1=1" ]] && echo 1 || echo 0)" \
     "Combined LD_PRELOAD mprotect+munmap failure retains mapping ownership independently of usability and reclaims full span on retry (0 residual VMAs)"
@@ -586,9 +586,9 @@ static int maps_unmapped(uintptr_t lo, uintptr_t hi) {
     return overlap ? 0 : 1;
 }
 int main(void) {
-    int (*get_mm)(void) = dlsym(RTLD_DEFAULT, "safessl_test_get_munmap_matched");
-    uintptr_t (*get_lo)(void) = dlsym(RTLD_DEFAULT, "safessl_test_get_last_mmap_lo");
-    uintptr_t (*get_hi)(void) = dlsym(RTLD_DEFAULT, "safessl_test_get_last_mmap_hi");
+    int (*get_mm)(void) = dlsym(RTLD_DEFAULT, "safrssl_test_get_munmap_matched");
+    uintptr_t (*get_lo)(void) = dlsym(RTLD_DEFAULT, "safrssl_test_get_last_mmap_lo");
+    uintptr_t (*get_hi)(void) = dlsym(RTLD_DEFAULT, "safrssl_test_get_last_mmap_hi");
     int init1 = CRYPTO_secure_malloc_init(65536, 16);
     uintptr_t lo1 = get_lo ? get_lo() : 0;
     uintptr_t hi1 = get_hi ? get_hi() : 0;
@@ -610,12 +610,12 @@ int main(void) {
 EOF
 cc -std=c11 -Wall -Wextra -Werror -I"$ROOT_DIR/include" "$WORK/combined_reinit_probe.c" \
     -L"$ROOT_DIR/build" -Wl,-rpath,"$ROOT_DIR/build" -lcrypto -ldl -o "$WORK/combined_reinit_probe"
-REINIT_OUT="$(SAFESSL_FAIL_MPROTECT_CALL=1 SAFESSL_FAIL_MUNMAP_ONCE=1 LD_PRELOAD="$WORK/fail_mprotect.so" "$WORK/combined_reinit_probe")"
+REINIT_OUT="$(SAFRSSL_FAIL_MPROTECT_CALL=1 SAFRSSL_FAIL_MUNMAP_ONCE=1 LD_PRELOAD="$WORK/fail_mprotect.so" "$WORK/combined_reinit_probe")"
 echo "  combined mprotect+munmap reinit: $REINIT_OUT"
 check "$(echo "$REINIT_OUT" | grep -qE '^init1=0 gone1_before=0 init2=(1|2) mm1=1 inited2=1 done2=1 mm2=2 gone1=1 gone2=1$' && echo 1 || echo 0)" \
     "Combined LD_PRELOAD mprotect+munmap retry via CRYPTO_secure_malloc_init reclaims retained mapping before reinitializing (mm1=1, mm2=2, 0 residual VMAs)"
 
-# Repeated reclamation refusal control (SAFESSL_FAIL_MUNMAP_COUNT=3):
+# Repeated reclamation refusal control (SAFRSSL_FAIL_MUNMAP_COUNT=3):
 #   1. init1 fails mprotect + munmap #1 -> rc=0, mmap_calls=1, retains mapping
 #   2. init2 retries reclaim -> munmap #2 fails -> rc=0, STILL mmap_calls=1 (refuses second mmap!)
 #   3. done1 retries reclaim -> munmap #3 fails -> rc=0, STILL retains mapping (gone_mid=0)
@@ -641,10 +641,10 @@ static int maps_unmapped(uintptr_t lo, uintptr_t hi) {
     return overlap ? 0 : 1;
 }
 int main(void) {
-    int (*get_mmaps)(void) = dlsym(RTLD_DEFAULT, "safessl_test_get_mmap_calls");
-    int (*get_mm)(void) = dlsym(RTLD_DEFAULT, "safessl_test_get_munmap_matched");
-    uintptr_t (*get_lo)(void) = dlsym(RTLD_DEFAULT, "safessl_test_get_last_mmap_lo");
-    uintptr_t (*get_hi)(void) = dlsym(RTLD_DEFAULT, "safessl_test_get_last_mmap_hi");
+    int (*get_mmaps)(void) = dlsym(RTLD_DEFAULT, "safrssl_test_get_mmap_calls");
+    int (*get_mm)(void) = dlsym(RTLD_DEFAULT, "safrssl_test_get_munmap_matched");
+    uintptr_t (*get_lo)(void) = dlsym(RTLD_DEFAULT, "safrssl_test_get_last_mmap_lo");
+    uintptr_t (*get_hi)(void) = dlsym(RTLD_DEFAULT, "safrssl_test_get_last_mmap_hi");
     int init1 = CRYPTO_secure_malloc_init(65536, 16);
     uintptr_t lo = get_lo ? get_lo() : 0;
     uintptr_t hi = get_hi ? get_hi() : 0;
@@ -665,12 +665,12 @@ int main(void) {
 EOF
 cc -std=c11 -Wall -Wextra -Werror -I"$ROOT_DIR/include" "$WORK/repeated_reclaim_fault_probe.c" \
     -L"$ROOT_DIR/build" -Wl,-rpath,"$ROOT_DIR/build" -lcrypto -ldl -o "$WORK/repeated_reclaim_fault_probe"
-REP_OUT="$(SAFESSL_FAIL_MPROTECT_CALL=1 SAFESSL_FAIL_MUNMAP_COUNT=3 LD_PRELOAD="$WORK/fail_mprotect.so" "$WORK/repeated_reclaim_fault_probe")"
+REP_OUT="$(SAFRSSL_FAIL_MPROTECT_CALL=1 SAFRSSL_FAIL_MUNMAP_COUNT=3 LD_PRELOAD="$WORK/fail_mprotect.so" "$WORK/repeated_reclaim_fault_probe")"
 echo "  repeated reclaim fault: $REP_OUT"
 check "$([[ "$REP_OUT" == "init1=0 mmaps1=1 init2=0 mmaps2=1 done1=0 gone_mid=0 done2=1 inited=0 mm=1 gone_end=1" ]] && echo 1 || echo 0)" \
     "Repeated LD_PRELOAD munmap failures (count=3): secmemInit refuses second mmap & secmemDone retains ownership until 4th munmap succeeds"
 
-# SafeSSL#55: Live LD_PRELOAD madvise(MADV_DONTDUMP=16) and madvise(MADV_WIPEONFORK=18) fault injection ->
+# SafrSSL#55: Live LD_PRELOAD madvise(MADV_DONTDUMP=16) and madvise(MADV_WIPEONFORK=18) fault injection ->
 # both return OpenSSL rc=2 (initialized=1, unaffected advisory still set in /proc/self/smaps, clean full-span teardown)
 cat > "$WORK/madvise_fault_probe.c" << 'EOF'
 #define _POSIX_C_SOURCE 200809L
@@ -721,8 +721,8 @@ static int maps_unmapped(uintptr_t lo, uintptr_t hi) {
     return overlap ? 0 : 1;
 }
 int main(void) {
-    uintptr_t (*get_lo)(void) = dlsym(RTLD_DEFAULT, "safessl_test_get_last_mmap_lo");
-    uintptr_t (*get_hi)(void) = dlsym(RTLD_DEFAULT, "safessl_test_get_last_mmap_hi");
+    uintptr_t (*get_lo)(void) = dlsym(RTLD_DEFAULT, "safrssl_test_get_last_mmap_lo");
+    uintptr_t (*get_hi)(void) = dlsym(RTLD_DEFAULT, "safrssl_test_get_last_mmap_hi");
     int rc = CRYPTO_secure_malloc_init(65536, 16);
     int inited = CRYPTO_secure_malloc_initialized();
     unsigned char *p = (unsigned char *)CRYPTO_secure_malloc(16, __FILE__, __LINE__);
@@ -739,12 +739,12 @@ int main(void) {
 EOF
 cc -std=c11 -Wall -Wextra -Werror -I"$ROOT_DIR/include" "$WORK/madvise_fault_probe.c" \
     -L"$ROOT_DIR/build" -Wl,-rpath,"$ROOT_DIR/build" -lcrypto -ldl -o "$WORK/madvise_fault_probe"
-MADV_DD_OUT="$(SAFESSL_FAIL_MADVISE_ADVICE=16 LD_PRELOAD="$WORK/fail_mprotect.so" "$WORK/madvise_fault_probe")"
-MADV_WF_OUT="$(SAFESSL_FAIL_MADVISE_ADVICE=18 LD_PRELOAD="$WORK/fail_mprotect.so" "$WORK/madvise_fault_probe")"
+MADV_DD_OUT="$(SAFRSSL_FAIL_MADVISE_ADVICE=16 LD_PRELOAD="$WORK/fail_mprotect.so" "$WORK/madvise_fault_probe")"
+MADV_WF_OUT="$(SAFRSSL_FAIL_MADVISE_ADVICE=18 LD_PRELOAD="$WORK/fail_mprotect.so" "$WORK/madvise_fault_probe")"
 echo "  madvise fault MADV_DONTDUMP:   $MADV_DD_OUT"
 echo "  madvise fault MADV_WIPEONFORK: $MADV_WF_OUT"
 check "$([[ "$MADV_DD_OUT" == "rc=2 inited=1 dd=0 wf=1 done=1 gone=1" && "$MADV_WF_OUT" == "rc=2 inited=1 dd=1 wf=0 done=1 gone=1" ]] && echo 1 || echo 0)" \
-    "SafeSSL#55: LD_PRELOAD madvise(MADV_DONTDUMP/MADV_WIPEONFORK) failures each return rc=2 with isolated VmFlags (dd/wf) and clean full-span teardown"
+    "SafrSSL#55: LD_PRELOAD madvise(MADV_DONTDUMP/MADV_WIPEONFORK) failures each return rc=2 with isolated VmFlags (dd/wf) and clean full-span teardown"
 
 cat > "$WORK/evp_nodig_diff.c" << 'EOF'
 #include <stdio.h>
@@ -874,7 +874,7 @@ cc -std=c11 -Wall -Wextra -Werror -I/usr/include/openssl-3 "$WORK/evp_nodig_diff
 NODIG_STOCK="$(LC_ALL=C "$WORK/evp_nodig_diff")"
 NODIG_SAFE="$(LC_ALL=C LD_LIBRARY_PATH="$ROOT_DIR/build" "$WORK/evp_nodig_diff")"
 echo "  evp_nodig stock:   $(echo "$NODIG_STOCK" | tr '\n' ' ')"
-echo "  evp_nodig safessl: $(echo "$NODIG_SAFE" | tr '\n' ' ')"
+echo "  evp_nodig safrssl: $(echo "$NODIG_SAFE" | tr '\n' ' ')"
 check "$(echo "$NODIG_STOCK" | grep -qxF 'fresh_ex:ret=0 lib=6 reason=139 str=no digest set' && \
     echo "$NODIG_STOCK" | grep -qxF 'fresh_ex2:ret=0 lib=6 reason=139 str=no digest set' && \
     echo "$NODIG_STOCK" | grep -qxF 'reset_ex:ret=0 lib=6 reason=139 str=no digest set' && \
@@ -905,20 +905,20 @@ run_fbare_neg() {
 # 7a. Bad magic
 cp exports/libcrypto.fbare "$WORK/bad_magic.fbare"
 printf '\x00\x00\x00\x00' | dd of="$WORK/bad_magic.fbare" bs=1 count=4 conv=notrunc 2>/dev/null
-run_fbare_neg "$WORK/bad_magic.fbare" src/CAbi/SafeSSL.LibCrypto.fidproj "$WORK/bad_magic.so" "invalid .fbare magic" "corrupt .fbare magic rejected fail-closed"
+run_fbare_neg "$WORK/bad_magic.fbare" src/CAbi/SafrSSL.LibCrypto.fidproj "$WORK/bad_magic.so" "invalid .fbare magic" "corrupt .fbare magic rejected fail-closed"
 
 # 7b. Trailing garbage bytes
 cp exports/libcrypto.fbare "$WORK/trailing.fbare"
 printf '\xde\xad\xbe\xef' >> "$WORK/trailing.fbare"
-run_fbare_neg "$WORK/trailing.fbare" src/CAbi/SafeSSL.LibCrypto.fidproj "$WORK/trailing.so" "trailing bytes" "trailing bytes in .fbare rejected fail-closed"
+run_fbare_neg "$WORK/trailing.fbare" src/CAbi/SafrSSL.LibCrypto.fidproj "$WORK/trailing.so" "trailing bytes" "trailing bytes in .fbare rejected fail-closed"
 
 # 7c. Truncated manifest (10 bytes: after magic+version, before exports table)
 head -c 10 exports/libcrypto.fbare > "$WORK/trunc.fbare"
-run_fbare_neg "$WORK/trunc.fbare" src/CAbi/SafeSSL.LibCrypto.fidproj "$WORK/trunc.so" "truncated .fbare descriptor before exports table" "truncated .fbare rejected fail-closed"
+run_fbare_neg "$WORK/trunc.fbare" src/CAbi/SafrSSL.LibCrypto.fidproj "$WORK/trunc.so" "truncated .fbare descriptor before exports table" "truncated .fbare rejected fail-closed"
 
 # 7d. Semantic manifest mismatch: valid framing & magic, unknown exported symbol name
 sed 's/OpenSSL_version_num/NoSuchCExportSym_xx/g' exports/libcrypto.fbare > "$WORK/bad_sym.fbare"
-run_fbare_neg "$WORK/bad_sym.fbare" src/CAbi/SafeSSL.LibCrypto.fidproj "$WORK/bad_sym.so" "export symbol not found in Clef module: NoSuchCExportSym_xx" "semantic unknown symbol in .fbare rejected fail-closed"
+run_fbare_neg "$WORK/bad_sym.fbare" src/CAbi/SafrSSL.LibCrypto.fidproj "$WORK/bad_sym.so" "export symbol not found in Clef module: NoSuchCExportSym_xx" "semantic unknown symbol in .fbare rejected fail-closed"
 
 # 7e-7j. Binary mutation helper covering AccessTag, CountedBy ordinal/carrier, format version, ExtentTag, NullabilityTag
 cat > "$WORK/corrupt_fbare.c" << 'EOF'
@@ -978,22 +978,22 @@ EOF
 cc -std=c11 -Wall -Wextra -Werror "$WORK/corrupt_fbare.c" -o "$WORK/corrupt_fbare"
 
 "$WORK/corrupt_fbare" 1 exports/libcrypto.fbare "$WORK/bad_acc.fbare"
-run_fbare_neg "$WORK/bad_acc.fbare" src/CAbi/SafeSSL.LibCrypto.fidproj "$WORK/bad_acc.so" "invalid boundary access tag in .fbare" "invalid AccessTag (>2) in .fbare rejected fail-closed"
+run_fbare_neg "$WORK/bad_acc.fbare" src/CAbi/SafrSSL.LibCrypto.fidproj "$WORK/bad_acc.so" "invalid boundary access tag in .fbare" "invalid AccessTag (>2) in .fbare rejected fail-closed"
 
 "$WORK/corrupt_fbare" 2 exports/libcrypto.fbare "$WORK/bad_ord.fbare"
-run_fbare_neg "$WORK/bad_ord.fbare" src/CAbi/SafeSSL.LibCrypto.fidproj "$WORK/bad_ord.so" "invalid CountedBy target ordinal in .fbare" "out-of-range CountedBy ordinal in .fbare rejected fail-closed"
+run_fbare_neg "$WORK/bad_ord.fbare" src/CAbi/SafrSSL.LibCrypto.fidproj "$WORK/bad_ord.so" "invalid CountedBy target ordinal in .fbare" "out-of-range CountedBy ordinal in .fbare rejected fail-closed"
 
 "$WORK/corrupt_fbare" 3 exports/libcrypto.fbare "$WORK/bad_car.fbare"
-run_fbare_neg "$WORK/bad_car.fbare" src/CAbi/SafeSSL.LibCrypto.fidproj "$WORK/bad_car.so" "CountedBy target parameter is not an integer carrier" "non-integer CountedBy target carrier in .fbare rejected fail-closed"
+run_fbare_neg "$WORK/bad_car.fbare" src/CAbi/SafrSSL.LibCrypto.fidproj "$WORK/bad_car.so" "CountedBy target parameter is not an integer carrier" "non-integer CountedBy target carrier in .fbare rejected fail-closed"
 
 "$WORK/corrupt_fbare" 4 exports/libcrypto.fbare "$WORK/bad_ver.fbare"
-run_fbare_neg "$WORK/bad_ver.fbare" src/CAbi/SafeSSL.LibCrypto.fidproj "$WORK/bad_ver.so" "unsupported .fbare format version (expected 2 or 3)" "unsupported .fbare format version (!=2,3) rejected fail-closed"
+run_fbare_neg "$WORK/bad_ver.fbare" src/CAbi/SafrSSL.LibCrypto.fidproj "$WORK/bad_ver.so" "unsupported .fbare format version (expected 2 or 3)" "unsupported .fbare format version (!=2,3) rejected fail-closed"
 
 "$WORK/corrupt_fbare" 5 exports/libcrypto.fbare "$WORK/bad_ext.fbare"
-run_fbare_neg "$WORK/bad_ext.fbare" src/CAbi/SafeSSL.LibCrypto.fidproj "$WORK/bad_ext.so" "invalid boundary extent tag in .fbare" "invalid ExtentTag (>3) in .fbare rejected fail-closed"
+run_fbare_neg "$WORK/bad_ext.fbare" src/CAbi/SafrSSL.LibCrypto.fidproj "$WORK/bad_ext.so" "invalid boundary extent tag in .fbare" "invalid ExtentTag (>3) in .fbare rejected fail-closed"
 
 "$WORK/corrupt_fbare" 6 exports/libcrypto.fbare "$WORK/bad_null.fbare"
-run_fbare_neg "$WORK/bad_null.fbare" src/CAbi/SafeSSL.LibCrypto.fidproj "$WORK/bad_null.so" "invalid boundary nullability tag in .fbare" "invalid NullabilityTag (>1) in .fbare rejected fail-closed"
+run_fbare_neg "$WORK/bad_null.fbare" src/CAbi/SafrSSL.LibCrypto.fidproj "$WORK/bad_null.so" "invalid boundary nullability tag in .fbare" "invalid NullabilityTag (>1) in .fbare rejected fail-closed"
 
 # 7k-7p. Composer semantic validation paths (arity, [<Abi>] mismatch, non-int param, void/non-void ret, duplicate, ambiguous)
 cat > "$WORK/mini_neg.h" << 'EOF'
@@ -1097,5 +1097,5 @@ run_fbare_neg "$WORK/mini_ok.fbare" "$WORK/mini_amb.fidproj" "$WORK/mini_amb.so"
 
 echo "=== Artifact SHA-256 Binding ==="
 sha256sum build/libcrypto.so.3 build/libcrypto.a exports/libcrypto.fbare
-echo "=== SafeSSL#11 Gate Summary: passed=$PASS, failed=$FAIL ==="
+echo "=== SafrSSL#11 Gate Summary: passed=$PASS, failed=$FAIL ==="
 [[ "$FAIL" -eq 0 ]]

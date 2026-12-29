@@ -1,10 +1,10 @@
 /*
- * SafeSSL curated OpenSSL 3.5+ C ABI header: types & opaque handles
- * License: Apache-2.0 (SAFESSL-ADL-03)
- * Zero-classical PQ core (SAFESSL-ADL-01, SAFESSL-ADL-02, SAFESSL-ADL-08).
+ * SafrSSL curated OpenSSL 3.5+ C ABI header: types & opaque handles
+ * License: Apache-2.0 (SAFRSSL-ADL-03)
+ * Zero-classical PQ core (SAFRSSL-ADL-01, SAFRSSL-ADL-02, SAFRSSL-ADL-08).
  */
-#ifndef SAFESSL_OPENSSL_TYPES_H
-#define SAFESSL_OPENSSL_TYPES_H
+#ifndef SAFRSSL_OPENSSL_TYPES_H
+#define SAFRSSL_OPENSSL_TYPES_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -71,4 +71,4 @@ typedef int pem_password_cb(char *buf, int size, int rwflag, void *userdata);
 }
 #endif
 
-#endif /* SAFESSL_OPENSSL_TYPES_H */
+#endif /* SAFRSSL_OPENSSL_TYPES_H */

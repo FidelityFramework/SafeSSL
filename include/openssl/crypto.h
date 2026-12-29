@@ -1,9 +1,9 @@
 /*
- * SafeSSL curated OpenSSL 3.5+ C ABI header: crypto.h
- * License: Apache-2.0 (SAFESSL-ADL-03)
+ * SafrSSL curated OpenSSL 3.5+ C ABI header: crypto.h
+ * License: Apache-2.0 (SAFRSSL-ADL-03)
  */
-#ifndef SAFESSL_OPENSSL_CRYPTO_H
-#define SAFESSL_OPENSSL_CRYPTO_H
+#ifndef SAFRSSL_OPENSSL_CRYPTO_H
+#define SAFRSSL_OPENSSL_CRYPTO_H
 
 #include <openssl/types.h>
 
@@ -68,4 +68,4 @@ size_t CRYPTO_secure_actual_size(void *ptr);
 }
 #endif
 
-#endif /* SAFESSL_OPENSSL_CRYPTO_H */
+#endif /* SAFRSSL_OPENSSL_CRYPTO_H */

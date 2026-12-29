@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OSSL="${OPENSSL_BIN:-$(command -v openssl)}"
 LIBSSL="$ROOT_DIR/build/libssl.so.3"
-CLI_BIN="$ROOT_DIR/src/Cli/build/SafeSSL.Cli"
+CLI_BIN="$ROOT_DIR/src/Cli/build/SafrSSL.Cli"
 LIBSSL_ONLY=0
 
 if [[ "${1:-}" == "--libssl-only" ]]; then
@@ -20,7 +20,7 @@ if [[ "$LIBSSL_ONLY" -eq 0 && ! -x "$CLI_BIN" ]]; then
     exit 1
 fi
 
-TMPD="$(mktemp -d /tmp/safessl-clkfault-XXXXXX)"
+TMPD="$(mktemp -d /tmp/safrssl-clkfault-XXXXXX)"
 cleanup() {
     if [[ -n "${SRV_PID:-}" ]]; then
         kill "$SRV_PID" 2>/dev/null || true
@@ -30,7 +30,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== SafeSSL Exact-Reason CLOCK_MONOTONIC Fault-Injection Oracle ==="
+echo "=== SafrSSL Exact-Reason CLOCK_MONOTONIC Fault-Injection Oracle ==="
 echo "LIBSSL_SHA256=$(sha256sum "$LIBSSL" | awk '{print $1}')"
 if [[ "$LIBSSL_ONLY" -eq 0 ]]; then
     echo "CLI_SHA256=$(sha256sum "$CLI_BIN" | awk '{print $1}')"
@@ -41,16 +41,16 @@ cat > "$TMPD/ext.cnf" <<'EOF'
 basicConstraints=critical,CA:FALSE
 keyUsage=critical,digitalSignature
 extendedKeyUsage=serverAuth
-subjectAltName=DNS:server.safessl.test,DNS:localhost
+subjectAltName=DNS:server.safrssl.test,DNS:localhost
 EOF
 
 "$OSSL" genpkey -algorithm ML-DSA-65 -out "$TMPD/ca.key" 2>/dev/null
 "$OSSL" req -new -x509 -key "$TMPD/ca.key" -out "$TMPD/ca.crt" -days 30 \
-    -subj "/CN=SafeSSL ClockFault CA" \
+    -subj "/CN=SafrSSL ClockFault CA" \
     -addext "basicConstraints=critical,CA:TRUE" \
     -addext "keyUsage=critical,keyCertSign,cRLSign" 2>/dev/null
 "$OSSL" genpkey -algorithm ML-DSA-65 -out "$TMPD/srv.key" 2>/dev/null
-"$OSSL" req -new -key "$TMPD/srv.key" -out "$TMPD/srv.csr" -subj "/CN=server.safessl.test" 2>/dev/null
+"$OSSL" req -new -key "$TMPD/srv.key" -out "$TMPD/srv.csr" -subj "/CN=server.safrssl.test" 2>/dev/null
 "$OSSL" x509 -req -in "$TMPD/srv.csr" -CA "$TMPD/ca.crt" -CAkey "$TMPD/ca.key" -CAcreateserial \
     -out "$TMPD/srv.crt" -days 30 -extfile "$TMPD/ext.cnf" -extensions srv_ext 2>/dev/null
 
@@ -65,15 +65,15 @@ static int (*real_clock_gettime)(clockid_t, struct timespec *) = NULL;
 static volatile int g_fault_mode = -1;
 static volatile long g_mono_calls = 0;
 
-void safessl_set_clock_fault(int mode) { g_fault_mode = mode; }
+void safrssl_set_clock_fault(int mode) { g_fault_mode = mode; }
 
 static int current_mode(void) {
     if (g_fault_mode >= 0) return g_fault_mode;
-    const char *env = getenv("SAFESSL_FAIL_CLOCK_MODE");
+    const char *env = getenv("SAFRSSL_FAIL_CLOCK_MODE");
     if (!env || !*env) return 0;
     int m = atoi(env);
     if (m <= 0) return 0;
-    const char *after_env = getenv("SAFESSL_FAIL_CLOCK_AFTER");
+    const char *after_env = getenv("SAFRSSL_FAIL_CLOCK_AFTER");
     long after = (after_env && *after_env) ? atol(after_env) : 0;
     long idx = __sync_fetch_and_add(&g_mono_calls, 1);
     return (idx >= after) ? m : 0;
@@ -148,7 +148,7 @@ static int exact_single_internal_error(unsigned long *e1_out, unsigned long *e2_
 int main(int argc, char **argv) {
     if (argc != 4) return 2;
     const char *ca_pem = argv[1], *srv_cert = argv[2], *srv_key = argv[3];
-    set_clock_fault = (set_fault_fn)dlsym(RTLD_DEFAULT, "safessl_set_clock_fault");
+    set_clock_fault = (set_fault_fn)dlsym(RTLD_DEFAULT, "safrssl_set_clock_fault");
     if (!set_clock_fault) return 2;
 
     SSL_CTX *cctx = SSL_CTX_new(TLS_client_method());
@@ -164,7 +164,7 @@ int main(int argc, char **argv) {
         int fds[2]; make_nonblock_pair(fds);
         SSL *cli = SSL_new(cctx);
         SSL_set_fd(cli, fds[0]);
-        SSL_set_tlsext_host_name(cli, "server.safessl.test");
+        SSL_set_tlsext_host_name(cli, "server.safrssl.test");
         ERR_clear_error();
         set_clock_fault(1);
         int rc = SSL_connect(cli);
@@ -181,7 +181,7 @@ int main(int argc, char **argv) {
         int fds[2]; make_nonblock_pair(fds);
         SSL *cli = SSL_new(cctx);
         SSL_set_fd(cli, fds[0]);
-        SSL_set_tlsext_host_name(cli, "server.safessl.test");
+        SSL_set_tlsext_host_name(cli, "server.safrssl.test");
         ERR_clear_error();
         set_clock_fault(2);
         int rc = SSL_connect(cli);
@@ -198,7 +198,7 @@ int main(int argc, char **argv) {
         int fds[2]; make_nonblock_pair(fds);
         SSL *cli = SSL_new(cctx), *srv = SSL_new(sctx);
         SSL_set_fd(cli, fds[0]); SSL_set_fd(srv, fds[1]);
-        SSL_set_tlsext_host_name(cli, "server.safessl.test");
+        SSL_set_tlsext_host_name(cli, "server.safrssl.test");
         set_clock_fault(0);
         int hs_ok = drive_tcp_handshake(cli, srv);
         int w1 = hs_ok ? SSL_write(cli, "OK", 2) : -1;
@@ -221,7 +221,7 @@ int main(int argc, char **argv) {
         int fds[2]; make_nonblock_pair(fds);
         SSL *cli = SSL_new(cctx), *srv = SSL_new(sctx);
         SSL_set_fd(cli, fds[0]); SSL_set_fd(srv, fds[1]);
-        SSL_set_tlsext_host_name(cli, "server.safessl.test");
+        SSL_set_tlsext_host_name(cli, "server.safrssl.test");
         set_clock_fault(0);
         int hs_ok = drive_tcp_handshake(cli, srv);
         int sd_cli = hs_ok ? SSL_shutdown(cli) : -9;
@@ -237,7 +237,7 @@ int main(int argc, char **argv) {
         SSL_free(cli); SSL_free(srv); close(fds[0]); close(fds[1]);
     }
 
-    // [5] QUIC SAFESSL_SSL_provide_quic_flight on EXISTING connection (ensureTlsConnection Some conn path):
+    // [5] QUIC SAFRSSL_SSL_provide_quic_flight on EXISTING connection (ensureTlsConnection Some conn path):
     //     MUST fail closed with EXACT SINGLE ERR_R_INTERNAL_ERROR (zero duplicate error queue entry!)
     {
         SSL_CTX *qcctx = SSL_CTX_new(TLS_client_method());
@@ -245,27 +245,27 @@ int main(int argc, char **argv) {
         SSL_CTX_load_verify_locations(qcctx, ca_pem, NULL);
         SSL_CTX_use_certificate_file(qsctx, srv_cert, SSL_FILETYPE_PEM);
         SSL_CTX_use_PrivateKey_file(qsctx, srv_key, SSL_FILETYPE_PEM);
-        SAFESSL_SSL_CTX_set_quic_mode(qcctx, 1);
-        SAFESSL_SSL_CTX_set_quic_mode(qsctx, 1);
+        SAFRSSL_SSL_CTX_set_quic_mode(qcctx, 1);
+        SAFRSSL_SSL_CTX_set_quic_mode(qsctx, 1);
         const unsigned char h3[] = { 2, 'h', '3' };
         SSL_CTX_set_alpn_protos(qcctx, h3, sizeof(h3));
         SSL_CTX_set_alpn_protos(qsctx, h3, sizeof(h3));
         SSL *qcli = SSL_new(qcctx), *qsrv = SSL_new(qsctx);
-        SSL_set_tlsext_host_name(qcli, "server.safessl.test");
+        SSL_set_tlsext_host_name(qcli, "server.safrssl.test");
         const unsigned char tp[] = { 0x04, 0x02, 0x40, 0x64 };
-        SAFESSL_SSL_set_quic_transport_params(qcli, tp, sizeof(tp));
-        SAFESSL_SSL_set_quic_transport_params(qsrv, tp, sizeof(tp));
+        SAFRSSL_SSL_set_quic_transport_params(qcli, tp, sizeof(tp));
+        SAFRSSL_SSL_set_quic_transport_params(qsrv, tp, sizeof(tp));
         unsigned char fbuf[65536], sinit[16384];
         int lvl = -1, slvl = -1;
         size_t flen = 0, slen = 0;
         set_clock_fault(0);
-        int ok1 = (SAFESSL_SSL_provide_quic_flight(qcli, SAFESSL_QUIC_LEVEL_INITIAL, NULL, 0) == 1 &&
-                   SAFESSL_SSL_pop_quic_flight(qcli, &lvl, fbuf, sizeof(fbuf), &flen) == 1 &&
-                   SAFESSL_SSL_provide_quic_flight(qsrv, SAFESSL_QUIC_LEVEL_INITIAL, fbuf, flen) == 1 &&
-                   SAFESSL_SSL_pop_quic_flight(qsrv, &slvl, sinit, sizeof(sinit), &slen) == 1);
+        int ok1 = (SAFRSSL_SSL_provide_quic_flight(qcli, SAFRSSL_QUIC_LEVEL_INITIAL, NULL, 0) == 1 &&
+                   SAFRSSL_SSL_pop_quic_flight(qcli, &lvl, fbuf, sizeof(fbuf), &flen) == 1 &&
+                   SAFRSSL_SSL_provide_quic_flight(qsrv, SAFRSSL_QUIC_LEVEL_INITIAL, fbuf, flen) == 1 &&
+                   SAFRSSL_SSL_pop_quic_flight(qsrv, &slvl, sinit, sizeof(sinit), &slen) == 1);
         ERR_clear_error();
         set_clock_fault(1);
-        int qrc = ok1 ? SAFESSL_SSL_provide_quic_flight(qcli, SAFESSL_QUIC_LEVEL_INITIAL, sinit, slen) : 99;
+        int qrc = ok1 ? SAFRSSL_SSL_provide_quic_flight(qcli, SAFRSSL_QUIC_LEVEL_INITIAL, sinit, slen) : 99;
         unsigned long e1 = 0, e2 = 0;
         int ok = (ok1 && qrc == 0 && exact_single_internal_error(&e1, &e2));
         set_clock_fault(0);
@@ -300,8 +300,8 @@ CLI_FAIL=0
 SRV_PID=$!
 sleep 0.5
 set +e
-printf "Q\n" | LD_PRELOAD="$TMPD/libfailclock.so" SAFESSL_FAIL_CLOCK_MODE=0 \
-    "$CLI_BIN" s_client -connect "127.0.0.1:$PORT1" -servername server.safessl.test -CAfile "$TMPD/ca.crt" > "$TMPD/cli_ok.log" 2>&1
+printf "Q\n" | LD_PRELOAD="$TMPD/libfailclock.so" SAFRSSL_FAIL_CLOCK_MODE=0 \
+    "$CLI_BIN" s_client -connect "127.0.0.1:$PORT1" -servername server.safrssl.test -CAfile "$TMPD/ca.crt" > "$TMPD/cli_ok.log" 2>&1
 RC_OK=$?
 set -e
 if [[ "$RC_OK" -eq 0 ]]; then
@@ -313,14 +313,14 @@ else
 fi
 
 set +e
-printf "Q\n" | LD_PRELOAD="$TMPD/libfailclock.so" SAFESSL_FAIL_CLOCK_MODE=1 SAFESSL_FAIL_CLOCK_AFTER=1 \
-    "$CLI_BIN" s_client -connect "127.0.0.1:$PORT1" -servername server.safessl.test -CAfile "$TMPD/ca.crt" > "$TMPD/cli_fail.log" 2>&1
+printf "Q\n" | LD_PRELOAD="$TMPD/libfailclock.so" SAFRSSL_FAIL_CLOCK_MODE=1 SAFRSSL_FAIL_CLOCK_AFTER=1 \
+    "$CLI_BIN" s_client -connect "127.0.0.1:$PORT1" -servername server.safrssl.test -CAfile "$TMPD/ca.crt" > "$TMPD/cli_fail.log" 2>&1
 RC_FAIL=$?
 set -e
 kill "$SRV_PID" 2>/dev/null || true
 wait "$SRV_PID" 2>/dev/null || true
 SRV_PID=""
-if [[ "$RC_FAIL" -ne 0 ]] && grep -Fq "safessl s_client: monotonic clock unavailable" "$TMPD/cli_fail.log"; then
+if [[ "$RC_FAIL" -ne 0 ]] && grep -Fq "safrssl s_client: monotonic clock unavailable" "$TMPD/cli_fail.log"; then
     echo "PASS [cli_s_client_clock_err_refused] rc=$RC_FAIL (exact: monotonic clock unavailable)"
     CLI_PASS=$((CLI_PASS + 1))
 else
@@ -328,12 +328,12 @@ else
     CLI_FAIL=$((CLI_FAIL + 1))
 fi
 
-LD_PRELOAD="$TMPD/libfailclock.so" SAFESSL_FAIL_CLOCK_MODE=1 SAFESSL_FAIL_CLOCK_AFTER=2 \
+LD_PRELOAD="$TMPD/libfailclock.so" SAFRSSL_FAIL_CLOCK_MODE=1 SAFRSSL_FAIL_CLOCK_AFTER=2 \
     "$CLI_BIN" s_server -accept "127.0.0.1:$PORT2" -cert "$TMPD/srv.crt" -key "$TMPD/srv.key" -naccept 1 > "$TMPD/srv_fail.log" 2>&1 &
 SRV_PID=$!
 sleep 0.5
 set +e
-printf "Q\n" | "$CLI_BIN" s_client -connect "127.0.0.1:$PORT2" -servername server.safessl.test -CAfile "$TMPD/ca.crt" > "$TMPD/cli_vs_bad_srv.log" 2>&1
+printf "Q\n" | "$CLI_BIN" s_client -connect "127.0.0.1:$PORT2" -servername server.safrssl.test -CAfile "$TMPD/ca.crt" > "$TMPD/cli_vs_bad_srv.log" 2>&1
 RC_CLI2=$?
 wait "$SRV_PID"
 RC_SRV2=$?

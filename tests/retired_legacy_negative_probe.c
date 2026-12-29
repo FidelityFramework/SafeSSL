@@ -1,5 +1,5 @@
 /*
- * SafeSSL#14: Live retired-legacy negative rejection suite.
+ * SafrSSL#14: Live retired-legacy negative rejection suite.
  * Compiled strictly with -std=c11 -Wall -Wextra -Werror against:
  *   1. Dynamic build/libssl.so.3 + build/libcrypto.so.3
  *   2. Sealed static build/libssl.a + build/libcrypto.a
@@ -13,7 +13,7 @@
  *   - 05-test_bf / cast / des / idea / rc2 / rc4 / rc5, ECB, SM4, 90-test_ige (Tier Red ciphers refused)
  *   - 03-test_internal_mdc2 / sm3 / MD5 / SHA-1 default refusal
  *   - 30-test_engine / 92-test_engine_stubs / 04-test_provider_fallback (ENGINE/dynamic providers disabled)
- *   - Classical P-256 X.509 cert refused on SSL_CTX with SAFESSL_ERR_R_LEGACY_KEY_RETIRED
+ *   - Classical P-256 X.509 cert refused on SSL_CTX with SAFRSSL_ERR_R_LEGACY_KEY_RETIRED
  *   - 70-test_sslv3 / 70-test_tls12* / 80-test_sslcorrupt / 80-test_ssl_old (API min/max <= 0x0303 refused)
  *   - Wire-level TLS 1.2 & SSLv3 ClientHello -> exact fatal protocol_version (0x46) + non-vacuous permanent retirement
  *   - Wire-level non-null TLS compression (70-test_comp) -> exact fatal illegal_parameter (0x2f) + permanent retirement
@@ -28,7 +28,7 @@
 #include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
-#include <openssl/safessl.h>
+#include <openssl/safrssl.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
@@ -72,11 +72,11 @@ static int wire_server_reject_check(const unsigned char *ch, size_t ch_len,
     memset(out, 0, sizeof(out));
     int n = BIO_read(wbio, out, (int)sizeof(out));
 
-    /* Non-vacuous permanent handle retirement check (SafeSSL#14):
+    /* Non-vacuous permanent handle retirement check (SafrSSL#14):
      * Feed fresh input bytes into rbio, clear error queue, and invoke SSL_accept again.
      * A resumable connection awaiting input returns SSL_ERROR_WANT_READ (2) or emits bytes;
      * a permanently retired connection MUST return r2 <= 0, SSL_ERROR_SSL (1),
-     * ERR_LIB_SSL / SAFESSL_ERR_R_HANDLE_RETIRED (4103), and 0 outbound bytes on wbio. */
+     * ERR_LIB_SSL / SAFRSSL_ERR_R_HANDLE_RETIRED (4103), and 0 outbound bytes on wbio. */
     BIO_write(rbio, ch, (int)ch_len);
     ERR_clear_error();
     int r2 = SSL_accept(ssl);
@@ -95,7 +95,7 @@ static int wire_server_reject_check(const unsigned char *ch, size_t ch_len,
     int retired_ok = (r2 <= 0 &&
                       ssl_err2 == SSL_ERROR_SSL &&
                       ERR_GET_LIB(q2) == ERR_LIB_SSL &&
-                      ERR_GET_REASON(q2) == SAFESSL_ERR_R_HANDLE_RETIRED &&
+                      ERR_GET_REASON(q2) == SAFRSSL_ERR_R_HANDLE_RETIRED &&
                       pend2 == 0);
     return (first_ok && alert_ok && retired_ok) ? 1 : 0;
 }
@@ -104,7 +104,7 @@ static int wire_server_reject_check(const unsigned char *ch, size_t ch_len,
  * Start a real TLS 1.3 client handshake, drain its ClientHello, then feed a ServerHello
  * whose random[24..31] carries the RFC 8446 TLS 1.2 downgrade sentinel "DOWNGRD\x01".
  * Client MUST emit fatal illegal_parameter (0x2f), push ERR_LIB_SSL/ERR_R_UNSUPPORTED,
- * and permanently retire the SSL handle (subsequent SSL_connect -> SAFESSL_ERR_R_HANDLE_RETIRED, 0 bytes). */
+ * and permanently retire the SSL handle (subsequent SSL_connect -> SAFRSSL_ERR_R_HANDLE_RETIRED, 0 bytes). */
 static int wire_client_downgrade_sentinel_check(void) {
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) return 0;
@@ -114,7 +114,7 @@ static int wire_client_downgrade_sentinel_check(void) {
         SSL_CTX_free(ctx);
         return 0;
     }
-    SSL_set_tlsext_host_name(ssl, "neg.safessl.test");
+    SSL_set_tlsext_host_name(ssl, "neg.safrssl.test");
     BIO *rbio = BIO_new(BIO_s_mem());
     BIO *wbio = BIO_new(BIO_s_mem());
     SSL_set_bio(ssl, rbio, wbio);
@@ -173,7 +173,7 @@ static int wire_client_downgrade_sentinel_check(void) {
                     out[3] == 0x00 && out[4] == 0x02 && out[5] == 0x02 && out[6] == 0x2f);
     int retired_ok = (r2 <= 0 && ssl_err2 == SSL_ERROR_SSL &&
                       ERR_GET_LIB(q2) == ERR_LIB_SSL &&
-                      ERR_GET_REASON(q2) == SAFESSL_ERR_R_HANDLE_RETIRED &&
+                      ERR_GET_REASON(q2) == SAFRSSL_ERR_R_HANDLE_RETIRED &&
                       pend2 == 0);
     return (first_ok && alert_ok && retired_ok) ? 1 : 0;
 }
@@ -262,13 +262,13 @@ int main(int argc, char **argv) {
         ERR_clear_error();
         EVP_MD *m = EVP_MD_fetch(NULL, amber_mds[i], NULL);
         unsigned long e = ERR_get_error();
-        if (m != NULL || ERR_GET_LIB(e) != ERR_LIB_EVP || ERR_GET_REASON(e) != SAFESSL_ERR_R_AMBER_OPT_IN_REQUIRED) {
+        if (m != NULL || ERR_GET_LIB(e) != ERR_LIB_EVP || ERR_GET_REASON(e) != SAFRSSL_ERR_R_AMBER_OPT_IN_REQUIRED) {
             if (m) EVP_MD_free(m);
             amber_md_ok = 0;
         }
     }
     check(red_md_ok && amber_md_ok,
-          "Retired digests (SM3/MDC2/RIPEMD160/WHIRLPOOL -> ERR_R_UNSUPPORTED; default MD5/SHA1 -> SAFESSL_ERR_R_AMBER_OPT_IN_REQUIRED)");
+          "Retired digests (SM3/MDC2/RIPEMD160/WHIRLPOOL -> ERR_R_UNSUPPORTED; default MD5/SHA1 -> SAFRSSL_ERR_R_AMBER_OPT_IN_REQUIRED)");
 
     /* 4. Retired dynamic ENGINE / fallback providers (30-test_engine, 92-test_engine_stubs, 04-test_provider_fallback) */
     const char *eng = OpenSSL_version(OPENSSL_ENGINES_DIR);
@@ -299,8 +299,8 @@ int main(int argc, char **argv) {
         ERR_clear_error();
         int p256_rc = SSL_CTX_use_certificate_file(ctx, p256_pem, SSL_FILETYPE_PEM);
         unsigned long ep = ERR_get_error();
-        check(p256_rc == 0 && ERR_GET_REASON(ep) == SAFESSL_ERR_R_LEGACY_KEY_RETIRED,
-              "Retired classical P-256 X.509 cert refused by SSL_CTX_use_certificate_file with SAFESSL_ERR_R_LEGACY_KEY_RETIRED");
+        check(p256_rc == 0 && ERR_GET_REASON(ep) == SAFRSSL_ERR_R_LEGACY_KEY_RETIRED,
+              "Retired classical P-256 X.509 cert refused by SSL_CTX_use_certificate_file with SAFRSSL_ERR_R_LEGACY_KEY_RETIRED");
         SSL_CTX_free(ctx);
     }
     check(ver_refusal_ok,
@@ -319,17 +319,17 @@ int main(int argc, char **argv) {
         0x00, 0x00
     };
     check(wire_server_reject_check(ch_tls12, sizeof(ch_tls12), 0x46, ERR_R_UNSUPPORTED, srv_cert, srv_key) == 1,
-          "Wire-level TLS 1.2 ClientHello (70-test_sslversions/90-test_fatalerr): emits fatal protocol_version (0x46) & permanently retires handle (SAFESSL_ERR_R_HANDLE_RETIRED)");
+          "Wire-level TLS 1.2 ClientHello (70-test_sslversions/90-test_fatalerr): emits fatal protocol_version (0x46) & permanently retires handle (SAFRSSL_ERR_R_HANDLE_RETIRED)");
 
     /* 7. Wire-level SSLv3 ClientHello (0x0300) -> exact fatal protocol_version (0x46) + permanent retirement */
     unsigned char ch_ssl3[sizeof(ch_tls12)];
     memcpy(ch_ssl3, ch_tls12, sizeof(ch_tls12));
     ch_ssl3[2] = 0x00;
     ch_ssl3[10] = 0x00;
-    /* SafeSSL#58: exact SSLv3 record-layer RecInvalidRecordVersion -> ERR_R_UNSUPPORTED,
+    /* SafrSSL#58: exact SSLv3 record-layer RecInvalidRecordVersion -> ERR_R_UNSUPPORTED,
      * fatal alert 0x46 (protocol_version), and permanent handle retirement verified exact. */
     check(wire_server_reject_check(ch_ssl3, sizeof(ch_ssl3), 0x46, ERR_R_UNSUPPORTED, srv_cert, srv_key) == 1,
-          "Wire-level SSLv3 ClientHello (70-test_sslv3): emits fatal protocol_version (0x46), pushes ERR_R_UNSUPPORTED & permanently retires handle (SAFESSL_ERR_R_HANDLE_RETIRED)");
+          "Wire-level SSLv3 ClientHello (70-test_sslv3): emits fatal protocol_version (0x46), pushes ERR_R_UNSUPPORTED & permanently retires handle (SAFRSSL_ERR_R_HANDLE_RETIRED)");
 
     /* 8. Wire-level non-null TLS compression method (70-test_comp) -> exact fatal illegal_parameter (0x2f) + permanent retirement */
     const unsigned char ch_comp[] = {
@@ -345,16 +345,16 @@ int main(int argc, char **argv) {
         0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04
     };
     check(wire_server_reject_check(ch_comp, sizeof(ch_comp), 0x2f, ERR_R_OPERATION_FAIL, srv_cert, srv_key) == 1,
-          "Wire-level non-null compression ClientHello (70-test_comp): emits fatal illegal_parameter (0x2f) & permanently retires handle (SAFESSL_ERR_R_HANDLE_RETIRED)");
+          "Wire-level non-null compression ClientHello (70-test_comp): emits fatal illegal_parameter (0x2f) & permanently retires handle (SAFRSSL_ERR_R_HANDLE_RETIRED)");
 
     /* 9. Wire-level RFC 8446 s4.1.3 ServerHello DOWNGRD\x01 sentinel (70-test_tls13downgrade) -> fatal illegal_parameter (0x2f) + permanent retirement */
     check(wire_client_downgrade_sentinel_check() == 1,
-          "Wire-level RFC 8446 s4.1.3 ServerHello DOWNGRD\\x01 sentinel (70-test_tls13downgrade): client emits fatal illegal_parameter (0x2f) & permanently retires handle (SAFESSL_ERR_R_HANDLE_RETIRED)");
+          "Wire-level RFC 8446 s4.1.3 ServerHello DOWNGRD\\x01 sentinel (70-test_tls13downgrade): client emits fatal illegal_parameter (0x2f) & permanently retires handle (SAFRSSL_ERR_R_HANDLE_RETIRED)");
 
     /* 10. 90-test_bio_base64: live BIO_f_base64 + BIO_s_mem RFC 4648 encode/decode exact round-trip */
     {
-        const char *plain = "SafeSSL-BIO-Base64-Test-Vector!";
-        const char *want_b64 = "U2FmZVNTTC1CSU8tQmFzZTY0LVRlc3QtVmVjdG9yIQ==\n";
+        const char *plain = "SafrSSL-BIO-Base64-Test-Vector!";
+        const char *want_b64 = "U2FmclNTTC1CSU8tQmFzZTY0LVRlc3QtVmVjdG9yIQ==\n";
         int b64_ok = 0;
         BIO *b64_enc = BIO_new(BIO_f_base64());
         BIO *mem_enc = BIO_new(BIO_s_mem());

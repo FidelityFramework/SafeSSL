@@ -1,9 +1,9 @@
 /*
- * SafeSSL curated OpenSSL 3.5+ C ABI header: err.h (02-test_errstr)
- * License: Apache-2.0 (SAFESSL-ADL-03)
+ * SafrSSL curated OpenSSL 3.5+ C ABI header: err.h (02-test_errstr)
+ * License: Apache-2.0 (SAFRSSL-ADL-03)
  */
-#ifndef SAFESSL_OPENSSL_ERR_H
-#define SAFESSL_OPENSSL_ERR_H
+#ifndef SAFRSSL_OPENSSL_ERR_H
+#define SAFRSSL_OPENSSL_ERR_H
 
 #include <openssl/types.h>
 
@@ -48,16 +48,16 @@ extern "C" {
 #define ERR_R_UNSUPPORTED                 (268 | ERR_RFLAG_COMMON)
 #define EVP_R_NO_DIGEST_SET               139
 
-/* SafeSSL structured policy & handle reason codes (non-colliding 0x1000+ range) */
-#define SAFESSL_ERR_R_TIER_RED_EXCLUDED      4096
-#define SAFESSL_ERR_R_AMBER_OPT_IN_REQUIRED  4097
-#define SAFESSL_ERR_R_BLOCKED_BY_PROFILE     4098
-#define SAFESSL_ERR_R_LEGACY_KEY_RETIRED     4099
-#define SAFESSL_ERR_R_HANDLE_INVALID         4100
-#define SAFESSL_ERR_R_HANDLE_STALE           4101
-#define SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH   4102
-#define SAFESSL_ERR_R_HANDLE_RETIRED         4103
-#define SAFESSL_ERR_R_AUTH_TAG_FAILED        4104
+/* SafrSSL structured policy & handle reason codes (non-colliding 0x1000+ range) */
+#define SAFRSSL_ERR_R_TIER_RED_EXCLUDED      4096
+#define SAFRSSL_ERR_R_AMBER_OPT_IN_REQUIRED  4097
+#define SAFRSSL_ERR_R_BLOCKED_BY_PROFILE     4098
+#define SAFRSSL_ERR_R_LEGACY_KEY_RETIRED     4099
+#define SAFRSSL_ERR_R_HANDLE_INVALID         4100
+#define SAFRSSL_ERR_R_HANDLE_STALE           4101
+#define SAFRSSL_ERR_R_HANDLE_TYPE_MISMATCH   4102
+#define SAFRSSL_ERR_R_HANDLE_RETIRED         4103
+#define SAFRSSL_ERR_R_AUTH_TAG_FAILED        4104
 
 static inline int ERR_GET_LIB(unsigned long l) {
     return (l & ERR_SYSTEM_FLAG) ? ERR_LIB_SYS : (int)((l >> ERR_LIB_OFFSET) & ERR_LIB_MASK);
@@ -79,4 +79,4 @@ void ERR_error_string_n(unsigned long e, char *buf, size_t len);
 }
 #endif
 
-#endif /* SAFESSL_OPENSSL_ERR_H */
+#endif /* SAFRSSL_OPENSSL_ERR_H */

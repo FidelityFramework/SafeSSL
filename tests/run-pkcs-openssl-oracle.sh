@@ -1,26 +1,26 @@
 #!/usr/bin/env bash
-# Repeatable Bidirectional Live OpenSSL 4.1.1 PKCS#8 & PKCS#10 Oracle (SafeSSL#6)
+# Repeatable Bidirectional Live OpenSSL 4.1.1 PKCS#8 & PKCS#10 Oracle (SafrSSL#6)
 # Exercises:
-#   1. Pinned OpenSSL 4.1.1 15-test_ml_kem_codecs_data & 15-test_ml_dsa_codecs_data fixtures -> SafeSSL
+#   1. Pinned OpenSSL 4.1.1 15-test_ml_kem_codecs_data & 15-test_ml_dsa_codecs_data fixtures -> SafrSSL
 #      (seed-only, expanded-only, seed+expanded, CNSA-2.0 profile enforcement, ML-KEM-512 Tier Red refusal,
 #       and byte-exact cmp -s derived public key comparison against pinned pub-*.pem).
-#   2. Live OpenSSL 4.1.1 genpkey/pkcs8/req -> SafeSSL across ML-KEM-768/1024, ML-DSA-44/65/87,
+#   2. Live OpenSSL 4.1.1 genpkey/pkcs8/req -> SafrSSL across ML-KEM-768/1024, ML-DSA-44/65/87,
 #      all 12 RFC 9909 SLH-DSA parameter sets, CSR extensionRequest SAN, plus classical RSA/EC P-256 refusal
-#      and 1-bit tamper rejection on both OpenSSL and SafeSSL sides.
-#   3. Reverse direction SafeSSL -> OpenSSL 4.1.1 across ML-KEM-768/1024 (seed/expanded/both),
+#      and 1-bit tamper rejection on both OpenSSL and SafrSSL sides.
+#   3. Reverse direction SafrSSL -> OpenSSL 4.1.1 across ML-KEM-768/1024 (seed/expanded/both),
 #      ML-DSA-44/65/87 (seed/expanded/both), and ALL 12 RFC 9909 SLH-DSA sets:
-#      - Byte-exact cmp -s public-key match between SafeSSL and OpenSSL pkey -pubout (zero length heuristics).
-#      - OpenSSL live CSR signing & byte-exact verification using SafeSSL-encoded private keys.
-#      - OpenSSL live byte-exact positive + 1-bit tampered verification of SafeSSL-generated PKCS#10 CSRs.
+#      - Byte-exact cmp -s public-key match between SafrSSL and OpenSSL pkey -pubout (zero length heuristics).
+#      - OpenSSL live CSR signing & byte-exact verification using SafrSSL-encoded private keys.
+#      - OpenSSL live byte-exact positive + 1-bit tampered verification of SafrSSL-generated PKCS#10 CSRs.
 #   4. FN-DSA-512 (sign_KAT512[1]), FN-DSA-1024 (sign_KAT1024[4]) admitted E2E PKCS#8 + PKCS#10 CSR,
 #      plus ePrint 2026/1531 rejected FN-DSA-512 (sign_KAT512[0]) negative control.
 # Uses file redirection + byte-exact cmp -s (zero bash command-substitution trailing-newline stripping).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BIN="$(realpath "${1:-$SCRIPT_DIR/build/SafeSSL.PkcsTests}")"
+BIN="$(realpath "${1:-$SCRIPT_DIR/build/SafrSSL.PkcsTests}")"
 ORACLE_REPO="$(realpath "${2:-$SCRIPT_DIR/../../openssl-oracle}")"
-WORKDIR="$(mktemp -d -t safessl-6-pkcs-oracle.XXXXXX)"
+WORKDIR="$(mktemp -d -t safrssl-6-pkcs-oracle.XXXXXX)"
 cleanup_oracle_workdir() {
   local rc=$?
   local shred_rc=0
@@ -84,7 +84,7 @@ spki_der_to_raw_pub() {
   tail -c "$pk_len" "$spki_der" > "$out_raw"
 }
 
-# Verify byte-exact cmp -s between SafeSSL --pkcs8-pub-hex and OpenSSL pkey -pubout.
+# Verify byte-exact cmp -s between SafrSSL --pkcs8-pub-hex and OpenSSL pkey -pubout.
 check_pub_exact_against_ossl_key() {
   local label="$1" key_in_args="$2" der_hex="$3" pk_len="$4"
   local got_hex="${WORKDIR}/${label}_pub.got.hex"
@@ -100,7 +100,7 @@ check_pub_exact_against_ossl_key() {
   cmp -s "$got_bin" "$want_bin"
 }
 
-# Verify byte-exact cmp -s between SafeSSL --pkcs8-exp-hex and raw expanded key tail of DER OneAsymmetricKey.
+# Verify byte-exact cmp -s between SafrSSL --pkcs8-exp-hex and raw expanded key tail of DER OneAsymmetricKey.
 check_exp_exact_against_der() {
   local label="$1" der_file="$2" der_hex="$3" exp_len="$4"
   local got_hex="${WORKDIR}/${label}_exp.got.hex"
@@ -220,7 +220,7 @@ check_pinned_fixture "pinned_mldsa87_seed" "$DSA_DIR/prv-87-seed-only.pem" cnsa2
 check_pinned_fixture "pinned_mldsa87_exp"  "$DSA_DIR/prv-87-priv-only.pem" cnsa20 0 "PKCS8_OK alg=19 fmt=expanded ver=0 hasSeed=false hasPk=false expLen=4896 pkLen=0" "" 0 4896
 check_pinned_fixture "pinned_mldsa87_both" "$DSA_DIR/prv-87-seed-priv.pem" cnsa20 0 "PKCS8_OK alg=19 fmt=both ver=0 hasSeed=true hasPk=true expLen=4896 pkLen=2592" "$DSA_DIR/pub-87.pem" 2592
 
-echo "=== 2. Live OpenSSL 4.1.1 -> SafeSSL PKCS#8 & PKCS#10 (ML-KEM, ML-DSA, All 12 SLH-DSA, Classical Negatives) ==="
+echo "=== 2. Live OpenSSL 4.1.1 -> SafrSSL PKCS#8 & PKCS#10 (ML-KEM, ML-DSA, All 12 SLH-DSA, Classical Negatives) ==="
 for pair in "ML-KEM-768:768:2400:1184:cnsa_block" "ML-KEM-1024:1024:3168:1568:cnsa_allow"; do
   IFS=: read -r alg code expLen pkLen cnsaMode <<< "$pair"
   safe="${alg//-/_}"
@@ -259,21 +259,21 @@ run_live_sig_case() {
     expect_exact "live_pkcs8_${safe}_cnsa20" 1 "PKCS8_ERR code=101" "$BIN" --decode-pkcs8-hex cnsa20 "$khex"
   fi
 
-  openssl req -new -key "${safe}.key" -subj "/CN=SafeSSL-${alg}" -outform DER -out "${safe}.csr.der"
+  openssl req -new -key "${safe}.key" -subj "/CN=SafrSSL-${alg}" -outform DER -out "${safe}.csr.der"
   local chex bad_chex
   chex="$(file_to_hex "${safe}.csr.der")"
   bad_chex="$(flip_last_byte_hex "$chex")"
   hex_to_file "$bad_chex" "${safe}_bad.csr.der"
   check_ossl_csr_verify "live_csr_${safe}" "$alg" "${safe}.csr.der" "${safe}_bad.csr.der"
-  expect_exact "live_csr_${safe}_safessl_ok" 0 "CSR_OK alg=${leaf} attrs=0 exts=0 pkLen=${pkLen}" \
+  expect_exact "live_csr_${safe}_safrssl_ok" 0 "CSR_OK alg=${leaf} attrs=0 exts=0 pkLen=${pkLen}" \
     "$BIN" --verify-csr-hex default "$chex"
-  expect_exact "live_csr_${safe}_safessl_tamper" 1 "CSR_ERR code=213" \
+  expect_exact "live_csr_${safe}_safrssl_tamper" 1 "CSR_ERR code=213" \
     "$BIN" --verify-csr-hex default "$bad_chex"
   if [[ "$cnsaAllowed" == "1" ]]; then
-    expect_exact "live_csr_${safe}_safessl_cnsa20" 0 "CSR_OK alg=${leaf} attrs=0 exts=0 pkLen=${pkLen}" \
+    expect_exact "live_csr_${safe}_safrssl_cnsa20" 0 "CSR_OK alg=${leaf} attrs=0 exts=0 pkLen=${pkLen}" \
       "$BIN" --verify-csr-hex cnsa20 "$chex"
   else
-    expect_exact "live_csr_${safe}_safessl_cnsa20" 1 "CSR_ERR code=101" \
+    expect_exact "live_csr_${safe}_safrssl_cnsa20" 1 "CSR_ERR code=101" \
       "$BIN" --verify-csr-hex cnsa20 "$chex"
   fi
 }
@@ -294,12 +294,12 @@ run_live_sig_case "SLH-DSA-SHAKE-192f" 29 raw_slhdsa false 96   48   0
 run_live_sig_case "SLH-DSA-SHAKE-256s" 30 raw_slhdsa false 128  64   0
 run_live_sig_case "SLH-DSA-SHAKE-256f" 31 raw_slhdsa false 128  64   0
 
-openssl req -new -key ML_DSA_87.key -subj "/CN=SafeSSL-SAN-CSR" -addext "subjectAltName=DNS:pq-oracle.safessl.test" -outform DER -out mldsa87_san.csr.der
+openssl req -new -key ML_DSA_87.key -subj "/CN=SafrSSL-SAN-CSR" -addext "subjectAltName=DNS:pq-oracle.safrssl.test" -outform DER -out mldsa87_san.csr.der
 mldsa87_san_hex="$(file_to_hex mldsa87_san.csr.der)"
 expect_exact "live_csr_mldsa87_san_cnsa20" 0 "CSR_OK alg=19 attrs=1 exts=1 pkLen=2592" \
   "$BIN" --verify-csr-hex cnsa20 "$mldsa87_san_hex"
 
-# Explicit openssl pkcs8 CLI command alignment (forward: OpenSSL pkcs8 -topk8 -nocrypt -> SafeSSL)
+# Explicit openssl pkcs8 CLI command alignment (forward: OpenSSL pkcs8 -topk8 -nocrypt -> SafrSSL)
 openssl pkcs8 -topk8 -nocrypt -in ML_DSA_87.key -outform DER -out mldsa87_pkcs8_cmd.der
 mldsa87_pkcs8_cmd_hex="$(file_to_hex mldsa87_pkcs8_cmd.der)"
 expect_exact "live_pkcs8_cmd_mldsa87_cnsa20" 0 "PKCS8_OK alg=19 fmt=both ver=0 hasSeed=true hasPk=true expLen=4896 pkLen=2592" \
@@ -322,7 +322,7 @@ openssl req -new -key ec.key -subj "/CN=Classical-P256" -outform DER -out ec.csr
 expect_exact "live_neg_ec_pkcs8" 1 "PKCS8_ERR code=102" "$BIN" --decode-pkcs8-hex default "$(pem_to_der_hex ec.key)"
 expect_exact "live_neg_ec_csr"   1 "CSR_ERR code=102"   "$BIN" --verify-csr-hex default "$(file_to_hex ec.csr.der)"
 
-echo "=== 3. Reverse Direction: SafeSSL -> OpenSSL 4.1.1 (Byte-Exact Key Match + Complete 12-Set SLH-DSA Matrix) ==="
+echo "=== 3. Reverse Direction: SafrSSL -> OpenSSL 4.1.1 (Byte-Exact Key Match + Complete 12-Set SLH-DSA Matrix) ==="
 SEED32="000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
 SEED48="${SEED32}202122232425262728292a2b2c2d2e2f"
 SEED64="${SEED48}303132333435363738393a3b3c3d3e3f"
@@ -336,13 +336,13 @@ check_rev_pkcs8_kem() {
   local der_hex
   der_hex="$(tr -d '\r\n' < "rev_${safe}.hex")"
   hex_to_file "$der_hex" "rev_${safe}.der"
-  # Byte-exact public key match: OpenSSL pkey -pubout vs SafeSSL --pkcs8-pub-hex!
+  # Byte-exact public key match: OpenSSL pkey -pubout vs SafrSSL --pkcs8-pub-hex!
   openssl pkey -inform DER -in "rev_${safe}.der" -pubout -outform DER -out "rev_${safe}.pub.spki.der" 2>/dev/null
   spki_der_to_raw_pub "rev_${safe}.pub.spki.der" "$pk_len" "rev_${safe}.ossl.pub.bin"
-  "$BIN" --pkcs8-pub-hex "$der_hex" > "rev_${safe}.safessl.pub.hex"
-  hex_to_file "$(tr -d '\r\n' < "rev_${safe}.safessl.pub.hex")" "rev_${safe}.safessl.pub.bin"
+  "$BIN" --pkcs8-pub-hex "$der_hex" > "rev_${safe}.safrssl.pub.hex"
+  hex_to_file "$(tr -d '\r\n' < "rev_${safe}.safrssl.pub.hex")" "rev_${safe}.safrssl.pub.bin"
   echo "[rev_pkcs8_${safe}_pub_exact] bytes=$(wc -c < "rev_${safe}.ossl.pub.bin") sha256=$(sha256sum "rev_${safe}.ossl.pub.bin" | awk '{print $1}')"
-  cmp -s "rev_${safe}.ossl.pub.bin" "rev_${safe}.safessl.pub.bin"
+  cmp -s "rev_${safe}.ossl.pub.bin" "rev_${safe}.safrssl.pub.bin"
 }
 
 check_rev_pkcs8_kem "ML-KEM-768"  seed     1184
@@ -362,16 +362,16 @@ check_rev_pkcs8_sig() {
   if [[ "$check_pub" == "1" ]]; then
     openssl pkey -inform DER -in "rev_${safe}.der" -pubout -outform DER -out "rev_${safe}.pub.spki.der" 2>/dev/null
     spki_der_to_raw_pub "rev_${safe}.pub.spki.der" "$pk_len" "rev_${safe}.ossl.pub.bin"
-    "$BIN" --pkcs8-pub-hex "$der_hex" > "rev_${safe}.safessl.pub.hex"
-    hex_to_file "$(tr -d '\r\n' < "rev_${safe}.safessl.pub.hex")" "rev_${safe}.safessl.pub.bin"
+    "$BIN" --pkcs8-pub-hex "$der_hex" > "rev_${safe}.safrssl.pub.hex"
+    hex_to_file "$(tr -d '\r\n' < "rev_${safe}.safrssl.pub.hex")" "rev_${safe}.safrssl.pub.bin"
     echo "[rev_pkcs8_${safe}_pub_exact] bytes=$(wc -c < "rev_${safe}.ossl.pub.bin") sha256=$(sha256sum "rev_${safe}.ossl.pub.bin" | awk '{print $1}')"
-    cmp -s "rev_${safe}.ossl.pub.bin" "rev_${safe}.safessl.pub.bin"
+    cmp -s "rev_${safe}.ossl.pub.bin" "rev_${safe}.safrssl.pub.bin"
   elif [[ "$exp_len" -gt 0 ]]; then
-    # Expanded-only ML-DSA: compare SafeSSL --pkcs8-exp-hex byte-for-byte against OpenSSL re-exported expanded key!
+    # Expanded-only ML-DSA: compare SafrSSL --pkcs8-exp-hex byte-for-byte against OpenSSL re-exported expanded key!
     openssl pkey -inform DER -in "rev_${safe}.der" -outform DER -out "rev_${safe}.ossl.reexp.der" 2>/dev/null
     check_exp_exact_against_der "rev_pkcs8_${safe}" "rev_${safe}.ossl.reexp.der" "$der_hex" "$exp_len"
   fi
-  # Prove OpenSSL 4.1.1 loads SafeSSL's PKCS#8 private key AND signs a live CSR with it!
+  # Prove OpenSSL 4.1.1 loads SafrSSL's PKCS#8 private key AND signs a live CSR with it!
   openssl req -new -keyform DER -key "rev_${safe}.der" -subj "/CN=RevKey-${alg}" -outform DER -out "rev_key_${safe}.csr.der" 2>/dev/null
   local ok_got="${WORKDIR}/rev_key_${safe}.got"
   local ok_want="${WORKDIR}/rev_key_${safe}.want"
@@ -409,7 +409,7 @@ check_rev_pkcs8_sig "SLH-DSA-SHAKE-192f" raw "$SEED72" 48 1
 check_rev_pkcs8_sig "SLH-DSA-SHAKE-256s" raw "$SEED96" 64 1
 check_rev_pkcs8_sig "SLH-DSA-SHAKE-256f" raw "$SEED96" 64 1
 
-# Explicit openssl pkcs8 CLI command alignment (reverse: SafeSSL DER -> OpenSSL pkcs8 -inform DER -nocrypt -> PEM -> DER -> SafeSSL)
+# Explicit openssl pkcs8 CLI command alignment (reverse: SafrSSL DER -> OpenSSL pkcs8 -inform DER -nocrypt -> PEM -> DER -> SafrSSL)
 for rpair in "ML_DSA_87:19:both:4896:2592" "ML_KEM_1024:1024:both:3168:1568"; do
   IFS=: read -r rsafe rcode rfmt rexp rpk <<< "$rpair"
   openssl pkcs8 -inform DER -nocrypt -in "rev_${rsafe}_seed.der" -out "rev_${rsafe}_pkcs8_cmd.pem"
@@ -420,13 +420,13 @@ for rpair in "ML_DSA_87:19:both:4896:2592" "ML_KEM_1024:1024:both:3168:1568"; do
   "$BIN" --pkcs8-pub-hex "$rt_hex" > "rev_${rsafe}_pkcs8_cmd_rt.pub.hex"
   hex_to_file "$(tr -d '\r\n' < "rev_${rsafe}_pkcs8_cmd_rt.pub.hex")" "rev_${rsafe}_pkcs8_cmd_rt.pub.bin"
   echo "[rev_pkcs8_cmd_${rsafe}_pub_exact] bytes=$(wc -c < "rev_${rsafe}_pkcs8_cmd_rt.pub.bin") sha256=$(sha256sum "rev_${rsafe}_pkcs8_cmd_rt.pub.bin" | awk '{print $1}')"
-  cmp -s "rev_${rsafe}_pkcs8_cmd_rt.pub.bin" "rev_${rsafe}_seed.safessl.pub.bin"
+  cmp -s "rev_${rsafe}_pkcs8_cmd_rt.pub.bin" "rev_${rsafe}_seed.safrssl.pub.bin"
 done
 
 check_rev_csr() {
   local alg="$1" seed="$2" leaf="$3" pk_len="$4" ref_fmt="$5"
   local safe="${alg//-/_}"
-  "$BIN" --gen-csr-hex "$alg" "$seed" "SafeSSL-Generated-${alg}" > "rev_csr_${safe}.hex"
+  "$BIN" --gen-csr-hex "$alg" "$seed" "SafrSSL-Generated-${alg}" > "rev_csr_${safe}.hex"
   local chex bad_chex
   chex="$(tr -d '\r\n' < "rev_csr_${safe}.hex")"
   bad_chex="$(flip_last_byte_hex "$chex")"
@@ -438,10 +438,10 @@ check_rev_csr() {
     | openssl pkey -pubin -outform DER -out "rev_csr_${safe}.ossl.spki.der" 2>/dev/null
   spki_der_to_raw_pub "rev_csr_${safe}.ossl.spki.der" "$pk_len" "rev_csr_${safe}.ossl.pub.bin"
   echo "[rev_csr_${safe}_pub_exact] bytes=$(wc -c < "rev_csr_${safe}.ossl.pub.bin") sha256=$(sha256sum "rev_csr_${safe}.ossl.pub.bin" | awk '{print $1}')"
-  cmp -s "rev_csr_${safe}.ossl.pub.bin" "rev_${safe}_${ref_fmt}.safessl.pub.bin"
-  expect_exact "rev_csr_${safe}_safessl_rt" 0 "CSR_OK alg=${leaf} attrs=0 exts=0 pkLen=${pk_len}" \
+  cmp -s "rev_csr_${safe}.ossl.pub.bin" "rev_${safe}_${ref_fmt}.safrssl.pub.bin"
+  expect_exact "rev_csr_${safe}_safrssl_rt" 0 "CSR_OK alg=${leaf} attrs=0 exts=0 pkLen=${pk_len}" \
     "$BIN" --verify-csr-hex default "$chex"
-  expect_exact "rev_csr_${safe}_safessl_tamper" 1 "CSR_ERR code=213" \
+  expect_exact "rev_csr_${safe}_safrssl_tamper" 1 "CSR_ERR code=213" \
     "$BIN" --verify-csr-hex default "$bad_chex"
 }
 

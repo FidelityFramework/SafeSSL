@@ -1,13 +1,13 @@
 /*
- * Real ISO C11 consumer test harness for SafeSSL libcrypto C-ABI drop-in facade (SafeSSL#11).
- * Compiled against SafeSSL's curated include/openssl/ headers and linked both dynamically
+ * Real ISO C11 consumer test harness for SafrSSL libcrypto C-ABI drop-in facade (SafrSSL#11).
+ * Compiled against SafrSSL's curated include/openssl/ headers and linked both dynamically
  * (-lcrypto -> build/libcrypto.so.3) and statically (build/libcrypto.a).
  * Covers: 01-test_symbol_presence (runtime Tier Red refusals), 02-test_errstr, 30-test_evp*,
  *         90-test_bio_base64, 90-test_bio_memleak, 90-test_secmem, 90-test_threads (8 pthreads),
  *         active caller-buffer snapshotting under concurrent mutation, and opaque-handle safety.
  */
 #define _POSIX_C_SOURCE 200809L
-#include <openssl/safessl.h>
+#include <openssl/safrssl.h>
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -269,7 +269,7 @@ static void *snapshot_clobber_thread(void *arg) {
         while (h->cmd == 0) pthread_cond_wait(&h->cv, &h->mu);
         if (h->cmd == 2) break;
         /* Synchronized ownership transfer: overwrite every byte and free caller buffer
-           BEFORE the worker calls Final/read, proving SafeSSL eagerly snapshotted inside Update/write! */
+           BEFORE the worker calls Final/read, proving SafrSSL eagerly snapshotted inside Update/write! */
         memset(h->handoff_buf, 0xFF, h->handoff_len);
         free(h->handoff_buf);
         h->handoff_buf = NULL;
@@ -439,7 +439,7 @@ int main(int argc, char **argv) {
     /* ========== 1. Version, CRYPTO_memcmp, OPENSSL_cleanse ========== */
     check(OpenSSL_version_num() == 0x30500000UL, "OpenSSL_version_num == 0x30500000");
     const char *vstr = OpenSSL_version(OPENSSL_VERSION);
-    check(vstr != NULL && strstr(vstr, "SafeSSL") != NULL, "OpenSSL_version contains SafeSSL");
+    check(vstr != NULL && strstr(vstr, "SafrSSL") != NULL, "OpenSSL_version contains SafrSSL");
     check(OpenSSL_version(OPENSSL_VERSION_STRING) != NULL &&
           strcmp(OpenSSL_version(OPENSSL_VERSION_STRING), "3.5.0") == 0, "OpenSSL_version_string == 3.5.0");
 
@@ -608,25 +608,25 @@ int main(int argc, char **argv) {
     check(actx != NULL, "OSSL_LIB_CTX_new succeeds");
     ERR_clear_error();
     check(EVP_MD_fetch(actx, "MD5", NULL) == NULL &&
-          ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_AMBER_OPT_IN_REQUIRED,
+          ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_AMBER_OPT_IN_REQUIRED,
           "Negative: MD5 refused without Tier Amber opt-in");
-    check(SAFESSL_CTX_set_amber_opt_in(actx, SAFESSL_OPT_ALLOW_NON_SIG_CHECKSUM) == 1, "Enable MD5 non-sig checksum opt-in");
+    check(SAFRSSL_CTX_set_amber_opt_in(actx, SAFRSSL_OPT_ALLOW_NON_SIG_CHECKSUM) == 1, "Enable MD5 non-sig checksum opt-in");
     ERR_clear_error();
     check(EVP_MD_fetch(actx, "MD5", "signing") == NULL &&
           ERR_GET_REASON(ERR_get_error()) == ERR_R_UNSUPPORTED,
           "Negative: MD5 with signing property refused even with opt-in");
     EVP_MD *md5 = EVP_MD_fetch(actx, "MD5", NULL);
-    check(md5 != NULL && SAFESSL_CTX_get_last_warning(actx) == SAFESSL_WARN_LEGACY_CHECKSUM_ONLY,
-          "MD5 admitted with opt-in + SAFESSL_WARN_LEGACY_CHECKSUM_ONLY");
+    check(md5 != NULL && SAFRSSL_CTX_get_last_warning(actx) == SAFRSSL_WARN_LEGACY_CHECKSUM_ONLY,
+          "MD5 admitted with opt-in + SAFRSSL_WARN_LEGACY_CHECKSUM_ONLY");
     check(EVP_Digest(abc, 3, dig, &dlen, md5, NULL) == 1 && dlen == 16, "MD5('abc') digest succeeds");
     to_hex(dig, 16, hex);
     check(strcmp(hex, "900150983cd24fb0d6963f7d28e17f72") == 0, "MD5('abc') KAT exact");
     EVP_MD_free(md5);
     /* Blocked under CNSA-2.0 even with opt-in */
-    check(SAFESSL_CTX_set_security_profile(actx, SAFESSL_PROFILE_CNSA_2_0) == 1, "Set CNSA-2.0 profile");
+    check(SAFRSSL_CTX_set_security_profile(actx, SAFRSSL_PROFILE_CNSA_2_0) == 1, "Set CNSA-2.0 profile");
     ERR_clear_error();
     check(EVP_MD_fetch(actx, "MD5", NULL) == NULL &&
-          ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_BLOCKED_BY_PROFILE,
+          ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_BLOCKED_BY_PROFILE,
           "Negative: MD5 blocked under CNSA-2.0 even with opt-in");
     OSSL_LIB_CTX_free(actx);
 
@@ -637,8 +637,8 @@ int main(int argc, char **argv) {
 
     /* ========== 5. 30-test_evp symmetric ciphers (Green + Amber + Red) ========== */
     unsigned char k32[32], iv12[12];
-    const unsigned char aad[9] = "safessl!";
-    const unsigned char pt[25] = "Post-Quantum SafeSSL!!01";
+    const unsigned char aad[9] = "safrssl!";
+    const unsigned char pt[25] = "Post-Quantum SafrSSL!!01";
     unsigned char ct[64], dec[64], tag[16];
     for (int i = 0; i < 32; i++) k32[i] = (unsigned char)(i + 1);
     for (int i = 0; i < 12; i++) iv12[i] = (unsigned char)(0xA0 + i);
@@ -707,7 +707,7 @@ int main(int argc, char **argv) {
                      EVP_DecryptUpdate(dc, dec, &d2, ct, 24) == 1 &&
                      EVP_DecryptFinal_ex(dc, dec + d2, &d3) == 0;
         }
-        check(bad_ok && ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_AUTH_TAG_FAILED, "AEAD tampered tag rejected");
+        check(bad_ok && ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_AUTH_TAG_FAILED, "AEAD tampered tag rejected");
         EVP_CIPHER_CTX_free(ec);
         EVP_CIPHER_CTX_free(dc);
         EVP_CIPHER_free(c);
@@ -880,7 +880,7 @@ int main(int argc, char **argv) {
               EVP_DecryptUpdate(dc, NULL, &d1, aad, 8) == 1 &&
               EVP_DecryptUpdate(dc, dec, &d2, ct, 24) == 1 &&
               EVP_DecryptFinal_ex(dc, dec + d2, &d3) == 0 &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_AUTH_TAG_FAILED,
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_AUTH_TAG_FAILED,
               "XChaCha20-Poly1305 tampered tag rejected");
         EVP_CIPHER_CTX_free(ec);
         EVP_CIPHER_CTX_free(dc);
@@ -892,44 +892,44 @@ int main(int argc, char **argv) {
         OSSL_LIB_CTX *cctx = OSSL_LIB_CTX_new();
         ERR_clear_error();
         check(EVP_CIPHER_fetch(cctx, "AES-128-GCM", NULL) == NULL &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_AMBER_OPT_IN_REQUIRED,
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_AMBER_OPT_IN_REQUIRED,
               "Negative: AES-128-GCM refused without opt-in");
         ERR_clear_error();
         check(EVP_CIPHER_fetch(cctx, "AES-256-XTS", NULL) == NULL &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_AMBER_OPT_IN_REQUIRED,
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_AMBER_OPT_IN_REQUIRED,
               "Negative: AES-256-XTS refused without opt-in");
         ERR_clear_error();
         check(EVP_CIPHER_fetch(cctx, "AES-256-CTR", NULL) == NULL &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_AMBER_OPT_IN_REQUIRED,
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_AMBER_OPT_IN_REQUIRED,
               "Negative: AES-256-CTR refused without opt-in");
         ERR_clear_error();
         check(EVP_MD_fetch(cctx, "SHA1", NULL) == NULL &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_AMBER_OPT_IN_REQUIRED,
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_AMBER_OPT_IN_REQUIRED,
               "Negative: SHA1 refused without opt-in");
 
-        check(SAFESSL_CTX_set_amber_opt_in(cctx,
-              SAFESSL_OPT_ALLOW_AES_128_GCM | SAFESSL_OPT_ALLOW_CBC_DECRYPT |
-              SAFESSL_OPT_ALLOW_UNAUTH_MODES | SAFESSL_OPT_ALLOW_NON_SIG_CHECKSUM) == 1,
+        check(SAFRSSL_CTX_set_amber_opt_in(cctx,
+              SAFRSSL_OPT_ALLOW_AES_128_GCM | SAFRSSL_OPT_ALLOW_CBC_DECRYPT |
+              SAFRSSL_OPT_ALLOW_UNAUTH_MODES | SAFRSSL_OPT_ALLOW_NON_SIG_CHECKSUM) == 1,
               "Enable all Tier Amber opt-ins");
         EVP_CIPHER *a128 = EVP_CIPHER_fetch(cctx, "AES-128-GCM", NULL);
-        check(a128 != NULL && SAFESSL_CTX_get_last_warning(cctx) == SAFESSL_WARN_GROVER_128_MARGIN,
-              "AES-128-GCM admitted with opt-in + SAFESSL_WARN_GROVER_128_MARGIN");
+        check(a128 != NULL && SAFRSSL_CTX_get_last_warning(cctx) == SAFRSSL_WARN_GROVER_128_MARGIN,
+              "AES-128-GCM admitted with opt-in + SAFRSSL_WARN_GROVER_128_MARGIN");
         EVP_CIPHER_free(a128);
 
         EVP_CIPHER *xts = EVP_CIPHER_fetch(cctx, "AES-256-XTS", NULL);
-        check(xts != NULL && SAFESSL_CTX_get_last_warning(cctx) == SAFESSL_WARN_UNAUTHENTICATED_MODE,
-              "AES-256-XTS admitted with opt-in + SAFESSL_WARN_UNAUTHENTICATED_MODE");
+        check(xts != NULL && SAFRSSL_CTX_get_last_warning(cctx) == SAFRSSL_WARN_UNAUTHENTICATED_MODE,
+              "AES-256-XTS admitted with opt-in + SAFRSSL_WARN_UNAUTHENTICATED_MODE");
         EVP_CIPHER_free(xts);
 
         /* Reset warning via a Tier Green fetch so CTR warning is independently discriminated! */
         EVP_CIPHER *g256 = EVP_CIPHER_fetch(cctx, "AES-256-GCM", NULL);
-        check(g256 != NULL && SAFESSL_CTX_get_last_warning(cctx) == SAFESSL_WARN_NONE,
-              "Tier Green fetch resets last warning to SAFESSL_WARN_NONE");
+        check(g256 != NULL && SAFRSSL_CTX_get_last_warning(cctx) == SAFRSSL_WARN_NONE,
+              "Tier Green fetch resets last warning to SAFRSSL_WARN_NONE");
         EVP_CIPHER_free(g256);
 
         EVP_CIPHER *ctr = EVP_CIPHER_fetch(cctx, "AES-256-CTR", NULL);
-        check(ctr != NULL && SAFESSL_CTX_get_last_warning(cctx) == SAFESSL_WARN_UNAUTHENTICATED_MODE,
-              "AES-256-CTR independently emits SAFESSL_WARN_UNAUTHENTICATED_MODE");
+        check(ctr != NULL && SAFRSSL_CTX_get_last_warning(cctx) == SAFRSSL_WARN_UNAUTHENTICATED_MODE,
+              "AES-256-CTR independently emits SAFRSSL_WARN_UNAUTHENTICATED_MODE");
         /* AES-256-CTR round-trip */
         {
             unsigned char iv16[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
@@ -972,53 +972,53 @@ int main(int argc, char **argv) {
               "Negative: SHA1 with signing property refused even with opt-in");
 
         /* PQ-STRICT profile blocks ALL Tier Amber primitives (AES-128-GCM, XTS, CTR, CBC, MD5, SHA1) even with opt-in */
-        check(SAFESSL_CTX_set_security_profile(cctx, SAFESSL_PROFILE_PQ_STRICT) == 1, "Set PQ-STRICT profile");
+        check(SAFRSSL_CTX_set_security_profile(cctx, SAFRSSL_PROFILE_PQ_STRICT) == 1, "Set PQ-STRICT profile");
         ERR_clear_error();
         check(EVP_CIPHER_fetch(cctx, "AES-128-GCM", NULL) == NULL &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_BLOCKED_BY_PROFILE,
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_BLOCKED_BY_PROFILE,
               "Negative: AES-128-GCM blocked under PQ-STRICT");
         ERR_clear_error();
         check(EVP_CIPHER_fetch(cctx, "AES-256-XTS", NULL) == NULL &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_BLOCKED_BY_PROFILE,
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_BLOCKED_BY_PROFILE,
               "Negative: AES-256-XTS blocked under PQ-STRICT");
         ERR_clear_error();
         check(EVP_CIPHER_fetch(cctx, "AES-256-CTR", NULL) == NULL &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_BLOCKED_BY_PROFILE,
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_BLOCKED_BY_PROFILE,
               "Negative: AES-256-CTR blocked under PQ-STRICT");
         ERR_clear_error();
         check(EVP_CIPHER_fetch(cctx, "AES-256-CBC", NULL) == NULL &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_BLOCKED_BY_PROFILE,
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_BLOCKED_BY_PROFILE,
               "Negative: AES-256-CBC blocked under PQ-STRICT");
         ERR_clear_error();
         check(EVP_MD_fetch(cctx, "MD5", NULL) == NULL &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_BLOCKED_BY_PROFILE,
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_BLOCKED_BY_PROFILE,
               "Negative: MD5 blocked under PQ-STRICT");
         ERR_clear_error();
         check(EVP_MD_fetch(cctx, "SHA1", NULL) == NULL &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_BLOCKED_BY_PROFILE,
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_BLOCKED_BY_PROFILE,
               "Negative: SHA1 blocked under PQ-STRICT");
 
         /* CNSA-2.0 profile blocks ALL Tier Amber primitives */
-        check(SAFESSL_CTX_set_security_profile(cctx, SAFESSL_PROFILE_CNSA_2_0) == 1, "Set CNSA-2.0 profile on cipher ctx");
+        check(SAFRSSL_CTX_set_security_profile(cctx, SAFRSSL_PROFILE_CNSA_2_0) == 1, "Set CNSA-2.0 profile on cipher ctx");
         ERR_clear_error();
         check(EVP_CIPHER_fetch(cctx, "AES-128-GCM", NULL) == NULL &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_BLOCKED_BY_PROFILE,
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_BLOCKED_BY_PROFILE,
               "Negative: AES-128-GCM blocked under CNSA-2.0");
         ERR_clear_error();
         check(EVP_CIPHER_fetch(cctx, "AES-256-XTS", NULL) == NULL &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_BLOCKED_BY_PROFILE,
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_BLOCKED_BY_PROFILE,
               "Negative: AES-256-XTS blocked under CNSA-2.0");
         ERR_clear_error();
         check(EVP_CIPHER_fetch(cctx, "AES-256-CTR", NULL) == NULL &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_BLOCKED_BY_PROFILE,
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_BLOCKED_BY_PROFILE,
               "Negative: AES-256-CTR blocked under CNSA-2.0");
         ERR_clear_error();
         check(EVP_CIPHER_fetch(cctx, "AES-256-CBC", NULL) == NULL &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_BLOCKED_BY_PROFILE,
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_BLOCKED_BY_PROFILE,
               "Negative: AES-256-CBC blocked under CNSA-2.0");
         ERR_clear_error();
         check(EVP_MD_fetch(cctx, "SHA1", NULL) == NULL &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_BLOCKED_BY_PROFILE,
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_BLOCKED_BY_PROFILE,
               "Negative: SHA1 blocked under CNSA-2.0");
 
         /* Tier Red explicit refusal shims (each asserts NULL + exact ERR_R_UNSUPPORTED) */
@@ -1081,10 +1081,10 @@ int main(int argc, char **argv) {
         /* Short salt (<16B) floor rejected */
         check(PKCS5_PBKDF2_HMAC("password", 8, salt16, 8, 1000, EVP_sha256(), 32, dk1) == 0, "Negative: PBKDF2 short salt (<16B) rejected");
         check(EVP_PBE_scrypt("password", 8, salt16, 16, 2048, 8, 1, 0, dk2, 32) == 1, "EVP_PBE_scrypt");
-        check(EVP_PBE_scrypt("password", 8, salt16, 16, 1024, 8, 1, 0, dk2, 32) == 0, "Negative: EVP_PBE_scrypt below SAFESSL-ADL-14 floor (N*r*p < 16384) rejected");
-        check(SAFESSL_KDF_hkdf(EVP_sha256(), salt16, 16, k32, 32, abc, 3, dk3, 32) == 1, "SAFESSL_KDF_hkdf SHA-256");
-        check(SAFESSL_KDF_blake3("SafeSSL-KDF-Test", 16, k32, 32, dk4, 32) == 1, "SAFESSL_KDF_blake3");
-        check(SAFESSL_KDF_argon2id((const unsigned char *)"password", 8, salt16, 16, 2, 1024, 1, dk4, 32) == 1, "SAFESSL_KDF_argon2id");
+        check(EVP_PBE_scrypt("password", 8, salt16, 16, 1024, 8, 1, 0, dk2, 32) == 0, "Negative: EVP_PBE_scrypt below SAFRSSL-ADL-14 floor (N*r*p < 16384) rejected");
+        check(SAFRSSL_KDF_hkdf(EVP_sha256(), salt16, 16, k32, 32, abc, 3, dk3, 32) == 1, "SAFRSSL_KDF_hkdf SHA-256");
+        check(SAFRSSL_KDF_blake3("SafrSSL-KDF-Test", 16, k32, 32, dk4, 32) == 1, "SAFRSSL_KDF_blake3");
+        check(SAFRSSL_KDF_argon2id((const unsigned char *)"password", 8, salt16, 16, 2, 1024, 1, dk4, 32) == 1, "SAFRSSL_KDF_argon2id");
 
         /* Standard OpenSSL 3.5 EVP_KDF_derive with OSSL_PARAM[] (RFC 5869 HKDF-SHA256 TV1 + BLAKE3-KDF + PBKDF2 + Argon2id) */
         {
@@ -1109,9 +1109,9 @@ int main(int argc, char **argv) {
             EVP_KDF_CTX_free(hctx);
             EVP_KDF_free(hkdf);
 
-            /* EVP_KDF_derive BLAKE3-KDF matches SAFESSL_KDF_blake3 */
+            /* EVP_KDF_derive BLAKE3-KDF matches SAFRSSL_KDF_blake3 */
             unsigned char b3_out[32];
-            char b3_ctx[17] = "SafeSSL-KDF-Test";
+            char b3_ctx[17] = "SafrSSL-KDF-Test";
             OSSL_PARAM b3_p[3] = {
                 OSSL_PARAM_octet_string("context", b3_ctx, 16),
                 OSSL_PARAM_octet_string("key", k32, 32),
@@ -1120,7 +1120,7 @@ int main(int argc, char **argv) {
             EVP_KDF *bkdf = EVP_KDF_fetch(NULL, "BLAKE3-KDF", NULL);
             EVP_KDF_CTX *bctx = EVP_KDF_CTX_new(bkdf);
             unsigned char b3_ref[32];
-            SAFESSL_KDF_blake3("SafeSSL-KDF-Test", 16, k32, 32, b3_ref, 32);
+            SAFRSSL_KDF_blake3("SafrSSL-KDF-Test", 16, k32, 32, b3_ref, 32);
             check(bkdf != NULL && bctx != NULL && EVP_KDF_derive(bctx, b3_out, 32, b3_p) == 1 &&
                   CRYPTO_memcmp(b3_out, b3_ref, 32) == 0,
                   "EVP_KDF_derive BLAKE3-KDF matches reference");
@@ -1241,16 +1241,16 @@ int main(int argc, char **argv) {
             ERR_clear_error();
             check(uninit_kctx != NULL && EVP_PKEY_keygen(uninit_kctx, &stale_k) == 0 &&
                   stale_k == rk_first &&
-                  ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_STALE,
-                  "Negative: EVP_PKEY_keygen rejects freed/stale *ppkey in Layer 2 before Zone A (exact SAFESSL_ERR_R_HANDLE_STALE, handle unchanged)");
+                  ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_STALE,
+                  "Negative: EVP_PKEY_keygen rejects freed/stale *ppkey in Layer 2 before Zone A (exact SAFRSSL_ERR_R_HANDLE_STALE, handle unchanged)");
             /* Type-confused BIO handle passed as *ppkey rejected by Layer-2 indirect handle guard BEFORE Zone-A op-init check */
             BIO *wrong_bio = BIO_new(BIO_s_mem());
             EVP_PKEY *confused_k = (EVP_PKEY *)wrong_bio;
             ERR_clear_error();
             check(wrong_bio != NULL && EVP_PKEY_keygen(uninit_kctx, &confused_k) == 0 &&
                   confused_k == (EVP_PKEY *)wrong_bio &&
-                  ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH,
-                  "Negative: EVP_PKEY_keygen rejects type-confused BIO* in Layer 2 before Zone A (exact SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH, handle unchanged)");
+                  ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_TYPE_MISMATCH,
+                  "Negative: EVP_PKEY_keygen rejects type-confused BIO* in Layer 2 before Zone A (exact SAFRSSL_ERR_R_HANDLE_TYPE_MISMATCH, handle unchanged)");
             BIO_free(wrong_bio);
             EVP_PKEY_CTX_free(uninit_kctx);
             EVP_PKEY_CTX_free(rctx);
@@ -1378,8 +1378,8 @@ int main(int argc, char **argv) {
                 /* Export ML-DSA-65 pubkey & valid signature for live OpenSSL 4.1.1 cross-verification! */
                 sigb[sigl - 5] ^= 0x01;
                 char ppath[512], spath[512];
-                snprintf(ppath, sizeof(ppath), "%s/safessl_mldsa65_pub.pem", work_dir);
-                snprintf(spath, sizeof(spath), "%s/safessl_mldsa65.sig", work_dir);
+                snprintf(ppath, sizeof(ppath), "%s/safrssl_mldsa65_pub.pem", work_dir);
+                snprintf(spath, sizeof(spath), "%s/safrssl_mldsa65.sig", work_dir);
                 size_t plen = BIO_ctrl_pending(pbio);
                 unsigned char *pbuf = (unsigned char *)malloc(plen + 1);
                 BIO *pbio2 = BIO_new(BIO_s_mem());
@@ -1423,7 +1423,7 @@ int main(int argc, char **argv) {
             ERR_clear_error();
             check(fkg != NULL && EVP_PKEY_keygen_init(fkg) == 0 &&
                   ERR_GET_REASON(ERR_get_error()) == ERR_R_UNSUPPORTED,
-                  "Negative: FN-DSA-512 keygen refused (verify-only in M4; signing tracked in SafeSSL#42)");
+                  "Negative: FN-DSA-512 keygen refused (verify-only in M4; signing tracked in SafrSSL#42)");
             EVP_PKEY_CTX_free(fkg);
             EVP_MD_CTX_free(fvc);
             EVP_PKEY_free(fnp);
@@ -1436,11 +1436,11 @@ int main(int argc, char **argv) {
         BIO *mem = BIO_new(BIO_s_mem());
         BIO_set_flags(b64, BIO_FLAGS_BASE64_NO_NL);
         BIO_push(b64, mem);
-        const char *msg = "SafeSSL-BIO-Base64-Test!";
+        const char *msg = "SafrSSL-BIO-Base64-Test!";
         check(BIO_write(b64, msg, (int)strlen(msg)) == (int)strlen(msg) && BIO_flush(b64) == 1, "90-test_bio_base64 encode");
         char enc_out[128] = {0};
         int elen = BIO_read(mem, enc_out, sizeof(enc_out) - 1);
-        check(elen == 32 && strcmp(enc_out, "U2FmZVNTTC1CSU8tQmFzZTY0LVRlc3Qh") == 0, "90-test_bio_base64 output exact");
+        check(elen == 32 && strcmp(enc_out, "U2FmclNTTC1CSU8tQmFzZTY0LVRlc3Qh") == 0, "90-test_bio_base64 output exact");
         BIO_free_all(b64);
 
         /* Decode back */
@@ -1516,27 +1516,27 @@ int main(int argc, char **argv) {
         /* Stale/freed handle use */
         ERR_clear_error();
         check(EVP_DigestInit_ex2(h, EVP_sha256(), NULL) == 0 &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_STALE,
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_STALE,
               "Negative: stale/freed EVP_MD_CTX handle rejected cleanly");
         /* Double-free */
         ERR_clear_error();
         EVP_MD_CTX_free(h);
-        check(ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_STALE,
-              "Negative: double-free EVP_MD_CTX detected with SAFESSL_ERR_R_HANDLE_STALE");
+        check(ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_STALE,
+              "Negative: double-free EVP_MD_CTX detected with SAFRSSL_ERR_R_HANDLE_STALE");
         /* Type-confused handle (pass BIO* as EVP_MD_CTX*): exact single diagnostic reason */
         BIO *bh = BIO_new(BIO_s_mem());
         ERR_clear_error();
         int tc_rc = EVP_DigestInit_ex2((EVP_MD_CTX *)bh, EVP_sha256(), NULL);
         unsigned long tc_err = ERR_get_error();
-        check(tc_rc == 0 && ERR_GET_REASON(tc_err) == SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH,
-              "Negative: type-confused BIO* passed as EVP_MD_CTX* rejected with exact SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH");
+        check(tc_rc == 0 && ERR_GET_REASON(tc_err) == SAFRSSL_ERR_R_HANDLE_TYPE_MISMATCH,
+              "Negative: type-confused BIO* passed as EVP_MD_CTX* rejected with exact SAFRSSL_ERR_R_HANDLE_TYPE_MISMATCH");
         BIO_free(bh);
         /* Forged raw heap pointer passed as EVP_MD_CTX* (NEVER dereferenced!) */
         void *forged = malloc(128);
         memset(forged, 0x41, 128);
         ERR_clear_error();
         check(EVP_DigestInit_ex2((EVP_MD_CTX *)forged, EVP_sha256(), NULL) == 0 &&
-              ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_INVALID,
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_INVALID,
               "Negative: forged raw heap pointer rejected cleanly without dereference");
         free(forged);
     }
@@ -1781,16 +1781,16 @@ int main(int argc, char **argv) {
                   X509_verify_cert(sctx) == 1 &&
                   X509_STORE_CTX_get_error(sctx) == X509_V_OK,
                   "Oracle X.509: X509_STORE_CTX_init with STACK_OF(X509)* untrusted chain verifies 3-cert chain");
-            /* Negative: passing raw X509* instead of STACK_OF(X509)* MUST fail with SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH */
+            /* Negative: passing raw X509* instead of STACK_OF(X509)* MUST fail with SAFRSSL_ERR_R_HANDLE_TYPE_MISMATCH */
             ERR_clear_error();
             check(X509_STORE_CTX_init(sctx, store, leaf2_x, (STACK_OF(X509) *)inter_x) == 0 &&
-                  ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_TYPE_MISMATCH,
+                  ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_TYPE_MISMATCH,
                   "Negative: X509_STORE_CTX_init rejects raw X509* passed where STACK_OF(X509)* is required");
             /* Negative: pushing forged raw pointer onto STACK_OF(X509) rejected at Farscape boundary */
             int dummy_obj = 42;
             ERR_clear_error();
             check(OPENSSL_sk_push((OPENSSL_STACK *)chain, &dummy_obj) == 0 &&
-                  ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_INVALID,
+                  ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_INVALID,
                   "Negative: OPENSSL_sk_push rejects non-handle raw C pointer at Farscape boundary");
             sk_X509_free(chain);
             X509_free(inter_x);
@@ -1835,14 +1835,14 @@ int main(int argc, char **argv) {
         X509_free(root_x);
         X509_free(leaf_x);
 
-        /* 13b. OpenSSL 4.1.1 classical P-256 certificate MUST be rejected with SAFESSL_ERR_R_LEGACY_KEY_RETIRED */
+        /* 13b. OpenSSL 4.1.1 classical P-256 certificate MUST be rejected with SAFRSSL_ERR_R_LEGACY_KEY_RETIRED */
         snprintf(path, sizeof(path), "%s/p256_cert.pem", work_dir);
         unsigned char *p256_pem = read_file(path, &flen);
         BIO *pb = p256_pem ? BIO_new_mem_buf(p256_pem, (int)flen) : NULL;
         ERR_clear_error();
         X509 *p256_x = pb ? PEM_read_bio_X509(pb, NULL, NULL, NULL) : NULL;
-        check(p256_x == NULL && ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_LEGACY_KEY_RETIRED,
-              "Oracle X.509 Negative: OpenSSL 4.1.1 P-256 cert rejected (SAFESSL_ERR_R_LEGACY_KEY_RETIRED)");
+        check(p256_x == NULL && ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_LEGACY_KEY_RETIRED,
+              "Oracle X.509 Negative: OpenSSL 4.1.1 P-256 cert rejected (SAFRSSL_ERR_R_LEGACY_KEY_RETIRED)");
         BIO_free(pb);
         free(p256_pem);
 
@@ -1854,7 +1854,7 @@ int main(int argc, char **argv) {
             from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", cbc_k, 32);
             from_hex("a0a1a2a3a4a5a6a7a8a9aaabacadaeaf", cbc_iv, 16);
             OSSL_LIB_CTX *mctx = OSSL_LIB_CTX_new();
-            SAFESSL_CTX_set_amber_opt_in(mctx, SAFESSL_OPT_ALLOW_CBC_DECRYPT);
+            SAFRSSL_CTX_set_amber_opt_in(mctx, SAFRSSL_OPT_ALLOW_CBC_DECRYPT);
             EVP_CIPHER *cbc_c = EVP_CIPHER_fetch(mctx, "AES-256-CBC", NULL);
             EVP_CIPHER_CTX *dc = EVP_CIPHER_CTX_new();
             int dl1 = 0, dl2 = 0;
@@ -1864,8 +1864,8 @@ int main(int argc, char **argv) {
                   EVP_DecryptFinal_ex(dc, cbc_pt + dl1, &dl2) == 1 &&
                   (dl1 + dl2) == 26 &&
                   memcmp(cbc_pt, "OpenSSL-4.1.1-CBC-Migrate!", 26) == 0 &&
-                  SAFESSL_CTX_get_last_warning(mctx) == SAFESSL_WARN_CBC_PADDING_RISK,
-                  "Oracle CBC Amber: decrypt OpenSSL 4.1.1 AES-256-CBC + SAFESSL_WARN_CBC_PADDING_RISK");
+                  SAFRSSL_CTX_get_last_warning(mctx) == SAFRSSL_WARN_CBC_PADDING_RISK,
+                  "Oracle CBC Amber: decrypt OpenSSL 4.1.1 AES-256-CBC + SAFRSSL_WARN_CBC_PADDING_RISK");
             EVP_CIPHER_CTX_free(dc);
             EVP_CIPHER_free(cbc_c);
             OSSL_LIB_CTX_free(mctx);
@@ -2034,7 +2034,7 @@ int main(int argc, char **argv) {
 
             /* Layer-2 handle NULL & generation-validation ordering controls (Codex B1/B2, Claude B1):
              * 1. Non-nullable handle rejects NULL with ERR_R_PASSED_NULL_PARAMETER at Layer 2.
-             * 2. Stale handle + invalid NULL/nonzero buffer rejects with SAFESSL_ERR_R_HANDLE_STALE
+             * 2. Stale handle + invalid NULL/nonzero buffer rejects with SAFRSSL_ERR_R_HANDLE_STALE
              *    BEFORE buffer check / Zone-A entry. */
             ERR_clear_error();
             check(EVP_DigestUpdate(NULL, abc, 3) == 0 &&
@@ -2044,7 +2044,7 @@ int main(int argc, char **argv) {
             EVP_MD_CTX_free(stale_ord);
             ERR_clear_error();
             check(EVP_DigestUpdate(stale_ord, NULL, 16) == 0 &&
-                  ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_STALE,
+                  ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_STALE,
                   "Layer-2 ordering: stale EVP_MD_CTX fails generation check BEFORE buffer check / Zone A");
 
             /* Layer-2 indirect handle-cell validation (d2i_X509 **px with stale X509* rejected BEFORE Zone A): */
@@ -2068,11 +2068,11 @@ int main(int argc, char **argv) {
                 ERR_clear_error();
                 X509 *out_x = d2i_X509(&stale_x, &dp, 4);
                 check(out_x == NULL &&
-                      ERR_GET_REASON(ERR_get_error()) == SAFESSL_ERR_R_HANDLE_STALE,
-                      "Layer-2 indirect handle cell: d2i_X509 rejects stale *px BEFORE Zone A (SAFESSL_ERR_R_HANDLE_STALE)");
+                      ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_STALE,
+                      "Layer-2 indirect handle cell: d2i_X509 rejects stale *px BEFORE Zone A (SAFRSSL_ERR_R_HANDLE_STALE)");
             }
 
-            /* SafeSSL#54: Library-qualified reason 139 formatting + 64x ASan/LSan zero-leak verification on fallback reason(N) */
+            /* SafrSSL#54: Library-qualified reason 139 formatting + 64x ASan/LSan zero-leak verification on fallback reason(N) */
             {
                 char ebuf[160];
                 unsigned long e_evp = (((unsigned long)ERR_LIB_EVP & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | 139UL;
@@ -2084,12 +2084,12 @@ int main(int argc, char **argv) {
                 const char *s_bio = ERR_reason_error_string(e_bio);
                 const char *s_crypto = ERR_reason_error_string(e_crypto);
                 check(s_evp != NULL && strcmp(s_evp, "no digest set") == 0,
-                      "SafeSSL#54: ERR_reason_error_string qualifies EVP reason 139 -> no digest set");
+                      "SafrSSL#54: ERR_reason_error_string qualifies EVP reason 139 -> no digest set");
                 check(s_x509 != NULL && strcmp(s_x509, "certificate verification failed") == 0 &&
                       s_bio != NULL && strcmp(s_bio, "unable to reuseaddr") == 0,
-                      "SafeSSL#54: ERR_reason_error_string qualifies X509/BIO reason 139 distinctly");
+                      "SafrSSL#54: ERR_reason_error_string qualifies X509/BIO reason 139 distinctly");
                 check(s_crypto == NULL,
-                      "SafeSSL#54: ERR_reason_error_string(ERR_LIB_CRYPTO, 139) returns NULL");
+                      "SafrSSL#54: ERR_reason_error_string(ERR_LIB_CRYPTO, 139) returns NULL");
                 int crypto_fmt_ok = 1;
                 for (int fi = 0; fi < 64; fi++) {
                     memset(ebuf, 0, sizeof(ebuf));
@@ -2098,13 +2098,13 @@ int main(int argc, char **argv) {
                         crypto_fmt_ok = 0;
                 }
                 check(crypto_fmt_ok == 1,
-                      "SafeSSL#54: 64x ERR_error_string_n(ERR_LIB_CRYPTO, 139) formats reason(139) with 0 leaked bytes under ASan+LSan");
+                      "SafrSSL#54: 64x ERR_error_string_n(ERR_LIB_CRYPTO, 139) formats reason(139) with 0 leaked bytes under ASan+LSan");
                 char short32_evp[32], short32_crypto[32];
                 ERR_error_string_n(e_evp, short32_evp, sizeof(short32_evp));
                 ERR_error_string_n(e_crypto, short32_crypto, sizeof(short32_crypto));
                 check(strcmp(short32_evp, "err:300008b:6:0:8b") == 0 &&
                       strcmp(short32_crypto, "err:780008b:f:0:8b") == 0,
-                      "SafeSSL#54: short-buffer (32B) ERR_error_string_n matches OpenSSL compact format err:lx:x:0:x");
+                      "SafrSSL#54: short-buffer (32B) ERR_error_string_n matches OpenSSL compact format err:lx:x:0:x");
                 char fit56_evp[56], fit57_evp[57], fit54_crypto[54], fit55_crypto[55];
                 ERR_error_string_n(e_evp, fit56_evp, sizeof(fit56_evp));
                 ERR_error_string_n(e_evp, fit57_evp, sizeof(fit57_evp));
@@ -2114,7 +2114,7 @@ int main(int argc, char **argv) {
                       strcmp(fit57_evp, "error:0300008B:digital envelope routines::no digest set") == 0 &&
                       strcmp(fit54_crypto, "err:780008b:f:0:8b") == 0 &&
                       strcmp(fit55_crypto, "error:0780008B:common libcrypto routines::reason(139)") == 0,
-                      "SafeSSL#54: exact-fit OpenSSL 3.5 boundary (56/57B EVP, 54/55B CRYPTO) matches byte-exact");
+                      "SafrSSL#54: exact-fit OpenSSL 3.5 boundary (56/57B EVP, 54/55B CRYPTO) matches byte-exact");
                 unsigned long e_rand = (((unsigned long)ERR_LIB_RAND & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | 139UL;
                 unsigned long e_cms = (((unsigned long)ERR_LIB_CMS & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | 139UL;
                 const char *s_rand = ERR_reason_error_string(e_rand);
@@ -2126,16 +2126,16 @@ int main(int argc, char **argv) {
                       s_cms != NULL && strcmp(s_cms, "signfinal error") == 0 &&
                       strcmp(rand67, "err:1200008b:24:0:8b") == 0 &&
                       strcmp(cms45, "err:1700008b:2e:0:8b") == 0,
-                      "SafeSSL#54: RAND/CMS reason 139 qualification and exact-fit 67B/45B boundaries match OpenSSL 3.5");
+                      "SafrSSL#54: RAND/CMS reason 139 qualification and exact-fit 67B/45B boundaries match OpenSSL 3.5");
                 unsigned long e_cflag = e_crypto | (unsigned long)ERR_RFLAG_FATAL;
                 char cf54[54], cf55[55];
                 ERR_error_string_n(e_cflag, cf54, sizeof(cf54));
                 ERR_error_string_n(e_cflag, cf55, sizeof(cf55));
                 check(strcmp(cf54, "err:784008b:f:0:4008b") == 0 &&
                       strcmp(cf55, "error:0784008B:common libcrypto routines::reason(139)") == 0,
-                      "SafeSSL#54: flagged CRYPTO 0x0784008B strips ERR_RFLAGS in decimal reason(139) while keeping 4008b in compact hex");
+                      "SafrSSL#54: flagged CRYPTO 0x0784008B strips ERR_RFLAGS in decimal reason(139) while keeping 4008b in compact hex");
 
-                /* SafeSSL#55: OpenSSL 3.5 errstr table parity (ERR_LIB_NONE, ERR_LIB_SYS, common 264/265, unknown lib(N), pre-init SSL 139) */
+                /* SafrSSL#55: OpenSSL 3.5 errstr table parity (ERR_LIB_NONE, ERR_LIB_SYS, common 264/265, unknown lib(N), pre-init SSL 139) */
                 unsigned long e_none = (((unsigned long)ERR_LIB_NONE & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | 139UL;
                 unsigned long e_none_f = e_none | (unsigned long)ERR_RFLAG_FATAL;
                 char n44[44], n45[45], nf44[44], nf45[45];
@@ -2150,7 +2150,7 @@ int main(int argc, char **argv) {
                       strcmp(n45, "error:0080008B:unknown library::reason(139)") == 0 &&
                       strcmp(nf44, "err:84008b:1:0:4008b") == 0 &&
                       strcmp(nf45, "error:0084008B:unknown library::reason(139)") == 0,
-                      "SafeSSL#55: ERR_LIB_NONE -> unknown library with exact-fit 44B/45B parity (0x0080008B & 0x0084008B)");
+                      "SafrSSL#55: ERR_LIB_NONE -> unknown library with exact-fit 44B/45B parity (0x0080008B & 0x0084008B)");
 
                 unsigned long e_sys = (((unsigned long)ERR_LIB_SYS & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | 139UL;
                 unsigned long e_sys_flag264 = ERR_SYSTEM_FLAG | (unsigned long)ERR_R_INVALID_PROVIDER_FUNCTIONS;
@@ -2165,7 +2165,7 @@ int main(int argc, char **argv) {
                       strcmp(sy44, "error:0100008B:system library::reason(139)") == 0 &&
                       ERR_reason_error_string(e_sys_flag264) == NULL &&
                       strcmp(syf, "error:800C0108:system library::reason(264)") == 0,
-                      "SafeSSL#55: ERR_LIB_SYS exact-fit 43B/44B & ERR_SYSTEM_FLAG suppresses common-reason lookup");
+                      "SafrSSL#55: ERR_LIB_SYS exact-fit 43B/44B & ERR_SYSTEM_FLAG suppresses common-reason lookup");
 
                 unsigned long e_c264 = (((unsigned long)ERR_LIB_CRYPTO & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | (unsigned long)ERR_R_INVALID_PROVIDER_FUNCTIONS;
                 unsigned long e_c265 = (((unsigned long)ERR_LIB_CRYPTO & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | (unsigned long)ERR_R_INTERRUPTED_OR_CANCELLED;
@@ -2187,7 +2187,7 @@ int main(int argc, char **argv) {
                       strcmp(b68, "error:07880109:common libcrypto routines::interrupted or cancelled") == 0 &&
                       strcmp(u51, "err:318c0108:63:0:c0108") == 0 &&
                       strcmp(u52, "error:318C0108:lib(99)::invalid provider functions") == 0,
-                      "SafeSSL#55: common reasons 264 & 265 match OpenSSL 3.5 strings and exact-fit boundaries");
+                      "SafrSSL#55: common reasons 264 & 265 match OpenSSL 3.5 strings and exact-fit boundaries");
 
                 unsigned long e_264_bad1 = (((unsigned long)ERR_LIB_CRYPTO & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | (264UL | (unsigned long)ERR_RFLAG_COMMON);
                 unsigned long e_265_bad1 = (((unsigned long)ERR_LIB_CRYPTO & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | (265UL | (unsigned long)ERR_R_FATAL);
@@ -2198,7 +2198,7 @@ int main(int argc, char **argv) {
                       ERR_reason_error_string(e_265_bad1) == NULL &&
                       strcmp(m264, "error:07880108:common libcrypto routines::reason(264)") == 0 &&
                       strcmp(m265, "error:078C0109:common libcrypto routines::reason(265)") == 0,
-                      "SafeSSL#55: mismatched ERR_RFLAGS on 264/265 return NULL and reason(N)");
+                      "SafrSSL#55: mismatched ERR_RFLAGS on 264/265 return NULL and reason(N)");
 
                 unsigned long e_u99 = (99UL << ERR_LIB_OFFSET) | 139UL;
                 unsigned long e_u200 = (200UL << ERR_LIB_OFFSET) | 139UL;
@@ -2225,7 +2225,7 @@ int main(int argc, char **argv) {
                       strcmp(u200_38, "error:6400008B:lib(200)::reason(139)") == 0 &&
                       strcmp(u0_35, "err:8b:0:0:8b") == 0 &&
                       strcmp(u0_36, "error:0000008B:lib(0)::reason(139)") == 0,
-                      "SafeSSL#55: unknown lib(0/99/200) formatting matches OpenSSL 3.5 exact-fit with 0 leaked bytes (64x ASan+LSan)");
+                      "SafrSSL#55: unknown lib(0/99/200) formatting matches OpenSSL 3.5 exact-fit with 0 leaked bytes (64x ASan+LSan)");
 
                 unsigned long e_ssl_pre = (((unsigned long)ERR_LIB_SSL & (unsigned long)ERR_LIB_MASK) << ERR_LIB_OFFSET) | 139UL;
                 char sp41[41], sp42[42];
@@ -2236,7 +2236,7 @@ int main(int argc, char **argv) {
                       ERR_reason_error_string(e_ssl_pre) == NULL &&
                       strcmp(sp41, "err:a00008b:14:0:8b") == 0 &&
                       strcmp(sp42, "error:0A00008B:SSL routines::reason(139)") == 0,
-                      "SafeSSL#55: pre-libssl ERR_LIB_SSL reason 139 returns NULL and reason(139) (41B/42B exact-fit)");
+                      "SafrSSL#55: pre-libssl ERR_LIB_SSL reason 139 returns NULL and reason(139) (41B/42B exact-fit)");
 
                 unsigned long e_eacces = ERR_SYSTEM_FLAG | 13UL; /* EACCES */
                 unsigned long e_enoent = ERR_SYSTEM_FLAG | 2UL;  /* ENOENT */
@@ -2255,7 +2255,7 @@ int main(int argc, char **argv) {
                       strcmp(ea49, "err:8000000d:2:0:d") == 0 &&
                       strcmp(en57, "err:80000002:2:0:2") == 0 &&
                       strcmp(en58, "error:80000002:system library::No such file or directory") == 0,
-                      "SafeSSL#55: ERR_SYSTEM_FLAG real errno (EACCES 49B/50B, ENOENT 57B/58B) uses strerror_r with 0 leaked bytes (64x ASan+LSan)");
+                      "SafrSSL#55: ERR_SYSTEM_FLAG real errno (EACCES 49B/50B, ENOENT 57B/58B) uses strerror_r with 0 leaked bytes (64x ASan+LSan)");
 
                 unsigned long e_hi = ERR_SYSTEM_FLAG | 0x01000001UL;
                 unsigned long e_hi_f = ERR_SYSTEM_FLAG | 0x01040001UL;
@@ -2274,7 +2274,7 @@ int main(int argc, char **argv) {
                       strcmp(hif49, "error:81040001:system library::reason(16777217)") == 0 &&
                       strcmp(sef, "error:8004000D:system library::reason(13)") == 0 &&
                       strcmp(smax, "error:FFFFFFFF:system library::reason(2139357183)") == 0,
-                      "SafeSSL#55: ERR_SYSTEM_FLAG preserves high bits >22 while clearing only ERR_RFLAGS [22:18]");
+                      "SafrSSL#55: ERR_SYSTEM_FLAG preserves high bits >22 while clearing only ERR_RFLAGS [22:18]");
             }
         }
     }

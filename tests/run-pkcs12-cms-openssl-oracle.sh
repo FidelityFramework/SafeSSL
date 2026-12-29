@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Live bidirectional OpenSSL 4.1.1 oracle for SafeSSL#28:
+# Live bidirectional OpenSSL 4.1.1 oracle for SafrSSL#28:
 # - RFC 5652 PQ CMS SignedData (ML-DSA-44/65/87, SLH-DSA-SHA2-128f, SLH-DSA-SHAKE-128f; signedAttrs & -noattr; v3 SKI)
 # - RFC 5083/5084/9629 PQ CMS AuthEnvelopedData + KEMRecipientInfo (ML-KEM-768/1024; HKDF-SHA256/384/512; UKM; multi-recipient)
 # - Modern PKCS#12 + RFC 9579 PBMAC1 bidirectional MAC interop + Tier Red (3DES/RC2/SHA-1) & CBC refusal
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BIN="${1:-$SCRIPT_DIR/build/SafeSSL.Pkcs12CmsTests}"
+BIN="${1:-$SCRIPT_DIR/build/SafrSSL.Pkcs12CmsTests}"
 ORACLE_REPO="${2:-/home/hhh/repos/openssl-oracle}"
 OPENSSL_BIN="$(command -v openssl)"
 mkdir -p "$SCRIPT_DIR/build"
@@ -111,7 +111,7 @@ assert_exact_line "cli_unknown" "$WORKDIR/cli_unknown.out" "CLI_USAGE_ERR"
 # ==============================================================================
 # 1. Generate live OpenSSL 4.1.1 PQ + classical keys & certificates
 # ==============================================================================
-printf 'SafeSSL live OpenSSL 4.1.1 PQ CMS + PKCS#12 qualification payload.\n' > "$WORKDIR/msg.bin"
+printf 'SafrSSL live OpenSSL 4.1.1 PQ CMS + PKCS#12 qualification payload.\n' > "$WORKDIR/msg.bin"
 MSG_HEX="$(hex_of_file "$WORKDIR/msg.bin")"
 
 for spec in \
@@ -124,7 +124,7 @@ for spec in \
     alg="${spec##*:}"
     "$OPENSSL_BIN" genpkey -algorithm "$alg" -out "$WORKDIR/${tag}.key.pem"
     "$OPENSSL_BIN" pkey -in "$WORKDIR/${tag}.key.pem" -outform DER -out "$WORKDIR/${tag}.pkcs8.der"
-    "$OPENSSL_BIN" req -x509 -key "$WORKDIR/${tag}.key.pem" -subj "/CN=SafeSSL-${tag}" -days 365 -out "$WORKDIR/${tag}.crt.pem"
+    "$OPENSSL_BIN" req -x509 -key "$WORKDIR/${tag}.key.pem" -subj "/CN=SafrSSL-${tag}" -days 365 -out "$WORKDIR/${tag}.crt.pem"
     "$OPENSSL_BIN" x509 -in "$WORKDIR/${tag}.crt.pem" -outform DER -out "$WORKDIR/${tag}.crt.der"
 done
 
@@ -138,7 +138,7 @@ for kspec in \
     "$OPENSSL_BIN" pkey -in "$WORKDIR/${ktag}.key.pem" -outform DER -out "$WORKDIR/${ktag}.pkcs8.der"
     "$OPENSSL_BIN" pkey -in "$WORKDIR/${ktag}.key.pem" -pubout -out "$WORKDIR/${ktag}.pub.pem"
     "$OPENSSL_BIN" x509 -new -force_pubkey "$WORKDIR/${ktag}.pub.pem" \
-        -subj "/CN=SafeSSL-${ktag}" -set_serial "$kser" \
+        -subj "/CN=SafrSSL-${ktag}" -set_serial "$kser" \
         -CA "$WORKDIR/mldsa87.crt.pem" -CAkey "$WORKDIR/mldsa87.key.pem" \
         -days 365 -out "$WORKDIR/${ktag}.crt.pem"
     "$OPENSSL_BIN" x509 -in "$WORKDIR/${ktag}.crt.pem" -outform DER -out "$WORKDIR/${ktag}.crt.der"
@@ -152,7 +152,7 @@ done
 # ==============================================================================
 # 2. Bidirectional CMS SignedData (80-test_cms PQ-adapted vectors)
 # ==============================================================================
-# Format: tag:profile:ossl_md:safessl_md:attrMode:wantAlgCode:wantDigCode:wantAttr01
+# Format: tag:profile:ossl_md:safrssl_md:attrMode:wantAlgCode:wantDigCode:wantAttr01
 for svec in \
     "mldsa44:default:sha256:sha256:attrs:17:256:1" \
     "mldsa44:default:shake256:shake256:noattr:17:2560:0" \
@@ -167,7 +167,7 @@ for svec in \
     key_hex="$(hex_of_file "$WORKDIR/${tag}.pkcs8.der")"
     lbl="cms_sd_${tag}_${smd}_${attrMode}"
 
-    # 2A. OpenSSL 4.1.1 signs -> SafeSSL verifies byte-exact content + metadata
+    # 2A. OpenSSL 4.1.1 signs -> SafrSSL verifies byte-exact content + metadata
     extra_flag=()
     if [ "$attrMode" = "noattr" ]; then
         extra_flag=(-noattr)
@@ -180,15 +180,15 @@ for svec in \
         "$BIN" --cms-verify-hex "$prof" "$cert_hex" "$ossl_cms_hex"
     assert_exact_line "${lbl}_o2s" "$WORKDIR/${lbl}_o2s.out" "CMS_OK ${algCode} ${digCode} ${attr01} ${MSG_HEX}"
 
-    # 2B. SafeSSL signs -> OpenSSL 4.1.1 verifies byte-exact recovered payload
+    # 2B. SafrSSL signs -> OpenSSL 4.1.1 verifies byte-exact recovered payload
     # Note (OpenSSL 4.1.1 dusty corner, see 80-test_cms.t lines 1681-1684 / 1732-1735):
     # OpenSSL 4.1.1 CMS_SignerInfo_verify_ex fails with "no content" on PQ -noattr unless -content is supplied
-    # (even for OpenSSL's own -nodetach -noattr output), whereas SafeSSL verifies embedded eContent directly.
+    # (even for OpenSSL's own -nodetach -noattr output), whereas SafrSSL verifies embedded eContent directly.
     run_expect_rc "${lbl}_s_sign" 0 "$WORKDIR/${lbl}_s.hex" \
         "$BIN" --cms-sign-hex "$prof" "$tag" "$smd" "$attrMode" "$cert_hex" "$key_hex" "$MSG_HEX"
     write_bin_from_hex_file "$WORKDIR/${lbl}_s.hex" "$WORKDIR/${lbl}_s.der"
     if [ "$attrMode" = "noattr" ]; then
-        # Independent OpenSSL cms -cmsout + asn1parse check confirming embedded eContent bytes in SafeSSL -noattr DER (SafeSSL#32)
+        # Independent OpenSSL cms -cmsout + asn1parse check confirming embedded eContent bytes in SafrSSL -noattr DER (SafrSSL#32)
         run_expect_rc "${lbl}_cmsout" 0 "$WORKDIR/${lbl}_cmsout.txt" \
             "$OPENSSL_BIN" cms -cmsout -inform DER -print -in "$WORKDIR/${lbl}_s.der"
         if ! grep -Fq "eContentType: pkcs7-data" "$WORKDIR/${lbl}_cmsout.txt" || ! grep -Fq "eContent:" "$WORKDIR/${lbl}_cmsout.txt"; then
@@ -227,7 +227,7 @@ for svec in \
     pass "${lbl}_s2o"
 done
 
-# 2C. Live OpenSSL 4.1.1 -keyid (CMS SignedData v3 [0] IMPLICIT SubjectKeyIdentifier) -> SafeSSL verifies!
+# 2C. Live OpenSSL 4.1.1 -keyid (CMS SignedData v3 [0] IMPLICIT SubjectKeyIdentifier) -> SafrSSL verifies!
 "$OPENSSL_BIN" cms -sign -binary -nodetach -keyid -md sha384 \
     -in "$WORKDIR/msg.bin" -signer "$WORKDIR/mldsa87.crt.pem" -inkey "$WORKDIR/mldsa87.key.pem" \
     -outform DER -out "$WORKDIR/cms_sd_mldsa87_ski.ossl.der"
@@ -237,7 +237,7 @@ run_expect_rc "cms_sd_mldsa87_ski_o2s" 0 "$WORKDIR/cms_sd_mldsa87_ski_o2s.out" \
     "$BIN" --cms-verify-hex cnsa20 "$cert87_hex" "$ski_cms_hex"
 assert_exact_line "cms_sd_mldsa87_ski_o2s" "$WORKDIR/cms_sd_mldsa87_ski_o2s.out" "CMS_OK 19 384 1 ${MSG_HEX}"
 
-# 2D. Tampered CMS SignedData negative controls (both OpenSSL-side and SafeSSL-side!)
+# 2D. Tampered CMS SignedData negative controls (both OpenSSL-side and SafrSSL-side!)
 cp "$WORKDIR/cms_sd_mldsa87_sha384_attrs_s.der" "$WORKDIR/tamper_sd.der"
 # Flip last byte (inside signature)
 SZ_SD=$(wc -c < "$WORKDIR/tamper_sd.der")
@@ -246,7 +246,7 @@ FLIP_HEX=$(printf '%02x' $((0x$LAST_HEX ^ 1)))
 head -c $((SZ_SD - 1)) "$WORKDIR/tamper_sd.der" > "$WORKDIR/tamper_sd_bad.der"
 printf "\\x${FLIP_HEX}" >> "$WORKDIR/tamper_sd_bad.der"
 
-# OpenSSL must reject SafeSSL's tampered CMS SignedData (rc=4 + verification failure diagnostic)
+# OpenSSL must reject SafrSSL's tampered CMS SignedData (rc=4 + verification failure diagnostic)
 run_expect_rc "cms_sd_tamper_ossl" 4 "$WORKDIR/cms_sd_tamper_ossl.err" \
     "$OPENSSL_BIN" cms -verify -binary -inform DER -in "$WORKDIR/tamper_sd_bad.der" \
     -CAfile "$WORKDIR/mldsa87.crt.pem" -purpose any -out "$WORKDIR/tamper_sd_bad.out"
@@ -257,13 +257,13 @@ if ! grep -Fq "CMS Verification failure" "$WORKDIR/cms_sd_tamper_ossl.err"; then
 fi
 pass "cms_sd_tamper_ossl"
 
-# SafeSSL must reject tampered CMS SignedData with exact CMS_ERR 409 (CmsSignatureInvalid)
+# SafrSSL must reject tampered CMS SignedData with exact CMS_ERR 409 (CmsSignatureInvalid)
 bad_sd_hex="$(hex_of_file "$WORKDIR/tamper_sd_bad.der")"
-run_expect_rc "cms_sd_tamper_safessl" 1 "$WORKDIR/cms_sd_tamper_safessl.out" \
+run_expect_rc "cms_sd_tamper_safrssl" 1 "$WORKDIR/cms_sd_tamper_safrssl.out" \
     "$BIN" --cms-verify-hex cnsa20 "$cert87_hex" "$bad_sd_hex"
-assert_exact_line "cms_sd_tamper_safessl" "$WORKDIR/cms_sd_tamper_safessl.out" "CMS_ERR 409"
+assert_exact_line "cms_sd_tamper_safrssl" "$WORKDIR/cms_sd_tamper_safrssl.out" "CMS_ERR 409"
 
-# 2D. Classical RSA-2048 CMS SignedData rejected by SafeSSL with exact CMS_ERR 102
+# 2D. Classical RSA-2048 CMS SignedData rejected by SafrSSL with exact CMS_ERR 102
 "$OPENSSL_BIN" cms -sign -binary -nodetach -in "$WORKDIR/msg.bin" \
     -signer "$WORKDIR/rsa.crt.pem" -inkey "$WORKDIR/rsa.key.pem" \
     -outform DER -out "$WORKDIR/rsa_sd.der"
@@ -273,7 +273,7 @@ run_expect_rc "cms_sd_rsa_refusal" 1 "$WORKDIR/cms_sd_rsa_refusal.out" \
     "$BIN" --cms-verify-hex default "$rsa_cert_hex" "$rsa_sd_hex"
 assert_exact_line "cms_sd_rsa_refusal" "$WORKDIR/cms_sd_rsa_refusal.out" "CMS_ERR 102"
 
-# 2E. Live OpenSSL RFC 9882 / SAFESSL-ADL-14 §4 digest-strength pairing negative:
+# 2E. Live OpenSSL RFC 9882 / SAFRSSL-ADL-14 §4 digest-strength pairing negative:
 #     ML-DSA-87 + SHA-256 rejected under default (404 CmsAlgorithmMismatch) and CNSA-2.0 (101 policy-first)
 "$OPENSSL_BIN" cms -sign -binary -nodetach -md sha256 \
     -in "$WORKDIR/msg.bin" -signer "$WORKDIR/mldsa87.crt.pem" -inkey "$WORKDIR/mldsa87.key.pem" \
@@ -290,7 +290,7 @@ assert_exact_line "cms_sd_mldsa87_sha256_cnsa_refuse" "$WORKDIR/cms_sd_mldsa87_s
 # 3. Bidirectional CMS AuthEnvelopedData + KEMRecipientInfo (RFC 9629)
 # ==============================================================================
 UKM_HEX="7361666573736c2d6f7261636c652d756b6d"
-# Format: ktag:profile:ossl_kdf:safessl_kdf:ukmHexOrDash:wantKemCode:wantHkdfCode:wantUkm01
+# Format: ktag:profile:ossl_kdf:safrssl_kdf:ukmHexOrDash:wantKemCode:wantHkdfCode:wantUkm01
 for evec in \
     "kem768:default:HKDF-SHA256:hkdf256:-:768:256:0" \
     "kem1024:cnsa20:HKDF-SHA384:hkdf384:${UKM_HEX}:1024:384:1" \
@@ -300,7 +300,7 @@ for evec in \
     kkey_hex="$(hex_of_file "$WORKDIR/${ktag}.pkcs8.der")"
     lbl="cms_kem_${ktag}_${skdf}_${ukm01}"
 
-    # 3A. OpenSSL 4.1.1 encrypts -> SafeSSL decrypts byte-exact plaintext
+    # 3A. OpenSSL 4.1.1 encrypts -> SafrSSL decrypts byte-exact plaintext
     ukm_args=()
     if [ "$ukmArg" != "-" ]; then
         ukm_args=(-recip_ukm "$ukmArg")
@@ -314,7 +314,7 @@ for evec in \
         "$BIN" --cms-decrypt-hex "$prof" "$kcert_hex" "$kkey_hex" "$ossl_env_hex"
     assert_exact_line "${lbl}_o2s" "$WORKDIR/${lbl}_o2s.out" "CMS_DEC_OK ${kemCode} ${hkdfCode} ${ukm01} ${MSG_HEX}"
 
-    # 3B. SafeSSL encrypts -> OpenSSL 4.1.1 decrypts byte-exact plaintext
+    # 3B. SafrSSL encrypts -> OpenSSL 4.1.1 decrypts byte-exact plaintext
     run_expect_rc "${lbl}_s_enc" 0 "$WORKDIR/${lbl}_s.hex" \
         "$BIN" --cms-encrypt-hex "$prof" "$skdf" "$kcert_hex" "$ukmArg" "$MSG_HEX"
     write_bin_from_hex_file "$WORKDIR/${lbl}_s.hex" "$WORKDIR/${lbl}_s.der"
@@ -351,7 +351,7 @@ assert_exact_line "cms_kem_multi_cnsa_refuse" "$WORKDIR/cms_kem_multi_cnsa_refus
 "$OPENSSL_BIN" genpkey -algorithm ML-KEM-1024 -out "$WORKDIR/kem1024b.key.pem"
 "$OPENSSL_BIN" pkey -in "$WORKDIR/kem1024b.key.pem" -pubout -out "$WORKDIR/kem1024b.pub.pem"
 "$OPENSSL_BIN" x509 -new -force_pubkey "$WORKDIR/kem1024b.pub.pem" \
-    -subj "/CN=SafeSSL-KEM1024-Peer2" -set_serial 2004 \
+    -subj "/CN=SafrSSL-KEM1024-Peer2" -set_serial 2004 \
     -CA "$WORKDIR/mldsa87.crt.pem" -CAkey "$WORKDIR/mldsa87.key.pem" \
     -days 365 -out "$WORKDIR/kem1024b.crt.pem"
 "$OPENSSL_BIN" cms -encrypt -binary -aes-256-gcm \
@@ -364,12 +364,12 @@ run_expect_rc "cms_kem_multi_cnsa_pure1024" 0 "$WORKDIR/cms_kem_multi_cnsa_pure1
     "$BIN" --cms-decrypt-hex cnsa20 "$k1024_cert_hex" "$k1024_key_hex" "$multi_cnsa_hex"
 assert_exact_line "cms_kem_multi_cnsa_pure1024" "$WORKDIR/cms_kem_multi_cnsa_pure1024.out" "CMS_DEC_OK 1024 384 0 ${MSG_HEX}"
 
-# 3C-ski. Live OpenSSL 4.1.1 -keyid SKI-addressed KEMRecipientInfo ([0] IMPLICIT SubjectKeyIdentifier, SafeSSL#32)
+# 3C-ski. Live OpenSSL 4.1.1 -keyid SKI-addressed KEMRecipientInfo ([0] IMPLICIT SubjectKeyIdentifier, SafrSSL#32)
 cat > "$WORKDIR/kem_ski.ext" <<'EOF'
 subjectKeyIdentifier=hash
 EOF
 "$OPENSSL_BIN" x509 -new -force_pubkey "$WORKDIR/kem1024.pub.pem" \
-    -subj "/CN=SafeSSL-KEM1024-SKI" -set_serial 2006 \
+    -subj "/CN=SafrSSL-KEM1024-SKI" -set_serial 2006 \
     -CA "$WORKDIR/mldsa87.crt.pem" -CAkey "$WORKDIR/mldsa87.key.pem" \
     -extfile "$WORKDIR/kem_ski.ext" -days 365 -out "$WORKDIR/kem1024_ski.crt.pem"
 "$OPENSSL_BIN" x509 -in "$WORKDIR/kem1024_ski.crt.pem" -outform DER -out "$WORKDIR/kem1024_ski.crt.der"
@@ -394,7 +394,7 @@ cat > "$WORKDIR/kem_wrong_ski.ext" <<'EOF'
 subjectKeyIdentifier=00112233445566778899AABBCCDDEEFF00112233
 EOF
 "$OPENSSL_BIN" x509 -new -force_pubkey "$WORKDIR/kem1024.pub.pem" \
-    -subj "/CN=SafeSSL-KEM1024-WrongSKI" -set_serial 2007 \
+    -subj "/CN=SafrSSL-KEM1024-WrongSKI" -set_serial 2007 \
     -CA "$WORKDIR/mldsa87.crt.pem" -CAkey "$WORKDIR/mldsa87.key.pem" \
     -extfile "$WORKDIR/kem_wrong_ski.ext" -days 365 -out "$WORKDIR/kem1024_wrong_ski.crt.pem"
 "$OPENSSL_BIN" x509 -in "$WORKDIR/kem1024_wrong_ski.crt.pem" -outform DER -out "$WORKDIR/kem1024_wrong_ski.crt.der"
@@ -403,7 +403,7 @@ run_expect_rc "cms_kem_ski_mismatch_notfound" 1 "$WORKDIR/cms_kem_ski_mismatch.o
     "$BIN" --cms-decrypt-hex cnsa20 "$k1024_wrong_ski_cert_hex" "$k1024_key_hex" "$k1024_ski_cms_hex"
 assert_exact_line "cms_kem_ski_mismatch_notfound" "$WORKDIR/cms_kem_ski_mismatch.out" "CMS_ERR 407"
 
-# 3D. Tampered AuthEnvelopedData tag rejected by BOTH OpenSSL (rc=4) and SafeSSL (CMS_ERR 411)
+# 3D. Tampered AuthEnvelopedData tag rejected by BOTH OpenSSL (rc=4) and SafrSSL (CMS_ERR 411)
 cp "$WORKDIR/cms_kem_kem1024_hkdf384_1_s.der" "$WORKDIR/tamper_env.der"
 SZ_ENV=$(wc -c < "$WORKDIR/tamper_env.der")
 LAST_EHEX=$(tail -c 1 "$WORKDIR/tamper_env.der" | od -An -tx1 | tr -d ' \n')
@@ -423,9 +423,9 @@ fi
 pass "cms_kem_tamper_ossl"
 
 bad_env_hex="$(hex_of_file "$WORKDIR/tamper_env_bad.der")"
-run_expect_rc "cms_kem_tamper_safessl" 1 "$WORKDIR/cms_kem_tamper_safessl.out" \
+run_expect_rc "cms_kem_tamper_safrssl" 1 "$WORKDIR/cms_kem_tamper_safrssl.out" \
     "$BIN" --cms-decrypt-hex cnsa20 "$k1024_cert_hex" "$k1024_key_hex" "$bad_env_hex"
-assert_exact_line "cms_kem_tamper_safessl" "$WORKDIR/cms_kem_tamper_safessl.out" "CMS_ERR 411"
+assert_exact_line "cms_kem_tamper_safrssl" "$WORKDIR/cms_kem_tamper_safrssl.out" "CMS_ERR 411"
 
 # 3D-ct. Distinct ciphertext-body tampering (30 bytes before EOF, strictly inside encryptedContent before the 16-byte GCM tag)
 CT_POS=$((SZ_ENV - 30))
@@ -447,9 +447,9 @@ fi
 pass "cms_kem_tamper_ct_ossl"
 
 bad_env_ct_hex="$(hex_of_file "$WORKDIR/tamper_env_ct_bad.der")"
-run_expect_rc "cms_kem_tamper_ct_safessl" 1 "$WORKDIR/cms_kem_tamper_ct_safessl.out" \
+run_expect_rc "cms_kem_tamper_ct_safrssl" 1 "$WORKDIR/cms_kem_tamper_ct_safrssl.out" \
     "$BIN" --cms-decrypt-hex cnsa20 "$k1024_cert_hex" "$k1024_key_hex" "$bad_env_ct_hex"
-assert_exact_line "cms_kem_tamper_ct_safessl" "$WORKDIR/cms_kem_tamper_ct_safessl.out" "CMS_ERR 411"
+assert_exact_line "cms_kem_tamper_ct_safrssl" "$WORKDIR/cms_kem_tamper_ct_safrssl.out" "CMS_ERR 411"
 
 # 3E. Policy refusals on live OpenSSL CMS: ML-KEM-512 (103), legacy EnvelopedData (101), RSA KeyTrans AuthEnvelopedData (102)
 k512_cert_hex="$(hex_of_file "$WORKDIR/kem512.crt.der")"
@@ -471,9 +471,9 @@ run_expect_rc "cms_rsa_ktri_refusal" 1 "$WORKDIR/cms_rsa_ktri_refusal.out" \
     "$BIN" --cms-decrypt-hex cnsa20 "$k1024_cert_hex" "$k1024_key_hex" "$rsa_gcm_hex"
 assert_exact_line "cms_rsa_ktri_refusal" "$WORKDIR/cms_rsa_ktri_refusal.out" "CMS_ERR 102"
 
-# 3F. Live OpenSSL ML-KEM-1024 certificate signed by classical RSA CA -> SAFESSL-ADL-01 refusal (102) on BOTH encrypt and decrypt!
+# 3F. Live OpenSSL ML-KEM-1024 certificate signed by classical RSA CA -> SAFRSSL-ADL-01 refusal (102) on BOTH encrypt and decrypt!
 "$OPENSSL_BIN" x509 -new -force_pubkey "$WORKDIR/kem1024.pub.pem" \
-    -subj "/CN=SafeSSL-KEM1024-RSACA" -set_serial 2005 \
+    -subj "/CN=SafrSSL-KEM1024-RSACA" -set_serial 2005 \
     -CA "$WORKDIR/rsa.crt.pem" -CAkey "$WORKDIR/rsa.key.pem" \
     -days 365 -out "$WORKDIR/kem1024_rsaca.crt.pem"
 "$OPENSSL_BIN" x509 -in "$WORKDIR/kem1024_rsaca.crt.pem" -outform DER -out "$WORKDIR/kem1024_rsaca.crt.der"
@@ -488,19 +488,19 @@ assert_exact_line "cms_kem_rsa_ca_cert_dec_refusal" "$WORKDIR/cms_kem_rsa_ca_cer
 # ==============================================================================
 # 4. Live OpenSSL 4.1.1 PKCS#12 + RFC 9579 PBMAC1 Interop & Refusal Oracle
 # ==============================================================================
-PASS_STR="SafeSSL-Oracle-2026!"
-WRONG_STR="SafeSSL-Wrong-2026!!"
+PASS_STR="SafrSSL-Oracle-2026!"
+WRONG_STR="SafrSSL-Wrong-2026!!"
 printf '%s' "$PASS_STR" > "$WORKDIR/pass.bin"
 printf '%s' "$WRONG_STR" > "$WORKDIR/wrong.bin"
 PASS_HEX="$(hex_of_file "$WORKDIR/pass.bin")"
 WRONG_HEX="$(hex_of_file "$WORKDIR/wrong.bin")"
 
-# 4A. OpenSSL 4.1.1 PBMAC1-SHA384 & PBMAC1-SHA512 PFX (SAFESSL-ADL-12):
-#     - SafeSSL verifies PBMAC1 MAC byte-for-byte, rejects wrong password (305)
+# 4A. OpenSSL 4.1.1 PBMAC1-SHA384 & PBMAC1-SHA512 PFX (SAFRSSL-ADL-12):
+#     - SafrSSL verifies PBMAC1 MAC byte-for-byte, rejects wrong password (305)
 #     - Default profile rejects AES-256-CBC (105 ErrAmberOptInRequired)
 #     - CNSA-2.0 hard-blocks AES-256-CBC even with opt-in (101 ErrBlockedByProfile)
 #     - Explicit Tier Amber opt-in (default-cbc-optin) DECRYPTS OpenSSL 4.1.1's PQ .p12 end-to-end,
-#       recovering byte-exact ML-DSA-87 PKCS#8 private key and X.509 certificate with SAFESSL_WARN_CBC_PADDING_RISK!
+#       recovering byte-exact ML-DSA-87 PKCS#8 private key and X.509 certificate with SAFRSSL_WARN_CBC_PADDING_RISK!
 dsa87_key_hex="$(hex_of_file "$WORKDIR/mldsa87.pkcs8.der")"
 dsa87_cert_hex="$(hex_of_file "$WORKDIR/mldsa87.crt.der")"
 for mspec in "SHA384:384" "SHA512:512"; do
@@ -531,13 +531,13 @@ for mspec in "SHA384:384" "SHA512:512"; do
     run_expect_rc "p12_ossl_cbc_optin_decrypt_${mbits}" 0 "$WORKDIR/p12_ossl_cbc_optin_decrypt_${mbits}.out" \
         "$BIN" --p12-import-hex default-cbc-optin "$PASS_HEX" "$p12_hex"
     assert_exact_line "p12_ossl_cbc_optin_decrypt_${mbits}" "$WORKDIR/p12_ossl_cbc_optin_decrypt_${mbits}.out" \
-        "P12_OK 256 ${mbits} SAFESSL_WARN_CBC_PADDING_RISK ${dsa87_key_hex} ${dsa87_cert_hex}"
+        "P12_OK 256 ${mbits} SAFRSSL_WARN_CBC_PADDING_RISK ${dsa87_key_hex} ${dsa87_cert_hex}"
 
     if [ "$mbits" = "384" ]; then
         run_expect_rc "p12_ossl_cbc_nist_optin_decrypt_384" 0 "$WORKDIR/p12_ossl_cbc_nist_optin_decrypt_384.out" \
             "$BIN" --p12-import-hex nist-cbc-optin "$PASS_HEX" "$p12_hex"
         assert_exact_line "p12_ossl_cbc_nist_optin_decrypt_384" "$WORKDIR/p12_ossl_cbc_nist_optin_decrypt_384.out" \
-            "P12_OK 256 384 SAFESSL_WARN_CBC_PADDING_RISK ${dsa87_key_hex} ${dsa87_cert_hex}"
+            "P12_OK 256 384 SAFRSSL_WARN_CBC_PADDING_RISK ${dsa87_key_hex} ${dsa87_cert_hex}"
     fi
 done
 
@@ -568,9 +568,9 @@ run_expect_rc "p12_ossl_rc2_refuse" 1 "$WORKDIR/p12_ossl_rc2_refuse.out" \
     "$BIN" --p12-import-hex default "$PASS_HEX" "$rc2_p12_hex"
 assert_exact_line "p12_ossl_rc2_refuse" "$WORKDIR/p12_ossl_rc2_refuse.out" "P12_ERR 103"
 
-# 4C. SafeSSL exports modern AES-256-GCM + PBKDF2-SHA384/scrypt + PBMAC1 PFX (SAFESSL-ADL-12) ->
-#     OpenSSL asn1parse parses cleanly, OpenSSL pkcs12 -info verifies SafeSSL's PBMAC1 MAC + PBES2/id-aes256-GCM headers
-#     (capturing exact rc=1 + upstream PKCS5_v2_PBE_keyivgen_ex AEAD limitation), and SafeSSL re-imports byte-exact key & cert!
+# 4C. SafrSSL exports modern AES-256-GCM + PBKDF2-SHA384/scrypt + PBMAC1 PFX (SAFRSSL-ADL-12) ->
+#     OpenSSL asn1parse parses cleanly, OpenSSL pkcs12 -info verifies SafrSSL's PBMAC1 MAC + PBES2/id-aes256-GCM headers
+#     (capturing exact rc=1 + upstream PKCS5_v2_PBE_keyivgen_ex AEAD limitation), and SafrSSL re-imports byte-exact key & cert!
 for pspec in "cnsa20:pbkdf2-384:pbmac1-384:384:384" "default:scrypt:pbmac1-512:7914:512"; do
     IFS=':' read -r pprof pkdf pmac wantKCode wantMCode <<< "$pspec"
     lbl="p12_s_${pkdf}_${pmac}"
@@ -583,7 +583,7 @@ for pspec in "cnsa20:pbkdf2-384:pbmac1-384:384:384" "default:scrypt:pbmac1-512:7
         "$OPENSSL_BIN" asn1parse -inform DER -in "$WORKDIR/${lbl}.p12"
     pass "${lbl}_asn1"
 
-    # OpenSSL 4.1.1 verifies SafeSSL's RFC 9579 PBMAC1 MAC directly, dumps the inner PBES2/id-aes256-GCM headers,
+    # OpenSSL 4.1.1 verifies SafrSSL's RFC 9579 PBMAC1 MAC directly, dumps the inner PBES2/id-aes256-GCM headers,
     # and exits rc=1 strictly inside OpenSSL's upstream PKCS5_v2_PBE_keyivgen_ex AEAD limitation.
     run_expect_rc "${lbl}_ossl_info" 1 "$WORKDIR/${lbl}.ossl_info" \
         "$OPENSSL_BIN" pkcs12 -in "$WORKDIR/${lbl}.p12" -passin "pass:${PASS_STR}" -noout -info
@@ -626,23 +626,23 @@ EOF
     run_expect_rc "${lbl}_ossl_wrongpass" 1 "$WORKDIR/${lbl}.ossl_wrong" \
         "$OPENSSL_BIN" pkcs12 -in "$WORKDIR/${lbl}.p12" -passin "pass:${WRONG_STR}" -noout -info
     if ! grep -Fq "Mac verify error: invalid password?" "$WORKDIR/${lbl}.ossl_wrong" || grep -Fq "PKCS7 Data" "$WORKDIR/${lbl}.ossl_wrong"; then
-        echo "FAIL [${lbl}_ossl_wrongpass]: OpenSSL did not reject wrong password on SafeSSL PBMAC1!" >&2
+        echo "FAIL [${lbl}_ossl_wrongpass]: OpenSSL did not reject wrong password on SafrSSL PBMAC1!" >&2
         cat "$WORKDIR/${lbl}.ossl_wrong" >&2
         exit 1
     fi
     pass "${lbl}_ossl_wrongpass"
 
-    # SafeSSL re-imports byte-exact PKCS#8 key & X.509 certificate with zero warning ("-")
+    # SafrSSL re-imports byte-exact PKCS#8 key & X.509 certificate with zero warning ("-")
     s_p12_hex="$(hex_of_file "$WORKDIR/${lbl}.p12")"
     run_expect_rc "${lbl}_imp" 0 "$WORKDIR/${lbl}_imp.out" \
         "$BIN" --p12-import-hex "$pprof" "$PASS_HEX" "$s_p12_hex"
     assert_exact_line "${lbl}_imp" "$WORKDIR/${lbl}_imp.out" "P12_OK ${wantKCode} ${wantMCode} - ${dsa87_key_hex} ${dsa87_cert_hex}"
 done
 
-# 4D. Live OpenSSL 4.1.1 multi-bag CA-chain PKCS#12 (-certfile ca.crt) -> SafeSSL recovers leaf key, leaf cert, AND CA cert!
+# 4D. Live OpenSSL 4.1.1 multi-bag CA-chain PKCS#12 (-certfile ca.crt) -> SafrSSL recovers leaf key, leaf cert, AND CA cert!
 "$OPENSSL_BIN" genpkey -algorithm ML-DSA-87 -out "$WORKDIR/leaf87.key.pem"
 "$OPENSSL_BIN" pkey -in "$WORKDIR/leaf87.key.pem" -outform DER -out "$WORKDIR/leaf87.pkcs8.der"
-"$OPENSSL_BIN" req -new -key "$WORKDIR/leaf87.key.pem" -subj "/CN=SafeSSL-P12-Leaf" -out "$WORKDIR/leaf87.csr.pem"
+"$OPENSSL_BIN" req -new -key "$WORKDIR/leaf87.key.pem" -subj "/CN=SafrSSL-P12-Leaf" -out "$WORKDIR/leaf87.csr.pem"
 "$OPENSSL_BIN" x509 -req -in "$WORKDIR/leaf87.csr.pem" -CA "$WORKDIR/mldsa87.crt.pem" -CAkey "$WORKDIR/mldsa87.key.pem" \
     -set_serial 3001 -days 365 -out "$WORKDIR/leaf87.crt.pem"
 "$OPENSSL_BIN" x509 -in "$WORKDIR/leaf87.crt.pem" -outform DER -out "$WORKDIR/leaf87.crt.der"
@@ -657,10 +657,10 @@ leaf87_cert_hex="$(hex_of_file "$WORKDIR/leaf87.crt.der")"
 run_expect_rc "p12_ossl_multibag_chain" 0 "$WORKDIR/p12_ossl_multibag_chain.out" \
     "$BIN" --p12-import-chain-hex default-cbc-optin "$PASS_HEX" "$chain_p12_hex"
 assert_exact_line "p12_ossl_multibag_chain" "$WORKDIR/p12_ossl_multibag_chain.out" \
-    "P12_CHAIN_OK 256 384 SAFESSL_WARN_CBC_PADDING_RISK 1 ${leaf87_key_hex} ${leaf87_cert_hex} ${dsa87_cert_hex}"
+    "P12_CHAIN_OK 256 384 SAFRSSL_WARN_CBC_PADDING_RISK 1 ${leaf87_key_hex} ${leaf87_cert_hex} ${dsa87_cert_hex}"
 
 # 4E. Official RFC 9579 Appendix A.3 OpenSSL corpus file (pbmac1_512_512.good.p12):
-# Explicit MacData.iterations=1 is accepted per RFC 9579 §4(d); file is rejected specifically on SafeSSL#25's
+# Explicit MacData.iterations=1 is accepted per RFC 9579 §4(d); file is rejected specifically on SafrSSL#25's
 # 16-byte PBKDF2 salt floor (8-byte salt -> P12_ERR 307), NOT Asn1NonCanonicalInteger (301).
 RFC9579_A3_FILE="$ORACLE_REPO/test/recipes/80-test_pkcs12_data/pbmac1_512_512.good.p12"
 rfc9579_a3_hex="$(hex_of_file "$RFC9579_A3_FILE")"

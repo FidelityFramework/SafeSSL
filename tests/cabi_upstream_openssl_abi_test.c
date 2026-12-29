@@ -1,8 +1,8 @@
 /*
- * Upstream OpenSSL Header Binary-Compatibility & 30-test_evp_data KAT Runner (SafeSSL#11)
+ * Upstream OpenSSL Header Binary-Compatibility & 30-test_evp_data KAT Runner (SafrSSL#11)
  *
- * Compiled STRICTLY against real system `/usr/include/openssl` headers (ZERO SafeSSL headers!)
- * and linked directly against SafeSSL's `libcrypto.so.3` to independently prove:
+ * Compiled STRICTLY against real system `/usr/include/openssl` headers (ZERO SafrSSL headers!)
+ * and linked directly against SafrSSL's `libcrypto.so.3` to independently prove:
  *   1. Exact upstream OpenSSL 3.5+/4.x ABI parity (`ERR_R_*`, `ERR_GET_LIB`, `ERR_GET_REASON`,
  *      `unsigned char *EVP_Q_mac`, `EVP_KDF_derive`, `OSSL_PARAM`, `EVP_EncryptUpdate` +
  *      32-byte `EVP_EncryptFinal_ex`, `BIO_f_base64`, `CRYPTO_secure_malloc*`, per-thread `ERR_*`).
@@ -358,14 +358,14 @@ int main(int argc, char **argv) {
     const char *evp_data_dir = (argc >= 2) ? argv[1] : "/home/hhh/repos/openssl-oracle/test/recipes/30-test_evp_data";
     const char *work_dir = (argc >= 3) ? argv[2] : NULL;
     const char *ver_str = OpenSSL_version(OPENSSL_VERSION);
-    int is_safessl = (ver_str != NULL && strstr(ver_str, "SafeSSL") != NULL);
-    printf("  loaded libcrypto: %s (mode=%s)\n", ver_str ? ver_str : "<null>", is_safessl ? "SafeSSL" : "OpenSSL-3.5");
+    int is_safrssl = (ver_str != NULL && strstr(ver_str, "SafrSSL") != NULL);
+    printf("  loaded libcrypto: %s (mode=%s)\n", ver_str ? ver_str : "<null>", is_safrssl ? "SafrSSL" : "OpenSSL-3.5");
 
     /* 1. Upstream /usr/include/openssl-3 binary ABI parity check */
     check(X509_V_ERR_INVALID_CA == 79 && X509_V_ERR_UNSUPPORTED_EXTENSION_FEATURE == 45,
           "Upstream header: X509_V_ERR_INVALID_CA == 79 & X509_V_ERR_UNSUPPORTED_EXTENSION_FEATURE == 45 parity");
 
-    if (is_safessl) {
+    if (is_safrssl) {
         ERR_clear_error();
         check(EVP_des_cbc() == NULL, "Upstream header: EVP_des_cbc() == NULL");
         unsigned long e = ERR_get_error();
@@ -419,7 +419,7 @@ int main(int argc, char **argv) {
                   X509_verify_cert(sctx) == 0 &&
                   X509_STORE_CTX_get_error(sctx) == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY,
                   "Upstream header: X509_STORE_CTX_init(NULL untrusted) rejects 3-cert leaf2");
-#ifndef SAFESSL_OSSL4_HEADERS
+#ifndef SAFRSSL_OSSL4_HEADERS
             STACK_OF(X509) *untrusted = sk_X509_new_null();
             check(untrusted != NULL &&
                   sk_X509_push(untrusted, inter) == 1 &&

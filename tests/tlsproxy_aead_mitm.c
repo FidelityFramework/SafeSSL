@@ -1,11 +1,11 @@
 /*
- * SafeSSL#38 / SafeSSL#60: Live Localhost TCP TLS 1.3 AEAD Conformance Proxy
+ * SafrSSL#38 / SafrSSL#60: Live Localhost TCP TLS 1.3 AEAD Conformance Proxy
  *
  * Implements the TLS 1.3 record-layer and extension/PSK wire-mutation tests
  * of OpenSSL's upstream test/recipes/70-test_sslrecords.t (Tests 8 to 16),
  * 70-test_tls13kexmodes.t, 70-test_tls13psk.t, 70-test_tls13alerts.t,
  * 70-test_tlspskext.t, and 70-test_sslextension.t over live localhost TCP
- * between `safessl` / `openssl` endpoints, using real OpenSSL 4.1.1
+ * between `safrssl` / `openssl` endpoints, using real OpenSSL 4.1.1
  * `EVP_aes_256_gcm()` AEAD and RFC 8446 HKDF-Expand-Label (SHA-384) via
  * standard `-keylogfile` (zero null-cipher downgrade, real PQ groups).
  */
@@ -863,7 +863,7 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
-    /* SafeSSL#60 ClientHello inspection & extension/PSK conformance modes */
+    /* SafrSSL#60 ClientHello inspection & extension/PSK conformance modes */
     if (strcmp(mode, "psk_inspect") == 0) {
         size_t ch_ext_off = 0;
         if (!find_ch_ext_off(ch1.body, ch1.len, &ch_ext_off)) {
@@ -905,7 +905,7 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(mode, "pskext_bad_sh_len") == 0) {
-        /* SafeSSL#60 A5 (RFC 8446 §4.2.11 / §6.2): on a real PSK-offering handshake, replace ServerHello 0x0029 with 4 bytes -> client decode_error (alert 50) */
+        /* SafrSSL#60 A5 (RFC 8446 §4.2.11 / §6.2): on a real PSK-offering handshake, replace ServerHello 0x0029 with 4 bytes -> client decode_error (alert 50) */
         size_t ch_ext_off = 0;
         if (!find_ch_ext_off(ch1.body, ch1.len, &ch_ext_off)) goto cleanup;
         int ch_psk = msg_has_ext(ch1.body, ch1.len, ch_ext_off, 0x0029);
@@ -1431,7 +1431,7 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(mode, "nst_count_check") == 0) {
-        /* SafeSSL#60 A6: decrypt and count post-handshake NewSessionTicket records, verify distinct nonces and full 32-bit ticket_age_add */
+        /* SafrSSL#60 A6: decrypt and count post-handshake NewSessionTicket records, verify distinct nonces and full 32-bit ticket_age_add */
         TlsRecord cli_app_rec;
         if (recv_record(cli_fd, &cli_app_rec, 5000) <= 0 || !send_record(srv_fd, &cli_app_rec)) {
             fprintf(stderr, "proxy: nst_count_check failed forwarding client app data\n");
@@ -1668,7 +1668,7 @@ int main(int argc, char **argv) {
         /*
          * RFC 8446 §6.1 authenticated server reciprocal close_notify:
          * Consume client's app-data record, synthesize and send an authenticated client close_notify
-         * (inner_type=21, level=1, desc=0) to safessl s_server, decrypt s_server's response with
+         * (inner_type=21, level=1, desc=0) to safrssl s_server, decrypt s_server's response with
          * OpenSSL 4.1.1 libcrypto AES-256-GCM to prove level=1 desc=0 encrypted=1, then exchange
          * clean close_notify with s_client so all three processes exit 0.
          */
@@ -1725,9 +1725,9 @@ int main(int argc, char **argv) {
 
     if (strcmp(mode, "test15_stall_srv") == 0) {
         /*
-         * Server-side pending handshake-fragment timeout control (SafeSSL#53):
+         * Server-side pending handshake-fragment timeout control (SafrSSL#53):
          * Send ONLY a 1-byte encrypted KeyUpdate handshake header fragment inside a complete TLS 1.3 record
-         * to safessl s_server, then stall without completing the 5-byte KeyUpdate message. Verify s_server
+         * to safrssl s_server, then stall without completing the 5-byte KeyUpdate message. Verify s_server
          * times out mid-handshake-message, fails closed (exit 1), and transmits 0 bytes (withholds close_notify).
          */
         TlsRecord cli_app_rec;
@@ -1779,7 +1779,7 @@ int main(int argc, char **argv) {
         /*
          * RFC 8446 §6.1 authenticated client reciprocal close_notify:
          * Consume client's app-data record (verifying inner_type=23 via OpenSSL 4.1.1 AEAD decrypt),
-         * send an authenticated server close_notify (inner_type=21, level=1, desc=0) to safessl s_client,
+         * send an authenticated server close_notify (inner_type=21, level=1, desc=0) to safrssl s_client,
          * then decrypt s_client's reciprocal close_notify with OpenSSL 4.1.1 libcrypto AES-256-GCM
          * and prove s_client emits an authenticated close_notify (level=1, desc=0, encrypted=1).
          */

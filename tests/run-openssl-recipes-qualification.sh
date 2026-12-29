@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# SafeSSL#14: Zero-Python OpenSSL test/recipes/* (405-recipe) Qualification Harness
+# SafrSSL#14: Zero-Python OpenSSL test/recipes/* (405-recipe) Qualification Harness
 #   1. Validates 1-to-1 catalog completeness & 5-column schema (including per-recipe
 #      evidence_pattern) between tests/openssl_recipes_manifest.tsv and
 #      openssl-oracle/test/recipes/*.t (exact 405 == 405, 0 missing, 0 stale, 0 phantom gates)
-#   2. Compiles ONE pinned SafeSSL CLI executable (src/Cli/build/SafeSSL.Cli) shared across
+#   2. Compiles ONE pinned SafrSSL CLI executable (src/Cli/build/SafrSSL.Cli) shared across
 #      G_CLI, G_TLSPROXY, G_RETIRED_NEG, and JSON artifact SHA-256 bindings
-#   3. Executes every bound live SafeSSL qualification gate + G_RETIRED_NEG (dynamic/static/
+#   3. Executes every bound live SafrSSL qualification gate + G_RETIRED_NEG (dynamic/static/
 #      ASan+LSan probe, all 4 90-test_shlibload scenarios, wire-level TLS 1.2/SSLv3/comp fatal
-#      alerts + permanent SAFESSL_ERR_R_HANDLE_RETIRED, live openssl s_client -tls1_2 exact
+#      alerts + permanent SAFRSSL_ERR_R_HANDLE_RETIRED, live openssl s_client -tls1_2 exact
 #      protocol_version alert 70 check, and 6 exact-policy CLI refusals)
 #   4. Verifies EVERY non-OOS recipe's evidence_pattern against its bound gate log and
 #      computes unexplained_skips dynamically (never hardcoded)
@@ -16,14 +16,14 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OPENSSL_ORACLE_DIR="${OPENSSL_ORACLE_DIR:-/home/hhh/repos/openssl-oracle}"
-MANIFEST="${SAFESSL_RECIPES_MANIFEST:-$ROOT_DIR/tests/openssl_recipes_manifest.tsv}"
-REPORT_OUT="${SAFESSL_QUAL_REPORT_OUT:-$ROOT_DIR/build/openssl-recipes-qualification.json}"
-LOG_DIR="${SAFESSL_QUAL_LOG_DIR:-}"
+MANIFEST="${SAFRSSL_RECIPES_MANIFEST:-$ROOT_DIR/tests/openssl_recipes_manifest.tsv}"
+REPORT_OUT="${SAFRSSL_QUAL_REPORT_OUT:-$ROOT_DIR/build/openssl-recipes-qualification.json}"
+LOG_DIR="${SAFRSSL_QUAL_LOG_DIR:-}"
 OSSL_BIN="${OSSL_BIN:-$(command -v openssl)}"
-SAFESSL_BIN="${SAFESSL_BIN:-$ROOT_DIR/src/Cli/build/SafeSSL.Cli}"
-export SAFESSL_BIN
+SAFRSSL_BIN="${SAFRSSL_BIN:-$ROOT_DIR/src/Cli/build/SafrSSL.Cli}"
+export SAFRSSL_BIN
 
-WORK="$(mktemp -d /tmp/safessl-14-qual.XXXXXX)"
+WORK="$(mktemp -d /tmp/safrssl-14-qual.XXXXXX)"
 BG_PIDS=()
 cleanup() {
     for p in "${BG_PIDS[@]:-}"; do
@@ -119,15 +119,15 @@ if [[ "$FAIL" -ne 0 ]]; then
 fi
 
 # Pin ONE single CLI executable used across G_CLI, G_TLSPROXY, G_RETIRED_NEG, and JSON artifact bindings
-if [[ "${SAFESSL_QUAL_SKIP_CLI_BUILD:-0}" != "1" ]]; then
-    mkdir -p "$(dirname "$SAFESSL_BIN")"
-    clef compile --no-cache src/Cli/SafeSSL.Cli.fidproj -o "$SAFESSL_BIN"
+if [[ "${SAFRSSL_QUAL_SKIP_CLI_BUILD:-0}" != "1" ]]; then
+    mkdir -p "$(dirname "$SAFRSSL_BIN")"
+    clef compile --no-cache src/Cli/SafrSSL.Cli.fidproj -o "$SAFRSSL_BIN"
 fi
-if [[ ! -x "$SAFESSL_BIN" ]]; then
-    echo "ERROR: pinned SAFESSL_BIN missing or not executable: $SAFESSL_BIN" >&2
+if [[ ! -x "$SAFRSSL_BIN" ]]; then
+    echo "ERROR: pinned SAFRSSL_BIN missing or not executable: $SAFRSSL_BIN" >&2
     exit 1
 fi
-echo "Pinned SAFESSL_BIN=$SAFESSL_BIN ($(sha256sum "$SAFESSL_BIN" | awk '{print $1}'))"
+echo "Pinned SAFRSSL_BIN=$SAFRSSL_BIN ($(sha256sum "$SAFRSSL_BIN" | awk '{print $1}'))"
 
 : > "$WORK/gate_results.tsv"
 
@@ -159,32 +159,32 @@ run_gate() {
     fi
 }
 
-if [[ "${SAFESSL_QUAL_FAST_NEG_ONLY:-0}" != "1" && "${SAFESSL_QUAL_TAP_SELFTEST_ONLY:-0}" != "1" ]]; then
+if [[ "${SAFRSSL_QUAL_FAST_NEG_ONLY:-0}" != "1" && "${SAFRSSL_QUAL_TAP_SELFTEST_ONLY:-0}" != "1" ]]; then
     mkdir -p tests/build
     run_gate G_LIBCRYPTO   "bash tests/run-libcrypto-cabi-oracle.sh"
-    run_gate G_LIBSSL      "mkdir -p '$WORK/libssl_sub' && SAFESSL_ORACLE_LOG_DIR='$WORK/libssl_sub' bash tests/run-libssl-cabi-oracle.sh && echo '=== cabi_libssl_consumer per-assertion log ===' && cat '$WORK/libssl_sub/cabi_libssl_dyn.log'"
-    run_gate G_CLI         "SAFESSL_BIN='$SAFESSL_BIN' bash tests/run-cli-openssl-oracle.sh"
-    run_gate G_TLSPROXY    "SAFESSL_BIN='$SAFESSL_BIN' bash tests/run-tlsproxy-sslrecords-oracle.sh"
-    run_gate G_SLHDSA      "clef compile tests/PkixTests.fidproj -o tests/build/SafeSSL.PkixTests && tests/build/SafeSSL.PkixTests && bash tests/run-slhdsa-12set-openssl-oracle.sh tests/build/SafeSSL.PkixTests"
-    run_gate G_PKIX        "clef compile tests/PkixChainTests.fidproj -o tests/build/SafeSSL.PkixChainTests && tests/build/SafeSSL.PkixChainTests && bash tests/run-pkix-openssl-oracle.sh tests/build/SafeSSL.PkixChainTests"
+    run_gate G_LIBSSL      "mkdir -p '$WORK/libssl_sub' && SAFRSSL_ORACLE_LOG_DIR='$WORK/libssl_sub' bash tests/run-libssl-cabi-oracle.sh && echo '=== cabi_libssl_consumer per-assertion log ===' && cat '$WORK/libssl_sub/cabi_libssl_dyn.log'"
+    run_gate G_CLI         "SAFRSSL_BIN='$SAFRSSL_BIN' bash tests/run-cli-openssl-oracle.sh"
+    run_gate G_TLSPROXY    "SAFRSSL_BIN='$SAFRSSL_BIN' bash tests/run-tlsproxy-sslrecords-oracle.sh"
+    run_gate G_SLHDSA      "clef compile tests/PkixTests.fidproj -o tests/build/SafrSSL.PkixTests && tests/build/SafrSSL.PkixTests && bash tests/run-slhdsa-12set-openssl-oracle.sh tests/build/SafrSSL.PkixTests"
+    run_gate G_PKIX        "clef compile tests/PkixChainTests.fidproj -o tests/build/SafrSSL.PkixChainTests && tests/build/SafrSSL.PkixChainTests && bash tests/run-pkix-openssl-oracle.sh tests/build/SafrSSL.PkixChainTests"
     run_gate G_PKCS        "bash tests/run-pkcs-openssl-oracle.sh && bash tests/run-pkcs12-cms-openssl-oracle.sh"
-    run_gate G_TLS13_CORE  "clef compile tests/Tls13RecordTests.fidproj -o tests/build/SafeSSL.Tls13RecordTests && bash tests/run-tls13-record-oracle.sh && clef compile tests/Tls13KeyScheduleTests.fidproj -o tests/build/SafeSSL.Tls13KeyScheduleTests && bash tests/run-tls13-keyschedule-oracle.sh && clef compile tests/Tls13HandshakeCodecTests.fidproj -o tests/build/SafeSSL.Tls13HandshakeCodecTests && bash tests/run-tls13-handshake-codec-oracle.sh && clef compile tests/Tls13HandshakeTests.fidproj -o tests/build/SafeSSL.Tls13HandshakeTests && bash tests/run-tls13-handshake-oracle.sh"
-    run_gate G_POLICY_KDF  "clef compile tests/SymmetricPolicyTests.fidproj -o tests/build/SafeSSL.SymmetricPolicyTests && tests/build/SafeSSL.SymmetricPolicyTests && bash tests/run-symmetric-policy-openssl-oracle.sh tests/build/SafeSSL.SymmetricPolicyTests && clef compile tests/KdfPolicyTests.fidproj -o tests/build/SafeSSL.KdfPolicyTests && tests/build/SafeSSL.KdfPolicyTests && bash tests/run-kdf-policy-openssl-oracle.sh tests/build/SafeSSL.KdfPolicyTests"
+    run_gate G_TLS13_CORE  "clef compile tests/Tls13RecordTests.fidproj -o tests/build/SafrSSL.Tls13RecordTests && bash tests/run-tls13-record-oracle.sh && clef compile tests/Tls13KeyScheduleTests.fidproj -o tests/build/SafrSSL.Tls13KeyScheduleTests && bash tests/run-tls13-keyschedule-oracle.sh && clef compile tests/Tls13HandshakeCodecTests.fidproj -o tests/build/SafrSSL.Tls13HandshakeCodecTests && bash tests/run-tls13-handshake-codec-oracle.sh && clef compile tests/Tls13HandshakeTests.fidproj -o tests/build/SafrSSL.Tls13HandshakeTests && bash tests/run-tls13-handshake-oracle.sh"
+    run_gate G_POLICY_KDF  "clef compile tests/SymmetricPolicyTests.fidproj -o tests/build/SafrSSL.SymmetricPolicyTests && tests/build/SafrSSL.SymmetricPolicyTests && bash tests/run-symmetric-policy-openssl-oracle.sh tests/build/SafrSSL.SymmetricPolicyTests && clef compile tests/KdfPolicyTests.fidproj -o tests/build/SafrSSL.KdfPolicyTests && tests/build/SafrSSL.KdfPolicyTests && bash tests/run-kdf-policy-openssl-oracle.sh tests/build/SafrSSL.KdfPolicyTests"
     run_gate G_THREADS_ASN1 "clef compile tests/CAbiThreadTests.fidproj -o tests/build/CAbiThreadTests && tests/build/CAbiThreadTests && clef compile tests/Asn1CodecTests.fidproj -o tests/build/Asn1CodecTests && tests/build/Asn1CodecTests"
 fi
 
-if [[ "${SAFESSL_QUAL_TAP_SELFTEST_ONLY:-0}" != "1" ]]; then
+if [[ "${SAFRSSL_QUAL_TAP_SELFTEST_ONLY:-0}" != "1" ]]; then
 echo "=== Gate G_RETIRED_NEG (live retired-legacy negative rejection + 90-test_shlibload + TLS 1.2 wire & exact CLI refusals) ==="
 NEG_LOG="$WORK/gates/G_RETIRED_NEG.log"
 set +e
 (
     set -euo pipefail
     "$OSSL_BIN" genpkey -algorithm ML-DSA-65 -out "$WORK/neg_srv.key" 2>/dev/null
-    "$OSSL_BIN" req -x509 -new -key "$WORK/neg_srv.key" -subj "/CN=neg.safessl.test" -days 30 \
+    "$OSSL_BIN" req -x509 -new -key "$WORK/neg_srv.key" -subj "/CN=neg.safrssl.test" -days 30 \
         -addext "basicConstraints=critical,CA:FALSE" \
         -addext "keyUsage=critical,digitalSignature" \
         -addext "extendedKeyUsage=serverAuth" \
-        -addext "subjectAltName=DNS:neg.safessl.test,DNS:localhost,IP:127.0.0.1" \
+        -addext "subjectAltName=DNS:neg.safrssl.test,DNS:localhost,IP:127.0.0.1" \
         -out "$WORK/neg_srv.pem" 2>/dev/null
     "$OSSL_BIN" ecparam -name prime256v1 -genkey -noout -out "$WORK/neg_p256.key" 2>/dev/null
     "$OSSL_BIN" req -x509 -new -key "$WORK/neg_p256.key" -subj "/CN=Legacy-P256" -days 30 \
@@ -241,14 +241,14 @@ set +e
     echo "$LSAN_NEG"
     echo "$LSAN_NEG" | grep -qxF "retired_legacy_negative_probe: passed=14, failed=0"
 
-    echo "--- Live OpenSSL 4.1.1 s_client -tls1_2 downgrade refusal against pinned SafeSSL.Cli s_server ---"
+    echo "--- Live OpenSSL 4.1.1 s_client -tls1_2 downgrade refusal against pinned SafrSSL.Cli s_server ---"
     PICK_PORT=24611
     for p in $(seq 24611 24699); do
         if ! ss -ltn "( sport = :$p )" 2>/dev/null | grep -q ":$p"; then
             PICK_PORT="$p"; break
         fi
     done
-    "$SAFESSL_BIN" s_server -accept "127.0.0.1:$PICK_PORT" -cert "$WORK/neg_srv.pem" -key "$WORK/neg_srv.key" -naccept 1 > "$WORK/srv_tls12_neg.log" 2>&1 &
+    "$SAFRSSL_BIN" s_server -accept "127.0.0.1:$PICK_PORT" -cert "$WORK/neg_srv.pem" -key "$WORK/neg_srv.key" -naccept 1 > "$WORK/srv_tls12_neg.log" 2>&1 &
     SPID=$!
     for _ in $(seq 1 40); do
         ss -ltn "( sport = :$PICK_PORT )" 2>/dev/null | grep -q ":$PICK_PORT" && break
@@ -268,25 +268,25 @@ set +e
     grep -qF 'SSL alert number 70' "$WORK/ossl_tls12_cli.log"
     grep -qF 'Cipher is (NONE)' "$WORK/ossl_tls12_cli.log"
 
-    echo "--- Live pinned SafeSSL.Cli exact-policy retired-algorithm refusals (rc=2 + start-of-line anchored exact algorithm diagnostic) ---"
+    echo "--- Live pinned SafrSSL.Cli exact-policy retired-algorithm refusals (rc=2 + start-of-line anchored exact algorithm diagnostic) ---"
     check_cli_neg() {
         local want_rc="$1"
         local want_re="$2"
         shift 2
         set +e
-        "$SAFESSL_BIN" "$@" > "$WORK/cli_neg.out" 2>&1
+        "$SAFRSSL_BIN" "$@" > "$WORK/cli_neg.out" 2>&1
         local brc=$?
         set -e
-        echo "  safessl $* -> rc=$brc | $(tr '\n' ' ' < "$WORK/cli_neg.out")"
+        echo "  safrssl $* -> rc=$brc | $(tr '\n' ' ' < "$WORK/cli_neg.out")"
         [[ "$brc" -eq "$want_rc" ]]
         grep -qE "$want_re" "$WORK/cli_neg.out"
     }
-    check_cli_neg 2 "^SAFESSL_POLICY_ERROR \\[TIER_RED\\] \\(genpkey -algorithm RSA\\): Algorithm 'RSA' is Tier Red" genpkey -algorithm RSA
-    check_cli_neg 2 "^SAFESSL_POLICY_ERROR \\[TIER_RED\\] \\(genpkey -algorithm EC\\): Algorithm 'EC' is Tier Red" genpkey -algorithm EC
-    check_cli_neg 2 "^SAFESSL_POLICY_ERROR \\[TIER_RED\\] \\(genpkey -algorithm DSA\\): Algorithm 'DSA' is Tier Red" genpkey -algorithm DSA
-    check_cli_neg 2 "^SAFESSL_POLICY_ERROR \\[TIER_RED\\] \\(enc\\): Symmetric cipher '-des-cbc' is Tier Red" enc -des-cbc -in /dev/null -out "$WORK/bad_enc.out"
-    check_cli_neg 2 "^SAFESSL_POLICY_ERROR \\[TIER_RED\\] \\(enc\\): Symmetric cipher '-rc4' is Tier Red" enc -rc4 -in /dev/null -out "$WORK/bad_enc.out"
-    check_cli_neg 2 "^SAFESSL_POLICY_ERROR \\(dgst MD5\\): TIER_AMBER_OPT_IN_REQUIRED:" dgst -md5 /dev/null
+    check_cli_neg 2 "^SAFRSSL_POLICY_ERROR \\[TIER_RED\\] \\(genpkey -algorithm RSA\\): Algorithm 'RSA' is Tier Red" genpkey -algorithm RSA
+    check_cli_neg 2 "^SAFRSSL_POLICY_ERROR \\[TIER_RED\\] \\(genpkey -algorithm EC\\): Algorithm 'EC' is Tier Red" genpkey -algorithm EC
+    check_cli_neg 2 "^SAFRSSL_POLICY_ERROR \\[TIER_RED\\] \\(genpkey -algorithm DSA\\): Algorithm 'DSA' is Tier Red" genpkey -algorithm DSA
+    check_cli_neg 2 "^SAFRSSL_POLICY_ERROR \\[TIER_RED\\] \\(enc\\): Symmetric cipher '-des-cbc' is Tier Red" enc -des-cbc -in /dev/null -out "$WORK/bad_enc.out"
+    check_cli_neg 2 "^SAFRSSL_POLICY_ERROR \\[TIER_RED\\] \\(enc\\): Symmetric cipher '-rc4' is Tier Red" enc -rc4 -in /dev/null -out "$WORK/bad_enc.out"
+    check_cli_neg 2 "^SAFRSSL_POLICY_ERROR \\(dgst MD5\\): TIER_AMBER_OPT_IN_REQUIRED:" dgst -md5 /dev/null
 
     echo "G_RETIRED_NEG_ALL_PASSED: shlib_4proc=1 dyn=14/0 static=14/0 lsan=14/0 tls12_alert70=1 cli_exact_policy=6/6"
 ) > "$NEG_LOG" 2>&1
@@ -319,10 +319,10 @@ while IFS=$'\t' read -r r_name r_out r_gate r_pat r_rat; do
     fi
     gate_log="$WORK/gates/${r_gate}.log"
     if [[ ! -f "$gate_log" ]]; then
-        # In fast-neg-only mode, check only G_RETIRED_NEG unless another gate log was supplied via SAFESSL_QUAL_EXISTING_LOG_DIR
-        if [[ -n "${SAFESSL_QUAL_EXISTING_LOG_DIR:-}" && -f "${SAFESSL_QUAL_EXISTING_LOG_DIR}/${r_gate}.log" ]]; then
-            gate_log="${SAFESSL_QUAL_EXISTING_LOG_DIR}/${r_gate}.log"
-        elif [[ "${SAFESSL_QUAL_FAST_NEG_ONLY:-0}" == "1" ]]; then
+        # In fast-neg-only mode, check only G_RETIRED_NEG unless another gate log was supplied via SAFRSSL_QUAL_EXISTING_LOG_DIR
+        if [[ -n "${SAFRSSL_QUAL_EXISTING_LOG_DIR:-}" && -f "${SAFRSSL_QUAL_EXISTING_LOG_DIR}/${r_gate}.log" ]]; then
+            gate_log="${SAFRSSL_QUAL_EXISTING_LOG_DIR}/${r_gate}.log"
+        elif [[ "${SAFRSSL_QUAL_FAST_NEG_ONLY:-0}" == "1" ]]; then
             continue
         fi
     fi
@@ -356,7 +356,7 @@ fi
 #   - Detects zero plans (1..0, 1..00, 1..0 # SKIP) AND zero-padded nonzero plans with SKIP (1..01 # SKIP)
 #   - Rejects mid-stream bare `ok` lines, unnumbered test points, and non-consecutive point numbering (1..N)
 #   - Reconciles every TAP stream with `TAP::Parser` (parse_errors==0, is_good_plan, failed==0)
-#   - Enforces the exact complete non-duplicated SAFESSL-ADL-04 exemption set at G_TLSPROXY stream 1 points 1..7 & 19
+#   - Enforces the exact complete non-duplicated SAFRSSL-ADL-04 exemption set at G_TLSPROXY stream 1 points 1..7 & 19
 #     and exact 0 skips on G_TLSPROXY stream 2 (run-70-test-tls13-wire-mutations.t, 1..24)
 audit_tap13_log() {
     local gid="$1"
@@ -504,8 +504,8 @@ audit_tap13_log() {
 
                 if (is_tap_skip_directive($line)) {
                     if ($gid eq "G_TLSPROXY" && $stream_idx == 1 && (
-                        $raw =~ /^ok [1-7] #\s*[Ss][Kk][Ii][Pp]\s+SAFESSL-ADL-04 permanently excludes SSLv3\/TLS 1\.1\/TLS 1\.2\/DTLS 1\.x \(Tier Red\)$/ ||
-                        $raw =~ /^ok 19 #\s*[Ss][Kk][Ii][Pp]\s+SAFESSL-ADL-04 permanently excludes DTLS 1\.2 \(Tier Red\)$/
+                        $raw =~ /^ok [1-7] #\s*[Ss][Kk][Ii][Pp]\s+SAFRSSL-ADL-04 permanently excludes SSLv3\/TLS 1\.1\/TLS 1\.2\/DTLS 1\.x \(Tier Red\)$/ ||
+                        $raw =~ /^ok 19 #\s*[Ss][Kk][Ii][Pp]\s+SAFRSSL-ADL-04 permanently excludes DTLS 1\.2 \(Tier Red\)$/
                     )) {
                         my ($pt) = ($raw =~ /^ok (\d+)/);
                         if (!$seen_pt{$pt}) {
@@ -553,12 +553,12 @@ run_tap13_selftest() {
     {
         echo "1..37"
         for i in 1 2 3 4 5 6 7; do
-            echo "ok $i # skip SAFESSL-ADL-04 permanently excludes SSLv3/TLS 1.1/TLS 1.2/DTLS 1.x (Tier Red)"
+            echo "ok $i # skip SAFRSSL-ADL-04 permanently excludes SSLv3/TLS 1.1/TLS 1.2/DTLS 1.x (Tier Red)"
         done
         for i in $(seq 8 18); do
             echo "ok $i - positive control $i"
         done
-        echo "ok 19 # skip SAFESSL-ADL-04 permanently excludes DTLS 1.2 (Tier Red)"
+        echo "ok 19 # skip SAFRSSL-ADL-04 permanently excludes DTLS 1.2 (Tier Red)"
         for i in $(seq 20 37); do
             echo "ok $i - positive control $i"
         done
@@ -634,12 +634,12 @@ run_tap13_selftest() {
     {
         echo "1..37"
         for i in 1 2 3 4 5 6 7; do
-            echo "ok $i # skip SAFESSL-ADL-04 permanently excludes SSLv3/TLS 1.1/TLS 1.2/DTLS 1.x (Tier Red)"
+            echo "ok $i # skip SAFRSSL-ADL-04 permanently excludes SSLv3/TLS 1.1/TLS 1.2/DTLS 1.x (Tier Red)"
         done
         for i in $(seq 8 18); do
             echo "ok $i - positive control $i"
         done
-        echo "ok 19 # skip SAFESSL-ADL-04 permanently excludes DTLS 1.2 (Tier Red)"
+        echo "ok 19 # skip SAFRSSL-ADL-04 permanently excludes DTLS 1.2 (Tier Red)"
         for i in $(seq 20 37); do
             echo "ok $i - positive control $i"
         done
@@ -663,7 +663,7 @@ run_tap13_selftest() {
 
 TAP13_SELFTEST_OK="$(run_tap13_selftest && echo 1 || echo 0)"
 check "$TAP13_SELFTEST_OK" "TAP 13 parser self-test passed (valid 2-stream + escaped-# positive; zero-padded plan skip, mid-stream bare ok, gap, duplicate, unnumbered, multi-stream, and Bail out! all rejected)"
-if [[ "${SAFESSL_QUAL_TAP_SELFTEST_ONLY:-0}" == "1" ]]; then
+if [[ "${SAFRSSL_QUAL_TAP_SELFTEST_ONLY:-0}" == "1" ]]; then
     echo "=== TAP 13 self-test-only mode complete: pass=$PASS, fail=$FAIL ==="
     [[ "$FAIL" -eq 0 ]]
     exit 0
@@ -673,8 +673,8 @@ EXPLAINED_SUBTEST_SKIPS=0
 UNEXPLAINED_LOG_SKIPS=0
 for gid in $VALID_GATES; do
     glog="$WORK/gates/${gid}.log"
-    if [[ ! -f "$glog" && -n "${SAFESSL_QUAL_EXISTING_LOG_DIR:-}" && -f "${SAFESSL_QUAL_EXISTING_LOG_DIR}/${gid}.log" ]]; then
-        glog="${SAFESSL_QUAL_EXISTING_LOG_DIR}/${gid}.log"
+    if [[ ! -f "$glog" && -n "${SAFRSSL_QUAL_EXISTING_LOG_DIR:-}" && -f "${SAFRSSL_QUAL_EXISTING_LOG_DIR}/${gid}.log" ]]; then
+        glog="${SAFRSSL_QUAL_EXISTING_LOG_DIR}/${gid}.log"
     fi
     [[ ! -f "$glog" ]] && continue
     tap_report="$(audit_tap13_log "$gid" "$glog")"
@@ -687,14 +687,14 @@ UNEXPLAINED_SKIPS=$((MISSING_CNT + EMPTY_RAT_CNT + UNMATCHED_EVIDENCE_CNT + UNEX
 check "$([[ "$UNEXPLAINED_LOG_SKIPS" -eq 0 && "$EXPLAINED_SUBTEST_SKIPS" -eq 8 ]] && echo 1 || echo 0)" \
     "TAP skip & plan audit across all gate logs clean (explained_subtest_skips=$EXPLAINED_SUBTEST_SKIPS/8, unexplained_log_skips=$UNEXPLAINED_LOG_SKIPS, unexplained_skips=$UNEXPLAINED_SKIPS)"
 
-if [[ "${SAFESSL_QUAL_FAST_NEG_ONLY:-0}" == "1" ]]; then
+if [[ "${SAFRSSL_QUAL_FAST_NEG_ONLY:-0}" == "1" ]]; then
     echo "=== Fast negative-only mode complete: pass=$PASS, fail=$FAIL ==="
     [[ "$FAIL" -eq 0 ]]
     exit 0
 fi
 
 echo "=== 3. Emit machine-readable JSON qualification report ($REPORT_OUT) ==="
-SAFESSL_HEAD="$(git rev-parse HEAD)"
+SAFRSSL_HEAD="$(git rev-parse HEAD)"
 OSSL_ORACLE_HEAD="$(git -C "$OPENSSL_ORACLE_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
 HOST_OS="$(uname -s)"
 HOST_ARCH="$(uname -m)"
@@ -702,14 +702,14 @@ SHA_LIBCRYPTO_SO="$(sha256sum build/libcrypto.so.3 | awk '{print $1}')"
 SHA_LIBCRYPTO_A="$(sha256sum build/libcrypto.a | awk '{print $1}')"
 SHA_LIBSSL_SO="$(sha256sum build/libssl.so.3 | awk '{print $1}')"
 SHA_LIBSSL_A="$(sha256sum build/libssl.a | awk '{print $1}')"
-SHA_CLI="$(sha256sum "$SAFESSL_BIN" | awk '{print $1}')"
+SHA_CLI="$(sha256sum "$SAFRSSL_BIN" | awk '{print $1}')"
 SHA_MANIFEST="$(sha256sum "$MANIFEST" | awk '{print $1}')"
 SHA_PROBE="$(sha256sum tests/retired_legacy_negative_probe.c | awk '{print $1}')"
 SHA_SHLIB_PROBE="$(sha256sum tests/shlibload_probe.c | awk '{print $1}')"
 SHA_HARNESS="$(sha256sum tests/run-openssl-recipes-qualification.sh | awk '{print $1}')"
 
 awk -F'\t' \
-    -v safessl_head="$SAFESSL_HEAD" \
+    -v safrssl_head="$SAFRSSL_HEAD" \
     -v ossl_head="$OSSL_ORACLE_HEAD" \
     -v host_os="$HOST_OS" \
     -v host_arch="$HOST_ARCH" \
@@ -718,7 +718,7 @@ awk -F'\t' \
     -v sha_ls_so="$SHA_LIBSSL_SO" \
     -v sha_ls_a="$SHA_LIBSSL_A" \
     -v sha_cli="$SHA_CLI" \
-    -v cli_path="$SAFESSL_BIN" \
+    -v cli_path="$SAFRSSL_BIN" \
     -v sha_manifest="$SHA_MANIFEST" \
     -v sha_probe="$SHA_PROBE" \
     -v sha_shlib_probe="$SHA_SHLIB_PROBE" \
@@ -762,18 +762,18 @@ FNR == NR {
 }
 END {
     printf "{\n";
-    printf "  \"schema\": \"safessl.openssl-recipes-qualification.v1\",\n";
+    printf "  \"schema\": \"safrssl.openssl-recipes-qualification.v1\",\n";
     printf "  \"host_os\": \"%s\",\n", jesc(host_os);
     printf "  \"host_arch\": \"%s\",\n", jesc(host_arch);
-    printf "  \"safessl_head\": \"%s\",\n", jesc(safessl_head);
+    printf "  \"safrssl_head\": \"%s\",\n", jesc(safrssl_head);
     printf "  \"openssl_oracle_head\": \"%s\",\n", jesc(ossl_head);
     printf "  \"artifacts\": {\n";
     printf "    \"libcrypto_so_3_sha256\": \"%s\",\n", sha_lc_so;
     printf "    \"libcrypto_a_sha256\": \"%s\",\n", sha_lc_a;
     printf "    \"libssl_so_3_sha256\": \"%s\",\n", sha_ls_so;
     printf "    \"libssl_a_sha256\": \"%s\",\n", sha_ls_a;
-    printf "    \"safessl_cli_path\": \"%s\",\n", jesc(cli_path);
-    printf "    \"safessl_cli_sha256\": \"%s\",\n", sha_cli;
+    printf "    \"safrssl_cli_path\": \"%s\",\n", jesc(cli_path);
+    printf "    \"safrssl_cli_sha256\": \"%s\",\n", sha_cli;
     printf "    \"manifest_tsv_sha256\": \"%s\",\n", sha_manifest;
     printf "    \"retired_probe_c_sha256\": \"%s\",\n", sha_probe;
     printf "    \"shlibload_probe_c_sha256\": \"%s\",\n", sha_shlib_probe;
@@ -816,5 +816,5 @@ check "$JSON_OK" "Emitted JSON report ($REPORT_OUT) parsed cleanly: total=405, u
 echo ""
 echo "=== Qualification Report SHA-256 ==="
 sha256sum "$REPORT_OUT"
-echo "=== SafeSSL#14 OpenSSL Recipes Qualification Summary: passed=$PASS, failed=$FAIL ==="
+echo "=== SafrSSL#14 OpenSSL Recipes Qualification Summary: passed=$PASS, failed=$FAIL ==="
 [[ "$FAIL" -eq 0 ]]

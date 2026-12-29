@@ -1,5 +1,5 @@
 /*
- * SafeSSL#14: Standalone 4-process 90-test_shlibload cold-load probe.
+ * SafrSSL#14: Standalone 4-process 90-test_shlibload cold-load probe.
  * Compiled strictly with -std=c11 -Wall -Wextra -Werror -ldl ONLY
  * (ZERO direct -lssl or -lcrypto DT_NEEDED linkage, verified by readelf -d).
  *
@@ -147,7 +147,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         printf("  [PASS] 90-test_shlibload process crypto-first: dlopen/dlsym/exercise/absent-syms/dlclose==0\n");
-        printf("  [PASS] 70-test_renegotiation: SSL_renegotiate/abbreviated/pending absent in libssl.so.3 (TLS 1.3 forbids renegotiation per SAFESSL-ADL-04)\n");
+        printf("  [PASS] 70-test_renegotiation: SSL_renegotiate/abbreviated/pending absent in libssl.so.3 (TLS 1.3 forbids renegotiation per SAFRSSL-ADL-04)\n");
         return 0;
     }
 

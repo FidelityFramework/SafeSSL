@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Repeatable Live OpenSSL 4.1.1 Full 12-Set RFC 9909 SLH-DSA + ML-DSA-65 Certificate Oracle (SafeSSL#23)
+# Repeatable Live OpenSSL 4.1.1 Full 12-Set RFC 9909 SLH-DSA + ML-DSA-65 Certificate Oracle (SafrSSL#23)
 # Generates live self-signed X.509v3 certificates for ALL 12 RFC 9909 SLH-DSA parameter sets (leaves 20..31)
 # plus ML-DSA-65 (leaf 18), cryptographically verifies each self-signature with OpenSSL 4.1.1 (-check_ss_sig)
-# AND SafeSSL.PkixTests --verify-hex, and asserts OpenSSL-side + SafeSSL-side 1-bit tamper rejection plus CNSA-2.0 refusal.
+# AND SafrSSL.PkixTests --verify-hex, and asserts OpenSSL-side + SafrSSL-side 1-bit tamper rejection plus CNSA-2.0 refusal.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BIN="$(realpath "${1:-$SCRIPT_DIR/build/SafeSSL.PkixTests}")"
+BIN="$(realpath "${1:-$SCRIPT_DIR/build/SafrSSL.PkixTests}")"
 ORACLE_REPO="$(realpath "${2:-$SCRIPT_DIR/../../openssl-oracle}")"
-WORKDIR="$(mktemp -d -t safessl-23-slhdsa-oracle.XXXXXX)"
+WORKDIR="$(mktemp -d -t safrssl-23-slhdsa-oracle.XXXXXX)"
 trap 'rm -rf "$WORKDIR"' EXIT
 
 cd "$WORKDIR"
@@ -37,7 +37,7 @@ prompt = no
 x509_extensions = v3_ca
 
 [dn]
-CN = SafeSSL PQ Oracle CA
+CN = SafrSSL PQ Oracle CA
 
 [v3_ca]
 basicConstraints = critical, CA:TRUE
@@ -115,7 +115,7 @@ run_alg_case() {
     provider_tail="OpenSSL ${alg} implementation"
   fi
   printf '%s\n%s\n%s\n%s\n%s\n' \
-    "CN=SafeSSL PQ Oracle CA" \
+    "CN=SafrSSL PQ Oracle CA" \
     "error 7 at 0 depth lookup: certificate signature failure" \
     "error ${safe_name}_bad.pem: verification failed" \
     "<ERRCTX>:error:030000EA:digital envelope routines:EVP_DigestVerify:provider signature failure:crypto/evp/m_sigver.c:570:${alg} digest_verify:${provider_tail}" \
@@ -125,11 +125,11 @@ run_alg_case() {
   test "$ossl_bad_rc" -eq 2
   cmp -s "$ossl_bad_norm" "$ossl_bad_want"
 
-  expect_exact "${alg}_safessl_default_ok" 0 "VERIFY_OK alg=${leaf} isCa=true ku=0 eku=0 san=0 ski=0 aki=0 ncPerm=0" \
+  expect_exact "${alg}_safrssl_default_ok" 0 "VERIFY_OK alg=${leaf} isCa=true ku=0 eku=0 san=0 ski=0 aki=0 ncPerm=0" \
     "$BIN" --verify-hex default "$hex"
-  expect_exact "${alg}_safessl_cnsa20_blocked" 1 "VERIFY_ERR code=101" \
+  expect_exact "${alg}_safrssl_cnsa20_blocked" 1 "VERIFY_ERR code=101" \
     "$BIN" --verify-hex cnsa20 "$hex"
-  expect_exact "${alg}_safessl_tamper_sig" 1 "VERIFY_ERR code=13" \
+  expect_exact "${alg}_safrssl_tamper_sig" 1 "VERIFY_ERR code=13" \
     "$BIN" --verify-hex default "$bad_hex"
 }
 

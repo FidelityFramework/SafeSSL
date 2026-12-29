@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-BIN="$REPO_ROOT/tests/build/SafeSSL.Tls13HandshakeCodecTests"
+BIN="$REPO_ROOT/tests/build/SafrSSL.Tls13HandshakeCodecTests"
 OPENSSL_BIN="${OPENSSL_BIN:-$(command -v openssl)}"
 CC_BIN="${CC_BIN:-$(command -v cc)}"
 FNDSA_KAT="$(realpath "$SCRIPT_DIR/../../Fidelity.Cryptography/artifacts/upstream-cache/fixed-point-fndsa-fxp-falcon-py/84002969906f4ec97964bc1eccc3f252e29b77d8/scripts/sign_KAT.py")"
@@ -57,7 +57,7 @@ fi
 PASS=$((PASS + 1))
 echo "PASS [elf_no_host_tls_link]"
 
-# 2. Exact indexed-store & zeroize/retire call counts in HandshakeCodec ELF (SAFESSL-ADL-08)
+# 2. Exact indexed-store & zeroize/retire call counts in HandshakeCodec ELF (SAFRSSL-ADL-08)
 ZERO_FN="$(sym_of_suffix zeroize)"
 llvm-objdump -d --disassemble-symbols="$ZERO_FN" "$BIN" > "$WORKDIR/zero_fn.txt"
 if ! grep -Eq 'movq[[:space:]]+\$0x0,[[:space:]]*\(%[a-z0-9]+,%[a-z0-9]+,8\)' "$WORKDIR/zero_fn.txt"; then
@@ -376,7 +376,7 @@ static int do_cv_gen_and_sign(const char *alg, const char *role, const char *th_
              && EVP_DigestSign(mctx, sig_hedged, &sig_h_l, msg, msg_l) == 1;
     EVP_MD_CTX_free(mctx);
 
-    /* Deterministic signature (OSSL_SIGNATURE_PARAM_DETERMINISTIC = 1 -> byte-for-byte match against SafeSSL!) */
+    /* Deterministic signature (OSSL_SIGNATURE_PARAM_DETERMINISTIC = 1 -> byte-for-byte match against SafrSSL!) */
     int det = 1;
     OSSL_PARAM params[2] = {
         OSSL_PARAM_construct_int(OSSL_SIGNATURE_PARAM_DETERMINISTIC, &det),
@@ -442,7 +442,7 @@ static int do_emit_client_hello(const char *profile) {
     BIO *rbio = BIO_new(BIO_s_mem());
     BIO *wbio = BIO_new(BIO_s_mem());
     SSL_set_bio(ssl, rbio, wbio);
-    SSL_set_tlsext_host_name(ssl, "pq.safessl.example");
+    SSL_set_tlsext_host_name(ssl, "pq.safrssl.example");
     (void)SSL_connect(ssl);
 
     uint8_t rec[8192];
@@ -494,14 +494,14 @@ run_kem_interop() {
     local cli_ent="$2"
     local srv_ent="$3"
 
-    # Direction A: SafeSSL Client -> OpenSSL 4.1.1 native KEM Server -> SafeSSL Client Decaps
+    # Direction A: SafrSSL Client -> OpenSSL 4.1.1 native KEM Server -> SafrSSL Client Decaps
     local cli_out cli_rc cli_share ossl_enc srv_share ossl_ss dec_out dec_rc safe_ss
     set +e
     cli_out="$("$BIN" --kem-client-share "$grp" "$cli_ent")"
     cli_rc=$?
     set -e
     if [[ "$cli_rc" -ne 0 ]]; then
-        echo "FAIL [ossl_${grp}_safessl_client_ossl_server]: --kem-client-share rc=$cli_rc out='$cli_out'" >&2
+        echo "FAIL [ossl_${grp}_safrssl_client_ossl_server]: --kem-client-share rc=$cli_rc out='$cli_out'" >&2
         exit 1
     fi
     cli_share="$(sed 's/^CLIENT_SHARE=//' <<< "$cli_out")"
@@ -513,13 +513,13 @@ run_kem_interop() {
     dec_rc=$?
     set -e
     if [[ "$dec_rc" -ne 0 ]]; then
-        echo "FAIL [ossl_${grp}_safessl_client_ossl_server]: --kem-client-decaps rc=$dec_rc out='$dec_out'" >&2
+        echo "FAIL [ossl_${grp}_safrssl_client_ossl_server]: --kem-client-decaps rc=$dec_rc out='$dec_out'" >&2
         exit 1
     fi
     safe_ss="$(sed 's/^SHARED_SECRET=//' <<< "$dec_out")"
-    assert_exact "ossl_${grp}_safessl_client_ossl_server" "$safe_ss" "$ossl_ss"
+    assert_exact "ossl_${grp}_safrssl_client_ossl_server" "$safe_ss" "$ossl_ss"
 
-    # Direction B: OpenSSL 4.1.1 native KEM Client -> SafeSSL Server Encaps -> OpenSSL 4.1.1 Client Decaps
+    # Direction B: OpenSSL 4.1.1 native KEM Client -> SafrSSL Server Encaps -> OpenSSL 4.1.1 Client Decaps
     local ossl_gen o_cli o_priv safe_enc safe_enc_rc s_srv s_ss o_dec_ss
     ossl_gen="$("$WORKDIR/ossl_hscodec_oracle" kem-gen "$grp")"
     o_cli="$(grep '^CLIENT_SHARE=' <<< "$ossl_gen" | sed 's/^CLIENT_SHARE=//')"
@@ -529,13 +529,13 @@ run_kem_interop() {
     safe_enc_rc=$?
     set -e
     if [[ "$safe_enc_rc" -ne 0 ]]; then
-        echo "FAIL [ossl_${grp}_ossl_client_safessl_server]: --kem-server-encaps rc=$safe_enc_rc out='$safe_enc'" >&2
+        echo "FAIL [ossl_${grp}_ossl_client_safrssl_server]: --kem-server-encaps rc=$safe_enc_rc out='$safe_enc'" >&2
         exit 1
     fi
     s_srv="$(grep '^SERVER_SHARE=' <<< "$safe_enc" | sed 's/^SERVER_SHARE=//')"
     s_ss="$(grep '^SHARED_SECRET=' <<< "$safe_enc" | sed 's/^SHARED_SECRET=//')"
     o_dec_ss="$("$WORKDIR/ossl_hscodec_oracle" kem-decaps "$grp" "$o_priv" "$s_srv" | sed 's/^SHARED_SECRET=//')"
-    assert_exact "ossl_${grp}_ossl_client_safessl_server" "$s_ss" "$o_dec_ss"
+    assert_exact "ossl_${grp}_ossl_client_safrssl_server" "$s_ss" "$o_dec_ss"
 }
 
 run_kem_interop "x25519mlkem768" "$ENT96" "$ENT64"
@@ -564,22 +564,22 @@ run_cv_interop() {
     safe_det_sig="$("$BIN" --cv-sign "$alg" "$role" "$sk" "$th" "$rnd_det" | sed 's/^SIG=//')"
     assert_exact "ossl_cv_${alg}_${role}_deterministic_sig_byte_exact" "$safe_det_sig" "$ossl_det_sig"
 
-    # OpenSSL 4.1.1 hedged signs (must differ from OpenSSL deterministic sig!) -> SafeSSL verifies
+    # OpenSSL 4.1.1 hedged signs (must differ from OpenSSL deterministic sig!) -> SafrSSL verifies
     if [[ "$ossl_sig" == "$ossl_det_sig" ]]; then
-        echo "FAIL [ossl_cv_${alg}_${role}_ossl_sign_safessl_verify]: OpenSSL hedged signature unexpectedly equaled deterministic signature!" >&2
+        echo "FAIL [ossl_cv_${alg}_${role}_ossl_sign_safrssl_verify]: OpenSSL hedged signature unexpectedly equaled deterministic signature!" >&2
         exit 1
     fi
     safe_ver="$("$BIN" --cv-verify "$alg" "$role" "$pk" "$th" "$ossl_sig")"
-    assert_exact "ossl_cv_${alg}_${role}_ossl_sign_safessl_verify" "$safe_ver" "VERIFY_OK"
+    assert_exact "ossl_cv_${alg}_${role}_ossl_sign_safrssl_verify" "$safe_ver" "VERIFY_OK"
 
-    # SafeSSL hedged signs (non-empty randomness -> distinct from deterministic sig!) -> OpenSSL 4.1.1 verifies
+    # SafrSSL hedged signs (non-empty randomness -> distinct from deterministic sig!) -> OpenSSL 4.1.1 verifies
     safe_sig="$("$BIN" --cv-sign "$alg" "$role" "$sk" "$th" "$rnd_hedged" | sed 's/^SIG=//')"
     if [[ "$safe_sig" == "$safe_det_sig" ]]; then
-        echo "FAIL [ossl_cv_${alg}_${role}_safessl_sign_ossl_verify]: hedged signature unexpectedly equaled deterministic signature!" >&2
+        echo "FAIL [ossl_cv_${alg}_${role}_safrssl_sign_ossl_verify]: hedged signature unexpectedly equaled deterministic signature!" >&2
         exit 1
     fi
     ossl_ver="$("$WORKDIR/ossl_hscodec_oracle" cv-verify "$alg" "$role" "$pk" "$th" "$safe_sig")"
-    assert_exact "ossl_cv_${alg}_${role}_safessl_sign_ossl_verify" "$ossl_ver" "OSSL_VERIFY_OK"
+    assert_exact "ossl_cv_${alg}_${role}_safrssl_sign_ossl_verify" "$ossl_ver" "OSSL_VERIFY_OK"
 }
 
 run_cv_interop "mldsa44" "server" "$TH32" "$ENT32" "$ZERO32"
@@ -641,7 +641,7 @@ CH_CNSA_HEX="$("$WORKDIR/ossl_hscodec_oracle" emit-ch cnsa20_mlkem1024)"
 CH_TLS12_HEX="$("$WORKDIR/ossl_hscodec_oracle" emit-ch tls12)"
 CH_X25519_HEX="$("$WORKDIR/ossl_hscodec_oracle" emit-ch classical_x25519)"
 
-SNI_WANT_HEX="70712e7361666573736c2e6578616d706c65"
+SNI_WANT_HEX="70712e7361667273736c2e6578616d706c65"
 R_CH_PQ="$("$BIN" --parse-ch default "$CH_PQ_HEX")"
 assert_exact "ossl_live_ch_x25519mlkem768_parsed" "$R_CH_PQ" "CH_OK suite=4866 group=4588 has_ks=1 ks_len=1216 sig=2309 sni=$SNI_WANT_HEX"
 

@@ -1,5 +1,5 @@
 /*
- * SafeSSL#54: Live forked C11 probe for CRYPTO_secure_malloc_init mprotect(PROT_NONE)
+ * SafrSSL#54: Live forked C11 probe for CRYPTO_secure_malloc_init mprotect(PROT_NONE)
  * leading/trailing guard pages (separate read-only and write-only SIGSEGV checks +
  * /proc/self/maps VMA permissions & full-span munmap teardown verification) and
  * OpenSSL RLIMIT_MEMLOCK=0 return-code 2 parity.
@@ -295,12 +295,12 @@ int main(void) {
               maps_has_exact_perm(base_addr + 65536U, (size_t)page_sz, "---p") == 1,
               "secmem guard probe: /proc/self/maps confirms exact [---p | rw-p | ---p] layout");
 
-        /* SafeSSL#55: /proc/self/smaps confirms BOTH dd (MADV_DONTDUMP) and wf (MADV_WIPEONFORK) on arena VMA */
+        /* SafrSSL#55: /proc/self/smaps confirms BOTH dd (MADV_DONTDUMP) and wf (MADV_WIPEONFORK) on arena VMA */
         check(smaps_has_vmflag(base_addr, 65536U, "dd") == 1 &&
               smaps_has_vmflag(base_addr, 65536U, "wf") == 1,
               "secmem guard probe: /proc/self/smaps confirms VmFlags dd (MADV_DONTDUMP) and wf (MADV_WIPEONFORK)");
 
-        /* SafeSSL#55: Live fork() confirms kernel wipes secret arena bytes in child (MADV_WIPEONFORK) */
+        /* SafrSSL#55: Live fork() confirms kernel wipes secret arena bytes in child (MADV_WIPEONFORK) */
         check(probe_wipeonfork(first, 16) == 1,
               "secmem guard probe: live fork() verifies MADV_WIPEONFORK zeroes child arena while preserving parent bytes");
 

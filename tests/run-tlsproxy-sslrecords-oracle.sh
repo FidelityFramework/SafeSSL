@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# SafeSSL#38 (SAFESSL-ADL-18): Live Localhost TCP Oracle for Upstream OpenSSL
-# 70-test_sslrecords.t (Tests 8 to 16) Against `safessl s_client` and `safessl s_server`.
+# SafrSSL#38 (SAFRSSL-ADL-18): Live Localhost TCP Oracle for Upstream OpenSSL
+# 70-test_sslrecords.t (Tests 8 to 16) Against `safrssl s_client` and `safrssl s_server`.
 #
 # Enforces exact upstream OpenSSL recipe SHA-256 and word-boundary 9-symbol
-# parity, verifies emitted ELF volatile zeroization in `SafeSSL.Cli`
-# (SAFESSL-ADL-08 §2), compiles `tests/tlsproxy_aead_mitm.c` against stock
+# parity, verifies emitted ELF volatile zeroization in `SafrSSL.Cli`
+# (SAFRSSL-ADL-08 §2), compiles `tests/tlsproxy_aead_mitm.c` against stock
 # OpenSSL 4.1.1 `-lcrypto`, generates a fresh ML-DSA-65 CA + leaf cert via
 # `openssl` (4.1.1), and executes `prove -v tests/run-70-test-sslrecords-cli.t`.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SAFESSL_BIN="${SAFESSL_BIN:-$REPO_ROOT/src/Cli/build/SafeSSL.Cli}"
+SAFRSSL_BIN="${SAFRSSL_BIN:-$REPO_ROOT/src/Cli/build/SafrSSL.Cli}"
 OPENSSL_BIN="${OPENSSL_BIN:-$(command -v openssl)}"
 ORACLE_REPO="${ORACLE_REPO:-/home/hhh/repos/openssl-oracle}"
 UPSTREAM_RECIPE="$ORACLE_REPO/test/recipes/70-test_sslrecords.t"
@@ -23,14 +23,14 @@ EXPECTED_TLSPSKEXT_SHA256="cf25bad565735c1568fd17e577b7f0d830cb4ccf5c42bcb433592
 EXPECTED_SSLEXT_SHA256="5c3fc18166ac47de0f40232044e89cfb506e887cc164d65eb080e7291ccf02ca"
 EXPECTED_ORACLE_REPO_HEAD="e6d19b7ea82019f3b12f1dc6c291e4d7bda36e39"
 
-[ -x "$SAFESSL_BIN" ] || { echo "FAIL: SAFESSL_BIN not executable: $SAFESSL_BIN" >&2; exit 1; }
+[ -x "$SAFRSSL_BIN" ] || { echo "FAIL: SAFRSSL_BIN not executable: $SAFRSSL_BIN" >&2; exit 1; }
 [ -x "$OPENSSL_BIN" ] || { echo "FAIL: openssl not found" >&2; exit 1; }
 [ -r "$UPSTREAM_RECIPE" ] || { echo "FAIL: upstream recipe missing: $UPSTREAM_RECIPE" >&2; exit 1; }
 command -v prove >/dev/null 2>&1 || { echo "FAIL: Perl prove not found" >&2; exit 1; }
 command -v cc >/dev/null 2>&1 || { echo "FAIL: C compiler not found" >&2; exit 1; }
 command -v objdump >/dev/null 2>&1 || { echo "FAIL: objdump not found" >&2; exit 1; }
 
-# 1. Enforce exact upstream recipe SHA-256 pins and git commit pin (SAFESSL-ADL-18 §2 + SafeSSL#60)
+# 1. Enforce exact upstream recipe SHA-256 pins and git commit pin (SAFRSSL-ADL-18 §2 + SafrSSL#60)
 pin_upstream_recipe() {
     local rname="$1"
     local exp_sha="$2"
@@ -80,15 +80,15 @@ for sym in inject_duplicate_extension_clienthello inject_duplicate_extension_ser
     grep -qw "$sym" "$ORACLE_REPO/test/recipes/70-test_sslextension.t" || { echo "FAIL: 70-test_sslextension.t missing symbol $sym" >&2; exit 1; }
 done
 
-WORKDIR="$(mktemp -d /tmp/safessl-70-sslrecords-oracle-XXXXXX)"
+WORKDIR="$(mktemp -d /tmp/safrssl-70-sslrecords-oracle-XXXXXX)"
 cleanup() {
     rm -rf "$WORKDIR"
 }
 trap cleanup EXIT
 
-# 2. Emitted-ELF volatile erasure substantiation for SafeSSL.Cli keylog buffers (SAFESSL-ADL-08 §2)
-DISASM="$WORKDIR/safessl_cli.disasm"
-objdump -d "$SAFESSL_BIN" > "$DISASM"
+# 2. Emitted-ELF volatile erasure substantiation for SafrSSL.Cli keylog buffers (SAFRSSL-ADL-08 §2)
+DISASM="$WORKDIR/safrssl_cli.disasm"
+objdump -d "$SAFRSSL_BIN" > "$DISASM"
 
 count_fn_calls() {
     local fn_pat="$1"
@@ -136,14 +136,14 @@ cc -std=c11 -O2 -Wall -Wextra -Werror \
     "$REPO_ROOT/tests/tlsproxy_aead_mitm.c" \
     -o "$PROXY_BIN" -lcrypto
 
-# Generate fresh ML-DSA-65 CA and leaf certificate for safessl.local via OpenSSL 4.1.1
+# Generate fresh ML-DSA-65 CA and leaf certificate for safrssl.local via OpenSSL 4.1.1
 cat > "$WORKDIR/ca.cnf" <<'EOF'
 [req]
 distinguished_name = dn
 x509_extensions = v3_ca
 prompt = no
 [dn]
-CN = SafeSSL Test CA 65
+CN = SafrSSL Test CA 65
 [v3_ca]
 basicConstraints = critical,CA:TRUE
 keyUsage = critical,keyCertSign,cRLSign
@@ -156,12 +156,12 @@ distinguished_name = dn
 req_extensions = v3_req
 prompt = no
 [dn]
-CN = safessl.local
+CN = safrssl.local
 [v3_req]
 basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:safessl.local
+subjectAltName = DNS:safrssl.local
 EOF
 
 "$OPENSSL_BIN" genpkey -algorithm ML-DSA-65 -out "$WORKDIR/ca.key" 2>/dev/null
@@ -176,8 +176,8 @@ echo "OPENSSL_BIN=$OPENSSL_BIN"
 echo "OPENSSL_VERSION=$("$OPENSSL_BIN" version)"
 echo "OPENSSL_BIN_SHA256=$(sha256sum "$OPENSSL_BIN" | awk '{print $1}')"
 echo "PROXY_LIBCRYPTO_LDD=$(ldd "$PROXY_BIN" | grep libcrypto | awk '{print $1 "=>" $3}')"
-echo "SAFESSL_BIN=$SAFESSL_BIN"
-echo "SAFESSL_BIN_SHA256=$(sha256sum "$SAFESSL_BIN" | awk '{print $1}')"
+echo "SAFRSSL_BIN=$SAFRSSL_BIN"
+echo "SAFRSSL_BIN_SHA256=$(sha256sum "$SAFRSSL_BIN" | awk '{print $1}')"
 echo "PROXY_BIN_SHA256=$(sha256sum "$PROXY_BIN" | awk '{print $1}')"
 echo "PERL_VERSION=$(perl -e 'print $^V')"
 echo "UPSTREAM_RECIPE=$UPSTREAM_RECIPE"
@@ -187,25 +187,25 @@ if [ -d "$ORACLE_REPO/.git" ]; then
     echo "ORACLE_REPO_HEAD=$ACTUAL_ORACLE_HEAD"
 fi
 
-SAFESSL_BIN="$SAFESSL_BIN" \
+SAFRSSL_BIN="$SAFRSSL_BIN" \
 OPENSSL_BIN="$OPENSSL_BIN" \
 TLSPROXY_BIN="$PROXY_BIN" \
-SAFESSL_CA_PEM="$WORKDIR/ca.pem" \
-SAFESSL_CERT_PEM="$WORKDIR/leaf.pem" \
-SAFESSL_KEY_PEM="$WORKDIR/leaf.key" \
+SAFRSSL_CA_PEM="$WORKDIR/ca.pem" \
+SAFRSSL_CERT_PEM="$WORKDIR/leaf.pem" \
+SAFRSSL_KEY_PEM="$WORKDIR/leaf.key" \
 prove -v "$REPO_ROOT/tests/run-70-test-sslrecords-cli.t"
 
-SAFESSL_BIN="$SAFESSL_BIN" \
+SAFRSSL_BIN="$SAFRSSL_BIN" \
 OPENSSL_BIN="$OPENSSL_BIN" \
 TLSPROXY_BIN="$PROXY_BIN" \
-SAFESSL_CA_PEM="$WORKDIR/ca.pem" \
-SAFESSL_CERT_PEM="$WORKDIR/leaf.pem" \
-SAFESSL_KEY_PEM="$WORKDIR/leaf.key" \
+SAFRSSL_CA_PEM="$WORKDIR/ca.pem" \
+SAFRSSL_CERT_PEM="$WORKDIR/leaf.pem" \
+SAFRSSL_KEY_PEM="$WORKDIR/leaf.key" \
 prove -v "$REPO_ROOT/tests/run-70-test-tls13-wire-mutations.t"
 
-echo "PASS: SafeSSL#38 70-test_sslrecords.t live TCP CLI AEAD proxy oracle (37/37 TAP assertions: 29 executed + 8 ADL-04 skipped)"
-echo "PASS: SafeSSL#60 70-test_tls13kexmodes.t live PQ TLSProxy wire-mutation suite (5/5 TAP assertions)"
-echo "PASS: SafeSSL#60 70-test_tls13psk.t live PQ TLSProxy wire-mutation suite (3/3 TAP assertions)"
-echo "PASS: SafeSSL#60 70-test_tls13alerts.t live PQ TLSProxy wire-mutation suite (2/2 TAP assertions)"
-echo "PASS: SafeSSL#60 70-test_tlspskext.t live PQ TLSProxy wire-mutation suite (5/5 TAP assertions)"
-echo "PASS: SafeSSL#60 70-test_sslextension.t live PQ TLSProxy wire-mutation suite (7/7 TAP assertions)"
+echo "PASS: SafrSSL#38 70-test_sslrecords.t live TCP CLI AEAD proxy oracle (37/37 TAP assertions: 29 executed + 8 ADL-04 skipped)"
+echo "PASS: SafrSSL#60 70-test_tls13kexmodes.t live PQ TLSProxy wire-mutation suite (5/5 TAP assertions)"
+echo "PASS: SafrSSL#60 70-test_tls13psk.t live PQ TLSProxy wire-mutation suite (3/3 TAP assertions)"
+echo "PASS: SafrSSL#60 70-test_tls13alerts.t live PQ TLSProxy wire-mutation suite (2/2 TAP assertions)"
+echo "PASS: SafrSSL#60 70-test_tlspskext.t live PQ TLSProxy wire-mutation suite (5/5 TAP assertions)"
+echo "PASS: SafrSSL#60 70-test_sslextension.t live PQ TLSProxy wire-mutation suite (7/7 TAP assertions)"
