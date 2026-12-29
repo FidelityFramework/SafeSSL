@@ -36,6 +36,7 @@ module TlsCmds : gradeZero =
     let literal MAX_TLS_RECORD_WIRE = 18437
     let literal MAX_FLIGHT_WIRE = 262144
     let literal MAX_RX_RING = 65536
+    let middleboxCcsRecord : int array = [ 0x14; 0x03; 0x03; 0x00; 0x01; 0x01 ]
 
     let refreshConnClockMs (conn: TlsConnection) : bool =
         match LinuxAdapter.monotonicNow () with
@@ -655,7 +656,7 @@ module TlsCmds : gradeZero =
                             | Ok () ->
                                 let mutable hsLoop2 = true
                                 let mutable steps2 = 0
-                                while hsLoop2 && rc2 = CliCommon.cliExitOk && steps2 < 64 do
+                                while hsLoop2 && rc2 = CliCommon.cliExitOk && steps2 < 1024 do
                                     steps2 <- steps2 + 1
                                     match recvOneTlsRecord sock2 rxBuf rxState recBuf timeoutMs with
                                     | Error e -> Console.ewriteln $"safrssl s_client: reconnect {e}"; rc2 <- CliCommon.cliExitError
@@ -1006,7 +1007,7 @@ module TlsCmds : gradeZero =
                                                         let mutable steps = 0
                                                         let mutable keyLogLen = 0
                                                         let mutable loggedHsKeys = false
-                                                        while hsLoop && rc = CliCommon.cliExitOk && steps < 64 do
+                                                        while hsLoop && rc = CliCommon.cliExitOk && steps < 1024 do
                                                             steps <- steps + 1
                                                             match recvOneTlsRecord sock rxBuf rxState recBuf timeoutMs with
                                                             | Error e -> Console.ewriteln $"safrssl s_client: {e}"; rc <- CliCommon.cliExitError
@@ -1228,20 +1229,43 @@ module TlsCmds : gradeZero =
                                             rc
 
     // ======================== s_server ========================
+    let isInternalHandshakeError (he: HandshakeError) : bool =
+        match he with
+        | HsOutputBufferTooSmall -> true
+        | HsInvalidConfig -> true
+        | HsConnectionRetired -> true
+        | HsQuicLevelMismatch -> true
+        | HsQuicMissingTransportParams -> true
+        | HsRecordErr RecInvalidKeyOrIvLength -> true
+        | HsRecordErr RecInvalidPaddingLen -> true
+        | _ -> false
+
+    let isInternalRecvError (errMsg: string) : bool =
+        errMsg = "TCP poll failed"
+        || errMsg = "Invalid receive buffer state"
+        || errMsg = "TLS receive buffer full"
+
+    let isInternalSendError (errMsg: string) : bool =
+        errMsg = "TCP send slice out of bounds"
+        || errMsg = "TCP send poll failed"
+
+    // Returns Ok () on success, Error true on internal/host failure, Error false on peer TCP send failure.
     let emitServerNewSessionTickets
         (sock: LinuxTcpSocket)
         (conn: TlsConnection)
         (numTickets: int)
         (outFlight: int array)
-        (timeoutMs: int) : int =
+        (timeoutMs: int) : Result<unit, bool> =
         let nonce8 : int array = Array.zeroCreate 8
         let tid16 : int array = Array.zeroCreate 16
         let ageBuf4 : int array = Array.zeroCreate 4
         let mutable rc = CliCommon.cliExitOk
+        let mutable isInternal = false
         let mutable issued = 0
         while issued < numTickets && rc = CliCommon.cliExitOk do
             if not (readFreshEntropyChecked nonce8 && readFreshEntropyChecked tid16 && readFreshEntropyChecked ageBuf4 && refreshConnClockMs conn) then
                 Console.ewriteln "safrssl s_server: OS CSPRNG or monotonic clock failed for NewSessionTicket"
+                isInternal <- true
                 rc <- CliCommon.cliExitError
             else
                 let ageAdd =
@@ -1260,20 +1284,31 @@ module TlsCmds : gradeZero =
                 match ticketRes with
                 | Error he ->
                     Console.ewriteln $"safrssl s_server: NewSessionTicket failed ({Handshake.hsAutomatonErrTag he})"
+                    isInternal <- true
                     rc <- CliCommon.cliExitError
                 | Ok tLen when tLen > 0 && tLen <= outFlight.Length ->
                     match sendAllTcp sock (View.asReadOnly (View.slice 0 (tLen - 1) (View.ofArray outFlight))) timeoutMs with
                     | Ok () -> issued <- issued + 1
                     | Error e ->
+                        let retired = Handshake.serverRetireLastIssuedTicketWith CliCommon.zeroizeBytes conn
                         Console.ewriteln $"safrssl s_server: NewSessionTicket send failed ({e})"
+                        if not retired then
+                            Console.ewriteln "safrssl s_server: failed to retire undelivered NewSessionTicket slot"
+                            isInternal <- true
+                        elif isInternalSendError e then
+                            isInternal <- true
                         rc <- CliCommon.cliExitError
                 | Ok _ ->
-                    Console.ewriteln "safrssl s_server: NewSessionTicket produced empty record"
+                    let retired = Handshake.serverRetireLastIssuedTicketWith CliCommon.zeroizeBytes conn
+                    if not retired then
+                        Console.ewriteln "safrssl s_server: failed to retire undelivered NewSessionTicket slot"
+                    Console.ewriteln "safrssl s_server: NewSessionTicket produced invalid record length"
+                    isInternal <- true
                     rc <- CliCommon.cliExitError
         CliCommon.zeroizeBytes nonce8
         CliCommon.zeroizeBytes tid16
         CliCommon.zeroizeBytes ageBuf4
-        rc
+        if rc = CliCommon.cliExitOk then Ok () else Error isInternal
 
     let cmdSServer (args: string array) : int =
         let mutable opts = Policy.defaultOptions
@@ -1294,7 +1329,9 @@ module TlsCmds : gradeZero =
         let mutable keyLogPath = ""
         let mutable wwwMode = false
         let mutable briefMode = false
+        let mutable continueOnError = false
         let mutable timeoutMs = 10000
+        let mutable idleTimeoutMs = 2000
         let mutable i = 1
         let mutable errCode = 0
         while i >= 0 && i < args.Length && errCode = 0 do
@@ -1346,7 +1383,8 @@ module TlsCmds : gradeZero =
                             i <- i + 2
                     elif low = "-naccept" && i + 1 >= 0 && i + 1 < args.Length then
                         match CliCommon.parseDecimalInt args.[i + 1] with
-                        | Ok n -> nAccept <- n; i <- i + 2
+                        | Ok n when n >= 0 -> nAccept <- n; i <- i + 2
+                        | Ok _ -> Console.ewriteln "safrssl s_server: -naccept must be >= 0"; errCode <- CliCommon.cliExitError
                         | Error e -> Console.ewriteln $"safrssl s_server: {e}"; errCode <- CliCommon.cliExitError
                     elif low = "-num_tickets" then
                         if i + 1 < 0 || i + 1 >= args.Length then
@@ -1372,6 +1410,16 @@ module TlsCmds : gradeZero =
                                 i <- i + 2
                     elif low = "-www" then wwwMode <- true; i <- i + 1
                     elif low = "-brief" then briefMode <- true; i <- i + 1
+                    elif low = "-continue-on-error" then continueOnError <- true; i <- i + 1
+                    elif low = "-idle-timeout" then
+                        if i + 1 < 0 || i + 1 >= args.Length then
+                            Console.ewriteln "safrssl s_server: -idle-timeout requires milliseconds between 10 and 60000"
+                            errCode <- CliCommon.cliExitError
+                        else
+                            match CliCommon.parseDecimalInt args.[i + 1] with
+                            | Ok t when t >= 10 && t <= 60000 -> idleTimeoutMs <- t; i <- i + 2
+                            | Ok _ -> Console.ewriteln "safrssl s_server: -idle-timeout must be between 10 and 60000 ms"; errCode <- CliCommon.cliExitError
+                            | Error e -> Console.ewriteln $"safrssl s_server: {e}"; errCode <- CliCommon.cliExitError
                     elif low = "-tls1_3" || low = "-quiet" then i <- i + 1
                     elif low = "-timeout" && i + 1 >= 0 && i + 1 < args.Length then
                         match CliCommon.parseDecimalInt args.[i + 1] with
@@ -1383,7 +1431,7 @@ module TlsCmds : gradeZero =
                         errCode <- CliCommon.cliExitError
         if errCode <> 0 then errCode
         elif certPath.Length = 0 || keyPath.Length = 0 then
-            Console.ewriteln "Usage: safrssl s_server -accept [host:]port -cert <cert.pem> -key <key.pem> [-passin pass:<secret>|file:<path>] [-CAfile <ca.pem> -Verify 1] [-alpn <proto>] [-groups <groups>] [-ciphersuites <suites>] [-keylogfile <path> (overwrites per connection per SAFRSSL-ADL-18)] [-naccept <n>] [-num_tickets <0..8>] [-timeout <ms>] [-reply <text>|-www] [-brief]"
+            Console.ewriteln "Usage: safrssl s_server -accept [host:]port -cert <cert.pem> -key <key.pem> [-passin pass:<secret>|file:<path>] [-CAfile <ca.pem> -Verify 1] [-alpn <proto>] [-groups <groups>] [-ciphersuites <suites>] [-keylogfile <path> (overwrites per connection per SAFRSSL-ADL-18)] [-naccept <n>] [-num_tickets <0..8>] [-timeout <ms>] [-idle-timeout <ms>] [-reply <text>|-www] [-brief] [-continue-on-error]"
             CliCommon.cliExitError
         else
             let mutable allowedGroups : int array = Array.zeroCreate 0
@@ -1413,7 +1461,7 @@ module TlsCmds : gradeZero =
                 match loadLocalSigningIdentity effOpts certPath keyPath passInSpec with
                 | Error ec -> ec
                 | Ok (serverId, _sCert, sSk, sRnd) ->
-                    let clientAuthRes : Result<ClientAuthPolicy * option<PeerAuthMode>, int> =
+                    let clientAuthRes : Result<ClientAuthPolicy * option<TrustAnchorBundle>, int> =
                         if requireClientCert then
                             if caFile.Length = 0 then
                                 Console.ewriteln "safrssl s_server: -Verify requires -CAfile <ca.pem>"
@@ -1424,18 +1472,15 @@ module TlsCmds : gradeZero =
                                     Console.ewriteln "safrssl s_server: failed to load client trust anchors"
                                     Error CliCommon.cliExitPolicyRefused
                                 | Ok bundle ->
-                                    match LinuxAdapter.wallClockNowDerTime () with
-                                    | Error _ -> Console.ewriteln "safrssl s_server: wall clock failed"; Error CliCommon.cliExitError
-                                    | Ok nowDt ->
-                                        Ok (ClientAuthRequired, Some (AuthX509AllowEmptyHost (TrustStore.trustAnchorsArray bundle, nowDt)))
+                                    Ok (ClientAuthRequired, Some bundle)
                         else
                             Ok (ClientAuthNone, None)
                     match clientAuthRes with
                     | Error ec ->
                         CliCommon.zeroizeBytes sSk; CliCommon.zeroizeBytes sRnd
                         ec
-                    | Ok (caPolicy, clientAuthOpt) ->
-                        match LinuxAdapter.tcpListenIpv4 bindIp bindPort 8 with
+                    | Ok (caPolicy, clientBundleOpt) ->
+                        match LinuxAdapter.tcpListenIpv4 bindIp bindPort 64 with
                         | Error _ ->
                             CliCommon.zeroizeBytes sSk; CliCommon.zeroizeBytes sRnd
                             Console.ewriteln $"safrssl s_server: failed to listen on {bindIp}:{bindPort}"
@@ -1455,7 +1500,7 @@ module TlsCmds : gradeZero =
                             let recBuf : int array = Array.zeroCreate MAX_TLS_RECORD_WIRE
                             let mutable served = 0
                             let mutable finalRc = CliCommon.cliExitOk
-                            while served < nAccept && finalRc = CliCommon.cliExitOk do
+                            while (nAccept = 0 || served < nAccept) && finalRc = CliCommon.cliExitOk do
                                 // Kernel poll(2) wait on listening socket FD (zero busy-wait spin)
                                 let mutable accepted : option<LinuxTcpSocket> = None
                                 let mutable gotConn = false
@@ -1469,7 +1514,9 @@ module TlsCmds : gradeZero =
                                             gotConn <- true
                                         | Error PlatSocketWouldBlock -> ()
                                         | Error _ -> pollDone <- true
-                                    | _ -> pollDone <- true
+                                    | Ok false ->
+                                        if not (continueOnError && nAccept = 0) then pollDone <- true
+                                    | Error _ -> pollDone <- true
                                 match accepted with
                                 | None ->
                                     Console.ewriteln "safrssl s_server: timed out waiting for client connection"
@@ -1478,6 +1525,21 @@ module TlsCmds : gradeZero =
                                     served <- served + 1
                                     rxState.[0] <- 0
                                     rxState.[1] <- 0
+                                    let mutable connClientAuthOpt : option<PeerAuthMode> = None
+                                    let mutable wallClockOk = true
+                                    match clientBundleOpt with
+                                    | None -> ()
+                                    | Some bundle ->
+                                        match LinuxAdapter.wallClockNowDerTime () with
+                                        | Error _ ->
+                                            Console.ewriteln "safrssl s_server: wall clock failed"
+                                            wallClockOk <- false
+                                        | Ok nowDt ->
+                                            connClientAuthOpt <- Some (AuthX509AllowEmptyHost (TrustStore.trustAnchorsArray bundle, nowDt))
+                                    if not wallClockOk then
+                                        LinuxAdapter.tcpCloseSocket sock
+                                        finalRc <- CliCommon.cliExitError
+                                    else
                                     let connRes =
                                         Handshake.createServerConnection
                                             effOpts
@@ -1488,7 +1550,7 @@ module TlsCmds : gradeZero =
                                             caPolicy
                                             (View.asReadOnly (View.ofArray emptyCtx))
                                             (View.asReadOnly (View.ofArray sigAlgs))
-                                            clientAuthOpt
+                                            connClientAuthOpt
                                             (View.asReadOnly (View.ofArray emptyCtx))
                                             (Some ticketStore)
                                     match connRes with
@@ -1503,8 +1565,10 @@ module TlsCmds : gradeZero =
                                         let srvKeyLogBuf : int array = Array.zeroCreate MAX_KEYLOG_BUF
                                         let mutable hsLoop = true
                                         let mutable connRc = CliCommon.cliExitOk
+                                        let mutable internalFatal = false
                                         let mutable srvKeyLogLen = 0
                                         let mutable srvLoggedHs = false
+                                        let mutable srvCcsSent = false
                                         if groupsSpec.Length > 0 || suitesSpec.Length > 0 then
                                             let suitesRo = if suitesSpec.Length > 0 then View.asReadOnly (View.ofArray allowedSuites) else View.asReadOnly (View.ofArray emptyCtx)
                                             let groupsRo = if groupsSpec.Length > 0 then View.asReadOnly (View.ofArray allowedGroups) else View.asReadOnly (View.ofArray emptyCtx)
@@ -1512,33 +1576,41 @@ module TlsCmds : gradeZero =
                                             | Ok () -> ()
                                             | Error he ->
                                                 Console.ewriteln $"safrssl s_server: failed to set server allowed config ({Handshake.hsAutomatonErrTag he})"
+                                                internalFatal <- true
                                                 connRc <- CliCommon.cliExitError
                                                 hsLoop <- false
                                         if connRc = CliCommon.cliExitOk && not (readFreshEntropyChecked sRand32) then
                                             Console.ewriteln "safrssl s_server: OS CSPRNG failed for ServerRandom"
+                                            internalFatal <- true
                                             connRc <- CliCommon.cliExitError
                                             hsLoop <- false
                                         let mutable steps = 0
-                                        while hsLoop && connRc = CliCommon.cliExitOk && steps < 64 do
+                                        while hsLoop && connRc = CliCommon.cliExitOk && steps < 1024 do
                                             steps <- steps + 1
                                             match recvOneTlsRecord sock rxBuf rxState recBuf timeoutMs with
-                                            | Error e -> Console.ewriteln $"safrssl s_server: {e}"; connRc <- CliCommon.cliExitError
+                                            | Error e ->
+                                                Console.ewriteln $"safrssl s_server: {e}"
+                                                if isInternalRecvError e then internalFatal <- true
+                                                connRc <- CliCommon.cliExitError
                                             | Ok 0 -> Console.ewriteln "safrssl s_server: client closed before handshake completed"; connRc <- CliCommon.cliExitError
                                             | Ok recLen ->
                                                 // Refill kexEnt with fresh checked OS CSPRNG entropy BEFORE EVERY record call
                                                 // (prevents zeroed-entropy encapsulation across split ClientHello or HRR!)
                                                 if not (readFreshEntropyChecked kexEnt && refreshConnClockMs conn) then
                                                     Console.ewriteln "safrssl s_server: OS CSPRNG or monotonic clock failed for key-exchange entropy"
+                                                    internalFatal <- true
                                                     connRc <- CliCommon.cliExitError
                                                 else
                                                 if recLen <= 0 || recLen > recBuf.Length then
                                                     Console.ewriteln "safrssl s_server: invalid TLS record length"
+                                                    internalFatal <- true
                                                     connRc <- CliCommon.cliExitError
                                                 else
                                                 match Handshake.processIncomingRecordInto conn (View.asReadOnly (View.slice 0 (recLen - 1) (View.ofArray recBuf))) (View.asReadOnly (View.ofArray sRand32)) (View.ofArray kexEnt) (View.ofArray outFlight) (View.ofArray outApp) with
                                                 | Error he ->
                                                     flushPendingAlert sock conn timeoutMs
                                                     Console.ewriteln $"safrssl s_server: handshake rejected ({Handshake.hsAutomatonErrTag he}, alert={Handshake.hsAutomatonAlertCode he})"
+                                                    if isInternalHandshakeError he then internalFatal <- true
                                                     connRc <- CliCommon.cliExitError
                                                 | Ok step ->
                                                     // Enforce operator -groups and -ciphersuites allow-lists as soon as negotiated
@@ -1562,20 +1634,57 @@ module TlsCmds : gradeZero =
                                                                 srvLoggedHs <- true
                                                                 match flushKeyLogBuf keyLogPath srvKeyLogBuf srvKeyLogLen with
                                                                 | Ok () -> ()
-                                                                | Error ke -> Console.ewriteln $"safrssl s_server: {ke}"; connRc <- CliCommon.cliExitError; finalRc <- CliCommon.cliExitError
-                                                            | Error ke -> Console.ewriteln $"safrssl s_server: {ke}"; connRc <- CliCommon.cliExitError; finalRc <- CliCommon.cliExitError
+                                                                | Error ke -> Console.ewriteln $"safrssl s_server: {ke}"; internalFatal <- true; connRc <- CliCommon.cliExitError
+                                                            | Error ke -> Console.ewriteln $"safrssl s_server: {ke}"; internalFatal <- true; connRc <- CliCommon.cliExitError
                                                         if keyLogPath.Length > 0 && step.Phase = PhaseConnected && connRc = CliCommon.cliExitOk then
                                                             match appendKeyLogEpochInto conn true srvKeyLogBuf srvKeyLogLen with
                                                             | Ok nLen ->
                                                                 srvKeyLogLen <- nLen
                                                                 match flushKeyLogBuf keyLogPath srvKeyLogBuf srvKeyLogLen with
                                                                 | Ok () -> ()
-                                                                | Error ke -> Console.ewriteln $"safrssl s_server: {ke}"; connRc <- CliCommon.cliExitError; finalRc <- CliCommon.cliExitError
-                                                            | Error ke -> Console.ewriteln $"safrssl s_server: {ke}"; connRc <- CliCommon.cliExitError; finalRc <- CliCommon.cliExitError
-                                                        if connRc = CliCommon.cliExitOk && step.OutFlightLength > 0 && step.OutFlightLength <= outFlight.Length then
-                                                            match sendAllTcp sock (View.asReadOnly (View.slice 0 (step.OutFlightLength - 1) (View.ofArray outFlight))) timeoutMs with
-                                                            | Error e -> Console.ewriteln $"safrssl s_server: {e}"; connRc <- CliCommon.cliExitError
-                                                            | Ok () -> ()
+                                                                | Error ke -> Console.ewriteln $"safrssl s_server: {ke}"; internalFatal <- true; connRc <- CliCommon.cliExitError
+                                                            | Error ke -> Console.ewriteln $"safrssl s_server: {ke}"; internalFatal <- true; connRc <- CliCommon.cliExitError
+                                                        if connRc = CliCommon.cliExitOk then
+                                                            let needCcs = not srvCcsSent && Handshake.connHasLegacySessionId conn
+                                                            match Handshake.validateServerFlightSplit (View.asReadOnly (View.ofArray outFlight)) step.OutFlightLength needCcs with
+                                                            | Error he ->
+                                                                Console.ewriteln $"safrssl s_server: malformed internal ServerHello flight ({Handshake.hsAutomatonErrTag he})"
+                                                                internalFatal <- true
+                                                                connRc <- CliCommon.cliExitError
+                                                            | Ok splitLen ->
+                                                                if step.OutFlightLength > 0 then
+                                                                    if step.OutFlightLength > outFlight.Length || splitLen < 0 || splitLen > step.OutFlightLength then
+                                                                        Console.ewriteln "safrssl s_server: internal ServerHello flight bounds error"
+                                                                        internalFatal <- true
+                                                                        connRc <- CliCommon.cliExitError
+                                                                    elif splitLen > 0 then
+                                                                        match sendAllTcp sock (View.asReadOnly (View.slice 0 (splitLen - 1) (View.ofArray outFlight))) timeoutMs with
+                                                                        | Error e ->
+                                                                            Console.ewriteln $"safrssl s_server: {e}"
+                                                                            if isInternalSendError e then internalFatal <- true
+                                                                            connRc <- CliCommon.cliExitError
+                                                                        | Ok () ->
+                                                                            match sendAllTcp sock (View.asReadOnly (View.ofArray middleboxCcsRecord)) timeoutMs with
+                                                                            | Error e ->
+                                                                                Console.ewriteln $"safrssl s_server: {e}"
+                                                                                if isInternalSendError e then internalFatal <- true
+                                                                                connRc <- CliCommon.cliExitError
+                                                                            | Ok () ->
+                                                                                srvCcsSent <- true
+                                                                                if step.OutFlightLength > splitLen then
+                                                                                    match sendAllTcp sock (View.asReadOnly (View.slice splitLen (step.OutFlightLength - 1) (View.ofArray outFlight))) timeoutMs with
+                                                                                    | Error e ->
+                                                                                        Console.ewriteln $"safrssl s_server: {e}"
+                                                                                        if isInternalSendError e then internalFatal <- true
+                                                                                        connRc <- CliCommon.cliExitError
+                                                                                    | Ok () -> ()
+                                                                    else
+                                                                        match sendAllTcp sock (View.asReadOnly (View.slice 0 (step.OutFlightLength - 1) (View.ofArray outFlight))) timeoutMs with
+                                                                        | Error e ->
+                                                                            Console.ewriteln $"safrssl s_server: {e}"
+                                                                            if isInternalSendError e then internalFatal <- true
+                                                                            connRc <- CliCommon.cliExitError
+                                                                        | Ok () -> ()
                                                         if step.Phase = PhaseConnected then
                                                             hsLoop <- false
                                         if connRc = CliCommon.cliExitOk && Handshake.connPhase conn = PhaseConnected then
@@ -1586,13 +1695,17 @@ module TlsCmds : gradeZero =
                                                 Console.writeln $"SERVER CONNECTED: TLSv1.3 {suiteNameOf (Handshake.connSelectedSuite conn)} {groupNameOf (Handshake.connSelectedGroup conn)}"
                                             if numTickets > 0 then
                                                 Console.writeln $"SERVER PSK_RESUMED={Handshake.connIsPskResumed conn}"
-                                                connRc <- emitServerNewSessionTickets sock conn numTickets outFlight timeoutMs
+                                                match emitServerNewSessionTickets sock conn numTickets outFlight timeoutMs with
+                                                | Ok () -> ()
+                                                | Error isInt ->
+                                                    if isInt then internalFatal <- true
+                                                    connRc <- CliCommon.cliExitError
                                             // Process post-handshake records (KeyUpdate, client app data, close_notify, or protocol errors)
                                             let mutable postDone = false
                                             let mutable pSteps = 0
-                                            while not postDone && connRc = CliCommon.cliExitOk && pSteps < 16 do
+                                            while not postDone && connRc = CliCommon.cliExitOk && pSteps < 64 do
                                                 pSteps <- pSteps + 1
-                                                match recvOneTlsRecord sock rxBuf rxState recBuf 2000 with
+                                                match recvOneTlsRecord sock rxBuf rxState recBuf idleTimeoutMs with
                                                 | Ok 0 ->
                                                     Console.ewriteln "safrssl s_server: post-handshake receive failed (unexpected unauthenticated TCP EOF before close_notify)"
                                                     connRc <- CliCommon.cliExitError
@@ -1604,16 +1717,19 @@ module TlsCmds : gradeZero =
                                                     postDone <- true
                                                 | Error e ->
                                                     Console.ewriteln $"safrssl s_server: post-handshake receive failed ({e})"
+                                                    if isInternalRecvError e then internalFatal <- true
                                                     connRc <- CliCommon.cliExitError
                                                     postDone <- true
                                                 | Ok rLen ->
                                                     if not (refreshConnClockMs conn) then
                                                         Console.ewriteln "safrssl s_server: monotonic clock unavailable"
+                                                        internalFatal <- true
                                                         connRc <- CliCommon.cliExitError
                                                         postDone <- true
                                                     else
                                                     if rLen <= 0 || rLen > recBuf.Length then
                                                         Console.ewriteln "safrssl s_server: invalid post-handshake record length"
+                                                        internalFatal <- true
                                                         connRc <- CliCommon.cliExitError
                                                         postDone <- true
                                                     else
@@ -1623,13 +1739,20 @@ module TlsCmds : gradeZero =
                                                     | Error he ->
                                                         flushPendingAlert sock conn timeoutMs
                                                         Console.ewriteln $"safrssl s_server: post-handshake error ({Handshake.hsAutomatonErrTag he}, alert={Handshake.hsAutomatonAlertCode he})"
+                                                        if isInternalHandshakeError he then internalFatal <- true
                                                         connRc <- CliCommon.cliExitError
                                                         postDone <- true
                                                     | Ok st ->
-                                                        if st.OutFlightLength > 0 && st.OutFlightLength <= outFlight.Length then
+                                                        if st.OutFlightLength < 0 || st.OutFlightLength > outFlight.Length then
+                                                            Console.ewriteln "safrssl s_server: invalid post-handshake flight length"
+                                                            internalFatal <- true
+                                                            connRc <- CliCommon.cliExitError
+                                                            postDone <- true
+                                                        elif st.OutFlightLength > 0 then
                                                             match sendAllTcp sock (View.asReadOnly (View.slice 0 (st.OutFlightLength - 1) (View.ofArray outFlight))) timeoutMs with
                                                             | Error e ->
                                                                 Console.ewriteln $"safrssl s_server: {e}"
+                                                                if isInternalSendError e then internalFatal <- true
                                                                 connRc <- CliCommon.cliExitError
                                                                 postDone <- true
                                                             | Ok () -> ()
@@ -1645,14 +1768,19 @@ module TlsCmds : gradeZero =
                                                                 match replyRes with
                                                                 | Error he ->
                                                                     Console.ewriteln $"safrssl s_server: app-data reply failed ({Handshake.hsAutomatonErrTag he})"
+                                                                    internalFatal <- true
                                                                     connRc <- CliCommon.cliExitError
                                                                 | Ok alen when alen > 0 && alen <= outFlight.Length ->
                                                                     match sendAllTcp sock (View.asReadOnly (View.slice 0 (alen - 1) (View.ofArray outFlight))) timeoutMs with
                                                                     | Error e ->
                                                                         Console.ewriteln $"safrssl s_server: {e}"
+                                                                        if isInternalSendError e then internalFatal <- true
                                                                         connRc <- CliCommon.cliExitError
                                                                     | Ok () -> ()
-                                                                | Ok _ -> ()
+                                                                | Ok _ ->
+                                                                    Console.ewriteln "safrssl s_server: app-data reply produced invalid record length"
+                                                                    internalFatal <- true
+                                                                    connRc <- CliCommon.cliExitError
                                                             postDone <- true
                                             if connRc = CliCommon.cliExitOk && not postDone then
                                                 Console.ewriteln "safrssl s_server: post-handshake record limit exceeded"
@@ -1663,14 +1791,19 @@ module TlsCmds : gradeZero =
                                                 match Handshake.sendHalfCloseNotifyInto conn (View.ofArray outFlight) with
                                                 | Error he ->
                                                     Console.ewriteln $"safrssl s_server: close_notify encode failed ({Handshake.hsAutomatonErrTag he})"
+                                                    internalFatal <- true
                                                     connRc <- CliCommon.cliExitError
                                                 | Ok cnLen when cnLen > 0 && cnLen <= outFlight.Length ->
                                                     match sendAllTcp sock (View.asReadOnly (View.slice 0 (cnLen - 1) (View.ofArray outFlight))) timeoutMs with
                                                     | Ok () -> ()
                                                     | Error e ->
                                                         Console.ewriteln $"safrssl s_server: close_notify send failed ({e})"
+                                                        if isInternalSendError e then internalFatal <- true
                                                         connRc <- CliCommon.cliExitError
-                                                | Ok _ -> ()
+                                                | Ok _ ->
+                                                    Console.ewriteln "safrssl s_server: close_notify produced invalid record length"
+                                                    internalFatal <- true
+                                                    connRc <- CliCommon.cliExitError
                                         elif connRc = CliCommon.cliExitOk then
                                             Console.ewriteln "safrssl s_server: handshake did not reach connected phase"
                                             connRc <- CliCommon.cliExitError
@@ -1680,7 +1813,7 @@ module TlsCmds : gradeZero =
                                         CliCommon.zeroizeBytes srvKeyLogBuf
                                         CliCommon.zeroizeBytes sRand32
                                         CliCommon.zeroizeBytes kexEnt
-                                        if connRc <> CliCommon.cliExitOk then
+                                        if connRc <> CliCommon.cliExitOk && (internalFatal || not continueOnError) then
                                             finalRc <- connRc
                             Handshake.retireServerTicketStore ticketStore
                             LinuxAdapter.tcpCloseListener listener
