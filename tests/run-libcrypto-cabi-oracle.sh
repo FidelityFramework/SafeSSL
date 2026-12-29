@@ -153,6 +153,23 @@ LC_SO_FNDSA_IN="$(check_lc_inner_fn_elf "$WORK/libcrypto.disasm" so decodeFnDsaI
 LC_A_FNDSA_IN="$(check_lc_inner_fn_elf "$WORK/libcrypto_a.disasm" a decodeFnDsaInnerIntoWithWipe 4)" || LC_INNER_OK=0
 check "$([[ "$LC_SO_DER_WIRE" -ge 1 && "$LC_A_DER_WIRE" -ge 1 && "$LC_SO_PEM_WIRE" -ge 1 && "$LC_A_PEM_WIRE" -ge 1 && "$LC_SO_INNER" -eq 2 && "$LC_A_INNER" -eq 2 && "$LC_SO_VOL" -ge 20 && "$LC_A_VOL" -ge 20 && "$LC_SO_NONVOL" -eq 0 && "$LC_A_NONVOL" -eq 0 && "$LC_INNER_OK" -eq 1 && "$LC_ZINT_PLT" -ge 1 ]] && echo 1 || echo 0)" \
     "libcrypto.so.3+libcrypto.a: exact symbol-level PKCS#8/ASN.1/PEM + inner-decoders volatile erasure chain verified (der=$LC_SO_DER_WIRE/$LC_A_DER_WIRE, pem=$LC_SO_PEM_WIRE/$LC_A_PEM_WIRE, inner=$LC_SO_INNER/$LC_A_INNER, mlkem_in=$LC_SO_MLKEM_IN|$LC_A_MLKEM_IN, mldsa_in=$LC_SO_MLDSA_IN|$LC_A_MLDSA_IN, slhdsa_in=$LC_SO_SLHDSA_IN|$LC_A_SLHDSA_IN, fndsa_in=$LC_SO_FNDSA_IN|$LC_A_FNDSA_IN, vol=$LC_SO_VOL/$LC_A_VOL, nonvol=$LC_SO_NONVOL/$LC_A_NONVOL, plt=$LC_ZINT_PLT)"
+# SafrSSL#56 / clef#257: verify PemCodec.pemDecodeIntoWithWipe retains exact 2 free@plt calls (lblCopy + pemCopy) on BOTH .so and .a
+check_pem_free_elf() {
+    local dis="$1" mode="$2"
+    awk -v mode="$mode" '
+        /<clef_m[0-9]+_pemDecodeIntoWithWipe>:/ { defs++; p=1; prev_call=0; next }
+        /^[0-9a-f]+ </ { p=0; prev_call=0 }
+        p && mode == "so" && /callq?[[:space:]].*<free@plt>/ { cnt++ }
+        p && mode == "a"  && /R_X86_64_PLT32[[:space:]]+free([[:space:]+-]|$)/ { if (prev_call) cnt++; prev_call=0; next }
+        p && mode == "a"  { prev_call = ($0 ~ /[[:space:]]callq?[[:space:]]/) }
+        END { printf "%d:%d", defs+0, cnt+0; exit !(defs==1 && cnt==2) }
+    ' "$dis"
+}
+LC_PEM_FREE_OK=1
+LC_SO_PEM_FREE="$(check_pem_free_elf "$WORK/libcrypto.disasm" so)" || LC_PEM_FREE_OK=0
+LC_A_PEM_FREE="$(check_pem_free_elf "$WORK/libcrypto_a.disasm" a)" || LC_PEM_FREE_OK=0
+check "$([[ "$LC_PEM_FREE_OK" -eq 1 ]] && echo 1 || echo 0)" \
+    "libcrypto.so.3+libcrypto.a: PemCodec.pemDecodeIntoWithWipe retains exact 2 free@plt DMM calls (SafrSSL#56/clef#257: so=$LC_SO_PEM_FREE, a=$LC_A_PEM_FREE)"
 
 # Full-scope Zone-A CAbi hygiene gate (Codex B1 + Claude B1):
 # 1. ZERO c_* externs, raw C memory helpers, static C-string address helpers, or Zone-B memory primitive entrypoints outside BoundaryMem.clef

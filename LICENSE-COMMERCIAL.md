@@ -14,9 +14,12 @@ If you integrate, link, embed, or operate SafrSSL (`libcrypto`, `libssl`, `SafrS
 - **Enterprise warranty, indemnification, and SLA coverage:** Deploying SafrSSL under commercial legal indemnity, guaranteed security-response SLAs, advance security advisories, and multi-year Long-Term Support (LTS) backport branches.
 - **Regulated and Ensemble deployments:** FIPS 140-3 / CNSA 2.0 validated builds, customer-target `clef.dossier.v1` proof and lowering-preservation certification packs, **KeyStation** and **Post-Quantum Credential** ensemble integration, custom HSM/RTOS target ports, and migration engineering from OpenSSL or wolfSSL.
 
-## Permissive Fidelity Framework Boundary
+## Fidelity Framework Dual-Licensing Boundary
 
-Dual `AGPL-3.0-only` / Commercial licensing applies specifically to **SafrSSL** as a commercial software product built with the Fidelity Framework (`SAFRSSL-ADL-19`, Programme ADL `PRODUCT-LICENSING-POLICY`). The underlying Fidelity Framework infrastructure (`clef`, `Composer`, `Alex`, `Farscape`, `Fidelity.Platform`, `Fidelity.Cryptography` primitives, and the public `clef.dossier.v1` verification specification/tooling) remains permissively licensed under **Apache-2.0**.
+Both **SafrSSL** and the underlying **Fidelity Framework** are dual-licensed by Braidpoint (`SAFRSSL-ADL-19`, Programme ADL `PRODUCT-LICENSING-POLICY`), with distinct open-source tracks:
+
+- **SafrSSL** (`libcrypto`, `libssl`, `SafrSSL.Tls13`, `SafrSSL.Pkix`, `safrssl` CLI): dual-licensed under `AGPL-3.0-only` or the **Braidpoint Commercial License** (required for proprietary linking, OEM/embedded products, non-AGPL cloud/SaaS deployments, warranty/indemnification, SLAs, LTS branches, and regulated compliance packs).
+- **Fidelity Framework infrastructure** (`clef`, `Composer`, `Alex`, `Farscape`, `Fidelity.Platform`, `Fidelity.Cryptography`, and `clef.dossier.v1` verification tooling): dual-licensed under their respective open-source licenses (such as Apache-2.0 or MIT) or the **Braidpoint Commercial License** for commercial development agreements, enterprise tooling and extensions, warranty, legal indemnification, SLAs, LTS support, and regulated certification workflows outside the terms of the open-source license.
 
 ## Contributor License Agreement (CLA)
 

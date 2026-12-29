@@ -65,7 +65,7 @@ SafrSSL is a commercial software product built with the Fidelity Framework and i
 
 - **Open Source:** [GNU Affero General Public License v3.0 (`AGPL-3.0-only`)](LICENSE) for open-source projects, evaluation, research, and AGPL-compatible deployments.
 - **Commercial:** [Braidpoint Commercial License](LICENSE-COMMERCIAL.md) for proprietary software, OEM/embedded devices, commercial SaaS/cloud deployments, enterprise warranty/indemnification, multi-year LTS security branches, SLAs, FIPS 140-3 / CNSA 2.0 compliance builds, and **KeyStation** / **Post-Quantum Credential** ensemble deployments.
-- **Framework Boundary:** The underlying Fidelity Framework core (`clef`, `Composer`, `Alex`, `Farscape`, `Fidelity.Platform`, `Fidelity.Cryptography` primitives, and `clef.dossier.v1` verification tooling) remains permissively licensed under **Apache-2.0**.
+- **Framework Boundary:** The underlying Fidelity Framework infrastructure (`clef`, `Composer`, `Alex`, `Farscape`, `Fidelity.Platform`, `Fidelity.Cryptography`, and `clef.dossier.v1` verification tooling) is dual-licensed under its respective open-source licenses (such as Apache-2.0 or MIT) or the **Braidpoint Commercial License** for commercial development agreements, enterprise tooling, warranty/indemnification, SLAs, LTS support, and regulated certification workflows outside the terms of the open-source license.
 - **Contributions (CLA):** External contributions require an executed Braidpoint Contributor License Agreement (CLA) prior to merge.
 
 ## Background & References
