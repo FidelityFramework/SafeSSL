@@ -177,7 +177,7 @@ module SslCore : gradeZero =
     let literal MAX_TLS_RECORD_WIRE  = 18437
     let literal MAX_FLIGHT_WIRE      = 262144
     let literal MAX_RX_WIRE_BUF      = 65536
-    let literal MAX_TX_WIRE_BUF      = 262144
+    let literal MAX_TX_WIRE_BUF      = 262208
     let literal MAX_APP_PLAIN_BUF    = 65536
     let literal MAX_CHAIN_CERTS      = 8
     let literal MAX_CERT_FILE_BYTES  = 262144
@@ -584,6 +584,7 @@ module SslCore : gradeZero =
         mutable PendingNstSlot: int
         mutable PendingNstGen: int
         mutable ClientStarted: bool
+        mutable MiddleboxCcsSent: bool
         mutable HandshakeDone: bool
         mutable PermanentlyRetired: bool
         mutable LastError: int
@@ -694,6 +695,7 @@ module SslCore : gradeZero =
             PendingNstSlot = -1
             PendingNstGen = 0
             ClientStarted = false
+            MiddleboxCcsSent = false
             HandshakeDone = false
             PermanentlyRetired = false
             LastError = SSL_ERROR_NONE
@@ -968,6 +970,39 @@ module SslCore : gradeZero =
         zeroizeIntBuf chunk
         status
 
+    let middleboxCcsRecord : int array = [ 0x14; 0x03; 0x03; 0x00; 0x01; 0x01 ]
+
+    let appendFlightWithMiddleboxCcs (s: SslConnState) (conn: TlsConnection) (outFlight: int array) (len: int) : bool =
+        if len <= 0 then true
+        elif s.IsQuic || s.MiddleboxCcsSent then
+            appendTxWire s outFlight 0 len
+        elif len < 5 then
+            false
+        else
+            let isSrv = match Handshake.connRole conn with | TlsServer -> true | TlsClient -> false
+            let firstType = outFlight.[0] &&& 255
+            if isSrv then
+                if firstType = 22 then
+                    let shLen = 5 + (((outFlight.[3] &&& 255) <<< 8) ||| (outFlight.[4] &&& 255))
+                    if shLen >= 5 && shLen <= len then
+                        let ok1 = appendTxWire s outFlight 0 shLen
+                        let ok2 = ok1 && appendTxWire s middleboxCcsRecord 0 6
+                        let ok3 = ok2 && (if len > shLen then appendTxWire s outFlight shLen (len - shLen) else true)
+                        if ok3 then s.MiddleboxCcsSent <- true
+                        ok3
+                    else
+                        false
+                else
+                    false
+            else
+                if firstType = 23 || firstType = 22 then
+                    let ok1 = appendTxWire s middleboxCcsRecord 0 6
+                    let ok2 = ok1 && appendTxWire s outFlight 0 len
+                    if ok2 then s.MiddleboxCcsSent <- true
+                    ok2
+                else
+                    false
+
     let bestEffortFlushPendingAlert (s: SslConnState) : unit =
         match s.TlsConnOpt with
         | None -> ()
@@ -982,7 +1017,15 @@ module SslCore : gradeZero =
                     if s.LastTlsAlert = 0 then
                         s.LastTlsAlert <- alertBuf.[1] &&& 255
                 | Ok n when n > 0 && not s.IsQuic ->
-                    if appendTxWire s alertBuf 0 n then
+                    let isCli = match Handshake.connRole conn with | TlsClient -> true | TlsServer -> false
+                    let okPre =
+                        if isCli && not s.MiddleboxCcsSent && n >= 5 && (alertBuf.[0] &&& 255) = 23 then
+                            if appendTxWire s middleboxCcsRecord 0 6 then
+                                s.MiddleboxCcsSent <- true
+                                true
+                            else false
+                        else true
+                    if okPre && appendTxWire s alertBuf 0 n then
                         let _ = flushTxWire s
                         ()
                 | _ -> ()
@@ -1590,7 +1633,7 @@ module SslCore : gradeZero =
                                                         retVal <- -1
                                                         keepGoing <- false
                                                 if keepGoing && outcome.OutFlightLength > 0 then
-                                                    if not (appendTxWire s outFlight 0 outcome.OutFlightLength) then
+                                                    if not (appendFlightWithMiddleboxCcs s conn outFlight outcome.OutFlightLength) then
                                                         retireSlotOnFatal s ERR_R_INTERNAL_ERROR
                                                         retVal <- -1
                                                         keepGoing <- false
@@ -2166,6 +2209,7 @@ module SslCore : gradeZero =
                             s.WBio <- 0
                             s.TlsConnOpt <- tlsConnNone
                             s.ClientStarted <- false
+                            s.MiddleboxCcsSent <- false
                             s.HandshakeDone <- false
                             s.PermanentlyRetired <- false
                             s.LastError <- SSL_ERROR_NONE

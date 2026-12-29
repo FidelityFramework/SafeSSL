@@ -2748,7 +2748,9 @@ module HandshakeCodec : gradeZero =
                     let seenExts : int array = Array.zeroCreate 16
                     let mutable seenCount = 0
                     let mutable p = 6
-                    let mutable err : option<HandshakeCodecError> = hsCodecErrNone
+                    // Scalar error code avoids local option<HandshakeCodecError> heap boxing (clef#263).
+                    // 0=none, 1=HsDecodeError, 2=HsDuplicateExtension, 3=HsIllegalParameter, 4=HsUnsupportedExtension
+                    let mutable errCode = 0
                     let mutable hasAlpn = false
                     let mutable alpnOff = 0
                     let mutable alpnLen = 0
@@ -2756,39 +2758,39 @@ module HandshakeCodec : gradeZero =
                     let mutable hasQuicTp = false
                     let mutable quicTpOff = 0
                     let mutable quicTpLen = 0
-                    while p < endMsg && (match err with | None -> true | Some _ -> false) do
-                        if p + 4 > endMsg then err <- Some HsDecodeError
+                    while p < endMsg && errCode = 0 do
+                        if p + 4 > endMsg then errCode <- 1
                         else
                             let et = readU16BE msg p
                             let el = readU16BE msg (p + 2)
                             let dataOff = p + 4
-                            if dataOff + el > endMsg then err <- Some HsDecodeError
-                            elif seenContains seenExts seenCount et then err <- Some HsDuplicateExtension
-                            elif seenCount >= 16 then err <- Some HsIllegalParameter
+                            if dataOff + el > endMsg then errCode <- 1
+                            elif seenContains seenExts seenCount et then errCode <- 2
+                            elif seenCount >= 16 then errCode <- 3
                             else
                                 seenExts.[seenCount] <- et
                                 seenCount <- seenCount + 1
                                 if et = EXT_SERVER_NAME then
-                                    if el <> 0 then err <- Some HsDecodeError
+                                    if el <> 0 then errCode <- 1
                                     else hasSniAck <- true
                                 elif et = EXT_ALPN then
-                                    if el < 4 || dataOff < 0 || dataOff + el > View.length msg then err <- Some HsDecodeError
+                                    if el < 4 || dataOff < 0 || dataOff + el > View.length msg then errCode <- 1
                                     else
                                         let ll = readU16BE msg dataOff
                                         let pl = msg.[dataOff + 2] &&& 255
                                         if pl <= 0 || 2 + ll <> el || 1 + pl <> ll then
-                                            err <- Some HsDecodeError
+                                            errCode <- 1
                                         else
                                             hasAlpn <- true
                                             alpnOff <- dataOff + 3
                                             alpnLen <- pl
                                 elif et = EXT_SUPPORTED_GROUPS then
                                     // RFC 8446 §4.2.7: server MAY send supported_groups in EncryptedExtensions
-                                    if el < 4 then err <- Some HsDecodeError
+                                    if el < 4 then errCode <- 1
                                     else
                                         let gl = readU16BE msg dataOff
                                         if gl < 2 || (gl &&& 1) <> 0 || 2 + gl <> el then
-                                            err <- Some HsDecodeError
+                                            errCode <- 1
                                 elif et = EXT_QUIC_TRANSPORT_PARAMETERS then
                                     // RFC 9001 §8.2: quic_transport_parameters in EncryptedExtensions
                                     hasQuicTp <- true
@@ -2798,14 +2800,16 @@ module HandshakeCodec : gradeZero =
                                      || et = EXT_COOKIE || et = EXT_SIGNATURE_ALGORITHMS || et = EXT_PSK_KEY_EXCHANGE_MODES
                                      || et = 0x0005 || et = 0x002F || et = 0x0032 then
                                     // RFC 8446 §4.2: recognized extension prohibited in EncryptedExtensions
-                                    err <- Some HsIllegalParameter
+                                    errCode <- 3
                                 else
                                     // RFC 8446 §4.2 / §4.3.1: unsolicited or unrecognized extension in EncryptedExtensions
-                                    err <- Some HsUnsupportedExtension
+                                    errCode <- 4
                                 p <- dataOff + el
-                    match err with
-                    | Some e -> Error e
-                    | None ->
+                    if errCode = 1 then Error HsDecodeError
+                    elif errCode = 2 then Error HsDuplicateExtension
+                    elif errCode = 3 then Error HsIllegalParameter
+                    elif errCode = 4 then Error HsUnsupportedExtension
+                    else
                         Ok {
                             HasAlpn = hasAlpn
                             AlpnProtocolOffset = alpnOff
