@@ -264,6 +264,12 @@ signature
         (mode: KeyUpdateMode)
         (outRecord: View<int>) : Result<int, HandshakeError>
 
+    val setDeferKeyUpdateReply (conn: TlsConnection) (deferReply: bool) : unit
+
+    val flushPendingKeyUpdateInto
+        (conn: TlsConnection)
+        (outRecord: View<int>) : Result<int, HandshakeError>
+
     val serverIssueNewSessionTicketInto
         (conn: TlsConnection)
         (lifetimeSeconds: int)
@@ -514,6 +520,7 @@ module Handshake : gradeZero =
         mutable ReadClosed: bool
         mutable WriteClosed: bool
         mutable KeyUpdateReplyPending: bool
+        mutable DeferKeyUpdateReply: bool
         mutable KeyUpdateReplyCount: int
         mutable MiddleboxCcsCount: int
         mutable CurrentTimeMs: int
@@ -1479,6 +1486,7 @@ module Handshake : gradeZero =
         conn.ReadEncrypted <- false
         conn.WriteEncrypted <- false
         conn.KeyUpdateReplyPending <- false
+        conn.DeferKeyUpdateReply <- false
         conn.MiddleboxCcsCount <- 0
         conn.HsReasmFilled <- 0
         conn.SniLen <- 0
@@ -1549,6 +1557,7 @@ module Handshake : gradeZero =
         conn.ReadEncrypted <- false
         conn.WriteEncrypted <- false
         conn.KeyUpdateReplyPending <- false
+        conn.DeferKeyUpdateReply <- false
         conn.MiddleboxCcsCount <- 0
         conn.HsReasmFilled <- 0
         conn.SniLen <- 0
@@ -1858,6 +1867,7 @@ module Handshake : gradeZero =
             ReadClosed = false
             WriteClosed = false
             KeyUpdateReplyPending = false
+            DeferKeyUpdateReply = false
             KeyUpdateReplyCount = 0
             MiddleboxCcsCount = 0
             CurrentTimeMs = -1
@@ -4173,7 +4183,7 @@ module Handshake : gradeZero =
                 | None -> Error HsUnexpectedMessage
                 | Some ks ->
                     let needsReply = match kuMode with | KeyUpdateRequested -> true | KeyUpdateNotRequested -> false
-                    if needsReply && View.length outFlight - outOff < 27 then
+                    if needsReply && not conn.DeferKeyUpdateReply && View.length outFlight - outOff < 27 then
                         Error HsOutputBufferTooSmall
                     else
                         match ratchetOneDirectionRecordKey conn ks false with
@@ -4184,6 +4194,11 @@ module Handshake : gradeZero =
                                 conn.KeyUpdateReplyCount <- conn.KeyUpdateReplyCount + 1
                                 Ok outOff
                             | KeyUpdateRequested ->
+                                if conn.DeferKeyUpdateReply then
+                                    conn.KeyUpdateReplyPending <- true
+                                    conn.KeyUpdateReplyCount <- conn.KeyUpdateReplyCount + 1
+                                    Ok outOff
+                                else
                                 match HandshakeCodec.encodeKeyUpdateInto KeyUpdateNotRequested (View.ofArray conn.WorkBuf) with
                                 | Error ce -> Error (HsCodecErr ce)
                                 | Ok kuLen ->
@@ -5069,7 +5084,47 @@ module Handshake : gradeZero =
                         | Ok written ->
                             match ratchetOneDirectionRecordKey conn ks true with
                             | Error e -> failWithAlert conn e
-                            | Ok () -> Ok written
+                            | Ok () ->
+                                conn.KeyUpdateReplyPending <- false
+                                Ok written
+
+    let setDeferKeyUpdateReply (conn: TlsConnection) (deferReply: bool) : unit =
+        if not (connIsRetired conn) then
+            conn.DeferKeyUpdateReply <- deferReply
+
+    let flushPendingKeyUpdateInto
+        (conn: TlsConnection)
+        (outRecord: View<int>) : Result<int, HandshakeError> =
+        if connIsRetired conn || conn.WriteClosed then
+            Octets.zeroize outRecord
+            Error HsConnectionRetired
+        elif not conn.KeyUpdateReplyPending then
+            Ok 0
+        elif conn.IsQuic || (match conn.Phase with | PhaseConnected -> false | _ -> true) then
+            Octets.zeroize outRecord
+            Error HsUnexpectedMessage
+        else
+            match conn.KeyScheduleOpt with
+            | None -> failWithAlert conn HsUnexpectedMessage
+            | Some ks ->
+                if View.length outRecord < 27 then
+                    Octets.zeroize outRecord
+                    Error HsOutputBufferTooSmall
+                else
+                    match HandshakeCodec.encodeKeyUpdateInto KeyUpdateNotRequested (View.ofArray conn.WorkBuf) with
+                    | Error ce -> failWithAlert conn (HsCodecErr ce)
+                    | Ok kuLen ->
+                        if kuLen <= 0 || kuLen > conn.WorkBuf.Length then failWithAlert conn (HsCodecErr HsDecodeError)
+                        else
+                            let kuRo = View.slice 0 (kuLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                            match emitHandshakeMessageToOut conn true kuRo outRecord 0 with
+                            | Error e -> failWithAlert conn e
+                            | Ok written ->
+                                match ratchetOneDirectionRecordKey conn ks true with
+                                | Error e -> failWithAlert conn e
+                                | Ok () ->
+                                    conn.KeyUpdateReplyPending <- false
+                                    Ok written
 
     let serverIssueNewSessionTicketInto
         (conn: TlsConnection)

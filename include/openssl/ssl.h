@@ -76,6 +76,7 @@ extern "C" {
 #define SSL_CTRL_SET_TLSEXT_HOSTNAME      55
 #define SSL_CTRL_SET_GROUPS_LIST          92
 #define SSL_CTRL_SET_CURVES_LIST          SSL_CTRL_SET_GROUPS_LIST
+#define SSL_CTRL_SET_SIGALGS_LIST         98
 #define SSL_CTRL_SET_MIN_PROTO_VERSION    123
 #define SSL_CTRL_SET_MAX_PROTO_VERSION    124
 #define SSL_CTRL_GET_MIN_PROTO_VERSION    130
@@ -185,6 +186,10 @@ X509 *SSL_get1_peer_certificate(const SSL *s);
     SSL_CTX_ctrl((ctx), SSL_CTRL_SET_GROUPS_LIST, 0, (char *)(s))
 #define SSL_set1_groups_list(s, str) \
     SSL_ctrl((s), SSL_CTRL_SET_GROUPS_LIST, 0, (char *)(str))
+#define SSL_CTX_set1_sigalgs_list(ctx, s) \
+    SSL_CTX_ctrl((ctx), SSL_CTRL_SET_SIGALGS_LIST, 0, (char *)(s))
+#define SSL_set1_sigalgs_list(s, str) \
+    SSL_ctrl((s), SSL_CTRL_SET_SIGALGS_LIST, 0, (char *)(str))
 #define SSL_set_tlsext_host_name(s, name) \
     SSL_ctrl((s), SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, (void *)(name))
 #define SSL_get_negotiated_group(s) \

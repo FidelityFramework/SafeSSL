@@ -13,8 +13,8 @@ fi
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BOGO_PIN="f24cd3cd5e22fcfda0080cfe2da127db5b26e8d3"
 OSSL_BIN="${OSSL_BIN:-$(command -v openssl)}"
-EXPECTED_PASS_B=165
-EXPECTED_CATALOG_TOTAL=2997
+EXPECTED_PASS_B=187
+EXPECTED_CATALOG_TOTAL=2956
 
 mkdir -p "$ROOT_DIR/build" "$ROOT_DIR/tests/build"
 WORK="$(mktemp -d "$ROOT_DIR/build/.tmp-m5-bogo.XXXXXX")"
@@ -238,9 +238,18 @@ ClientAuth-NoCertificate-Client-TLS13-TLS-Sync
 ClientAuth-NoCertificate-Client-TLS13-TLS-Sync-PackHandshake
 ClientAuth-NoCertificate-Server-TLS13-TLS-Sync
 ClientAuth-NoCertificate-Server-TLS13-TLS-Sync-PackHandshake
+Client-InvalidSignature-ML-DSA-44-TLS13
+Client-InvalidSignature-ML-DSA-65-TLS13
+Client-InvalidSignature-ML-DSA-87-TLS13
 Client-SignDefault-ML-DSA-44-TLS13
 Client-SignDefault-ML-DSA-65-TLS13
 Client-SignDefault-ML-DSA-87-TLS13
+Client-Sign-ML-DSA-44-TLS13
+Client-Sign-ML-DSA-65-TLS13
+Client-Sign-ML-DSA-87-TLS13
+Client-Sign-Negotiate-ML-DSA-44-TLS13
+Client-Sign-Negotiate-ML-DSA-65-TLS13
+Client-Sign-Negotiate-ML-DSA-87-TLS13
 CurveTest-Client-MLKEM1024-TLS13
 CurveTest-Client-X25519MLKEM768-TLS13
 CurveTest-Invalid-LowOrderX25519Point-Client-X25519MLKEM768-TLS13
@@ -283,6 +292,7 @@ JustConfiguringMLKEMWorks-X25519MLKEM768
 KeyUpdate-FromClient
 KeyUpdate-FromServer
 KeyUpdate-InvalidRequestMode
+KeyUpdate-Requested
 KeyUpdate-ToClient
 KeyUpdate-ToServer
 LargePlaintext
@@ -336,6 +346,9 @@ SendPostHandshakeChangeCipherSpec-TLS13
 SendUserCanceledAlerts-TooMany-TLS13
 ServerBogusVersion
 Server-FullSessionID-TLS13
+Server-InvalidSignature-ML-DSA-44-TLS13
+Server-InvalidSignature-ML-DSA-65-TLS13
+Server-InvalidSignature-ML-DSA-87-TLS13
 ServerNameExtensionClientMismatch-TLS-TLS13
 ServerNameExtensionClientMissing-TLS-TLS13
 ServerPaddingServer-NoServerSupport
@@ -344,11 +357,20 @@ Server-ShortSessionID-TLS13
 Server-SignDefault-ML-DSA-44-TLS13
 Server-SignDefault-ML-DSA-65-TLS13
 Server-SignDefault-ML-DSA-87-TLS13
+Server-Sign-ML-DSA-44-TLS13
+Server-Sign-ML-DSA-65-TLS13
+Server-Sign-ML-DSA-87-TLS13
+Server-Sign-Negotiate-ML-DSA-44-TLS13
+Server-Sign-Negotiate-ML-DSA-65-TLS13
+Server-Sign-Negotiate-ML-DSA-87-TLS13
 Server-TooLongSessionID-TLS12
 Server-TooLongSessionID-TLS13
 Server-VerifyDefault-ML-DSA-44-TLS13
 Server-VerifyDefault-ML-DSA-65-TLS13
 Server-VerifyDefault-ML-DSA-87-TLS13
+Server-Verify-ML-DSA-44-TLS13
+Server-Verify-ML-DSA-65-TLS13
+Server-Verify-ML-DSA-87-TLS13
 SkipChangeCipherSpec-Client-TLS13
 SkipChangeCipherSpec-Server-TLS13
 SkipClientCertificate-TLS13

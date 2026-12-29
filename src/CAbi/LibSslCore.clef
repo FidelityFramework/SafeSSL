@@ -294,6 +294,62 @@ module SslCore : gradeZero =
         if opts.Profile = ProfileCnsa20 then cnsaSigAlgsArr
         else defaultSigAlgsArr
 
+    let parseSigAlgListChecked (opts: PolicyOptions) (spec: string) : Result<int array, int> =
+        let s = trimAsciiStr spec
+        if s.Length = 0 then Error ERR_R_PASSED_INVALID_ARGUMENT
+        else
+            let bs = String.toBytes s
+            let tmp : int array = Array.zeroCreate 16
+            let mutable cnt = 0
+            let mutable pos = 0
+            let mutable errReason = 0
+            while pos <= bs.Length && errReason = 0 do
+                let mutable endIdx = pos
+                while endIdx < bs.Length && (bs.[endIdx] &&& 255) <> 58 do
+                    endIdx <- endIdx + 1
+                let tokLen = endIdx - pos
+                if tokLen > 0 then
+                    let tokArr : int array = Array.zeroCreate tokLen
+                    let mutable k = 0
+                    while k < tokLen && k < tokArr.Length && pos + k >= 0 && pos + k < bs.Length do tokArr.[k] <- bs.[pos + k] &&& 255; k <- k + 1
+                    let tok = toLowerAsciiStr (trimAsciiStr (String.fromBytes tokArr))
+                    if tok.Length > 0 then
+                        if cnt < 0 || cnt >= 16 || cnt >= tmp.Length then errReason <- ERR_R_PASSED_INVALID_ARGUMENT
+                        else
+                            let sCode =
+                                if tok = "mldsa44" || tok = "ml-dsa-44" then HandshakeCodec.signatureSchemeToWireCode AlgMlDsa44
+                                elif tok = "mldsa65" || tok = "ml-dsa-65" then HandshakeCodec.signatureSchemeToWireCode AlgMlDsa65
+                                elif tok = "mldsa87" || tok = "ml-dsa-87" then HandshakeCodec.signatureSchemeToWireCode AlgMlDsa87
+                                elif tok = "slh-dsa-sha2-128f" then HandshakeCodec.signatureSchemeToWireCode AlgSlhDsaSha2_128f
+                                elif tok = "slh-dsa-sha2-128s" then HandshakeCodec.signatureSchemeToWireCode AlgSlhDsaSha2_128s
+                                elif tok = "slh-dsa-sha2-192f" then HandshakeCodec.signatureSchemeToWireCode AlgSlhDsaSha2_192f
+                                elif tok = "slh-dsa-sha2-256f" then HandshakeCodec.signatureSchemeToWireCode AlgSlhDsaSha2_256f
+                                elif tok = "slh-dsa-shake-128f" then HandshakeCodec.signatureSchemeToWireCode AlgSlhDsaShake_128f
+                                elif tok = "slh-dsa-shake-256f" then HandshakeCodec.signatureSchemeToWireCode AlgSlhDsaShake_256f
+                                else -1
+                            if sCode < 0 then
+                                errReason <- ERR_R_UNSUPPORTED
+                            else
+                                let prim =
+                                    if sCode = 0x0904 then PrimMlDsa44
+                                    elif sCode = 0x0905 then PrimMlDsa65
+                                    elif sCode = 0x0906 then PrimMlDsa87
+                                    else PrimSlhDsa
+                                match Policy.admit opts prim RoleCertificateSignature with
+                                | Ok _ ->
+                                    tmp.[cnt] <- sCode
+                                    cnt <- cnt + 1
+                                | Error pe ->
+                                    errReason <- mapSslPolicyErrToReason pe
+                pos <- endIdx + 1
+            if errReason <> 0 then Error errReason
+            elif cnt = 0 then Error ERR_R_PASSED_INVALID_ARGUMENT
+            else
+                let out : int array = Array.zeroCreate (if cnt >= 0 then cnt else 0)
+                let mutable i = 0
+                while i < cnt && i < out.Length && i < tmp.Length do out.[i] <- tmp.[i]; i <- i + 1
+                Ok out
+
     let parseGroupListChecked (opts: PolicyOptions) (spec: string) : Result<int array, int> =
         let s = trimAsciiStr spec
         if s.Length = 0 then Error ERR_R_PASSED_INVALID_ARGUMENT
@@ -532,6 +588,8 @@ module SslCore : gradeZero =
         mutable OptionsMask: int
         mutable Groups: int array
         mutable GroupsSet: bool
+        mutable SigAlgs: int array
+        mutable SigAlgsSet: bool
         mutable Suites: int array
         mutable SuitesSet: bool
         mutable AlpnWire: int array
@@ -563,6 +621,8 @@ module SslCore : gradeZero =
         mutable OptionsMask: int
         mutable Groups: int array
         mutable GroupsSet: bool
+        mutable SigAlgs: int array
+        mutable SigAlgsSet: bool
         mutable Suites: int array
         mutable SuitesSet: bool
         mutable AlpnWire: int array
@@ -643,6 +703,8 @@ module SslCore : gradeZero =
             OptionsMask = SSL_OP_DEFAULT_NO_LEGACY
             Groups = defaultGroupsForOpts Policy.defaultOptions
             GroupsSet = false
+            SigAlgs = defaultSigAlgsForOpts Policy.defaultOptions
+            SigAlgsSet = false
             Suites = defaultSuitesForOpts Policy.defaultOptions
             SuitesSet = false
             AlpnWire = emptyOctetArr
@@ -675,6 +737,8 @@ module SslCore : gradeZero =
             OptionsMask = SSL_OP_DEFAULT_NO_LEGACY
             Groups = emptyOctetArr
             GroupsSet = false
+            SigAlgs = emptyOctetArr
+            SigAlgsSet = false
             Suites = emptyOctetArr
             SuitesSet = false
             AlpnWire = emptyOctetArr
@@ -1313,7 +1377,7 @@ module SslCore : gradeZero =
                                 match resolveTrustAnchors s with
                                 | Error r -> Error r
                                 | Ok anchors ->
-                                    let sigAlgs = defaultSigAlgsForOpts s.Opts
+                                    let sigAlgs = if s.SigAlgsSet then s.SigAlgs else defaultSigAlgsForOpts s.Opts
                                     let peerAuth = AuthX509 (anchors, nowDt, View.asReadOnly (View.ofArray s.SniHost))
                                     let initGroup = if s.Groups.Length > 0 then s.Groups.[0] else Tls13.groupX25519MlKem768
                                     let ws =
@@ -1340,6 +1404,7 @@ module SslCore : gradeZero =
                                     | Ok conn ->
                                         // Bind volatile explicit_bzero wipe hook, zero-alloc discard-ticket mode, and live monotonic clock (SAFRSSL-ADL-16 §5)
                                         Handshake.setConnectionVolatileWipe conn zeroizeIntBuf
+                                        Handshake.setDeferKeyUpdateReply conn true
                                         if not (Handshake.setClientDiscardReceivedTickets conn true) then
                                             Handshake.retireConnection conn
                                             Error ERR_R_INTERNAL_ERROR
@@ -1382,7 +1447,7 @@ module SslCore : gradeZero =
                                     match clientPeerAuthRes with
                                     | Error r -> Error r
                                     | Ok clientPeerAuthOpt ->
-                                        let sigAlgs = defaultSigAlgsForOpts s.Opts
+                                        let sigAlgs = if s.SigAlgsSet then s.SigAlgs else defaultSigAlgsForOpts s.Opts
                                         let srvTicketStoreOpt =
                                             if not s.IsQuic && (s.OptionsMask &&& SSL_OP_NO_TICKET) = 0 then getConnTicketStoreOpt s
                                             else ticketStoreNone
@@ -1410,6 +1475,7 @@ module SslCore : gradeZero =
                                         | Ok conn ->
                                             // Bind volatile explicit_bzero wipe hook and live monotonic clock immediately (SAFRSSL-ADL-16 §5)
                                             Handshake.setConnectionVolatileWipe conn zeroizeIntBuf
+                                            Handshake.setDeferKeyUpdateReply conn true
                                             if not (refreshConnClockMs s conn) then
                                                 Handshake.retireConnection conn
                                                 Error ERR_R_INTERNAL_ERROR
@@ -1827,6 +1893,17 @@ module SslCore : gradeZero =
                             c.GroupsSet <- true
                             1
                         | Error r -> sslPushError r; 0
+                elif cmd = SSL_CTRL_SET_SIGALGS_LIST then
+                    if not pargPresent || pargBytes.Length <= 0 then
+                        sslPushError ERR_R_PASSED_NULL_PARAMETER; 0
+                    else
+                        let spec = bytesToString pargBytes pargBytes.Length
+                        match parseSigAlgListChecked c.Opts spec with
+                        | Ok sa ->
+                            c.SigAlgs <- sa
+                            c.SigAlgsSet <- true
+                            1
+                        | Error r -> sslPushError r; 0
                 else
                     sslPushError ERR_R_UNSUPPORTED; 0
             sslSpinRelease c.Lock
@@ -2210,6 +2287,8 @@ module SslCore : gradeZero =
                             s.OptionsMask <- c.OptionsMask
                             s.Groups <- c.Groups
                             s.GroupsSet <- c.GroupsSet
+                            s.SigAlgs <- c.SigAlgs
+                            s.SigAlgsSet <- c.SigAlgsSet
                             s.Suites <- c.Suites
                             s.SuitesSet <- c.SuitesSet
                             s.AlpnWire <- c.AlpnWire
@@ -2320,6 +2399,17 @@ module SslCore : gradeZero =
                         | Ok gs ->
                             s.Groups <- gs
                             s.GroupsSet <- true
+                            1
+                        | Error r -> sslPushError r; 0
+                elif cmd = SSL_CTRL_SET_SIGALGS_LIST then
+                    if not pargPresent || pargBytes.Length <= 0 then
+                        sslPushError ERR_R_PASSED_NULL_PARAMETER; 0
+                    else
+                        let spec = bytesToString pargBytes pargBytes.Length
+                        match parseSigAlgListChecked s.Opts spec with
+                        | Ok sa ->
+                            s.SigAlgs <- sa
+                            s.SigAlgsSet <- true
                             1
                         | Error r -> sslPushError r; 0
                 elif cmd = SSL_CTRL_SET_TLSEXT_HOSTNAME then
@@ -2677,6 +2767,24 @@ module SslCore : gradeZero =
                             else s.LastError <- fl0
                             -1
                         else
+                            let mutable kuFlushErr = 0
+                            match Handshake.flushPendingKeyUpdateInto conn (View.ofArray s.ScratchAlert512) with
+                            | Error he ->
+                                retireSlotOnFatal s (mapHandshakeErrToReason he)
+                                kuFlushErr <- -1
+                            | Ok kuLen ->
+                                if kuLen > 0 then
+                                    if not (appendTxWire s s.ScratchAlert512 0 kuLen) then
+                                        retireSlotOnFatal s ERR_R_INTERNAL_ERROR
+                                        kuFlushErr <- -1
+                                    else
+                                        let flKu = flushTxWireTrackNst s
+                                        if flKu <> 0 then
+                                            if flKu = SSL_ERROR_SYSCALL then retireSlotOnTransportSyscall s
+                                            else s.LastError <- flKu
+                                            kuFlushErr <- -1
+                            if kuFlushErr <> 0 then kuFlushErr
+                            else
                             if s.PendingWriteQueued > 0 then
                                 s.PendingWriteDone <- s.PendingWriteDone + s.PendingWriteQueued
                                 s.PendingWriteQueued <- 0

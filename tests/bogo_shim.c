@@ -115,6 +115,15 @@ static const char *cipher_id_to_name(int cid) {
     }
 }
 
+static int sigalg_id_to_name(int sid, const char **name_out) {
+    switch (sid) {
+        case 0x0904: *name_out = "ML-DSA-44"; return 1;
+        case 0x0905: *name_out = "ML-DSA-65"; return 1;
+        case 0x0906: *name_out = "ML-DSA-87"; return 1;
+        default: return 0;
+    }
+}
+
 static int sigalg_name_to_wire(const char *name) {
     if (!name) return 0;
     if (strcmp(name, "ML-DSA-44") == 0 || strcmp(name, "MLDSA44") == 0) return 0x0904;
@@ -157,6 +166,10 @@ typedef struct {
     const char *expect_alpn;
     int curves[32];
     int curves_len;
+    int verify_prefs[16];
+    int verify_prefs_len;
+    int signing_prefs[16];
+    int signing_prefs_len;
     int tls13_ciphers[16];
     int tls13_ciphers_len;
     int read_size;
@@ -356,6 +369,46 @@ static SSL_CTX *setup_ctx(const ShimConfig *cfg) {
     if (grp_rc > 0) {
         if (SSL_CTX_set1_groups_list(ctx, grp_buf) != 1) {
             print_safrssl_errors("SSL_CTX_set1_groups_list");
+            SSL_CTX_free(ctx);
+            return NULL;
+        }
+    }
+
+    /* BoGo -verify-prefs controls peer signature_algorithms via SSL_CTX_set1_sigalgs_list.
+     * -signing-prefs selects local CertificateVerify signing schemes; validate every requested code
+     * fail-closed (exit 89 on unsupported/classical) without clobbering peer verification prefs. */
+    if (cfg->signing_prefs_len > 0) {
+        for (int si = 0; si < cfg->signing_prefs_len; si++) {
+            const char *sn = NULL;
+            if (!sigalg_id_to_name(cfg->signing_prefs[si], &sn)) {
+                fprintf(stderr, "UNIMPLEMENTED unsupported_signing_pref=0x%x\n", (unsigned)cfg->signing_prefs[si]);
+                SSL_CTX_free(ctx);
+                exit(BOGO_EXIT_UNIMPLEMENTED);
+            }
+        }
+    }
+    if (cfg->verify_prefs_len > 0) {
+        char sig_buf[256];
+        size_t off = 0;
+        for (int si = 0; si < cfg->verify_prefs_len; si++) {
+            const char *sn = NULL;
+            if (!sigalg_id_to_name(cfg->verify_prefs[si], &sn)) {
+                fprintf(stderr, "UNIMPLEMENTED unsupported_sigalg=0x%x\n", (unsigned)cfg->verify_prefs[si]);
+                SSL_CTX_free(ctx);
+                exit(BOGO_EXIT_UNIMPLEMENTED);
+            }
+            size_t nl = strlen(sn);
+            if (off + (off > 0 ? 1 : 0) + nl + 1 > sizeof(sig_buf)) {
+                SSL_CTX_free(ctx);
+                return NULL;
+            }
+            if (off > 0) sig_buf[off++] = ':';
+            memcpy(sig_buf + off, sn, nl);
+            off += nl;
+        }
+        sig_buf[off] = '\0';
+        if (SSL_CTX_set1_sigalgs_list(ctx, sig_buf) != 1) {
+            print_safrssl_errors("SSL_CTX_set1_sigalgs_list");
             SSL_CTX_free(ctx);
             return NULL;
         }
@@ -828,6 +881,62 @@ static int run_ccs_selftest(const ShimConfig *cfg) {
     SSL_CTX_set_verify(cctx_untrusted, SSL_VERIFY_PEER, NULL);
 
     /* Checks 1-4: Initial full handshake + post-handshake KeyUpdate/write */
+    if (SSL_CTX_set1_sigalgs_list(sctx, "ML-DSA-65:ML-DSA-87") != 1) {
+        fprintf(stderr, "CCS_SELFTEST_FAIL sigalgs_pos\n");
+        goto cleanup;
+    }
+    ERR_clear_error();
+    if (SSL_CTX_set1_sigalgs_list(sctx, "RSA-PSS-SHA256") != 0 ||
+        ERR_GET_REASON(ERR_get_error()) != ERR_R_UNSUPPORTED) {
+        fprintf(stderr, "CCS_SELFTEST_FAIL sigalgs_neg_rsa\n");
+        goto cleanup;
+    }
+    ERR_clear_error();
+    if (SSL_CTX_set1_sigalgs_list(sctx, "") != 0 ||
+        ERR_GET_REASON(ERR_get_error()) != ERR_R_PASSED_INVALID_ARGUMENT) {
+        fprintf(stderr, "CCS_SELFTEST_FAIL sigalgs_neg_empty\n");
+        goto cleanup;
+    }
+    /* Discriminating client sigalgs control: ML-DSA-87 only must fail vs ML-DSA-65 server, then ML-DSA-65 succeeds */
+    {
+        SSL *cli = SSL_new(cctx);
+        SSL *srv = SSL_new(sctx);
+        BIO *c2s_w = BIO_new(BIO_s_mem());
+        BIO *c2s_r = BIO_new(BIO_s_mem());
+        BIO *s2c_w = BIO_new(BIO_s_mem());
+        BIO *s2c_r = BIO_new(BIO_s_mem());
+        if (!cli || !srv || !c2s_w || !c2s_r || !s2c_w || !s2c_r ||
+            SSL_set1_sigalgs_list(cli, "ML-DSA-87") != 1) {
+            if (c2s_w) BIO_free(c2s_w);
+            if (c2s_r) BIO_free(c2s_r);
+            if (s2c_w) BIO_free(s2c_w);
+            if (s2c_r) BIO_free(s2c_r);
+            if (cli) SSL_free(cli);
+            if (srv) SSL_free(srv);
+            fprintf(stderr, "CCS_SELFTEST_FAIL sigalgs_cli_setup\n");
+            goto cleanup;
+        }
+        SSL_set_bio(cli, s2c_r, c2s_w);
+        SSL_set_bio(srv, c2s_r, s2c_w);
+        (void)SSL_set_tlsext_host_name(cli, "test");
+        (void)SSL_connect(cli);
+        (void)bio_forward_all(c2s_w, c2s_r);
+        ERR_clear_error();
+        int sr_bad = SSL_accept(srv);
+        int sr_err = SSL_get_error(srv, sr_bad);
+        unsigned long sr_qerr = ERR_get_error();
+        SSL_free(cli);
+        SSL_free(srv);
+        if (sr_bad != -1 || sr_err != SSL_ERROR_SSL || sr_qerr == 0) {
+            fprintf(stderr, "CCS_SELFTEST_FAIL sigalgs_cli_mismatch_not_rejected rc=%d ssl_err=%d qerr=0x%lx\n",
+                    sr_bad, sr_err, sr_qerr);
+            goto cleanup;
+        }
+    }
+    if (SSL_CTX_set1_sigalgs_list(cctx, "ML-DSA-65") != 1) {
+        fprintf(stderr, "CCS_SELFTEST_FAIL sigalgs_cli_pos\n");
+        goto cleanup;
+    }
     if (!verify_one_bio_handshake_ccs(cctx, sctx, "initial", 0)) goto cleanup;
 
     /* Check 7: Slot-reuse reset (MiddleboxCcsSent must reset to false on SSL_new) */
@@ -994,7 +1103,6 @@ static int is_unimplemented_flag(const char *arg) {
         /* Unimplemented assertion/behavior flags (B4: never silently ignore or fake via cert type) */
         "-expect-no-session", "-expect-session-miss", "-expect-hrr",
         "-allow-unknown-alpn-protos", "-expect-no-session-id", "-enable-all-curves",
-        "-verify-prefs", "-signing-prefs",
         NULL
     };
     for (int i = 0; unimpl_bool[i] != NULL; i++) {
@@ -1044,6 +1152,10 @@ int main(int argc, char **argv) {
             if (!parse_int_arg(argv[++i], &cfg.read_size)) return 2;
         } else if (strcmp(a, "-curves") == 0 && i + 1 < argc) {
             if (!parse_int_list_append(argv[++i], cfg.curves, &cfg.curves_len, 32)) return 2;
+        } else if (strcmp(a, "-verify-prefs") == 0 && i + 1 < argc) {
+            if (!parse_int_list_append(argv[++i], cfg.verify_prefs, &cfg.verify_prefs_len, 16)) return 2;
+        } else if (strcmp(a, "-signing-prefs") == 0 && i + 1 < argc) {
+            if (!parse_int_list_append(argv[++i], cfg.signing_prefs, &cfg.signing_prefs_len, 16)) return 2;
         } else if (strcmp(a, "-tls13-ciphers") == 0 && i + 1 < argc) {
             if (!parse_int_list_append(argv[++i], cfg.tls13_ciphers, &cfg.tls13_ciphers_len, 16)) return 2;
         } else if (strcmp(a, "-cert-file") == 0 && i + 1 < argc) {
