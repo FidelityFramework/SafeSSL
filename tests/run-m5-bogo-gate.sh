@@ -644,9 +644,9 @@ build_libssl_mutant() {
     mkdir -p "$mut_dir"
     cp src/CAbi/SslBoundaryMem.clef src/CAbi/LibSslExports.clef src/CAbi/LibSslCore.clef "$mut_dir/"
     local crypto_dir
-    crypto_dir="$(cd "$ROOT_DIR/../Fidelity.Cryptography" && pwd)"
+    crypto_dir="$(cd "$ROOT_DIR/../Cryptography" && pwd)"
     perl -pe "
-        s|\"\.\./\.\./\.\./Fidelity\.Cryptography/|\"$crypto_dir/|g;
+        s|\"\.\./\.\./\.\./Cryptography/|\"$crypto_dir/|g;
         s|\"\.\./|\"$ROOT_DIR/src/|g;
         s|\"\./|\"$ROOT_DIR/src/CAbi/|g;
         s|\"\.\./\.\./build/libcrypto\.so\.3\"|\"$ROOT_DIR/build/libcrypto.so.3\"|g;

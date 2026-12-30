@@ -449,7 +449,7 @@ assert_exact "corrupt_ossl_outer_version_flip" "$RC_F6 $RC_F6_OUT" "1 REC_ERR 60
 assert_exact "corrupt_ossl_outer_type_flip" "$RC_F7 $RC_F7_OUT" "1 REC_ERR 604 10 REC_UNEXPECTED_MESSAGE RETIRED=1"
 
 # 13. Pinned official Google Wycheproof AEAD corpus (aes_gcm_test.json 133 TLS-1.3 vectors + chacha20_poly1305_test.json 316 vectors = 449 vectors)
-WP_DIR="${WYCHEPROOF_DIR:-$REPO_ROOT/../Fidelity.Cryptography/artifacts/upstream-cache/wycheproof-classical-and-aead/c0cfeee0654850a5f407628a00381e6e685227cd/testvectors_v1}"
+WP_DIR="${WYCHEPROOF_DIR:-$REPO_ROOT/../Cryptography/artifacts/upstream-cache/wycheproof-classical-and-aead/c0cfeee0654850a5f407628a00381e6e685227cd/testvectors_v1}"
 if [[ ! -f "$WP_DIR/aes_gcm_test.json" || ! -f "$WP_DIR/chacha20_poly1305_test.json" ]]; then
     echo "FAIL [wycheproof_corpus_missing]: missing Wycheproof JSON files in $WP_DIR" >&2
     exit 1

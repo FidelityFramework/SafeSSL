@@ -40,9 +40,9 @@ An operation can be eligible under one profile and unavailable under another. Re
 
 ## Follow the boundaries
 
-- [Fidelity.Cryptography](https://forge.brdpt.dev/FidelityFramework/Fidelity.Cryptography/wiki/Architecture-and-Package-Ownership) owns reusable cryptographic operations. [Fidelity.Platform](https://forge.brdpt.dev/FidelityFramework/Fidelity.Platform) supplies target facilities.
-- [Fidelity.Transport](https://forge.brdpt.dev/FidelityFramework/Fidelity.Transport/wiki/Network-Sockets-Unikernel-IP-PQ-TLS-1.3-and-QUIC) has its own native TLS path. Its TR-013 decision keeps SafrSSL outside the dependency graph.
-- [Fidelity.Storage](https://forge.brdpt.dev/FidelityFramework/Fidelity.Storage/wiki/Storage-and-transport-security) describes how a separately built SafrSSL peer could exercise a remote storage service. Permission to open a file and permission to use its sealing key are separate decisions.
+- [Cryptography](https://forge.brdpt.dev/FidelityFramework/Cryptography/wiki/Architecture-and-Package-Ownership) owns reusable cryptographic operations. [Platform](https://forge.brdpt.dev/FidelityFramework/Platform) supplies target facilities.
+- [Transport](https://forge.brdpt.dev/FidelityFramework/Transport/wiki/Network-Sockets-Unikernel-IP-PQ-TLS-1.3-and-QUIC) has its own native TLS path. Its TR-013 decision keeps SafrSSL outside the dependency graph.
+- [Storage](https://forge.brdpt.dev/FidelityFramework/Storage/wiki/Storage-and-transport-security) describes how a separately built SafrSSL peer could exercise a remote storage service. Permission to open a file and permission to use its sealing key are separate decisions.
 
 ## Moving an existing checkout
 
@@ -65,11 +65,11 @@ SafrSSL is a commercial software product built with the Fidelity Framework and i
 
 - **Open Source:** [GNU Affero General Public License v3.0 (`AGPL-3.0-only`)](LICENSE) for open-source projects, evaluation, research, and AGPL-compatible deployments.
 - **Commercial:** [Braidpoint Commercial License](LICENSE-COMMERCIAL.md) for proprietary software, OEM/embedded devices, commercial SaaS/cloud deployments, enterprise warranty/indemnification, multi-year LTS security branches, SLAs, FIPS 140-3 / CNSA 2.0 compliance builds, and **KeyStation** / **Post-Quantum Credential** ensemble deployments.
-- **Framework Boundary:** The underlying Fidelity Framework infrastructure (`clef`, `Composer`, `Alex`, `Farscape`, `Fidelity.Platform`, `Fidelity.Cryptography`, and `clef.dossier.v1` verification tooling) is dual-licensed under its respective open-source licenses (such as Apache-2.0 or MIT) or the **Braidpoint Commercial License** for commercial development agreements, enterprise tooling, warranty/indemnification, SLAs, LTS support, and regulated certification workflows outside the terms of the open-source license.
+- **Framework Boundary:** The underlying Fidelity Framework infrastructure (`clef`, `Composer`, `Alex`, `Farscape`, `Platform`, `Cryptography`, and `clef.dossier.v1` verification tooling) is dual-licensed under its respective open-source licenses (such as Apache-2.0 or MIT) or the **Braidpoint Commercial License** for commercial development agreements, enterprise tooling, warranty/indemnification, SLAs, LTS support, and regulated certification workflows outside the terms of the open-source license.
 - **Contributions (CLA):** External contributions require an executed Braidpoint Contributor License Agreement (CLA) prior to merge.
 
 ## Background & References
 
 - **Braidpoint:** [*Not Everything Will Be Broken*](https://braidpoint.tech/blog/not-everything-will-be-broken/) | [*The Mosca Moment: Quantum Y2K*](https://braidpoint.tech/blog/the-mosca-moment-quantum-y2k/) | [*Quantum-Resistant WireGuard with PSKs*](https://braidpoint.tech/blog/quantum-wireguard-with-psks/)
-- **Clef & Fidelity:** [*Fixing on Falcon*](https://clef-lang.com/blog/fixing-on-falcon/) | [`Fidelity.Cryptography`](https://forge.brdpt.dev/FidelityFramework/Fidelity.Cryptography)
+- **Clef & Fidelity:** [*Fixing on Falcon*](https://clef-lang.com/blog/fixing-on-falcon/) | [`Cryptography`](https://forge.brdpt.dev/FidelityFramework/Cryptography)
 - [SafrSSL wiki](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Home) · [Decision ledger](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Architectural-Decision-Ledger) · [Issues](https://forge.brdpt.dev/Braidpoint/SafrSSL/issues) · [Milestones](https://forge.brdpt.dev/Braidpoint/SafrSSL/milestones)

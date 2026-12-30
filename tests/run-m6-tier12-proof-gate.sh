@@ -141,7 +141,7 @@ extract_mod_fns() {
     ' "$@" | sort -u
 }
 mapfile -t SAFR_SRC_FILES < <(find src -type f -name '*.clef' -not -path '*/.clef/*' | sort)
-mapfile -t UP_SRC_FILES < <(find /home/hhh/repos/Fidelity.Cryptography/src /home/hhh/repos/Fidelity.Platform -type f -name '*.clef' -not -path '*/.clef/*' -not -path '*/build/*' -not -path '*/tests/*' | sort)
+mapfile -t UP_SRC_FILES < <(find /home/hhh/repos/Cryptography/src /home/hhh/repos/Platform -type f -name '*.clef' -not -path '*/.clef/*' -not -path '*/build/*' -not -path '*/tests/*' | sort)
 test "${#SAFR_SRC_FILES[@]}" -gt 0
 test "${#UP_SRC_FILES[@]}" -gt 0
 extract_mod_fns "${SAFR_SRC_FILES[@]}" > "$WORK/safr_mod_fns.tsv"
@@ -293,7 +293,7 @@ audit_pending_dir() {
             fi
             own_count=$((own_count + 1))
             own_obligs=$((own_obligs + ob_cnt))
-        elif grep -rqE "let[[:space:]]+(private[[:space:]]+|inline[[:space:]]+|rec[[:space:]]+)*${fn}\b" /home/hhh/repos/Fidelity.Cryptography/src/ /home/hhh/repos/Fidelity.Platform/ 2>/dev/null; then
+        elif grep -rqE "let[[:space:]]+(private[[:space:]]+|inline[[:space:]]+|rec[[:space:]]+)*${fn}\b" /home/hhh/repos/Cryptography/src/ /home/hhh/repos/Platform/ 2>/dev/null; then
             up_count=$((up_count + 1))
             up_obligs=$((up_obligs + ob_cnt))
         else

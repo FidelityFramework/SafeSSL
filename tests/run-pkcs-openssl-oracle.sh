@@ -462,7 +462,7 @@ check_rev_csr "SLH-DSA-SHAKE-256s" "$SEED96" 30 64   raw
 check_rev_csr "SLH-DSA-SHAKE-256f" "$SEED96" 31 64   raw
 
 echo "=== 4. FN-DSA-512 & FN-DSA-1024 Admitted PKCS#8 + PKCS#10 CSR E2E + ePrint 2026/1531 Rejection ==="
-FNDSA_KAT="$(realpath "$SCRIPT_DIR/../../Fidelity.Cryptography/artifacts/upstream-cache/fixed-point-fndsa-fxp-falcon-py/84002969906f4ec97964bc1eccc3f252e29b77d8/scripts/sign_KAT.py")"
+FNDSA_KAT="$(realpath "$SCRIPT_DIR/../../Cryptography/artifacts/upstream-cache/fixed-point-fndsa-fxp-falcon-py/84002969906f4ec97964bc1eccc3f252e29b77d8/scripts/sign_KAT.py")"
 echo "FNDSA_KAT_SHA256 $(sha256sum "$FNDSA_KAT" | awk '{print $1}')"
 
 extract_kat_entry() {

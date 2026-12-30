@@ -1,11 +1,11 @@
 # SafrSSL Agent & Engineering Contract
 
-SafrSSL is a clean-room, post-quantum replacement for OpenSSL (`libcrypto`, `libssl`, `safrssl` CLI) written in Pure-NTU Clef over `Fidelity.Cryptography` and `Fidelity.Platform`. All architectural rulings live on the [SafrSSL Wiki](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Home) and [Architectural Decision Ledger](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Architectural-Decision-Ledger) (`SAFRSSL-ADL-00` through `SAFRSSL-ADL-19`).
+SafrSSL is a clean-room, post-quantum replacement for OpenSSL (`libcrypto`, `libssl`, `safrssl` CLI) written in Pure-NTU Clef over `Cryptography` and `Platform`. All architectural rulings live on the [SafrSSL Wiki](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Home) and [Architectural Decision Ledger](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Architectural-Decision-Ledger) (`SAFRSSL-ADL-00` through `SAFRSSL-ADL-19`).
 
 ## Non-Negotiable Rules
 
 1. **Pure-NTU Zone A Core:** All protocol, policy, ASN.1, PKIX, and TLS 1.3 modules are `gradeZero` Pure-NTU Clef with explicit `signature ... end` contracts, `Result<'T, 'E>` error returns, zero `.NET` runtime dependencies, zero exceptions, zero `box`, zero reflection, and zero Python tooling anywhere in the repository or test harnesses.
-2. **Single Source of Truth for Primitives (`SAFRSSL-ADL-06`):** Never duplicate cryptographic algorithms inside `SafrSSL`. All primitives live in `Fidelity.Cryptography` and advance in lock-step.
+2. **Single Source of Truth for Primitives (`SAFRSSL-ADL-06`):** Never duplicate cryptographic algorithms inside `SafrSSL`. All primitives live in `Cryptography` and advance in lock-step.
 3. **Three-Tier Primitive Rubric (`SAFRSSL-ADL-00`, `SAFRSSL-ADL-10`):**
    - **Tier Green (Default):** PQ public-key (`ML-KEM`, `X25519MLKEM768`, `ML-DSA`, `SLH-DSA`, `FN-DSA`, PLANTS MTCs) plus retained strong classical symmetric/hash/MAC/KDF primitives (`BLAKE3`, `BLAKE2b/s`, `SHA-256/384/512`, `SHA-3/SHAKE/KMAC`, `AES-256/192-GCM`, `AES-256-GCM-SIV/CCM/KW`, `ChaCha20/XChaCha20-Poly1305`, `HMAC`, `CMAC`, `HKDF`, `Argon2id`, `scrypt`, `PBKDF2`, SP 800-90A/B DRBGs).
    - **Tier Amber (Explicit Opt-In + Structured Warning + Profile/Property Locks):** `AES-128-GCM` (`TLS_AES_128_GCM_SHA256`), `AES-256-XTS`/`CTR`, decrypt-only `AES-256-CBC` migration, and strictly non-signature `MD5`/`SHA-1` checksums. Never silent defaults; emit `SAFRSSL_WARN_*`; hard-blocked under `CNSA-2.0`/`PQ-STRICT` and barred from signing/PKIX/TLS APIs where inapplicable.

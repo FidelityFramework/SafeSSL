@@ -7,7 +7,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CRYPTO_CACHE="${CRYPTO_CACHE:-/home/hhh/repos/Fidelity.Cryptography/artifacts/upstream-cache}"
+CRYPTO_CACHE="${CRYPTO_CACHE:-/home/hhh/repos/Cryptography/artifacts/upstream-cache}"
 OSSL_ORACLE_EVPDATA="${OSSL_ORACLE_EVPDATA:-/home/hhh/repos/openssl-oracle/test/recipes/30-test_evp_data}"
 OSSL_BIN="${OSSL_BIN:-$(command -v openssl)}"
 REBUILD=0
@@ -602,10 +602,10 @@ jq -n \
         ],
         explicitExclusions: [
             "Non-byte-aligned NIST ACVP hash/XOF bit-length inputs, SHAKE-256 non-byte-aligned outLen (196 tests), and 12 ACVP hash/XOF LDT tests",
-            "ML-DSA/SLH-DSA preHash algorithms outside Fidelity.Cryptography native HashAlgorithm/strength matrix ({Sha256,Sha3_256,Sha3_512,Shake128,Shake256} + Sha512 for SLH-DSA; FIPS 204/205 sec.5.4 strength >= SecurityLevelBits)",
+            "ML-DSA/SLH-DSA preHash algorithms outside Cryptography native HashAlgorithm/strength matrix ({Sha256,Sha3_256,Sha3_512,Shake128,Shake256} + Sha512 for SLH-DSA; FIPS 204/205 sec.5.4 strength >= SecurityLevelBits)",
             "SLH-DSA sigGen budgeted to all 84 deterministic ext_pure + int_msg f-set vectors plus 1 deterministic ext_pure vector per s-set (90 total covering all 12 FIPS 205 sets)",
             "Tier Red ACVP/Wycheproof groups (TDES/AES-128/AES-192 CTR_DRBG, SHA-1/224 HMAC_DRBG, ECDSA P-256, Ed25519)",
-            "HMAC_DRBG SHA-384/512 (120 vectors) and SHA2-512/224, SHA2-512/256, SHA3-224/256/384/512 (360 vectors) deferred beyond Fidelity.Cryptography SHA-256 HMAC_DRBG entrypoints",
+            "HMAC_DRBG SHA-384/512 (120 vectors) and SHA2-512/224, SHA2-512/256, SHA3-224/256/384/512 (360 vectors) deferred beyond Cryptography SHA-256 HMAC_DRBG entrypoints",
             "Wycheproof ML-DSA non-empty-context and preHash cases deferred at C-ABI layer (covered at Clef layer by ACVP sigVer)",
             "Round-3 falcon1024-KAT.rsp count=82 (compressed 1281B > fixed padded 1280B FIPS 206 wire profile)"
         ]
