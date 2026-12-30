@@ -115,7 +115,7 @@ signature
 end
 module DerCodec : gradeZero =
     type DerWriter = {
-        Pos: int array
+        mutable Cursor: WireWriter
         Buf: int array
     }
 
@@ -791,20 +791,21 @@ module DerCodec : gradeZero =
         if capacity <= 0 || capacity > Asn1.maxBufferLimit then
             Error Asn1CapacityExceeded
         else
-            let pos : int array = Array.zeroCreate 1
             let buf : int array = Array.zeroCreate capacity
-            Ok { Pos = pos; Buf = buf }
+            match Asn1.wireWriterOfArray buf with
+            | Error e -> Error e
+            | Ok c -> Ok { Cursor = c; Buf = buf }
 
     let writerLength (w: DerWriter) : int =
-        if w.Pos.Length >= 1 then w.Pos.[0] else 0
+        Asn1.wireWriterPos w.Cursor
 
     let zeroizeWriterWith (wipe: int array -> unit) (w: DerWriter) : unit =
         wipe w.Buf
-        if w.Pos.Length >= 1 then w.Pos.[0] <- 0
+        w.Cursor <- Asn1.wireWriterReset w.Cursor
 
     let zeroizeWriter (w: DerWriter) : unit =
         Octets.zeroize (View.ofArray w.Buf)
-        if w.Pos.Length >= 1 then w.Pos.[0] <- 0
+        w.Cursor <- Asn1.wireWriterReset w.Cursor
 
     let encodedTagSize (tagNum: int) : int =
         if tagNum < 31 then 1
@@ -821,10 +822,8 @@ module DerCodec : gradeZero =
         else 5
 
     // Private checked tag+length header emitter (called ONLY after full total-size check).
-    let writeTagAndLengthPrivate (w: DerWriter) (tagClass: int) (constructed: bool) (tagNum: int) (valLen: int) : Result<unit, Asn1Error> =
-        if w.Pos.Length < 1 then
-            Error Asn1CapacityExceeded
-        elif tagClass < 0 || tagClass > 3 || tagNum < 0 || tagNum > Asn1.maxTagNumber then
+    let encodeTagAndLengthInto (bv: View<int>) (c0: WireWriter) (tagClass: int) (constructed: bool) (tagNum: int) (valLen: int) : Result<WireWriter, Asn1Error> =
+        if tagClass < 0 || tagClass > 3 || tagNum < 0 || tagNum > Asn1.maxTagNumber then
             Error Asn1MalformedTag
         elif valLen < 0 || valLen > Asn1.maxBufferLimit then
             Error Asn1CapacityExceeded
@@ -832,84 +831,77 @@ module DerCodec : gradeZero =
             let tSize = encodedTagSize tagNum
             let lSize = encodedLengthSize valLen
             let totalNeeded = tSize + lSize + valLen
-            let pos = w.Pos.[0]
-            if pos < 0 || totalNeeded < 0 || pos + totalNeeded > w.Buf.Length || pos + tSize + lSize > w.Buf.Length then
+            if totalNeeded < 0 || totalNeeded > Asn1.wireWriterRemaining c0 then
                 Error Asn1CapacityExceeded
             else
                 let leadPrefix = (tagClass <<< 6) ||| (if constructed then 0x20 else 0)
-                if tSize = 1 && pos < w.Buf.Length then
-                    w.Buf.[pos] <- leadPrefix ||| tagNum
-                elif tSize = 2 && pos + 1 < w.Buf.Length then
-                    w.Buf.[pos] <- leadPrefix ||| 0x1F
-                    w.Buf.[pos + 1] <- tagNum &&& 0x7F
-                elif tSize = 3 && pos + 2 < w.Buf.Length then
-                    w.Buf.[pos] <- leadPrefix ||| 0x1F
-                    w.Buf.[pos + 1] <- 0x80 ||| ((tagNum >>> 7) &&& 0x7F)
-                    w.Buf.[pos + 2] <- tagNum &&& 0x7F
-                elif tSize = 4 && pos + 3 < w.Buf.Length then
-                    w.Buf.[pos] <- leadPrefix ||| 0x1F
-                    w.Buf.[pos + 1] <- 0x80 ||| ((tagNum >>> 14) &&& 0x7F)
-                    w.Buf.[pos + 2] <- 0x80 ||| ((tagNum >>> 7) &&& 0x7F)
-                    w.Buf.[pos + 3] <- tagNum &&& 0x7F
-                elif pos + 4 < w.Buf.Length then
-                    w.Buf.[pos] <- leadPrefix ||| 0x1F
-                    w.Buf.[pos + 1] <- 0x80 ||| ((tagNum >>> 21) &&& 0x7F)
-                    w.Buf.[pos + 2] <- 0x80 ||| ((tagNum >>> 14) &&& 0x7F)
-                    w.Buf.[pos + 3] <- 0x80 ||| ((tagNum >>> 7) &&& 0x7F)
-                    w.Buf.[pos + 4] <- tagNum &&& 0x7F
-                let lOff = pos + tSize
-                if lOff < 0 || lOff + lSize > w.Buf.Length then
-                    Error Asn1CapacityExceeded
-                else
-                    if lSize = 1 && lOff < w.Buf.Length then
-                        w.Buf.[lOff] <- valLen
-                    elif lSize = 2 && lOff + 1 < w.Buf.Length then
-                        w.Buf.[lOff] <- 0x81
-                        w.Buf.[lOff + 1] <- valLen &&& 255
-                    elif lSize = 3 && lOff + 2 < w.Buf.Length then
-                        w.Buf.[lOff] <- 0x82
-                        w.Buf.[lOff + 1] <- (valLen >>> 8) &&& 255
-                        w.Buf.[lOff + 2] <- valLen &&& 255
-                    elif lSize = 4 && lOff + 3 < w.Buf.Length then
-                        w.Buf.[lOff] <- 0x83
-                        w.Buf.[lOff + 1] <- (valLen >>> 16) &&& 255
-                        w.Buf.[lOff + 2] <- (valLen >>> 8) &&& 255
-                        w.Buf.[lOff + 3] <- valLen &&& 255
-                    elif lOff + 4 < w.Buf.Length then
-                        w.Buf.[lOff] <- 0x84
-                        w.Buf.[lOff + 1] <- (valLen >>> 24) &&& 255
-                        w.Buf.[lOff + 2] <- (valLen >>> 16) &&& 255
-                        w.Buf.[lOff + 3] <- (valLen >>> 8) &&& 255
-                        w.Buf.[lOff + 4] <- valLen &&& 255
-                    w.Pos.[0] <- lOff + lSize
-                    Ok ()
+                let mutable rw : Result<WireWriter, Asn1Error> =
+                    if tSize = 1 then
+                        Asn1.wireWriterWriteU8 bv c0 (leadPrefix ||| tagNum)
+                    elif tSize = 2 then
+                        Ok c0
+                        |> Asn1.wireWriterThenU8 bv (leadPrefix ||| 0x1F)
+                        |> Asn1.wireWriterThenU8 bv (tagNum &&& 0x7F)
+                    elif tSize = 3 then
+                        Ok c0
+                        |> Asn1.wireWriterThenU8 bv (leadPrefix ||| 0x1F)
+                        |> Asn1.wireWriterThenU8 bv (0x80 ||| ((tagNum >>> 7) &&& 0x7F))
+                        |> Asn1.wireWriterThenU8 bv (tagNum &&& 0x7F)
+                    elif tSize = 4 then
+                        Ok c0
+                        |> Asn1.wireWriterThenU8 bv (leadPrefix ||| 0x1F)
+                        |> Asn1.wireWriterThenU8 bv (0x80 ||| ((tagNum >>> 14) &&& 0x7F))
+                        |> Asn1.wireWriterThenU8 bv (0x80 ||| ((tagNum >>> 7) &&& 0x7F))
+                        |> Asn1.wireWriterThenU8 bv (tagNum &&& 0x7F)
+                    else
+                        Ok c0
+                        |> Asn1.wireWriterThenU8 bv (leadPrefix ||| 0x1F)
+                        |> Asn1.wireWriterThenU8 bv (0x80 ||| ((tagNum >>> 21) &&& 0x7F))
+                        |> Asn1.wireWriterThenU8 bv (0x80 ||| ((tagNum >>> 14) &&& 0x7F))
+                        |> Asn1.wireWriterThenU8 bv (0x80 ||| ((tagNum >>> 7) &&& 0x7F))
+                        |> Asn1.wireWriterThenU8 bv (tagNum &&& 0x7F)
+                rw <-
+                    if lSize = 1 then
+                        Asn1.wireWriterThenU8 bv valLen rw
+                    elif lSize = 2 then
+                        Asn1.wireWriterThenU16BE bv ((0x81 <<< 8) ||| (valLen &&& 255)) rw
+                    elif lSize = 3 then
+                        Asn1.wireWriterThenU24BE bv ((0x82 <<< 16) ||| (valLen &&& 0xFFFF)) rw
+                    elif lSize = 4 then
+                        Asn1.wireWriterThenU32BE bv ((0x83 <<< 24) ||| (valLen &&& 0xFFFFFF)) rw
+                    else
+                        rw
+                        |> Asn1.wireWriterThenU8 bv 0x84
+                        |> Asn1.wireWriterThenU32BE bv valLen
+                rw
+
+    let writeTagAndLengthPrivate (w: DerWriter) (tagClass: int) (constructed: bool) (tagNum: int) (valLen: int) : Result<unit, Asn1Error> =
+        let bv = View.ofArray w.Buf
+        match encodeTagAndLengthInto bv w.Cursor tagClass constructed tagNum valLen with
+        | Error e -> Error e
+        | Ok c ->
+            w.Cursor <- c
+            Ok ()
 
     let writeValidatedTlvPrivate (w: DerWriter) (tagClass: int) (constructed: bool) (tagNum: int) (body: ReadOnlyView<int>) : Result<unit, Asn1Error> =
         if not (Octets.allOctetsValid body) then
             Error Asn1InvalidOctet
         else
+            let bv = View.ofArray w.Buf
             let bodyLen = View.length body
-            match writeTagAndLengthPrivate w tagClass constructed tagNum bodyLen with
+            match encodeTagAndLengthInto bv w.Cursor tagClass constructed tagNum bodyLen |> Asn1.wireWriterThenView bv body with
             | Error e -> Error e
-            | Ok () ->
-                if w.Pos.Length < 1 then
-                    Error Asn1CapacityExceeded
-                else
-                    let start = w.Pos.[0]
-                    if start < 0 || bodyLen < 0 || start > w.Buf.Length - bodyLen then
-                        Error Asn1CapacityExceeded
-                    else
-                        let mutable i = 0
-                        while i < bodyLen && start + i >= 0 && start + i < w.Buf.Length do
-                            w.Buf.[start + i] <- body.[i]
-                            i <- i + 1
-                        w.Pos.[0] <- start + bodyLen
-                        Ok ()
+            | Ok c ->
+                w.Cursor <- c
+                Ok ()
 
     let writeBoolean (w: DerWriter) (v: bool) : Result<unit, Asn1Error> =
-        let b : int array = Array.zeroCreate 1
-        b.[0] <- if v then 0xFF else 0x00
-        writeValidatedTlvPrivate w classUniversal false tagNumBoolean (View.asReadOnly (View.ofArray b))
+        let bv = View.ofArray w.Buf
+        match encodeTagAndLengthInto bv w.Cursor classUniversal false tagNumBoolean 1 |> Asn1.wireWriterThenU8 bv (if v then 0xFF else 0x00) with
+        | Error e -> Error e
+        | Ok c ->
+            w.Cursor <- c
+            Ok ()
 
     let writeNull (w: DerWriter) : Result<unit, Asn1Error> =
         writeTagAndLengthPrivate w classUniversal false tagNumNull 0
@@ -934,24 +926,15 @@ module DerCodec : gradeZero =
         elif n > 0 && unusedBits > 0 && (bytes.[n - 1] &&& ((1 <<< unusedBits) - 1)) <> 0 then
             Error Asn1NonCanonicalBitString
         else
+            let bv = View.ofArray w.Buf
             let valLen = 1 + n
-            match writeTagAndLengthPrivate w classUniversal false tagNumBitString valLen with
+            match encodeTagAndLengthInto bv w.Cursor classUniversal false tagNumBitString valLen
+                  |> Asn1.wireWriterThenU8 bv unusedBits
+                  |> Asn1.wireWriterThenView bv bytes with
             | Error e -> Error e
-            | Ok () ->
-                if w.Pos.Length < 1 then
-                    Error Asn1CapacityExceeded
-                else
-                    let start = w.Pos.[0]
-                    if start < 0 || valLen < 1 || start > w.Buf.Length - valLen then
-                        Error Asn1CapacityExceeded
-                    else
-                        w.Buf.[start] <- unusedBits
-                        let mutable i = 0
-                        while i < n && start + 1 + i >= 0 && start + 1 + i < w.Buf.Length do
-                            w.Buf.[start + 1 + i] <- bytes.[i]
-                            i <- i + 1
-                        w.Pos.[0] <- start + valLen
-                        Ok ()
+            | Ok c ->
+                w.Cursor <- c
+                Ok ()
 
     let writeOidBytes (w: DerWriter) (oidBytes: ReadOnlyView<int>) : Result<unit, Asn1Error> =
         let n = View.length oidBytes
@@ -1287,17 +1270,8 @@ module DerCodec : gradeZero =
             | Ok () -> writeValidatedTlvPrivate w classContext true tagNum bodyTlvs
 
     let copyWriterInto (w: DerWriter) (dst: View<int>) : Result<int, Asn1Error> =
-        if w.Pos.Length < 1 then
+        match Asn1.wireWriterCopyWrittenInto (View.ofArray w.Buf) w.Cursor dst with
+        | Ok n -> Ok n
+        | Error e ->
             Octets.zeroize dst
-            Error Asn1CapacityExceeded
-        else
-            let n = w.Pos.[0]
-            if n < 0 || n > w.Buf.Length || View.length dst < n then
-                Octets.zeroize dst
-                Error Asn1CapacityExceeded
-            else
-                let mutable i = 0
-                while i < n do
-                    dst.[i] <- w.Buf.[i]
-                    i <- i + 1
-                Ok n
+            Error e

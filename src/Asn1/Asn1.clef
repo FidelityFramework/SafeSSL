@@ -67,9 +67,52 @@ signature
     type StreamingFramer
     type CursorToken
     type ConstructedChildToken
+    type WireReader
+    type WireWriter
     val maxNestingDepth : int
     val maxBufferLimit : int
     val maxTagNumber : int
+    val maxWireCursorLimit : int
+    val sliceValid (bufLen: int) (off: int) (len: int) : bool
+    val sliceRoClamped (buf: ReadOnlyView<int>) (off: int) (len: int) : ReadOnlyView<int>
+    val sliceMutClamped (buf: View<int>) (off: int) (len: int) : View<int>
+    val sliceArrayRoClamped (arr: int array) (off: int) (len: int) : ReadOnlyView<int>
+    val sliceArrayMutClamped (arr: int array) (off: int) (len: int) : View<int>
+    val validateWireCursorLength (len: int) : Result<int, Asn1Error>
+    val wireReaderOf (buf: ReadOnlyView<int>) : Result<WireReader, Asn1Error>
+    val wireReaderRange (buf: ReadOnlyView<int>) (off: int) (len: int) : Result<WireReader, Asn1Error>
+    val wireReaderPos (r: WireReader) : int
+    val wireReaderLimit (r: WireReader) : int
+    val wireReaderRemaining (r: WireReader) : int
+    val wireReaderAtEnd (r: WireReader) : bool
+    val wireReaderPeekU8 (buf: ReadOnlyView<int>) (r: WireReader) : Result<int, Asn1Error>
+    val wireReaderPeekU16BE (buf: ReadOnlyView<int>) (r: WireReader) : Result<int, Asn1Error>
+    val wireReaderPeekU24BE (buf: ReadOnlyView<int>) (r: WireReader) : Result<int, Asn1Error>
+    val wireReaderPeekU32BE (buf: ReadOnlyView<int>) (r: WireReader) : Result<int, Asn1Error>
+    val wireReaderAdvance (buf: ReadOnlyView<int>) (r: WireReader) (len: int) : Result<WireReader, Asn1Error>
+    val wireReaderSubReader (buf: ReadOnlyView<int>) (r: WireReader) (len: int) : Result<WireReader, Asn1Error>
+    val wireReaderCopyInto (buf: ReadOnlyView<int>) (r: WireReader) (len: int) (dst: View<int>) : Result<WireReader, Asn1Error>
+    val wireReaderExpectEnd (r: WireReader) : Result<unit, Asn1Error>
+    val wireWriterOf (buf: View<int>) : Result<WireWriter, Asn1Error>
+    val wireWriterOfArray (buf: int array) : Result<WireWriter, Asn1Error>
+    val wireWriterPos (w: WireWriter) : int
+    val wireWriterLimit (w: WireWriter) : int
+    val wireWriterRemaining (w: WireWriter) : int
+    val wireWriterReset (w: WireWriter) : WireWriter
+    val wireWriterZeroize (buf: View<int>) (w: WireWriter) : WireWriter
+    val wireWriterWriteU8 (buf: View<int>) (w: WireWriter) (v: int) : Result<WireWriter, Asn1Error>
+    val wireWriterWriteU16BE (buf: View<int>) (w: WireWriter) (v: int) : Result<WireWriter, Asn1Error>
+    val wireWriterWriteU24BE (buf: View<int>) (w: WireWriter) (v: int) : Result<WireWriter, Asn1Error>
+    val wireWriterWriteU32BE (buf: View<int>) (w: WireWriter) (v: int) : Result<WireWriter, Asn1Error>
+    val wireWriterWriteView (buf: View<int>) (w: WireWriter) (src: ReadOnlyView<int>) : Result<WireWriter, Asn1Error>
+    val wireWriterWriteArray (buf: View<int>) (w: WireWriter) (src: int array) (off: int) (len: int) : Result<WireWriter, Asn1Error>
+    val wireWriterThenU8 (buf: View<int>) (v: int) (rw: Result<WireWriter, Asn1Error>) : Result<WireWriter, Asn1Error>
+    val wireWriterThenU16BE (buf: View<int>) (v: int) (rw: Result<WireWriter, Asn1Error>) : Result<WireWriter, Asn1Error>
+    val wireWriterThenU24BE (buf: View<int>) (v: int) (rw: Result<WireWriter, Asn1Error>) : Result<WireWriter, Asn1Error>
+    val wireWriterThenU32BE (buf: View<int>) (v: int) (rw: Result<WireWriter, Asn1Error>) : Result<WireWriter, Asn1Error>
+    val wireWriterThenView (buf: View<int>) (src: ReadOnlyView<int>) (rw: Result<WireWriter, Asn1Error>) : Result<WireWriter, Asn1Error>
+    val wireWriterThenArray (buf: View<int>) (src: int array) (off: int) (len: int) (rw: Result<WireWriter, Asn1Error>) : Result<WireWriter, Asn1Error>
+    val wireWriterCopyWrittenInto (buf: View<int>) (w: WireWriter) (dst: View<int>) : Result<int, Asn1Error>
     val initDecoder (limit: int) : Result<FlatDecoder, Asn1Error>
     val initDecoderForSlice (src: ReadOnlyView<int>) : Result<FlatDecoder, Asn1Error>
     val enterConstructedTlv (parent: FlatDecoder) (tagClass: int) (tagNum: int) : Result<FlatDecoder, Asn1Error>
@@ -948,3 +991,306 @@ module Asn1 : gradeZero =
                     dst.[i] <- framer.Buf.[i]
                     i <- i + 1
                 Ok total
+
+    // =========================================================================
+    // Stack-Resident Zero-Allocation Bounded Wire Views (SAFRSSL-ADL-17 / M7.1)
+    // =========================================================================
+
+    let emptyWireOctets : int array = Array.zeroCreate 0
+
+    let maxWireCursorLimit : int = 0x3FFFFFFF
+
+    // Packed scalar cursors: (limit <<< 30) ||| pos, 0 <= pos <= limit <= maxWireCursorLimit.
+    // Lowered as plain 64-bit integer values in registers (0 malloc, 0 __phg_box_view).
+    type WireReader = int
+    type WireWriter = int
+
+    let sliceValid (bufLen: int) (off: int) (len: int) : bool =
+        bufLen >= 0 && off >= 0 && len >= 0 && off <= bufLen && len <= bufLen - off
+
+    let sliceRoClamped (buf: ReadOnlyView<int>) (off: int) (len: int) : ReadOnlyView<int> =
+        let n = View.length buf
+        if off < 0 || len <= 0 || off > n || len > n - off then
+            View.asReadOnly (View.ofArray emptyWireOctets)
+        else
+            View.slice off (off + len - 1) buf
+
+    let sliceMutClamped (buf: View<int>) (off: int) (len: int) : View<int> =
+        let n = View.length buf
+        if off < 0 || len <= 0 || off > n || len > n - off then
+            View.ofArray emptyWireOctets
+        else
+            View.slice off (off + len - 1) buf
+
+    let sliceArrayRoClamped (arr: int array) (off: int) (len: int) : ReadOnlyView<int> =
+        let n = arr.Length
+        if off < 0 || len <= 0 || off > n || len > n - off then
+            View.asReadOnly (View.ofArray emptyWireOctets)
+        else
+            View.slice off (off + len - 1) (View.asReadOnly (View.ofArray arr))
+
+    let sliceArrayMutClamped (arr: int array) (off: int) (len: int) : View<int> =
+        let n = arr.Length
+        if off < 0 || len <= 0 || off > n || len > n - off then
+            View.ofArray emptyWireOctets
+        else
+            View.slice off (off + len - 1) (View.ofArray arr)
+
+    let validateWireCursorLength (len: int) : Result<int, Asn1Error> =
+        if len < 0 || len > maxWireCursorLimit then
+            Error Asn1CapacityExceeded
+        else
+            Ok len
+
+    let wireReaderOf (buf: ReadOnlyView<int>) : Result<WireReader, Asn1Error> =
+        match validateWireCursorLength (View.length buf) with
+        | Error e -> Error e
+        | Ok n -> Ok (n <<< 30)
+
+    let wireReaderRange (buf: ReadOnlyView<int>) (off: int) (len: int) : Result<WireReader, Asn1Error> =
+        let n = View.length buf
+        if off < 0 || len < 0 || off > n || len > n - off || off + len > maxWireCursorLimit then
+            Error Asn1CapacityExceeded
+        else
+            Ok (((off + len) <<< 30) ||| off)
+
+    let wireReaderPos (r: WireReader) : int = r &&& maxWireCursorLimit
+    let wireReaderLimit (r: WireReader) : int = (r >>> 30) &&& maxWireCursorLimit
+
+    let wireReaderRemaining (r: WireReader) : int =
+        let p = r &&& maxWireCursorLimit
+        let lim = (r >>> 30) &&& maxWireCursorLimit
+        if r < 0 || p < 0 || lim < p || lim > maxWireCursorLimit then 0 else lim - p
+
+    let wireReaderAtEnd (r: WireReader) : bool =
+        let p = r &&& maxWireCursorLimit
+        let lim = (r >>> 30) &&& maxWireCursorLimit
+        r >= 0 && p >= 0 && lim <= maxWireCursorLimit && p = lim
+
+    let wireReaderPeekU8 (buf: ReadOnlyView<int>) (r: WireReader) : Result<int, Asn1Error> =
+        let n = View.length buf
+        let p = r &&& maxWireCursorLimit
+        let lim = (r >>> 30) &&& maxWireCursorLimit
+        if r < 0 || p < 0 || lim < p || lim > n || lim > maxWireCursorLimit || 1 > lim - p then
+            Error Asn1TruncatedInput
+        else
+            Ok (buf.[p] &&& 255)
+
+    let wireReaderPeekU16BE (buf: ReadOnlyView<int>) (r: WireReader) : Result<int, Asn1Error> =
+        let n = View.length buf
+        let p = r &&& maxWireCursorLimit
+        let lim = (r >>> 30) &&& maxWireCursorLimit
+        if r < 0 || p < 0 || lim < p || lim > n || lim > maxWireCursorLimit || 2 > lim - p then
+            Error Asn1TruncatedInput
+        else
+            Ok (((buf.[p] &&& 255) <<< 8) ||| (buf.[p + 1] &&& 255))
+
+    let wireReaderPeekU24BE (buf: ReadOnlyView<int>) (r: WireReader) : Result<int, Asn1Error> =
+        let n = View.length buf
+        let p = r &&& maxWireCursorLimit
+        let lim = (r >>> 30) &&& maxWireCursorLimit
+        if r < 0 || p < 0 || lim < p || lim > n || lim > maxWireCursorLimit || 3 > lim - p then
+            Error Asn1TruncatedInput
+        else
+            Ok (((buf.[p] &&& 255) <<< 16) ||| ((buf.[p + 1] &&& 255) <<< 8) ||| (buf.[p + 2] &&& 255))
+
+    let wireReaderPeekU32BE (buf: ReadOnlyView<int>) (r: WireReader) : Result<int, Asn1Error> =
+        let n = View.length buf
+        let p = r &&& maxWireCursorLimit
+        let lim = (r >>> 30) &&& maxWireCursorLimit
+        if r < 0 || p < 0 || lim < p || lim > n || lim > maxWireCursorLimit || 4 > lim - p then
+            Error Asn1TruncatedInput
+        else
+            Ok (
+                ((buf.[p] &&& 255) <<< 24)
+                ||| ((buf.[p + 1] &&& 255) <<< 16)
+                ||| ((buf.[p + 2] &&& 255) <<< 8)
+                ||| (buf.[p + 3] &&& 255))
+
+    let wireReaderAdvance (buf: ReadOnlyView<int>) (r: WireReader) (len: int) : Result<WireReader, Asn1Error> =
+        let n = View.length buf
+        let p = r &&& maxWireCursorLimit
+        let lim = (r >>> 30) &&& maxWireCursorLimit
+        if r < 0 || len < 0 || p < 0 || lim < p || lim > n || lim > maxWireCursorLimit || len > lim - p then
+            Error Asn1TruncatedInput
+        else
+            Ok ((lim <<< 30) ||| (p + len))
+
+    let wireReaderSubReader (buf: ReadOnlyView<int>) (r: WireReader) (len: int) : Result<WireReader, Asn1Error> =
+        let n = View.length buf
+        let p = r &&& maxWireCursorLimit
+        let lim = (r >>> 30) &&& maxWireCursorLimit
+        if r < 0 || len < 0 || p < 0 || lim < p || lim > n || lim > maxWireCursorLimit || len > lim - p then
+            Error Asn1TruncatedInput
+        else
+            Ok (((p + len) <<< 30) ||| p)
+
+    let wireReaderCopyInto (buf: ReadOnlyView<int>) (r: WireReader) (len: int) (dst: View<int>) : Result<WireReader, Asn1Error> =
+        let n = View.length buf
+        let p = r &&& maxWireCursorLimit
+        let lim = (r >>> 30) &&& maxWireCursorLimit
+        let dn = View.length dst
+        if r < 0 || len < 0 || p < 0 || lim < p || lim > n || lim > maxWireCursorLimit || len > lim - p then
+            Error Asn1TruncatedInput
+        elif len > dn then
+            Error Asn1CapacityExceeded
+        else
+            let mutable i = 0
+            while i < len do
+                dst.[i] <- buf.[p + i] &&& 255
+                i <- i + 1
+            Ok ((lim <<< 30) ||| (p + len))
+
+    let wireReaderExpectEnd (r: WireReader) : Result<unit, Asn1Error> =
+        let p = r &&& maxWireCursorLimit
+        let lim = (r >>> 30) &&& maxWireCursorLimit
+        if r < 0 || p < 0 || lim < p || lim > maxWireCursorLimit then
+            Error Asn1TruncatedInput
+        elif p < lim then
+            Error Asn1TrailingGarbage
+        else
+            Ok ()
+
+    let wireWriterOf (buf: View<int>) : Result<WireWriter, Asn1Error> =
+        match validateWireCursorLength (View.length buf) with
+        | Error e -> Error e
+        | Ok n -> Ok (n <<< 30)
+
+    let wireWriterOfArray (buf: int array) : Result<WireWriter, Asn1Error> =
+        match validateWireCursorLength buf.Length with
+        | Error e -> Error e
+        | Ok n -> Ok (n <<< 30)
+
+    let wireWriterPos (w: WireWriter) : int = w &&& maxWireCursorLimit
+    let wireWriterLimit (w: WireWriter) : int = (w >>> 30) &&& maxWireCursorLimit
+
+    let wireWriterRemaining (w: WireWriter) : int =
+        let p = w &&& maxWireCursorLimit
+        let lim = (w >>> 30) &&& maxWireCursorLimit
+        if w < 0 || p < 0 || lim < p || lim > maxWireCursorLimit then 0 else lim - p
+
+    let wireWriterReset (w: WireWriter) : WireWriter =
+        let lim = (w >>> 30) &&& maxWireCursorLimit
+        if w < 0 || lim > maxWireCursorLimit then 0 else lim <<< 30
+
+    let wireWriterZeroize (buf: View<int>) (w: WireWriter) : WireWriter =
+        Octets.zeroize buf
+        wireWriterReset w
+
+    let wireWriterWriteU8 (buf: View<int>) (w: WireWriter) (v: int) : Result<WireWriter, Asn1Error> =
+        let n = View.length buf
+        let p = w &&& maxWireCursorLimit
+        let lim = (w >>> 30) &&& maxWireCursorLimit
+        if w < 0 || p < 0 || lim < p || lim > n || lim > maxWireCursorLimit || 1 > lim - p then
+            Error Asn1CapacityExceeded
+        else
+            buf.[p] <- v &&& 255
+            Ok ((lim <<< 30) ||| (p + 1))
+
+    let wireWriterWriteU16BE (buf: View<int>) (w: WireWriter) (v: int) : Result<WireWriter, Asn1Error> =
+        let n = View.length buf
+        let p = w &&& maxWireCursorLimit
+        let lim = (w >>> 30) &&& maxWireCursorLimit
+        if w < 0 || p < 0 || lim < p || lim > n || lim > maxWireCursorLimit || 2 > lim - p then
+            Error Asn1CapacityExceeded
+        else
+            buf.[p] <- (v >>> 8) &&& 255
+            buf.[p + 1] <- v &&& 255
+            Ok ((lim <<< 30) ||| (p + 2))
+
+    let wireWriterWriteU24BE (buf: View<int>) (w: WireWriter) (v: int) : Result<WireWriter, Asn1Error> =
+        let n = View.length buf
+        let p = w &&& maxWireCursorLimit
+        let lim = (w >>> 30) &&& maxWireCursorLimit
+        if w < 0 || p < 0 || lim < p || lim > n || lim > maxWireCursorLimit || 3 > lim - p then
+            Error Asn1CapacityExceeded
+        else
+            buf.[p] <- (v >>> 16) &&& 255
+            buf.[p + 1] <- (v >>> 8) &&& 255
+            buf.[p + 2] <- v &&& 255
+            Ok ((lim <<< 30) ||| (p + 3))
+
+    let wireWriterWriteU32BE (buf: View<int>) (w: WireWriter) (v: int) : Result<WireWriter, Asn1Error> =
+        let n = View.length buf
+        let p = w &&& maxWireCursorLimit
+        let lim = (w >>> 30) &&& maxWireCursorLimit
+        if w < 0 || p < 0 || lim < p || lim > n || lim > maxWireCursorLimit || 4 > lim - p then
+            Error Asn1CapacityExceeded
+        else
+            buf.[p] <- (v >>> 24) &&& 255
+            buf.[p + 1] <- (v >>> 16) &&& 255
+            buf.[p + 2] <- (v >>> 8) &&& 255
+            buf.[p + 3] <- v &&& 255
+            Ok ((lim <<< 30) ||| (p + 4))
+
+    let wireWriterWriteView (buf: View<int>) (w: WireWriter) (src: ReadOnlyView<int>) : Result<WireWriter, Asn1Error> =
+        let n = View.length buf
+        let p = w &&& maxWireCursorLimit
+        let lim = (w >>> 30) &&& maxWireCursorLimit
+        let slen = View.length src
+        if w < 0 || slen < 0 || p < 0 || lim < p || lim > n || lim > maxWireCursorLimit || slen > lim - p then
+            Error Asn1CapacityExceeded
+        else
+            let mutable i = 0
+            while i < slen do
+                buf.[p + i] <- src.[i] &&& 255
+                i <- i + 1
+            Ok ((lim <<< 30) ||| (p + slen))
+
+    let wireWriterWriteArray (buf: View<int>) (w: WireWriter) (src: int array) (off: int) (len: int) : Result<WireWriter, Asn1Error> =
+        let n = View.length buf
+        let p = w &&& maxWireCursorLimit
+        let lim = (w >>> 30) &&& maxWireCursorLimit
+        let sn = src.Length
+        if w < 0 || off < 0 || len < 0 || off > sn || len > sn - off || p < 0 || lim < p || lim > n || lim > maxWireCursorLimit || len > lim - p then
+            Error Asn1CapacityExceeded
+        else
+            let mutable i = 0
+            while i < len do
+                buf.[p + i] <- src.[off + i] &&& 255
+                i <- i + 1
+            Ok ((lim <<< 30) ||| (p + len))
+
+    let wireWriterThenU8 (buf: View<int>) (v: int) (rw: Result<WireWriter, Asn1Error>) : Result<WireWriter, Asn1Error> =
+        match rw with
+        | Error e -> Error e
+        | Ok w -> wireWriterWriteU8 buf w v
+
+    let wireWriterThenU16BE (buf: View<int>) (v: int) (rw: Result<WireWriter, Asn1Error>) : Result<WireWriter, Asn1Error> =
+        match rw with
+        | Error e -> Error e
+        | Ok w -> wireWriterWriteU16BE buf w v
+
+    let wireWriterThenU24BE (buf: View<int>) (v: int) (rw: Result<WireWriter, Asn1Error>) : Result<WireWriter, Asn1Error> =
+        match rw with
+        | Error e -> Error e
+        | Ok w -> wireWriterWriteU24BE buf w v
+
+    let wireWriterThenU32BE (buf: View<int>) (v: int) (rw: Result<WireWriter, Asn1Error>) : Result<WireWriter, Asn1Error> =
+        match rw with
+        | Error e -> Error e
+        | Ok w -> wireWriterWriteU32BE buf w v
+
+    let wireWriterThenView (buf: View<int>) (src: ReadOnlyView<int>) (rw: Result<WireWriter, Asn1Error>) : Result<WireWriter, Asn1Error> =
+        match rw with
+        | Error e -> Error e
+        | Ok w -> wireWriterWriteView buf w src
+
+    let wireWriterThenArray (buf: View<int>) (src: int array) (off: int) (len: int) (rw: Result<WireWriter, Asn1Error>) : Result<WireWriter, Asn1Error> =
+        match rw with
+        | Error e -> Error e
+        | Ok w -> wireWriterWriteArray buf w src off len
+
+    let wireWriterCopyWrittenInto (buf: View<int>) (w: WireWriter) (dst: View<int>) : Result<int, Asn1Error> =
+        let n = View.length buf
+        let p = w &&& maxWireCursorLimit
+        let lim = (w >>> 30) &&& maxWireCursorLimit
+        let dn = View.length dst
+        if w < 0 || p < 0 || lim < p || lim > n || lim > maxWireCursorLimit || p > dn then
+            Error Asn1CapacityExceeded
+        else
+            let mutable i = 0
+            while i < p do
+                dst.[i] <- buf.[i] &&& 255
+                i <- i + 1
+            Ok p

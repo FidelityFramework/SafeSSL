@@ -29,6 +29,7 @@ open Fidelity.Cryptography.Signature.SlhDsa
 open Fidelity.Cryptography.Signature.FnDsaFixedPoint
 open SafrSSL.Policy.Policy
 open SafrSSL.Symmetric.Symmetric
+open SafrSSL.Asn1.Asn1
 open SafrSSL.Pkix.Pkix
 open SafrSSL.Pkix.PkixOids
 open SafrSSL.Pkix.X509Verify
@@ -771,10 +772,10 @@ module HandshakeCodec : gradeZero =
             Octets.constantTimeEqual random32 (View.asReadOnly (View.ofArray hrrMagicRandom))
 
     let hasDowngradeSentinel (random32: ReadOnlyView<int>) : bool =
-        if View.length random32 <> 32 then
+        if View.length random32 <> 32 || not (Asn1.sliceValid 32 24 7) then
             false
         else
-            let tail7 = View.slice 24 30 random32
+            let tail7 = Asn1.sliceRoClamped random32 24 7
             let lastByte = random32.[31] &&& 255
             Octets.constantTimeEqual tail7 (View.asReadOnly (View.ofArray downgradePrefix))
             && (lastByte = 1 || lastByte = 0)
@@ -1476,20 +1477,33 @@ module HandshakeCodec : gradeZero =
         elif not (Octets.allOctetsValid msg) then
             Error HsInvalidOctet
         else
-            let wireType = msg.[0] &&& 255
-            let bodyLen = readU24BE msg 1
-            if 4 + bodyLen <> total then
-                Error HsDecodeError
-            else
-                match parseMsgType wireType with
-                | None -> Error HsUnexpectedMessageType
-                | Some mt ->
-                    Ok {
-                        MsgType = mt
-                        WireTypeCode = wireType
-                        BodyOffset = 4
-                        BodyLength = bodyLen
-                    }
+            match Asn1.wireReaderOf msg with
+            | Error _ -> Error HsDecodeError
+            | Ok wr0 ->
+                match Asn1.wireReaderPeekU8 msg wr0 with
+                | Error _ -> Error HsDecodeError
+                | Ok wireType ->
+                    match Asn1.wireReaderAdvance msg wr0 1 with
+                    | Error _ -> Error HsDecodeError
+                    | Ok wr1 ->
+                        match Asn1.wireReaderPeekU24BE msg wr1 with
+                        | Error _ -> Error HsDecodeError
+                        | Ok bodyLen ->
+                            match Asn1.wireReaderAdvance msg wr1 3 with
+                            | Error _ -> Error HsDecodeError
+                            | Ok wr2 ->
+                                if 4 + bodyLen <> total then
+                                    Error HsDecodeError
+                                else
+                                    match parseMsgType wireType with
+                                    | None -> Error HsUnexpectedMessageType
+                                    | Some mt ->
+                                        Ok {
+                                            MsgType = mt
+                                            WireTypeCode = wireType
+                                            BodyOffset = Asn1.wireReaderPos wr2
+                                            BodyLength = bodyLen
+                                        }
 
     let seenContains (arr: int array) (count: int) (code: int) : bool =
         let mutable found = false
@@ -1644,139 +1658,127 @@ module HandshakeCodec : gradeZero =
                             Octets.zeroize outMsg
                             Error HsBufferTooSmall
                         else
-                            if View.length outMsg >= 1 then outMsg.[0] <- HS_CLIENT_HELLO
-                            writeU24BE outMsg 1 bodyLen
-                            let mutable pos = 4
-                            writeU16BE outMsg pos TLS_LEGACY_VERSION
-                            pos <- pos + 2
-                            copyViewInto p.Random32 outMsg pos
-                            pos <- pos + 32
-                            if pos >= 0 && pos < View.length outMsg then outMsg.[pos] <- sidLen
-                            pos <- pos + 1
-                            copyViewInto p.SessionId outMsg pos
-                            pos <- pos + sidLen
-                            writeU16BE outMsg pos (csCount * 2)
-                            pos <- pos + 2
+                            let mutable rw : Result<Asn1.WireWriter, Asn1Error> =
+                                Asn1.wireWriterOf outMsg
+                                |> Asn1.wireWriterThenU8 outMsg HS_CLIENT_HELLO
+                                |> Asn1.wireWriterThenU24BE outMsg bodyLen
+                                |> Asn1.wireWriterThenU16BE outMsg TLS_LEGACY_VERSION
+                                |> Asn1.wireWriterThenView outMsg p.Random32
+                                |> Asn1.wireWriterThenU8 outMsg sidLen
+                                |> Asn1.wireWriterThenView outMsg p.SessionId
+                                |> Asn1.wireWriterThenU16BE outMsg (csCount * 2)
                             let mutable i = 0
                             while i < csCount && i < p.CipherSuites.Length do
-                                writeU16BE outMsg pos p.CipherSuites.[i]
-                                pos <- pos + 2
+                                rw <- Asn1.wireWriterThenU16BE outMsg p.CipherSuites.[i] rw
                                 i <- i + 1
-                            // legacy_compression_methods = [0x00]
-                            if pos >= 0 && pos + 1 < View.length outMsg then
-                                outMsg.[pos] <- 1
-                                outMsg.[pos + 1] <- 0
-                            pos <- pos + 2
-                            // extensions
-                            writeU16BE outMsg pos extTotalLen
-                            pos <- pos + 2
-                            // 1. supported_versions = [0x0304]
-                            writeU16BE outMsg pos EXT_SUPPORTED_VERSIONS
-                            writeU16BE outMsg (pos + 2) 3
-                            if pos + 4 >= 0 && pos + 4 < View.length outMsg then outMsg.[pos + 4] <- 2
-                            writeU16BE outMsg (pos + 5) TLS_VERSION_13
-                            pos <- pos + 7
-                            // 2. supported_groups
-                            writeU16BE outMsg pos EXT_SUPPORTED_GROUPS
-                            writeU16BE outMsg (pos + 2) (2 + grpCount * 2)
-                            writeU16BE outMsg (pos + 4) (grpCount * 2)
-                            pos <- pos + 6
+                            // legacy_compression_methods = [0x00], extensions length, supported_versions = [0x0304]
+                            rw <-
+                                rw
+                                |> Asn1.wireWriterThenU16BE outMsg 0x0100
+                                |> Asn1.wireWriterThenU16BE outMsg extTotalLen
+                                |> Asn1.wireWriterThenU16BE outMsg EXT_SUPPORTED_VERSIONS
+                                |> Asn1.wireWriterThenU16BE outMsg 3
+                                |> Asn1.wireWriterThenU8 outMsg 2
+                                |> Asn1.wireWriterThenU16BE outMsg TLS_VERSION_13
+                                |> Asn1.wireWriterThenU16BE outMsg EXT_SUPPORTED_GROUPS
+                                |> Asn1.wireWriterThenU16BE outMsg (2 + grpCount * 2)
+                                |> Asn1.wireWriterThenU16BE outMsg (grpCount * 2)
                             i <- 0
                             while i < grpCount do
-                                writeU16BE outMsg pos p.SupportedGroups.[i]
-                                pos <- pos + 2
+                                rw <- Asn1.wireWriterThenU16BE outMsg p.SupportedGroups.[i] rw
                                 i <- i + 1
-                            // 3. signature_algorithms
-                            writeU16BE outMsg pos EXT_SIGNATURE_ALGORITHMS
-                            writeU16BE outMsg (pos + 2) (2 + sigCount * 2)
-                            writeU16BE outMsg (pos + 4) (sigCount * 2)
-                            pos <- pos + 6
+                            // signature_algorithms
+                            rw <-
+                                rw
+                                |> Asn1.wireWriterThenU16BE outMsg EXT_SIGNATURE_ALGORITHMS
+                                |> Asn1.wireWriterThenU16BE outMsg (2 + sigCount * 2)
+                                |> Asn1.wireWriterThenU16BE outMsg (sigCount * 2)
                             i <- 0
                             while i < sigCount do
-                                writeU16BE outMsg pos p.SignatureAlgorithms.[i]
-                                pos <- pos + 2
+                                rw <- Asn1.wireWriterThenU16BE outMsg p.SignatureAlgorithms.[i] rw
                                 i <- i + 1
-                            // 4. key_share
-                            writeU16BE outMsg pos EXT_KEY_SHARE
-                            writeU16BE outMsg (pos + 2) (2 + 4 + ksLen)
-                            writeU16BE outMsg (pos + 4) (4 + ksLen)
-                            writeU16BE outMsg (pos + 6) p.KeyShareGroup
-                            writeU16BE outMsg (pos + 8) ksLen
-                            pos <- pos + 10
-                            copyViewInto p.KeySharePayload outMsg pos
-                            pos <- pos + ksLen
-                            // 5. optional server_name (SNI)
+                            // key_share
+                            rw <-
+                                rw
+                                |> Asn1.wireWriterThenU16BE outMsg EXT_KEY_SHARE
+                                |> Asn1.wireWriterThenU16BE outMsg (2 + 4 + ksLen)
+                                |> Asn1.wireWriterThenU16BE outMsg (4 + ksLen)
+                                |> Asn1.wireWriterThenU16BE outMsg p.KeyShareGroup
+                                |> Asn1.wireWriterThenU16BE outMsg ksLen
+                                |> Asn1.wireWriterThenView outMsg p.KeySharePayload
+                            // optional server_name (SNI)
                             if sniLen > 0 then
-                                writeU16BE outMsg pos EXT_SERVER_NAME
-                                writeU16BE outMsg (pos + 2) (2 + 3 + sniLen)
-                                writeU16BE outMsg (pos + 4) (3 + sniLen)
-                                if pos + 6 >= 0 && pos + 6 < View.length outMsg then outMsg.[pos + 6] <- 0
-                                writeU16BE outMsg (pos + 7) sniLen
-                                pos <- pos + 9
-                                copyViewInto p.SniHost outMsg pos
-                                pos <- pos + sniLen
-                            // 6. optional ALPN (multi-entry wire list if supplied, else single AlpnProtocol)
+                                rw <-
+                                    rw
+                                    |> Asn1.wireWriterThenU16BE outMsg EXT_SERVER_NAME
+                                    |> Asn1.wireWriterThenU16BE outMsg (2 + 3 + sniLen)
+                                    |> Asn1.wireWriterThenU16BE outMsg (3 + sniLen)
+                                    |> Asn1.wireWriterThenU8 outMsg 0
+                                    |> Asn1.wireWriterThenU16BE outMsg sniLen
+                                    |> Asn1.wireWriterThenView outMsg p.SniHost
+                            // optional ALPN (multi-entry wire list if supplied, else single AlpnProtocol)
                             if alpnWireLen > 0 then
-                                writeU16BE outMsg pos EXT_ALPN
-                                writeU16BE outMsg (pos + 2) (2 + alpnWireLen)
-                                writeU16BE outMsg (pos + 4) alpnWireLen
-                                pos <- pos + 6
-                                copyViewInto alpnWireList outMsg pos
-                                pos <- pos + alpnWireLen
+                                rw <-
+                                    rw
+                                    |> Asn1.wireWriterThenU16BE outMsg EXT_ALPN
+                                    |> Asn1.wireWriterThenU16BE outMsg (2 + alpnWireLen)
+                                    |> Asn1.wireWriterThenU16BE outMsg alpnWireLen
+                                    |> Asn1.wireWriterThenView outMsg alpnWireList
                             elif alpnLen > 0 then
-                                writeU16BE outMsg pos EXT_ALPN
-                                writeU16BE outMsg (pos + 2) (2 + 1 + alpnLen)
-                                writeU16BE outMsg (pos + 4) (1 + alpnLen)
-                                if pos + 6 >= 0 && pos + 6 < View.length outMsg then outMsg.[pos + 6] <- alpnLen
-                                pos <- pos + 7
-                                copyViewInto p.AlpnProtocol outMsg pos
-                                pos <- pos + alpnLen
-                            // 6b. optional HRR cookie echo (RFC 8446 §4.2.2)
+                                rw <-
+                                    rw
+                                    |> Asn1.wireWriterThenU16BE outMsg EXT_ALPN
+                                    |> Asn1.wireWriterThenU16BE outMsg (2 + 1 + alpnLen)
+                                    |> Asn1.wireWriterThenU16BE outMsg (1 + alpnLen)
+                                    |> Asn1.wireWriterThenU8 outMsg alpnLen
+                                    |> Asn1.wireWriterThenView outMsg p.AlpnProtocol
+                            // optional HRR cookie echo (RFC 8446 §4.2.2)
                             if cookieLen > 0 then
-                                writeU16BE outMsg pos EXT_COOKIE
-                                writeU16BE outMsg (pos + 2) (2 + cookieLen)
-                                writeU16BE outMsg (pos + 4) cookieLen
-                                pos <- pos + 6
-                                copyViewInto p.Cookie outMsg pos
-                                pos <- pos + cookieLen
-                            // 6c. optional RFC 9001 §8.2 quic_transport_parameters (0x0039)
+                                rw <-
+                                    rw
+                                    |> Asn1.wireWriterThenU16BE outMsg EXT_COOKIE
+                                    |> Asn1.wireWriterThenU16BE outMsg (2 + cookieLen)
+                                    |> Asn1.wireWriterThenU16BE outMsg cookieLen
+                                    |> Asn1.wireWriterThenView outMsg p.Cookie
+                            // optional RFC 9001 §8.2 quic_transport_parameters (0x0039)
                             if quicTpLen > 0 then
-                                writeU16BE outMsg pos EXT_QUIC_TRANSPORT_PARAMETERS
-                                writeU16BE outMsg (pos + 2) quicTpLen
-                                pos <- pos + 4
-                                copyViewInto p.QuicTransportParams outMsg pos
-                                pos <- pos + quicTpLen
-                            // 7. optional psk_key_exchange_modes = [psk_dhe_ke (1)]
+                                rw <-
+                                    rw
+                                    |> Asn1.wireWriterThenU16BE outMsg EXT_QUIC_TRANSPORT_PARAMETERS
+                                    |> Asn1.wireWriterThenU16BE outMsg quicTpLen
+                                    |> Asn1.wireWriterThenView outMsg p.QuicTransportParams
+                            // optional psk_key_exchange_modes = [psk_dhe_ke (1)]
                             if p.IncludePskDheKe || pskIdLen > 0 then
-                                writeU16BE outMsg pos EXT_PSK_KEY_EXCHANGE_MODES
-                                writeU16BE outMsg (pos + 2) 2
-                                if pos + 4 >= 0 && pos + 5 < View.length outMsg then
-                                    outMsg.[pos + 4] <- 1
-                                    outMsg.[pos + 5] <- 1
-                                pos <- pos + 6
-                            // 8. optional pre_shared_key (MUST be LAST extension per RFC 8446 §4.2.11)
+                                rw <-
+                                    rw
+                                    |> Asn1.wireWriterThenU16BE outMsg EXT_PSK_KEY_EXCHANGE_MODES
+                                    |> Asn1.wireWriterThenU16BE outMsg 2
+                                    |> Asn1.wireWriterThenU16BE outMsg 0x0101
+                            // optional pre_shared_key (MUST be LAST extension per RFC 8446 §4.2.11)
                             if pskIdLen > 0 then
                                 let idsLen = 2 + pskIdLen + 4
                                 let bindersLen = 1 + pskBindLen
-                                writeU16BE outMsg pos EXT_PRE_SHARED_KEY
-                                writeU16BE outMsg (pos + 2) (2 + idsLen + 2 + bindersLen)
-                                writeU16BE outMsg (pos + 4) idsLen
-                                writeU16BE outMsg (pos + 6) pskIdLen
-                                pos <- pos + 8
-                                copyViewInto p.PskIdentity outMsg pos
-                                pos <- pos + pskIdLen
-                                writeU32BE outMsg pos p.PskObfuscatedAge
-                                pos <- pos + 4
-                                writeU16BE outMsg pos bindersLen
-                                if pos + 2 >= 0 && pos + 2 < View.length outMsg then outMsg.[pos + 2] <- pskBindLen
-                                pos <- pos + 3
-                                copyViewInto p.PskBinder outMsg pos
-                                pos <- pos + pskBindLen
-                            Ok {
-                                BytesWritten = pos
-                                Admission = aggAdm
-                                WarningTag = Symmetric.warningCodeString aggAdm.Warning
-                            }
+                                rw <-
+                                    rw
+                                    |> Asn1.wireWriterThenU16BE outMsg EXT_PRE_SHARED_KEY
+                                    |> Asn1.wireWriterThenU16BE outMsg (2 + idsLen + 2 + bindersLen)
+                                    |> Asn1.wireWriterThenU16BE outMsg idsLen
+                                    |> Asn1.wireWriterThenU16BE outMsg pskIdLen
+                                    |> Asn1.wireWriterThenView outMsg p.PskIdentity
+                                    |> Asn1.wireWriterThenU32BE outMsg p.PskObfuscatedAge
+                                    |> Asn1.wireWriterThenU16BE outMsg bindersLen
+                                    |> Asn1.wireWriterThenU8 outMsg pskBindLen
+                                    |> Asn1.wireWriterThenView outMsg p.PskBinder
+                            match rw with
+                            | Ok ww ->
+                                Ok {
+                                    BytesWritten = Asn1.wireWriterPos ww
+                                    Admission = aggAdm
+                                    WarningTag = Symmetric.warningCodeString aggAdm.Warning
+                                }
+                            | Error _ ->
+                                Octets.zeroize outMsg
+                                Error HsBufferTooSmall
 
     let encodeClientHelloInto
         (opts: PolicyOptions)
@@ -2411,48 +2413,43 @@ module HandshakeCodec : gradeZero =
                         Octets.zeroize outMsg
                         Error HsBufferTooSmall
                     else
-                        outMsg.[0] <- HS_SERVER_HELLO
-                        writeU24BE outMsg 1 bodyLen
-                        let mutable pos = 4
-                        writeU16BE outMsg pos TLS_LEGACY_VERSION
-                        pos <- pos + 2
-                        copyViewInto random32 outMsg pos
-                        pos <- pos + 32
-                        if pos >= 0 && pos < View.length outMsg then outMsg.[pos] <- sidLen
-                        pos <- pos + 1
-                        copyViewInto sessionIdEcho outMsg pos
-                        pos <- pos + sidLen
-                        writeU16BE outMsg pos suiteCode
-                        pos <- pos + 2
-                        if pos >= 0 && pos < View.length outMsg then outMsg.[pos] <- 0
-                        pos <- pos + 1
-                        writeU16BE outMsg pos extTotalLen
-                        pos <- pos + 2
-                        // supported_versions = 0x0304
-                        writeU16BE outMsg pos EXT_SUPPORTED_VERSIONS
-                        writeU16BE outMsg (pos + 2) 2
-                        writeU16BE outMsg (pos + 4) TLS_VERSION_13
-                        pos <- pos + 6
-                        // key_share = group || u16 len || serverKeyShare
-                        writeU16BE outMsg pos EXT_KEY_SHARE
-                        writeU16BE outMsg (pos + 2) (4 + ksLen)
-                        writeU16BE outMsg (pos + 4) groupCode
-                        writeU16BE outMsg (pos + 6) ksLen
-                        pos <- pos + 8
-                        copyViewInto serverKeyShare outMsg pos
-                        pos <- pos + ksLen
+                        let mutable rw : Result<Asn1.WireWriter, Asn1Error> =
+                            Asn1.wireWriterOf outMsg
+                            |> Asn1.wireWriterThenU8 outMsg HS_SERVER_HELLO
+                            |> Asn1.wireWriterThenU24BE outMsg bodyLen
+                            |> Asn1.wireWriterThenU16BE outMsg TLS_LEGACY_VERSION
+                            |> Asn1.wireWriterThenView outMsg random32
+                            |> Asn1.wireWriterThenU8 outMsg sidLen
+                            |> Asn1.wireWriterThenView outMsg sessionIdEcho
+                            |> Asn1.wireWriterThenU16BE outMsg suiteCode
+                            |> Asn1.wireWriterThenU8 outMsg 0
+                            |> Asn1.wireWriterThenU16BE outMsg extTotalLen
+                            |> Asn1.wireWriterThenU16BE outMsg EXT_SUPPORTED_VERSIONS
+                            |> Asn1.wireWriterThenU16BE outMsg 2
+                            |> Asn1.wireWriterThenU16BE outMsg TLS_VERSION_13
+                            |> Asn1.wireWriterThenU16BE outMsg EXT_KEY_SHARE
+                            |> Asn1.wireWriterThenU16BE outMsg (4 + ksLen)
+                            |> Asn1.wireWriterThenU16BE outMsg groupCode
+                            |> Asn1.wireWriterThenU16BE outMsg ksLen
+                            |> Asn1.wireWriterThenView outMsg serverKeyShare
                         match selectedPskIdentityOpt with
                         | Some selId ->
-                            writeU16BE outMsg pos EXT_PRE_SHARED_KEY
-                            writeU16BE outMsg (pos + 2) 2
-                            writeU16BE outMsg (pos + 4) selId
-                            pos <- pos + 6
+                            rw <-
+                                rw
+                                |> Asn1.wireWriterThenU16BE outMsg EXT_PRE_SHARED_KEY
+                                |> Asn1.wireWriterThenU16BE outMsg 2
+                                |> Asn1.wireWriterThenU16BE outMsg selId
                         | None -> ()
-                        Ok {
-                            BytesWritten = pos
-                            Admission = suiteAdm
-                            WarningTag = Symmetric.warningCodeString suiteAdm.Warning
-                        }
+                        match rw with
+                        | Ok ww ->
+                            Ok {
+                                BytesWritten = Asn1.wireWriterPos ww
+                                Admission = suiteAdm
+                                WarningTag = Symmetric.warningCodeString suiteAdm.Warning
+                            }
+                        | Error _ ->
+                            Octets.zeroize outMsg
+                            Error HsBufferTooSmall
 
     let encodeHelloRetryRequestInto
         (opts: PolicyOptions)
@@ -2496,44 +2493,43 @@ module HandshakeCodec : gradeZero =
                         Octets.zeroize outMsg
                         Error HsBufferTooSmall
                     else
-                        outMsg.[0] <- HS_SERVER_HELLO
-                        writeU24BE outMsg 1 bodyLen
-                        let mutable pos = 4
-                        writeU16BE outMsg pos TLS_LEGACY_VERSION
-                        pos <- pos + 2
-                        copyArrIntoView hrrMagicRandom outMsg pos 32
-                        pos <- pos + 32
-                        outMsg.[pos] <- sidLen
-                        pos <- pos + 1
-                        copyViewInto sessionIdEcho outMsg pos
-                        pos <- pos + sidLen
-                        writeU16BE outMsg pos suiteCode
-                        pos <- pos + 2
-                        if pos >= 0 && pos < View.length outMsg then outMsg.[pos] <- 0
-                        pos <- pos + 1
-                        writeU16BE outMsg pos extTotalLen
-                        pos <- pos + 2
-                        writeU16BE outMsg pos EXT_SUPPORTED_VERSIONS
-                        writeU16BE outMsg (pos + 2) 2
-                        writeU16BE outMsg (pos + 4) TLS_VERSION_13
-                        pos <- pos + 6
+                        let mutable rw : Result<Asn1.WireWriter, Asn1Error> =
+                            Asn1.wireWriterOf outMsg
+                            |> Asn1.wireWriterThenU8 outMsg HS_SERVER_HELLO
+                            |> Asn1.wireWriterThenU24BE outMsg bodyLen
+                            |> Asn1.wireWriterThenU16BE outMsg TLS_LEGACY_VERSION
+                            |> Asn1.wireWriterThenArray outMsg hrrMagicRandom 0 32
+                            |> Asn1.wireWriterThenU8 outMsg sidLen
+                            |> Asn1.wireWriterThenView outMsg sessionIdEcho
+                            |> Asn1.wireWriterThenU16BE outMsg suiteCode
+                            |> Asn1.wireWriterThenU8 outMsg 0
+                            |> Asn1.wireWriterThenU16BE outMsg extTotalLen
+                            |> Asn1.wireWriterThenU16BE outMsg EXT_SUPPORTED_VERSIONS
+                            |> Asn1.wireWriterThenU16BE outMsg 2
+                            |> Asn1.wireWriterThenU16BE outMsg TLS_VERSION_13
                         if selectedGroup <> 0 then
-                            writeU16BE outMsg pos EXT_KEY_SHARE
-                            writeU16BE outMsg (pos + 2) 2
-                            writeU16BE outMsg (pos + 4) selectedGroup
-                            pos <- pos + 6
+                            rw <-
+                                rw
+                                |> Asn1.wireWriterThenU16BE outMsg EXT_KEY_SHARE
+                                |> Asn1.wireWriterThenU16BE outMsg 2
+                                |> Asn1.wireWriterThenU16BE outMsg selectedGroup
                         if ckLen > 0 then
-                            writeU16BE outMsg pos EXT_COOKIE
-                            writeU16BE outMsg (pos + 2) (2 + ckLen)
-                            writeU16BE outMsg (pos + 4) ckLen
-                            pos <- pos + 6
-                            copyViewInto cookieOpt outMsg pos
-                            pos <- pos + ckLen
-                        Ok {
-                            BytesWritten = pos
-                            Admission = suiteAdm
-                            WarningTag = Symmetric.warningCodeString suiteAdm.Warning
-                        }
+                            rw <-
+                                rw
+                                |> Asn1.wireWriterThenU16BE outMsg EXT_COOKIE
+                                |> Asn1.wireWriterThenU16BE outMsg (2 + ckLen)
+                                |> Asn1.wireWriterThenU16BE outMsg ckLen
+                                |> Asn1.wireWriterThenView outMsg cookieOpt
+                        match rw with
+                        | Ok ww ->
+                            Ok {
+                                BytesWritten = Asn1.wireWriterPos ww
+                                Admission = suiteAdm
+                                WarningTag = Symmetric.warningCodeString suiteAdm.Warning
+                            }
+                        | Error _ ->
+                            Octets.zeroize outMsg
+                            Error HsBufferTooSmall
 
     let parseServerHello (opts: PolicyOptions) (msg: ReadOnlyView<int>) : Result<ParsedServerHello, HandshakeCodecError> =
         match parseHandshakeHeader msg with
@@ -2744,27 +2740,35 @@ module HandshakeCodec : gradeZero =
                 Octets.zeroize outMsg
                 Error HsBufferTooSmall
             else
-                outMsg.[0] <- HS_ENCRYPTED_EXTENSIONS
-                writeU24BE outMsg 1 (2 + extTotal)
-                writeU16BE outMsg 4 extTotal
-                let mutable pos = 6
+                let mutable rw : Result<Asn1.WireWriter, Asn1Error> =
+                    Asn1.wireWriterOf outMsg
+                    |> Asn1.wireWriterThenU8 outMsg HS_ENCRYPTED_EXTENSIONS
+                    |> Asn1.wireWriterThenU24BE outMsg (2 + extTotal)
+                    |> Asn1.wireWriterThenU16BE outMsg extTotal
                 if ackServerName then
-                    writeU16BE outMsg pos EXT_SERVER_NAME
-                    writeU16BE outMsg (pos + 2) 0
-                    pos <- pos + 4
+                    rw <-
+                        rw
+                        |> Asn1.wireWriterThenU16BE outMsg EXT_SERVER_NAME
+                        |> Asn1.wireWriterThenU16BE outMsg 0
                 if alpnLen > 0 then
-                    writeU16BE outMsg pos EXT_ALPN
-                    writeU16BE outMsg (pos + 2) (3 + alpnLen)
-                    writeU16BE outMsg (pos + 4) (1 + alpnLen)
-                    if pos + 6 >= 0 && pos + 6 < View.length outMsg then outMsg.[pos + 6] <- alpnLen
-                    copyViewInto alpnProtocol outMsg (pos + 7)
-                    pos <- pos + 7 + alpnLen
+                    rw <-
+                        rw
+                        |> Asn1.wireWriterThenU16BE outMsg EXT_ALPN
+                        |> Asn1.wireWriterThenU16BE outMsg (3 + alpnLen)
+                        |> Asn1.wireWriterThenU16BE outMsg (1 + alpnLen)
+                        |> Asn1.wireWriterThenU8 outMsg alpnLen
+                        |> Asn1.wireWriterThenView outMsg alpnProtocol
                 if quicTpLen > 0 then
-                    writeU16BE outMsg pos EXT_QUIC_TRANSPORT_PARAMETERS
-                    writeU16BE outMsg (pos + 2) quicTpLen
-                    copyViewInto quicTransportParams outMsg (pos + 4)
-                    pos <- pos + 4 + quicTpLen
-                Ok pos
+                    rw <-
+                        rw
+                        |> Asn1.wireWriterThenU16BE outMsg EXT_QUIC_TRANSPORT_PARAMETERS
+                        |> Asn1.wireWriterThenU16BE outMsg quicTpLen
+                        |> Asn1.wireWriterThenView outMsg quicTransportParams
+                match rw with
+                | Ok ww -> Ok (Asn1.wireWriterPos ww)
+                | Error _ ->
+                    Octets.zeroize outMsg
+                    Error HsBufferTooSmall
 
     let encodeEncryptedExtensionsInto
         (alpnProtocol: ReadOnlyView<int>)
@@ -2899,23 +2903,25 @@ module HandshakeCodec : gradeZero =
                     Octets.zeroize outMsg
                     Error HsBufferTooSmall
                 else
-                    outMsg.[0] <- HS_CERTIFICATE_REQUEST
-                    writeU24BE outMsg 1 bodyLen
-                    outMsg.[4] <- ctxLen
-                    copyViewInto context outMsg 5
-                    let mutable pos = 5 + ctxLen
-                    writeU16BE outMsg pos extTotal
-                    pos <- pos + 2
-                    writeU16BE outMsg pos EXT_SIGNATURE_ALGORITHMS
-                    writeU16BE outMsg (pos + 2) (2 + sigCount * 2)
-                    writeU16BE outMsg (pos + 4) (sigCount * 2)
-                    pos <- pos + 6
+                    let mutable rw : Result<Asn1.WireWriter, Asn1Error> =
+                        Asn1.wireWriterOf outMsg
+                        |> Asn1.wireWriterThenU8 outMsg HS_CERTIFICATE_REQUEST
+                        |> Asn1.wireWriterThenU24BE outMsg bodyLen
+                        |> Asn1.wireWriterThenU8 outMsg ctxLen
+                        |> Asn1.wireWriterThenView outMsg context
+                        |> Asn1.wireWriterThenU16BE outMsg extTotal
+                        |> Asn1.wireWriterThenU16BE outMsg EXT_SIGNATURE_ALGORITHMS
+                        |> Asn1.wireWriterThenU16BE outMsg (2 + sigCount * 2)
+                        |> Asn1.wireWriterThenU16BE outMsg (sigCount * 2)
                     i <- 0
                     while i < sigCount do
-                        writeU16BE outMsg pos sigAlgs.[i]
-                        pos <- pos + 2
+                        rw <- Asn1.wireWriterThenU16BE outMsg sigAlgs.[i] rw
                         i <- i + 1
-                    Ok pos
+                    match rw with
+                    | Ok ww -> Ok (Asn1.wireWriterPos ww)
+                    | Error _ ->
+                        Octets.zeroize outMsg
+                        Error HsBufferTooSmall
 
     let parseCertificateRequest (opts: PolicyOptions) (msg: ReadOnlyView<int>) : Result<ParsedCertificateRequest, HandshakeCodecError> =
         match parseHandshakeHeader msg with
@@ -3023,26 +3029,28 @@ module HandshakeCodec : gradeZero =
                     Octets.zeroize outMsg
                     Error HsBufferTooSmall
                 else
-                    outMsg.[0] <- HS_CERTIFICATE
-                    writeU24BE outMsg 1 bodyLen
-                    outMsg.[4] <- ctxLen
-                    copyViewInto context outMsg 5
-                    let mutable pos = 5 + ctxLen
-                    writeU24BE outMsg pos listBytes
-                    pos <- pos + 3
+                    let mutable rw : Result<Asn1.WireWriter, Asn1Error> =
+                        Asn1.wireWriterOf outMsg
+                        |> Asn1.wireWriterThenU8 outMsg HS_CERTIFICATE
+                        |> Asn1.wireWriterThenU24BE outMsg bodyLen
+                        |> Asn1.wireWriterThenU8 outMsg ctxLen
+                        |> Asn1.wireWriterThenView outMsg context
+                        |> Asn1.wireWriterThenU24BE outMsg listBytes
                     i <- 0
                     while i < n do
                         let entry = certEntries.[i]
                         let cl = View.length entry
-                        writeU24BE outMsg pos cl
-                        pos <- pos + 3
-                        copyViewInto entry outMsg pos
-                        pos <- pos + cl
-                        // empty entry extensions
-                        writeU16BE outMsg pos 0
-                        pos <- pos + 2
+                        rw <-
+                            rw
+                            |> Asn1.wireWriterThenU24BE outMsg cl
+                            |> Asn1.wireWriterThenView outMsg entry
+                            |> Asn1.wireWriterThenU16BE outMsg 0
                         i <- i + 1
-                    Ok pos
+                    match rw with
+                    | Ok ww -> Ok (Asn1.wireWriterPos ww)
+                    | Error _ ->
+                        Octets.zeroize outMsg
+                        Error HsBufferTooSmall
 
     let parseCertificate (allowEmptyList: bool) (msg: ReadOnlyView<int>) : Result<ParsedCertificateMessage, HandshakeCodecError> =
         match parseHandshakeHeader msg with
@@ -3156,12 +3164,18 @@ module HandshakeCodec : gradeZero =
                     Octets.zeroize outMsg
                     Error HsBufferTooSmall
                 else
-                    outMsg.[0] <- HS_CERTIFICATE_VERIFY
-                    writeU24BE outMsg 1 bodyLen
-                    writeU16BE outMsg 4 (signatureSchemeToWireCode alg)
-                    writeU16BE outMsg 6 sl
-                    copyViewInto sigBytes outMsg 8
-                    Ok totalLen
+                    let rw =
+                        Asn1.wireWriterOf outMsg
+                        |> Asn1.wireWriterThenU8 outMsg HS_CERTIFICATE_VERIFY
+                        |> Asn1.wireWriterThenU24BE outMsg bodyLen
+                        |> Asn1.wireWriterThenU16BE outMsg (signatureSchemeToWireCode alg)
+                        |> Asn1.wireWriterThenU16BE outMsg sl
+                        |> Asn1.wireWriterThenView outMsg sigBytes
+                    match rw with
+                    | Ok ww -> Ok (Asn1.wireWriterPos ww)
+                    | Error _ ->
+                        Octets.zeroize outMsg
+                        Error HsBufferTooSmall
 
     let parseCertificateVerify (opts: PolicyOptions) (msg: ReadOnlyView<int>) : Result<ParsedCertificateVerify, HandshakeCodecError> =
         match parseHandshakeHeader msg with
@@ -3172,23 +3186,33 @@ module HandshakeCodec : gradeZero =
             elif hdr.BodyLength < 4 then
                 Error HsDecodeError
             else
-                let schemeCode = readU16BE msg 4
-                let sigLen = readU16BE msg 6
-                if 4 + sigLen <> hdr.BodyLength then
-                    Error HsDecodeError
-                else
-                    match signatureSchemeFromWireCode opts schemeCode with
-                    | Error e -> Error e
-                    | Ok (alg, _) ->
-                        if sigLen <> PkixOids.expectedSignatureBytes alg then
-                            Error HsIllegalParameter
-                        else
-                            Ok {
-                                Algorithm = alg
-                                WireSchemeCode = schemeCode
-                                SigOffset = 8
-                                SigLength = sigLen
-                            }
+                match Asn1.wireReaderRange msg 4 hdr.BodyLength with
+                | Error _ -> Error HsDecodeError
+                | Ok wr0 ->
+                    match Asn1.wireReaderPeekU16BE msg wr0 with
+                    | Error _ -> Error HsDecodeError
+                    | Ok schemeCode ->
+                        match Asn1.wireReaderAdvance msg wr0 2 with
+                        | Error _ -> Error HsDecodeError
+                        | Ok wr1 ->
+                            match Asn1.wireReaderPeekU16BE msg wr1 with
+                            | Error _ -> Error HsDecodeError
+                            | Ok sigLen ->
+                                if 4 + sigLen <> hdr.BodyLength then
+                                    Error HsDecodeError
+                                else
+                                    match signatureSchemeFromWireCode opts schemeCode with
+                                    | Error e -> Error e
+                                    | Ok (alg, _) ->
+                                        if sigLen <> PkixOids.expectedSignatureBytes alg then
+                                            Error HsIllegalParameter
+                                        else
+                                            Ok {
+                                                Algorithm = alg
+                                                WireSchemeCode = schemeCode
+                                                SigOffset = 8
+                                                SigLength = sigLen
+                                            }
 
     let encodeFinishedInto (verifyData: ReadOnlyView<int>) (outMsg: View<int>) : Result<int, HandshakeCodecError> =
         let n = View.length verifyData
@@ -3202,10 +3226,16 @@ module HandshakeCodec : gradeZero =
             Octets.zeroize outMsg
             Error HsBufferTooSmall
         else
-            outMsg.[0] <- HS_FINISHED
-            writeU24BE outMsg 1 n
-            copyViewInto verifyData outMsg 4
-            Ok (4 + n)
+            let rw =
+                Asn1.wireWriterOf outMsg
+                |> Asn1.wireWriterThenU8 outMsg HS_FINISHED
+                |> Asn1.wireWriterThenU24BE outMsg n
+                |> Asn1.wireWriterThenView outMsg verifyData
+            match rw with
+            | Ok ww -> Ok (Asn1.wireWriterPos ww)
+            | Error _ ->
+                Octets.zeroize outMsg
+                Error HsBufferTooSmall
 
     let parseFinished (expectedHashLen: int) (msg: ReadOnlyView<int>) : Result<int * int, HandshakeCodecError> =
         if expectedHashLen <> 32 && expectedHashLen <> 48 then
@@ -3242,20 +3272,22 @@ module HandshakeCodec : gradeZero =
                 Octets.zeroize outMsg
                 Error HsBufferTooSmall
             else
-                outMsg.[0] <- HS_NEW_SESSION_TICKET
-                writeU24BE outMsg 1 bodyLen
-                writeU32BE outMsg 4 lifetimeSeconds
-                writeU32BE outMsg 8 ageAdd
-                outMsg.[12] <- nLen
-                copyViewInto nonce outMsg 13
-                let mutable pos = 13 + nLen
-                writeU16BE outMsg pos tLen
-                pos <- pos + 2
-                copyViewInto ticket outMsg pos
-                pos <- pos + tLen
-                // empty extensions (no early_data / 0-RTT replay!)
-                writeU16BE outMsg pos 0
-                Ok (pos + 2)
+                let rw =
+                    Asn1.wireWriterOf outMsg
+                    |> Asn1.wireWriterThenU8 outMsg HS_NEW_SESSION_TICKET
+                    |> Asn1.wireWriterThenU24BE outMsg bodyLen
+                    |> Asn1.wireWriterThenU32BE outMsg lifetimeSeconds
+                    |> Asn1.wireWriterThenU32BE outMsg ageAdd
+                    |> Asn1.wireWriterThenU8 outMsg nLen
+                    |> Asn1.wireWriterThenView outMsg nonce
+                    |> Asn1.wireWriterThenU16BE outMsg tLen
+                    |> Asn1.wireWriterThenView outMsg ticket
+                    |> Asn1.wireWriterThenU16BE outMsg 0
+                match rw with
+                | Ok ww -> Ok (Asn1.wireWriterPos ww)
+                | Error _ ->
+                    Octets.zeroize outMsg
+                    Error HsBufferTooSmall
 
     let parseNewSessionTicket (msg: ReadOnlyView<int>) : Result<ParsedNewSessionTicket, HandshakeCodecError> =
         match parseHandshakeHeader msg with
@@ -3266,73 +3298,119 @@ module HandshakeCodec : gradeZero =
             elif hdr.BodyLength < 14 || 4 + hdr.BodyLength > View.length msg then
                 Error HsDecodeError
             else
-                let endMsg = 4 + hdr.BodyLength
-                let lifetime = readU32BE msg 4
-                let ageAdd = readU32BE msg 8
-                let nLen = msg.[12] &&& 255
-                let tLenOff = 13 + nLen
-                // RFC 8446 §4.6.1 / §6.2: structural framing checks (HsDecodeError / alert 50)
-                // always precede semantic parameter checks (lifetime > 7 days -> HsIllegalParameter / alert 47).
-                if tLenOff + 2 > endMsg then
-                    Error HsDecodeError
-                else
-                    let tLen = readU16BE msg tLenOff
-                    let extLenOff = tLenOff + 2 + tLen
-                    if tLen <= 0 || extLenOff + 2 > endMsg then
-                        Error HsDecodeError
-                    else
-                        let extLen = readU16BE msg extLenOff
-                        if extLenOff + 2 + extLen <> endMsg then
-                            Error HsDecodeError
-                        else
-                            let seenExts : int array = Array.zeroCreate 16
-                            let mutable seenCount = 0
-                            let mutable ep = extLenOff + 2
-                            let mutable extErr : option<HandshakeCodecError> = hsCodecErrNone
-                            while ep < endMsg && (match extErr with | None -> true | Some _ -> false) do
-                                if ep + 4 > endMsg then extErr <- Some HsDecodeError
-                                else
-                                    let et = readU16BE msg ep
-                                    let el = readU16BE msg (ep + 2)
-                                    if ep + 4 + el > endMsg then extErr <- Some HsDecodeError
-                                    elif seenContains seenExts seenCount et then extErr <- Some HsDuplicateExtension
-                                    elif seenCount >= 16 then extErr <- Some HsIllegalParameter
-                                    elif et = EXT_SUPPORTED_VERSIONS || et = EXT_KEY_SHARE || et = EXT_PRE_SHARED_KEY
-                                         || et = EXT_COOKIE || et = EXT_SERVER_NAME || et = EXT_ALPN
-                                         || et = EXT_SUPPORTED_GROUPS || et = EXT_SIGNATURE_ALGORITHMS
-                                         || et = EXT_PSK_KEY_EXCHANGE_MODES || et = 0x0005 || et = 0x0012
-                                         || et = 0x002F || et = 0x0030 || et = 0x0032 then
-                                        // RFC 8446 §4.2: recognized extension prohibited in NewSessionTicket
-                                        extErr <- Some HsIllegalParameter
-                                    else
-                                        seenExts.[seenCount] <- et
-                                        seenCount <- seenCount + 1
-                                        ep <- ep + 4 + el
-                            match extErr with
-                            | Some e -> Error e
-                            | None ->
-                                // RFC 8446 §4.6.1: ticket_lifetime == 0 is valid (means discard ticket); > 7 days (604800s) is illegal
-                                if lifetime < 0 || lifetime > MAX_TICKET_LIFETIME then
-                                    Error HsIllegalParameter
-                                else
-                                    Ok {
-                                        LifetimeSeconds = lifetime
-                                        AgeAdd = ageAdd
-                                        NonceOffset = 13
-                                        NonceLength = nLen
-                                        TicketOffset = tLenOff + 2
-                                        TicketLength = tLen
-                                    }
+                match Asn1.wireReaderRange msg 4 hdr.BodyLength with
+                | Error _ -> Error HsDecodeError
+                | Ok wr0 ->
+                    match Asn1.wireReaderPeekU32BE msg wr0 with
+                    | Error _ -> Error HsDecodeError
+                    | Ok lifetime ->
+                        match Asn1.wireReaderAdvance msg wr0 4 with
+                        | Error _ -> Error HsDecodeError
+                        | Ok wr1 ->
+                            match Asn1.wireReaderPeekU32BE msg wr1 with
+                            | Error _ -> Error HsDecodeError
+                            | Ok ageAdd ->
+                                match Asn1.wireReaderAdvance msg wr1 4 with
+                                | Error _ -> Error HsDecodeError
+                                | Ok wr2 ->
+                                    match Asn1.wireReaderPeekU8 msg wr2 with
+                                    | Error _ -> Error HsDecodeError
+                                    | Ok nLen ->
+                                        match Asn1.wireReaderAdvance msg wr2 1 with
+                                        | Error _ -> Error HsDecodeError
+                                        | Ok wr3 ->
+                                            let nonceOff = Asn1.wireReaderPos wr3
+                                            // RFC 8446 §4.6.1 / §6.2: structural framing checks (HsDecodeError / alert 50)
+                                            // always precede semantic parameter checks (lifetime > 7 days -> HsIllegalParameter / alert 47).
+                                            match Asn1.wireReaderAdvance msg wr3 nLen with
+                                            | Error _ -> Error HsDecodeError
+                                            | Ok wr4 ->
+                                                match Asn1.wireReaderPeekU16BE msg wr4 with
+                                                | Error _ -> Error HsDecodeError
+                                                | Ok tLen ->
+                                                    match Asn1.wireReaderAdvance msg wr4 2 with
+                                                    | Error _ -> Error HsDecodeError
+                                                    | Ok wr5 ->
+                                                        let ticketOff = Asn1.wireReaderPos wr5
+                                                        if tLen <= 0 then
+                                                            Error HsDecodeError
+                                                        else
+                                                            match Asn1.wireReaderAdvance msg wr5 tLen with
+                                                            | Error _ -> Error HsDecodeError
+                                                            | Ok wr6 ->
+                                                                match Asn1.wireReaderPeekU16BE msg wr6 with
+                                                                | Error _ -> Error HsDecodeError
+                                                                | Ok extLen ->
+                                                                    match Asn1.wireReaderAdvance msg wr6 2 with
+                                                                    | Error _ -> Error HsDecodeError
+                                                                    | Ok wr7 ->
+                                                                        if Asn1.wireReaderRemaining wr7 <> extLen then
+                                                                            Error HsDecodeError
+                                                                        else
+                                                                            let seenExts : int array = Array.zeroCreate 16
+                                                                            let mutable seenCount = 0
+                                                                            let mutable wr = wr7
+                                                                            let mutable extErr : option<HandshakeCodecError> = hsCodecErrNone
+                                                                            while not (Asn1.wireReaderAtEnd wr) && (match extErr with | None -> true | Some _ -> false) do
+                                                                                match Asn1.wireReaderPeekU16BE msg wr with
+                                                                                | Error _ -> extErr <- Some HsDecodeError
+                                                                                | Ok et ->
+                                                                                    match Asn1.wireReaderAdvance msg wr 2 with
+                                                                                    | Error _ -> extErr <- Some HsDecodeError
+                                                                                    | Ok wrA ->
+                                                                                        match Asn1.wireReaderPeekU16BE msg wrA with
+                                                                                        | Error _ -> extErr <- Some HsDecodeError
+                                                                                        | Ok el ->
+                                                                                            match Asn1.wireReaderAdvance msg wrA 2 with
+                                                                                            | Error _ -> extErr <- Some HsDecodeError
+                                                                                            | Ok wrB ->
+                                                                                                match Asn1.wireReaderAdvance msg wrB el with
+                                                                                                | Error _ -> extErr <- Some HsDecodeError
+                                                                                                | Ok wrC ->
+                                                                                                    if seenContains seenExts seenCount et then extErr <- Some HsDuplicateExtension
+                                                                                                    elif seenCount < 0 || seenCount >= seenExts.Length then extErr <- Some HsIllegalParameter
+                                                                                                    elif et = EXT_SUPPORTED_VERSIONS || et = EXT_KEY_SHARE || et = EXT_PRE_SHARED_KEY
+                                                                                                         || et = EXT_COOKIE || et = EXT_SERVER_NAME || et = EXT_ALPN
+                                                                                                         || et = EXT_SUPPORTED_GROUPS || et = EXT_SIGNATURE_ALGORITHMS
+                                                                                                         || et = EXT_PSK_KEY_EXCHANGE_MODES || et = 0x0005 || et = 0x0012
+                                                                                                         || et = 0x002F || et = 0x0030 || et = 0x0032 then
+                                                                                                        // RFC 8446 §4.2: recognized extension prohibited in NewSessionTicket
+                                                                                                        extErr <- Some HsIllegalParameter
+                                                                                                    else
+                                                                                                        seenExts.[seenCount] <- et
+                                                                                                        seenCount <- seenCount + 1
+                                                                                                        wr <- wrC
+                                                                            match extErr with
+                                                                            | Some e -> Error e
+                                                                            | None ->
+                                                                                // RFC 8446 §4.6.1: ticket_lifetime == 0 is valid (means discard ticket); > 7 days (604800s) is illegal
+                                                                                if lifetime < 0 || lifetime > MAX_TICKET_LIFETIME then
+                                                                                    Error HsIllegalParameter
+                                                                                else
+                                                                                    Ok {
+                                                                                        LifetimeSeconds = lifetime
+                                                                                        AgeAdd = ageAdd
+                                                                                        NonceOffset = nonceOff
+                                                                                        NonceLength = nLen
+                                                                                        TicketOffset = ticketOff
+                                                                                        TicketLength = tLen
+                                                                                    }
 
     let encodeKeyUpdateInto (mode: KeyUpdateMode) (outMsg: View<int>) : Result<int, HandshakeCodecError> =
         if View.length outMsg < 5 then
             Octets.zeroize outMsg
             Error HsBufferTooSmall
         else
-            outMsg.[0] <- HS_KEY_UPDATE
-            writeU24BE outMsg 1 1
-            outMsg.[4] <- match mode with | KeyUpdateNotRequested -> 0 | KeyUpdateRequested -> 1
-            Ok 5
+            let rw =
+                Asn1.wireWriterOf outMsg
+                |> Asn1.wireWriterThenU8 outMsg HS_KEY_UPDATE
+                |> Asn1.wireWriterThenU24BE outMsg 1
+                |> Asn1.wireWriterThenU8 outMsg (match mode with | KeyUpdateNotRequested -> 0 | KeyUpdateRequested -> 1)
+            match rw with
+            | Ok ww -> Ok (Asn1.wireWriterPos ww)
+            | Error _ ->
+                Octets.zeroize outMsg
+                Error HsBufferTooSmall
 
     let parseKeyUpdate (msg: ReadOnlyView<int>) : Result<KeyUpdateMode, HandshakeCodecError> =
         match parseHandshakeHeader msg with
@@ -3340,10 +3418,21 @@ module HandshakeCodec : gradeZero =
         | Ok hdr ->
             if hdr.MsgType <> HsMsgKeyUpdate then
                 Error HsIllegalParameter
-            elif hdr.BodyLength <> 1 || View.length msg < 5 then
+            elif hdr.BodyLength <> 1 then
                 Error HsDecodeError
             else
-                let v = msg.[4] &&& 255
-                if v = 0 then Ok KeyUpdateNotRequested
-                elif v = 1 then Ok KeyUpdateRequested
-                else Error HsIllegalParameter
+                match Asn1.wireReaderRange msg 4 hdr.BodyLength with
+                | Error _ -> Error HsDecodeError
+                | Ok wr0 ->
+                    match Asn1.wireReaderPeekU8 msg wr0 with
+                    | Error _ -> Error HsDecodeError
+                    | Ok modeByte ->
+                        match Asn1.wireReaderAdvance msg wr0 1 with
+                        | Error _ -> Error HsDecodeError
+                        | Ok wr1 ->
+                            match Asn1.wireReaderExpectEnd wr1 with
+                            | Error _ -> Error HsDecodeError
+                            | Ok () ->
+                                if modeByte = 0 then Ok KeyUpdateNotRequested
+                                elif modeByte = 1 then Ok KeyUpdateRequested
+                                else Error HsIllegalParameter

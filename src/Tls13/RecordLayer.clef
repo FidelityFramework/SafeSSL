@@ -31,6 +31,7 @@ open Fidelity.Cryptography.Core.Contracts
 open Fidelity.Cryptography.Core.Octets
 open SafrSSL.Policy.Policy
 open SafrSSL.Symmetric.Symmetric
+open SafrSSL.Asn1.Asn1
 
 type TlsCipherSuite =
     | SuiteAes256GcmSha384
@@ -450,16 +451,17 @@ module RecordLayer : gradeZero =
                     Octets.zeroize outRecord
                     Error RecBufferTooSmall
                 else
-                    outRecord.[0] <- contentTypeWireCode contentType
-                    outRecord.[1] <- (legacyVersion >>> 8) &&& 255
-                    outRecord.[2] <- legacyVersion &&& 255
-                    outRecord.[3] <- (fragLen >>> 8) &&& 255
-                    outRecord.[4] <- fragLen &&& 255
-                    let mutable i = 0
-                    while i < fragLen do
-                        outRecord.[recordHeaderLength + i] <- fragment.[i] &&& 255
-                        i <- i + 1
-                    Ok totalLen
+                    let rw =
+                        Asn1.wireWriterOf outRecord
+                        |> Asn1.wireWriterThenU8 outRecord (contentTypeWireCode contentType)
+                        |> Asn1.wireWriterThenU16BE outRecord legacyVersion
+                        |> Asn1.wireWriterThenU16BE outRecord fragLen
+                        |> Asn1.wireWriterThenView outRecord fragment
+                    match rw with
+                    | Ok ww -> Ok (Asn1.wireWriterPos ww)
+                    | Error _ ->
+                        Octets.zeroize outRecord
+                        Error RecBufferTooSmall
 
     let decodePlaintextRecordInto
         (wireRecord: ReadOnlyView<int>)
@@ -472,55 +474,84 @@ module RecordLayer : gradeZero =
             Octets.zeroize outFragment
             Error RecDecodeError
         else
-            let ctCode = wireRecord.[0]
-            let ver = (wireRecord.[1] <<< 8) ||| wireRecord.[2]
-            let fragLen = (wireRecord.[3] <<< 8) ||| wireRecord.[4]
-            if not (isValidPlaintextVersion ver) then
-                Octets.zeroize outFragment
-                Error RecInvalidRecordVersion
-            elif fragLen > maxPlaintextLength then
-                Octets.zeroize outFragment
-                Error RecRecordOverflow
-            elif wireLen <> recordHeaderLength + fragLen then
+            match Asn1.wireReaderOf wireRecord with
+            | Error _ ->
                 Octets.zeroize outFragment
                 Error RecDecodeError
-            else
-                match contentTypeFromWireCode ctCode with
-                | Error e ->
+            | Ok wr0 ->
+                match Asn1.wireReaderPeekU8 wireRecord wr0 with
+                | Error _ ->
                     Octets.zeroize outFragment
-                    Error e
-                | Ok ct ->
-                    let shapeErr : option<RecordError> =
-                        match ct with
-                        | ContentApplicationData -> Some RecUnexpectedMessage
-                        | ContentHandshake ->
-                            if fragLen = 0 then Some RecUnexpectedMessage else None
-                        | ContentAlert ->
-                            if fragLen <> 2 then Some RecUnexpectedMessage
-                            elif not (isValidAlertLevel wireRecord.[recordHeaderLength]) then Some RecIllegalParameter
-                            else None
-                        | ContentChangeCipherSpec ->
-                            if ver <> legacyVersionTls12 then Some RecInvalidRecordVersion
-                            elif fragLen <> 1 || wireRecord.[recordHeaderLength] <> 1 then Some RecUnexpectedMessage
-                            else None
-                    match shapeErr with
-                    | Some e ->
+                    Error RecDecodeError
+                | Ok ctCode ->
+                    match Asn1.wireReaderAdvance wireRecord wr0 1 with
+                    | Error _ ->
                         Octets.zeroize outFragment
-                        Error e
-                    | None ->
-                        if View.length outFragment < fragLen then
+                        Error RecDecodeError
+                    | Ok wr1 ->
+                        match Asn1.wireReaderPeekU16BE wireRecord wr1 with
+                        | Error _ ->
                             Octets.zeroize outFragment
-                            Error RecBufferTooSmall
-                        else
-                            let mutable i = 0
-                            while i < fragLen do
-                                outFragment.[i] <- wireRecord.[recordHeaderLength + i] &&& 255
-                                i <- i + 1
-                            Ok {
-                                ContentType = ct
-                                LegacyVersion = ver
-                                BytesWritten = fragLen
-                            }
+                            Error RecDecodeError
+                        | Ok ver ->
+                            match Asn1.wireReaderAdvance wireRecord wr1 2 with
+                            | Error _ ->
+                                Octets.zeroize outFragment
+                                Error RecDecodeError
+                            | Ok wr2 ->
+                                match Asn1.wireReaderPeekU16BE wireRecord wr2 with
+                                | Error _ ->
+                                    Octets.zeroize outFragment
+                                    Error RecDecodeError
+                                | Ok fragLen ->
+                                    match Asn1.wireReaderAdvance wireRecord wr2 2 with
+                                    | Error _ ->
+                                        Octets.zeroize outFragment
+                                        Error RecDecodeError
+                                    | Ok wr3 ->
+                                        if not (isValidPlaintextVersion ver) then
+                                            Octets.zeroize outFragment
+                                            Error RecInvalidRecordVersion
+                                        elif fragLen > maxPlaintextLength then
+                                            Octets.zeroize outFragment
+                                            Error RecRecordOverflow
+                                        elif wireLen <> recordHeaderLength + fragLen then
+                                            Octets.zeroize outFragment
+                                            Error RecDecodeError
+                                        else
+                                            match contentTypeFromWireCode ctCode with
+                                            | Error e ->
+                                                Octets.zeroize outFragment
+                                                Error e
+                                            | Ok ct ->
+                                                let shapeErr : option<RecordError> =
+                                                    match ct with
+                                                    | ContentApplicationData -> Some RecUnexpectedMessage
+                                                    | ContentHandshake ->
+                                                        if fragLen = 0 then Some RecUnexpectedMessage else None
+                                                    | ContentAlert ->
+                                                        if fragLen <> 2 then Some RecUnexpectedMessage
+                                                        elif not (isValidAlertLevel wireRecord.[recordHeaderLength]) then Some RecIllegalParameter
+                                                        else None
+                                                    | ContentChangeCipherSpec ->
+                                                        if ver <> legacyVersionTls12 then Some RecInvalidRecordVersion
+                                                        elif fragLen <> 1 || wireRecord.[recordHeaderLength] <> 1 then Some RecUnexpectedMessage
+                                                        else None
+                                                match shapeErr with
+                                                | Some e ->
+                                                    Octets.zeroize outFragment
+                                                    Error e
+                                                | None ->
+                                                    match Asn1.wireReaderCopyInto wireRecord wr3 fragLen outFragment with
+                                                    | Error _ ->
+                                                        Octets.zeroize outFragment
+                                                        Error RecBufferTooSmall
+                                                    | Ok _ ->
+                                                        Ok {
+                                                            ContentType = ct
+                                                            LegacyVersion = ver
+                                                            BytesWritten = fragLen
+                                                    }
 
     // RFC 8446 §5.1: tolerate legacy_record_version 0x03xx on the initial ClientHello record only.
     let decodeInitialClientHelloRecordInto
@@ -533,36 +564,62 @@ module RecordLayer : gradeZero =
             Octets.zeroize outFragment
             Error RecDecodeError
         else
-            let ver = ((wireRecord.[1] &&& 255) <<< 8) ||| (wireRecord.[2] &&& 255)
-            let fragLen = ((wireRecord.[3] &&& 255) <<< 8) ||| (wireRecord.[4] &&& 255)
-            if (ver >>> 8) <> 3 then
-                Octets.zeroize outFragment
-                Error RecInvalidRecordVersion
-            elif fragLen = 0 then
-                Octets.zeroize outFragment
-                Error RecUnexpectedMessage
-            elif fragLen > maxPlaintextLength then
-                Octets.zeroize outFragment
-                Error RecRecordOverflow
-            elif wireLen <> recordHeaderLength + fragLen then
+            match Asn1.wireReaderOf wireRecord with
+            | Error _ ->
                 Octets.zeroize outFragment
                 Error RecDecodeError
-            elif View.length outFragment < fragLen then
-                Octets.zeroize outFragment
-                Error RecBufferTooSmall
-            else
-                let mutable i = 0
-                while i >= 0 && i < fragLen && recordHeaderLength + i < View.length wireRecord && i < View.length outFragment do
-                    outFragment.[i] <- wireRecord.[recordHeaderLength + i] &&& 255
-                    i <- i + 1
-                Ok {
-                    ContentType = ContentHandshake
-                    LegacyVersion = ver
-                    BytesWritten = fragLen
-                }
+            | Ok wr0 ->
+                match Asn1.wireReaderAdvance wireRecord wr0 1 with
+                | Error _ ->
+                    Octets.zeroize outFragment
+                    Error RecDecodeError
+                | Ok wr1 ->
+                    match Asn1.wireReaderPeekU16BE wireRecord wr1 with
+                    | Error _ ->
+                        Octets.zeroize outFragment
+                        Error RecDecodeError
+                    | Ok ver ->
+                        match Asn1.wireReaderAdvance wireRecord wr1 2 with
+                        | Error _ ->
+                            Octets.zeroize outFragment
+                            Error RecDecodeError
+                        | Ok wr2 ->
+                            match Asn1.wireReaderPeekU16BE wireRecord wr2 with
+                            | Error _ ->
+                                Octets.zeroize outFragment
+                                Error RecDecodeError
+                            | Ok fragLen ->
+                                match Asn1.wireReaderAdvance wireRecord wr2 2 with
+                                | Error _ ->
+                                    Octets.zeroize outFragment
+                                    Error RecDecodeError
+                                | Ok wr3 ->
+                                    if (ver >>> 8) <> 3 then
+                                        Octets.zeroize outFragment
+                                        Error RecInvalidRecordVersion
+                                    elif fragLen = 0 then
+                                        Octets.zeroize outFragment
+                                        Error RecUnexpectedMessage
+                                    elif fragLen > maxPlaintextLength then
+                                        Octets.zeroize outFragment
+                                        Error RecRecordOverflow
+                                    elif wireLen <> recordHeaderLength + fragLen then
+                                        Octets.zeroize outFragment
+                                        Error RecDecodeError
+                                    else
+                                        match Asn1.wireReaderCopyInto wireRecord wr3 fragLen outFragment with
+                                        | Error _ ->
+                                            Octets.zeroize outFragment
+                                            Error RecBufferTooSmall
+                                        | Ok _ ->
+                                            Ok {
+                                                ContentType = ContentHandshake
+                                                LegacyVersion = ver
+                                                BytesWritten = fragLen
+                                            }
 
-    // =========================================================================
-    // RFC 8446 §§5.2-5.4 Encrypted TLSCiphertext State & Operations
+        // =========================================================================
+        // RFC 8446 §§5.2-5.4 Encrypted TLSCiphertext State & Operations
     // =========================================================================
 
     let zeroizeScratch (st: RecordLayerState) : unit =
@@ -840,14 +897,17 @@ module RecordLayer : gradeZero =
         (st: RecordLayerState)
         (opts: PolicyOptions)
         (innerLen: int) : Result<int, SymmetricError> =
-        if st.KeyLen <= 0 || st.KeyLen > st.KeyBuf.Length || innerLen <= 0 || innerLen > st.InnerBuf.Length || innerLen > st.CipherScratch.Length then
+        if st.KeyLen <= 0 || innerLen <= 0
+           || not (Asn1.sliceValid st.KeyBuf.Length 0 st.KeyLen)
+           || not (Asn1.sliceValid st.InnerBuf.Length 0 innerLen)
+           || not (Asn1.sliceValid st.CipherScratch.Length 0 innerLen) then
             Error (CryptoFailed InvalidPublicInput)
         else
-            let keyRo = View.slice 0 (st.KeyLen - 1) (View.asReadOnly (View.ofArray st.KeyBuf))
+            let keyRo = Asn1.sliceArrayRoClamped st.KeyBuf 0 st.KeyLen
+            let innerRo = Asn1.sliceArrayRoClamped st.InnerBuf 0 innerLen
+            let ctView = Asn1.sliceArrayMutClamped st.CipherScratch 0 innerLen
             let nonceRo = View.asReadOnly (View.ofArray st.NonceBuf)
             let aadRo = View.asReadOnly (View.ofArray st.AadBuf)
-            let innerRo = View.slice 0 (innerLen - 1) (View.asReadOnly (View.ofArray st.InnerBuf))
-            let ctView = View.slice 0 (innerLen - 1) (View.ofArray st.CipherScratch)
             let tagView = View.ofArray st.TagBuf
             Symmetric.sealTlsDisjointInto opts (suiteWireCode st.Suite) keyRo nonceRo aadRo innerRo ctView tagView
 
@@ -857,15 +917,15 @@ module RecordLayer : gradeZero =
         (ctPayload: ReadOnlyView<int>)
         (tag16: ReadOnlyView<int>)
         (innerLen: int) : Result<int, SymmetricError> =
-        if st.KeyLen <= 0 || st.KeyLen > st.KeyBuf.Length || innerLen < 0 || innerLen > st.InnerBuf.Length then
+        if st.KeyLen <= 0
+           || not (Asn1.sliceValid st.KeyBuf.Length 0 st.KeyLen)
+           || not (Asn1.sliceValid st.InnerBuf.Length 0 innerLen) then
             Error (CryptoFailed InvalidPublicInput)
         else
-            let keyRo = View.slice 0 (st.KeyLen - 1) (View.asReadOnly (View.ofArray st.KeyBuf))
+            let keyRo = Asn1.sliceArrayRoClamped st.KeyBuf 0 st.KeyLen
+            let outInner = Asn1.sliceArrayMutClamped st.InnerBuf 0 innerLen
             let nonceRo = View.asReadOnly (View.ofArray st.NonceBuf)
             let aadRo = View.asReadOnly (View.ofArray st.AadBuf)
-            let outInner =
-                if innerLen = 0 then View.ofArray emptyOctetArr
-                else View.slice 0 (innerLen - 1) (View.ofArray st.InnerBuf)
             Symmetric.openTlsDisjointInto opts (suiteWireCode st.Suite) keyRo nonceRo aadRo ctPayload tag16 outInner
 
     let encryptRecordBytesInto
@@ -1082,78 +1142,82 @@ module RecordLayer : gradeZero =
                         let usedHi = st.SeqHi
                         let usedLo = st.SeqLo
                         buildRecordNonceInto st.IvBuf usedHi usedLo st.NonceBuf
-                        let ctRo =
-                            if innerLen = 0 then View.asReadOnly (View.ofArray emptyOctetArr)
-                            else View.slice recordHeaderLength (recordHeaderLength + innerLen - 1) wireRecord
-                        let tagRo = View.slice (recordHeaderLength + innerLen) (wireLen - 1) wireRecord
-                        match openWithSuiteDisjoint st opts ctRo tagRo innerLen with
-                        | Error (PolicyRejected pe) ->
-                            retireWithTerminalError st (RecPolicyRejected pe)
+                        if not (Asn1.sliceValid wireLen recordHeaderLength innerLen)
+                           || not (Asn1.sliceValid wireLen (recordHeaderLength + innerLen) aeadTagLength) then
+                            retireWithTerminalError st RecDecodeError
                             Octets.zeroize outPlaintext
-                            Error (RecPolicyRejected pe)
-                        | Error (CryptoFailed _) ->
-                            retireWithTerminalError st RecBadRecordMac
-                            Octets.zeroize outPlaintext
-                            Error RecBadRecordMac
-                        | Ok warnCode ->
-                            if innerLen = 0 then
-                                // RFC 8446 §5.4: decrypted TLSInnerPlaintext with no non-zero octet (0-byte inner plaintext).
-                                retireWithTerminalError st RecUnexpectedMessage
+                            Error RecDecodeError
+                        else
+                            let ctRo = Asn1.sliceRoClamped wireRecord recordHeaderLength innerLen
+                            let tagRo = Asn1.sliceRoClamped wireRecord (recordHeaderLength + innerLen) aeadTagLength
+                            match openWithSuiteDisjoint st opts ctRo tagRo innerLen with
+                            | Error (PolicyRejected pe) ->
+                                retireWithTerminalError st (RecPolicyRejected pe)
                                 Octets.zeroize outPlaintext
-                                Error RecUnexpectedMessage
-                            elif innerLen > maxInnerPlaintextLength || innerLen > st.InnerBuf.Length then
-                                retireWithTerminalError st RecRecordOverflow
+                                Error (RecPolicyRejected pe)
+                            | Error (CryptoFailed _) ->
+                                retireWithTerminalError st RecBadRecordMac
                                 Octets.zeroize outPlaintext
-                                Error RecRecordOverflow
-                            else
-                                let mutable idx = innerLen - 1
-                                while idx >= 0 && idx < st.InnerBuf.Length && st.InnerBuf.[idx] = 0 do
-                                    idx <- idx - 1
-                                if idx < 0 || idx >= st.InnerBuf.Length then
+                                Error RecBadRecordMac
+                            | Ok warnCode ->
+                                if innerLen = 0 then
+                                    // RFC 8446 §5.4: decrypted TLSInnerPlaintext with no non-zero octet (0-byte inner plaintext).
                                     retireWithTerminalError st RecUnexpectedMessage
                                     Octets.zeroize outPlaintext
                                     Error RecUnexpectedMessage
+                                elif innerLen > maxInnerPlaintextLength || innerLen > st.InnerBuf.Length then
+                                    retireWithTerminalError st RecRecordOverflow
+                                    Octets.zeroize outPlaintext
+                                    Error RecRecordOverflow
                                 else
-                                    let innerTypeByte = st.InnerBuf.[idx]
-                                    let contentLen = idx
-                                    let paddingLen = (innerLen - 1) - idx
-                                    if innerTypeByte <> 21 && innerTypeByte <> 22 && innerTypeByte <> 23 then
+                                    let mutable idx = innerLen - 1
+                                    while idx >= 0 && idx < st.InnerBuf.Length && st.InnerBuf.[idx] = 0 do
+                                        idx <- idx - 1
+                                    if idx < 0 || idx >= st.InnerBuf.Length then
                                         retireWithTerminalError st RecUnexpectedMessage
                                         Octets.zeroize outPlaintext
                                         Error RecUnexpectedMessage
-                                    elif (innerTypeByte = 22 && contentLen = 0) || (innerTypeByte = 21 && contentLen <> 2) then
-                                        retireWithTerminalError st RecUnexpectedMessage
-                                        Octets.zeroize outPlaintext
-                                        Error RecUnexpectedMessage
-                                    elif innerTypeByte = 21 && (st.InnerBuf.Length < 2 || not (isValidAlertLevel st.InnerBuf.[0])) then
-                                        retireWithTerminalError st RecIllegalParameter
-                                        Octets.zeroize outPlaintext
-                                        Error RecIllegalParameter
-                                    elif View.length outPlaintext < contentLen then
-                                        retireWithTerminalError st RecBufferTooSmall
-                                        Octets.zeroize outPlaintext
-                                        Error RecBufferTooSmall
                                     else
-                                        let retireAfterAlert = innerTypeByte = 21 && st.InnerBuf.Length >= 2 && isRetiringAlert st.InnerBuf.[0] st.InnerBuf.[1]
-                                        let mutable i = 0
-                                        while i < contentLen && i < st.InnerBuf.Length && i < View.length outPlaintext do
-                                            outPlaintext.[i] <- st.InnerBuf.[i] &&& 255
-                                            i <- i + 1
-                                        if not (incrementSequenceChecked st) then
+                                        let innerTypeByte = st.InnerBuf.[idx]
+                                        let contentLen = idx
+                                        let paddingLen = (innerLen - 1) - idx
+                                        if innerTypeByte <> 21 && innerTypeByte <> 22 && innerTypeByte <> 23 then
+                                            retireWithTerminalError st RecUnexpectedMessage
                                             Octets.zeroize outPlaintext
-                                            Error RecSequenceExhausted
+                                            Error RecUnexpectedMessage
+                                        elif (innerTypeByte = 22 && contentLen = 0) || (innerTypeByte = 21 && contentLen <> 2) then
+                                            retireWithTerminalError st RecUnexpectedMessage
+                                            Octets.zeroize outPlaintext
+                                            Error RecUnexpectedMessage
+                                        elif innerTypeByte = 21 && (st.InnerBuf.Length < 2 || not (isValidAlertLevel st.InnerBuf.[0])) then
+                                            retireWithTerminalError st RecIllegalParameter
+                                            Octets.zeroize outPlaintext
+                                            Error RecIllegalParameter
+                                        elif View.length outPlaintext < contentLen then
+                                            retireWithTerminalError st RecBufferTooSmall
+                                            Octets.zeroize outPlaintext
+                                            Error RecBufferTooSmall
                                         else
-                                            let adm = admOfWarnCode warnCode
-                                            st.Admission <- adm
-                                            st.WarningTag <- Symmetric.warningCodeString adm.Warning
-                                            if retireAfterAlert then
-                                                retireRecordState st
+                                            let retireAfterAlert = innerTypeByte = 21 && st.InnerBuf.Length >= 2 && isRetiringAlert st.InnerBuf.[0] st.InnerBuf.[1]
+                                            let mutable i = 0
+                                            while i < contentLen && i < st.InnerBuf.Length && i < View.length outPlaintext do
+                                                outPlaintext.[i] <- st.InnerBuf.[i] &&& 255
+                                                i <- i + 1
+                                            if not (incrementSequenceChecked st) then
+                                                Octets.zeroize outPlaintext
+                                                Error RecSequenceExhausted
                                             else
-                                                zeroizeScratch st
-                                            outMeta3.[0] <- innerTypeByte
-                                            outMeta3.[1] <- contentLen
-                                            outMeta3.[2] <- paddingLen
-                                            Ok contentLen
+                                                let adm = admOfWarnCode warnCode
+                                                st.Admission <- adm
+                                                st.WarningTag <- Symmetric.warningCodeString adm.Warning
+                                                if retireAfterAlert then
+                                                    retireRecordState st
+                                                else
+                                                    zeroizeScratch st
+                                                outMeta3.[0] <- innerTypeByte
+                                                outMeta3.[1] <- contentLen
+                                                outMeta3.[2] <- paddingLen
+                                                Ok contentLen
 
     let decryptRecordInto
         (st: RecordLayerState)
