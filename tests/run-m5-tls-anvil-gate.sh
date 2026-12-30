@@ -569,6 +569,43 @@ verify_anvil_suite() {
         fi
     done < <(jq -r ".${cat_key}.expectedExcluded | keys[]" "$CATALOG")
 
+    # Pin exact parameter coverage for promoted STRICTLY_SUCCEEDED tests (Braidpoint/SafrSSL#82)
+    local cov_key cov_method cov_file cov_json cov_exact_cc cov_want_vers
+    while IFS= read -r cov_key; do
+        [[ -n "$cov_key" ]] || continue
+        cov_method="${cov_key##*.}"
+        cov_file=""
+        for f in "$out_dir"/results/*/_testRun.json; do
+            if jq -e --arg k "$cov_key" '"\(.TestClass).\(.TestMethod)" == $k' "$f" >/dev/null; then
+                cov_file="$f"
+                break
+            fi
+        done
+        if [[ -z "$cov_file" ]]; then
+            echo "FAIL: $cat_key missing _testRun.json for promoted coverage test $cov_key" >&2
+            return 1
+        fi
+        if [[ -n "$save_dir" ]]; then
+            cp "$cov_file" "$save_dir/${cat_key}_${cov_method}._testRun.json"
+        fi
+        cov_json="$(jq -c --arg k "$cov_key" ".${cat_key}.expectedStrictlySucceededCoverage[\$k]" "$CATALOG")"
+        if ! jq -e '.Result == "STRICTLY_SUCCEEDED"' "$cov_file" >/dev/null; then
+            echo "FAIL: $cat_key promoted coverage test $cov_key is not STRICTLY_SUCCEEDED" >&2
+            return 1
+        fi
+        cov_exact_cc="$(jq -r '.exactCaseCount' <<< "$cov_json")"
+        if ! jq -e --argjson m "$cov_exact_cc" '.CaseCount == $m and (.TestCases | length) == .CaseCount' "$cov_file" >/dev/null; then
+            echo "FAIL: $cat_key promoted coverage test $cov_key CaseCount != $cov_exact_cc" >&2
+            return 1
+        fi
+        cov_want_vers="$(jq -c '.exactSucceededProtocolVersions | sort' <<< "$cov_json")"
+        if ! jq -e --argjson ws "$cov_want_vers" \
+            '([.TestCases[] | select(.Result == "STRICTLY_SUCCEEDED") | .ParameterCombination.PROTOCOL_VERSION] | unique | sort) == $ws' "$cov_file" >/dev/null; then
+            echo "FAIL: $cat_key promoted coverage test $cov_key succeeded PROTOCOL_VERSION set mismatch (want=$cov_want_vers)" >&2
+            return 1
+        fi
+    done < <(jq -r "(.${cat_key}.expectedStrictlySucceededCoverage // {}) | keys[]" "$CATALOG")
+
     if [[ "$cat_key" == "bothTls13" ]]; then
         if ! jq -e '.Score.Crypto == 100.0 and .Score.Alert == 100.0 and .Score.RecordLayer == 100.0 and .Score.Security == 100.0' "$report" >/dev/null; then
             echo "FAIL: bothTls13 core scores below 100.0" >&2
@@ -1030,7 +1067,7 @@ echo "  [PASS] Pass B2 (both.tls13): 26 STRICTLY_SUCCEEDED, 2 policy exclusions 
 
 stop_pid SPID
 
-echo "=== 7. Discriminating Fault-Injection Mutants (8 pre-sign + 1 post-sign) ==="
+echo "=== 7. Discriminating Fault-Injection Mutants (9 pre-sign + 1 post-sign) ==="
 MUT_PASS=0
 
 # M1: unexpected failure in both.tls13
@@ -1150,6 +1187,12 @@ awk -v port="$M9_PORT" -v ts_start="$M9_START" -v ts_end="$M9_END" '
 ' "$DED_ATK_LOG" > "$WORK/atk_m9.log"
 expect_mut_fail "M9_B1_PER_CASE_WRONG_ALERT" verify_anvil_suite "$WORK/out_srv" "serverTls13" "$DED_SRV_LOG" "$WORK/a1_scanner_stripped.txt" "" "$WORK/atk_m9.log"
 
+# M10: promoted RecordLayer.ignoresInitialRecordVersion parameter-set shrinkage with unchanged CaseCount == 6
+cp -a "$WORK/out_srv" "$WORK/mut_m10"
+M10_FILE="$(grep -rl '"TestMethod"[[:space:]]*:[[:space:]]*"ignoresInitialRecordVersion"' "$WORK/mut_m10/results")"
+jq '.TestCases |= map(if .ParameterCombination.PROTOCOL_VERSION == "03 05" then .ParameterCombination.PROTOCOL_VERSION = "03 04" else . end)' "$M10_FILE" > "$M10_FILE.tmp" && mv "$M10_FILE.tmp" "$M10_FILE"
+expect_mut_fail "M10_PROMOTED_VERSION_SHRINK" verify_anvil_suite "$WORK/mut_m10" "serverTls13" "$DED_SRV_LOG" "$WORK/a1_scanner_stripped.txt" "" "$DED_ATK_LOG"
+
 # Unconditionally restore TlsCmds.clef and rebuild byte-identical SafrSSL.Cli; clear RESTORE_NEEDED only after both match
 cp "$TLS_CMDS_BAK" "$TLS_CMDS_FILE"
 TLS_CMDS_AFTER="$(sha256sum "$TLS_CMDS_FILE" | awk '{print $1}')"
@@ -1213,14 +1256,19 @@ jq -n \
         },
         passB1_serverTls13: $srv,
         passB2_bothTls13: $both,
-        mutantsBeforeSign: { passed: $mut_pass, expected: 8 },
+        promotedRecordVersionCoverage: {
+            test: "RecordLayer.ignoresInitialRecordVersion",
+            exactCaseCount: 6,
+            versions: ["03 00", "03 01", "03 02", "03 03", "03 04", "03 05"]
+        },
+        mutantsBeforeSign: { passed: $mut_pass, expected: 9 },
         deferredCoverage: [
             "Optional/Tier Amber profiles qualified separately in tests/run-m5-tls-anvil-profiles-gate.sh (build/m5-tls-anvil-profiles-report.json, Braidpoint/SafrSSL#80)",
             "Upstream TLS-Anvil v1.7.1 (https://github.com/tls-attacker/TLS-Anvil/releases/tag/v1.7.1, PQC tracking https://github.com/tls-attacker/TLS-Attacker/issues/245): KeyShare.serverOnlyOffersOneKeyshare (NamedGroupDerivation), KeyShare.serverOnlyOffersOneKeyshareAllGroupsAtOnce (FeatureExtractionResult.getTls13Groups), StateMachine.sendLegacyFlowECDHClientKeyExchange (ECDHClientKeyExchangePreparator), and client-mode classical-only X509CertificateChainProvider (Pass A2 verifies ClientScanner PQ-only advertised sets and refusals)"
         ]
     }' > "$REPORT_JSON"
 
-jq -e '.passB1_serverTls13.strictlySucceeded == 57 and .passB1_serverTls13.disabled == 35 and .passB1_serverTls13.partiallyFailed == 0 and .passB2_bothTls13.strictlySucceeded == 26 and .passB2_bothTls13.score.Crypto == 100.0 and .passB2_bothTls13.score.Alert == 100.0 and .passB2_bothTls13.score.RecordLayer == 100.0 and .passB2_bothTls13.score.Security == 100.0 and .mutantsBeforeSign.passed == 8' "$REPORT_JSON" >/dev/null
+jq -e '.passB1_serverTls13.strictlySucceeded == 57 and .passB1_serverTls13.disabled == 35 and .passB1_serverTls13.partiallyFailed == 0 and .passB2_bothTls13.strictlySucceeded == 26 and .passB2_bothTls13.score.Crypto == 100.0 and .passB2_bothTls13.score.Alert == 100.0 and .passB2_bothTls13.score.RecordLayer == 100.0 and .passB2_bothTls13.score.Security == 100.0 and .promotedRecordVersionCoverage.exactCaseCount == 6 and .promotedRecordVersionCoverage.versions == ["03 00", "03 01", "03 02", "03 03", "03 04", "03 05"] and .mutantsBeforeSign.passed == 9' "$REPORT_JSON" >/dev/null
 
 openssl genpkey -algorithm ML-DSA-87 -out "$WORK/rep_mldsa87.key" >/dev/null 2>&1
 openssl pkey -in "$WORK/rep_mldsa87.key" -pubout -out "$REPORT_PUB" >/dev/null 2>&1
@@ -1243,4 +1291,4 @@ fi
 MUT_PASS=$((MUT_PASS + 1))
 echo "  [PASS] mutant M6_REPORT_SIG_TAMPER killed (exit=1): $(grep -m1 -E 'Verification [Ff]ailure' "$WORK/m6.out")" | tee -a "$MUTANTS_LOG"
 
-echo "=== M5 TLS-Anvil v1.7.1 Gate PASS (server=57/96 disabled=35 excl=4, both=26/28 excl=2, mutants=$MUT_PASS/9) ==="
+echo "=== M5 TLS-Anvil v1.7.1 Gate PASS (server=57/96 disabled=35 excl=4, both=26/28 excl=2, mutants=$MUT_PASS/10) ==="
