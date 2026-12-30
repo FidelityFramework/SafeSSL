@@ -47,6 +47,9 @@ val c_calloc_for_c ([<Abi(Uint64)>] nmemb: int) ([<Abi(Uint64)>] size: int) : in
 [<FidelityExtern("c", "free")>]
 val c_free_raw ([<Abi(Uint64)>] ptr: int) : unit
 
+[<FidelityExtern("c", "abort")>]
+val c_abort () : unit
+
 [<FidelityExtern("c", "__errno_location", Ret = Uint64)>]
 val c_ssl_errno_location () : int
 
@@ -215,11 +218,17 @@ let literal LINUX_O_CLOEXEC        = 524288   // 0x80000
 // =========================================================================
 
 let sslSpinAcquire (lockArr: int array) : unit =
-    while Atomic.AcquireRelease.exchangeAt lockArr 0 1 <> 0 do
-        ()
+    if lockArr.Length <= 0 then
+        c_abort ()
+    else
+        while Atomic.AcquireRelease.exchangeAt lockArr 0 1 <> 0 do
+            ()
 
 let sslSpinRelease (lockArr: int array) : unit =
-    Atomic.Release.storeAt lockArr 0 0
+    if lockArr.Length <= 0 then
+        c_abort ()
+    else
+        Atomic.Release.storeAt lockArr 0 0
 
 let zeroizeIntBuf (buf: int array) : unit =
     if buf.Length > 0 then
@@ -260,7 +269,7 @@ let mapSslPolicyErrToReason (pe: PolicyError) : int =
 let sslHandleTables : option<HandleTable> array = Array.create 32 None
 
 let registerSslHandleTable (tag: int) (tbl: HandleTable) : unit =
-    if tag >= 1 && tag < 32 then
+    if tag >= 1 && tag < 32 && tag < sslHandleTables.Length then
         sslHandleTables.[tag] <- Some tbl
         Atomic.fenceRelease ()
 
@@ -309,6 +318,8 @@ let fsMarshalCheckHandle (tok: int) (handleType: string) : int =
             if rawTag <> expectedTag then SAFRSSL_ERR_R_HANDLE_TYPE_MISMATCH
             else
                 Atomic.fenceAcquire ()
+                if expectedTag < 0 || expectedTag >= sslHandleTables.Length then SAFRSSL_ERR_R_HANDLE_INVALID
+                else
                 match sslHandleTables.[expectedTag] with
                 | None -> SAFRSSL_ERR_R_HANDLE_INVALID
                 | Some tbl ->
@@ -449,7 +460,7 @@ let isFixedProtocolOrCipherLiteral (s: string) : bool =
     || s = "(NONE)"
 
 let sslStoreSlotSni (slotIdx: int) (s: string) : unit =
-    if slotIdx >= 0 && slotIdx < SSL_SLOT_STR_CAP then
+    if slotIdx >= 0 && slotIdx < SSL_SLOT_STR_CAP && slotIdx < sslSlotSniPtrs.Length && slotIdx < sslSlotSniLens.Length then
         sslSpinAcquire sslCstrLock
         let oldPtr = sslSlotSniPtrs.[slotIdx]
         let oldLen = sslSlotSniLens.[slotIdx]
@@ -468,7 +479,7 @@ let sslStoreSlotSni (slotIdx: int) (s: string) : unit =
                 let _ = c_memcpy_from_c cur oldPtr len
                 let mutable eq = true
                 let mutable ci = 0
-                while ci < len && eq do
+                while ci < len && ci < cur.Length && ci < raw.Length && eq do
                     if (cur.[ci] &&& 255) <> (raw.[ci] &&& 255) then eq <- false
                     ci <- ci + 1
                 zeroizeIntBuf cur
@@ -483,7 +494,7 @@ let sslStoreSlotSni (slotIdx: int) (s: string) : unit =
                     if len > 0 && len <= 255 then
                         let tmp : int array = Array.zeroCreate len
                         let mutable k = 0
-                        while k < len do tmp.[k] <- raw.[k] &&& 255; k <- k + 1
+                        while k < len && k < tmp.Length && k < raw.Length do tmp.[k] <- raw.[k] &&& 255; k <- k + 1
                         let _ = c_memcpy_to_c ptr tmp len
                         zeroizeIntBuf tmp
                     sslSlotSniPtrs.[slotIdx] <- ptr
@@ -491,7 +502,7 @@ let sslStoreSlotSni (slotIdx: int) (s: string) : unit =
         sslSpinRelease sslCstrLock
 
 let sslClearSlotStrings (slotIdx: int) : unit =
-    if slotIdx >= 0 && slotIdx < SSL_SLOT_STR_CAP then
+    if slotIdx >= 0 && slotIdx < SSL_SLOT_STR_CAP && slotIdx < sslSlotSniPtrs.Length && slotIdx < sslSlotSniLens.Length && slotIdx < sslSlotAlpnPtrs.Length then
         sslSpinAcquire sslCstrLock
         let sp = sslSlotSniPtrs.[slotIdx]
         if sp > 0 && sp <= 9223372036854775807 then
@@ -512,14 +523,16 @@ let fsMarshalStaticCStrPtr (s: string) : int =
         sslSpinAcquire sslCstrLock
         let res =
             if isFixedProtocolOrCipherLiteral s then
+                if sslFixedCnt.Length <= 0 then 0
+                else
                 let n = sslFixedCnt.[0]
                 let mutable found = 0
                 let mutable i = 0
-                while i < n && found = 0 do
+                while i < n && i < sslFixedKeys.Length && i < sslFixedPtrs.Length && found = 0 do
                     if sslFixedKeys.[i] = s then found <- sslFixedPtrs.[i]
                     i <- i + 1
                 if found <> 0 then found
-                elif n >= SSL_FIXED_CSTR_CAP then 0
+                elif n < 0 || n >= SSL_FIXED_CSTR_CAP || n >= sslFixedKeys.Length || n >= sslFixedPtrs.Length then 0
                 else
                     let raw = String.toBytes s
                     let len = raw.Length
@@ -529,7 +542,7 @@ let fsMarshalStaticCStrPtr (s: string) : int =
                         if len > 0 && len <= 2147483647 then
                             let tmp : int array = Array.zeroCreate len
                             let mutable k = 0
-                            while k < len do tmp.[k] <- raw.[k] &&& 255; k <- k + 1
+                            while k < len && k < tmp.Length && k < raw.Length do tmp.[k] <- raw.[k] &&& 255; k <- k + 1
                             let _ = c_memcpy_to_c addr tmp len
                             zeroizeIntBuf tmp
                         sslFixedKeys.[n] <- s
@@ -547,6 +560,7 @@ let fsMarshalStaticCStrPtr (s: string) : int =
 let fsMarshalBorrowedCStrPtr (ownerHandle: int) (s: string) : int =
     if ownerHandle = 0 || s.Length = 0 then 0
     elif (ownerHandle &&& CABI_DOMAIN_MASK) <> CABI_DOMAIN_SENTINEL || (ownerHandle &&& 255) <> TAG_SSL then 0
+    elif TAG_SSL < 0 || TAG_SSL >= sslHandleTables.Length then 0
     else
         Atomic.fenceAcquire ()
         match sslHandleTables.[TAG_SSL] with
@@ -555,7 +569,7 @@ let fsMarshalBorrowedCStrPtr (ownerHandle: int) (s: string) : int =
             match CAbi.validateHandle tbl (ownerHandle ^^^ CABI_DOMAIN_SENTINEL) TAG_SSL with
             | Error _ -> 0
             | Ok slotIdx ->
-                if slotIdx < 0 || slotIdx >= SSL_SLOT_STR_CAP then 0
+                if slotIdx < 0 || slotIdx >= SSL_SLOT_STR_CAP || slotIdx >= sslSlotSniPtrs.Length then 0
                 else
                     sslStoreSlotSni slotIdx s
                     sslSpinAcquire sslCstrLock
@@ -686,13 +700,15 @@ let fsSslAlpnPtrWrite (dataAddr: int) (sslHandle: int) (stage: int array) : int 
             ERR_R_INTERNAL_ERROR
         else
             let slotIdx =
+                if TAG_SSL < 0 || TAG_SSL >= sslHandleTables.Length then -1
+                else
                 match sslHandleTables.[TAG_SSL] with
                 | Some tbl ->
                     match sslValidateHandle tbl sslHandle TAG_SSL with
                     | Ok idx when idx >= 0 && idx < SSL_SLOT_STR_CAP -> idx
                     | _ -> -1
                 | None -> -1
-            if slotIdx < 0 then SAFRSSL_ERR_R_HANDLE_INVALID
+            if slotIdx < 0 || slotIdx >= sslSlotAlpnPtrs.Length then SAFRSSL_ERR_R_HANDLE_INVALID
             else
                 sslSpinAcquire sslCstrLock
                 let oldPtr = sslSlotAlpnPtrs.[slotIdx]
@@ -707,7 +723,7 @@ let fsSslAlpnPtrWrite (dataAddr: int) (sslHandle: int) (stage: int array) : int 
                     else
                         let bytes : int array = Array.zeroCreate n
                         let mutable i = 0
-                        while i < n do
+                        while i < n && i < bytes.Length && 1 + i < stage.Length do
                             bytes.[i] <- stage.[1 + i] &&& 255
                             i <- i + 1
                         let _ = c_memcpy_to_c ptr bytes n

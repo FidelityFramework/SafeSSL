@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# SafrSSL#17 Tranche 1 (M6 Round 4): Tier 1/2 structural & streaming proof dossier gate,
+# SafrSSL#17 (M6): Tier 1/2 structural & streaming proof dossier gate,
 # fail-closed 8-package pending ownership audit (exporting all 8 doc_*.json when DOC_OUT_DIR set),
+# clef 0.7.0.3 dossier non-vacuity/completeness/attribution checks,
 # operational source-to-proof constant parity (including Rocq profile_blocks_amber and padded bounds),
 # independent cvc5 1.3.0 non-vacuity checks with shared named antecedents,
-# zero-axiom Rocq 9.3.0 Tier 2 -> Tier 4 bridge (16 theorems) with explicit per-step RC tracking,
-# and 20 controlled single-guard fault-injection mutations with exact single diagnostic code/span
+# zero-axiom Rocq 9.3.0 Tier 2 -> Tier 4 bridge (16 theorems) and compiler-emitted clef.rocq.v1 bridges (5 packages),
+# and 21 controlled single-guard fault-injection mutations with exact single diagnostic code/span
 # and ALL-required discriminating runtime failure assertions.
 # - Backups live strictly under repo-local build/.tmp-m6-mutations.XXXXXX (never /tmp).
 # - Prints pre-mutation AND post-mutation SHA-256 digests for all 10 source files and 7 binaries.
@@ -15,6 +16,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="$ROOT_DIR/build"
 CLI_BIN="${CLI_BIN:-$ROOT_DIR/src/Cli/build/SafrSSL.Cli}"
 ROCQ_ASSUMPTIONS_LOG="${ROCQ_ASSUMPTIONS_LOG:-}"
+DOSSIER_OUT_DIR="${DOSSIER_OUT_DIR:-}"
 DOC_OUT_DIR="${DOC_OUT_DIR:-}"
 cd "$ROOT_DIR"
 
@@ -32,6 +34,9 @@ command -v cvc5 >/dev/null || { echo "FAIL: missing cvc5" >&2; exit 1; }
 command -v rocq >/dev/null || { echo "FAIL: missing rocq" >&2; exit 1; }
 command -v jq >/dev/null || { echo "FAIL: missing jq" >&2; exit 1; }
 
+if [[ -n "$DOSSIER_OUT_DIR" ]]; then
+    mkdir -p "$DOSSIER_OUT_DIR"
+fi
 if [[ -n "$DOC_OUT_DIR" ]]; then
     mkdir -p "$DOC_OUT_DIR"
 fi
@@ -92,7 +97,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-echo "=== SAFRSSL#17 TRANCHE 1 (M6 ROUND 4) PROOF & NON-VACUITY GATE ==="
+echo "=== SAFRSSL#17 (M6) PROOF, NON-VACUITY & ROCQ BRIDGE GATE ==="
 echo "REPO_HEAD=$(git rev-parse HEAD)"
 echo "CLEF_VERSION=$(clef --version 2>&1 | head -n 1)"
 echo "CVC5_VERSION=$(cvc5 --version 2>&1 | head -n 1)"
@@ -117,6 +122,9 @@ for p in "${ALL_PROJS[@]}"; do
     b="$(basename "$p" .fidproj)"
     dj="$WORK/dossiers/${b}.json"
     clef compile "$p" --check-only --no-cache --emit-dossier "$dj" > "$WORK/dossiers/${b}.log" 2>&1
+    if [[ -n "$DOSSIER_OUT_DIR" ]]; then
+        cp -p "$dj" "$DOSSIER_OUT_DIR/${b}.dossier.json"
+    fi
     verdict="$(jq -r '.admissionVerdict' "$dj")"
     pend="$(jq -r '.summary.obligationsPending' "$dj")"
     viol="$(jq -r '.summary.obligationsViolated' "$dj")"
@@ -129,17 +137,37 @@ for p in "${ALL_PROJS[@]}"; do
     vacC="$(jq -r '.summary.contractsVacuous' "$dj")"
     unkC="$(jq -r '.summary.contractsUnknown' "$dj")"
     open_cb="$(jq -c '[.open[] | select(.kind == "conditional_bounds") | .function] | sort' "$dj")"
-    echo "DOSSIER $b verdict=$verdict pending=$pend violated=$viol contracts=${provC}/${totC} t2=$t2C t4=$t4C refuted=$refC unsettled=$unsC vacuous=$vacC unknown=$unkC open_cb=$open_cb"
+    jq -e '.truncation.truncated == false and .truncation.checksOmitted == 0 and .truncation.pendingByOwnerOmitted == 0' "$dj" > /dev/null
+    checks_len="$(jq -r '.checks | length' "$dj")"
+    disch_len="$(jq -r '[.checks[] | select(.status == "discharged")] | length' "$dj")"
+    bad_satH="$(jq -r '[.checks[] | select(.status == "discharged" and .satH != "SAT")] | length' "$dj")"
+    bad_unsat="$(jq -r '[.checks[] | select(.status == "discharged" and (.kind == "ensure" or .kind == "prove") and .unsatHAndNotC != "UNSAT")] | length' "$dj")"
+    bad_taut="$(jq -r '[.checks[] | select(.status == "discharged" and (.conjunctsNonTautological < .conjunctCount))] | length' "$dj")"
+    pbo_sum="$(jq -r '[.pendingByOwner[].pendingTotal] | add // 0' "$dj")"
+    unattr="$(jq -r '.summary.pendingUnattributed' "$dj")"
+    echo "DOSSIER $b verdict=$verdict pending=$pend violated=$viol contracts=${provC}/${totC} checks=${disch_len}/${checks_len} t2=$t2C t4=$t4C refuted=$refC unsettled=$unsC vacuous=$vacC unknown=$unkC bad_satH=$bad_satH bad_unsat=$bad_unsat bad_taut=$bad_taut pbo_sum=$pbo_sum unattr=$unattr open_cb=$open_cb"
     test "$viol" -eq 0
     test "$refC" -eq 0
     test "$unsC" -eq 0
     test "$vacC" -eq 0
     test "$unkC" -eq 0
+    test "$totC" -gt 0
+    test "$checks_len" -eq "$totC"
+    test "$disch_len" -eq "$provC"
+    test "$bad_satH" -eq 0
+    test "$bad_unsat" -eq 0
+    test "$bad_taut" -eq 0
+    test "$((pbo_sum + unattr))" -eq "$pend"
+    if [[ "$b" == "SafrSSL.CAbi" ]]; then
+        jq -e '[.checks[] | select(.function == "packHandle" and .kind == "ensure" and .status == "discharged" and .satH == "SAT" and .unsatHAndNotC == "UNSAT" and .conjunctCount == 2 and .conjunctsNonTautological == 2)] | length == 1' "$dj" > /dev/null
+        echo "DOSSIER_PACKHANDLE_52BIT_RECEIPT=OK"
+    fi
     safr_open="$(jq -r '[.open[] | select(.kind == "conditional_bounds") | .function] | map(select(. != "loadU32BeArray" and . != "storeU32BeArray" and . != "storeU64BeArray")) | length' "$dj")"
     test "$safr_open" -eq 0
     if echo " $STRICT_PROJS " | grep -q " $b "; then
         test "$verdict" = "admitted"
         test "$pend" -eq 0
+        test "$unattr" -eq 0
         test "$provC" -ge 8
         "$CLI_BIN" dossier verify "$dj" --strict > "$WORK/dossiers/${b}.verify"
     else
@@ -214,7 +242,7 @@ audit_pending_dir src/Pkix/SafrSSL.Pkix.fidproj strict src/Pkix/*.clef
 audit_pending_dir src/Tls13/SafrSSL.Tls13.fidproj strict src/Tls13/*.clef
 audit_pending_dir src/Cli/SafrSSL.Cli.fidproj strict src/Cli/*.clef src/Pkcs/*.clef src/Platform/*.clef src/Platform/Linux/*.clef src/Pkix/*.clef src/Tls13/*.clef src/Asn1/*.clef src/Policy/*.clef
 audit_pending_dir src/CAbi/SafrSSL.LibCrypto.fidproj zone_b src/CAbi/*.clef
-audit_pending_dir src/CAbi/SafrSSL.LibSsl.fidproj zone_b src/CAbi/*.clef
+audit_pending_dir src/CAbi/SafrSSL.LibSsl.fidproj strict src/CAbi/*.clef
 echo "PENDING_RECONCILIATION_TOTAL dossier_pending=$TOT_DOSSIER_PEND projected_public_pending=$TOT_PROJ_PEND unprojected_nonpublic_pending=$TOT_UNPROJ_PEND"
 test "$((TOT_PROJ_PEND + TOT_UNPROJ_PEND))" -eq "$TOT_DOSSIER_PEND"
 echo "SAFRSSL_OWNED_PENDING_AUDIT_OK=1"
@@ -289,9 +317,30 @@ assert_lit src/Policy/Policy.clef 'if 1 <= pCode && pCode <= 3 then 1$' POL_STRI
 assert_lit src/Tls13/RecordLayer.clef '\| SuiteAes256GcmSha384 -> 0x1302$' REC_SUITE_1302
 assert_lit src/Tls13/RecordLayer.clef '\| SuiteChaCha20Poly1305Sha256 -> 0x1303$' REC_SUITE_1303
 assert_lit src/Tls13/RecordLayer.clef '\| SuiteAes128GcmSha256 -> 0x1301$' REC_SUITE_1301
-assert_lit src/Tls13/RecordLayer.clef 'if code = 0x1302 then 32$' REC_KW_1302
-assert_lit src/Tls13/RecordLayer.clef 'elif code = 0x1303 then 32$' REC_KW_1303
-assert_lit src/Tls13/RecordLayer.clef 'else 16$' REC_KW_1301
+assert_fn_lit() {
+    local file="$1" fn="$2" pat="$3" label="$4"
+    if ! perl -e '
+        my ($file, $fn, $pat) = @ARGV;
+        open my $fh, "<", $file or exit 1;
+        my $in = 0;
+        my $found = 0;
+        while (<$fh>) {
+            if (/^(?:    )?let\s+(?:(?:private|inline|rec)\s+)*([a-zA-Z0-9_]+)\b/) {
+                $in = ($1 eq $fn) ? 1 : 0;
+            }
+            next unless $in;
+            if (/$pat/) { $found = 1; last; }
+        }
+        exit($found ? 0 : 1);
+    ' "$file" "$fn" "$pat"; then
+        echo "FAIL: function-scoped constant parity mismatch ($label) in ${file}:${fn} (expected /$pat/)" >&2
+        return 1
+    fi
+    PARITY_OK=$((PARITY_OK + 1))
+}
+assert_fn_lit src/Tls13/RecordLayer.clef cipherSuiteKeyLengthOfWireCode 'if code = 0x1302 then 32$' REC_KW_1302
+assert_fn_lit src/Tls13/RecordLayer.clef cipherSuiteKeyLengthOfWireCode 'elif code = 0x1303 then 32$' REC_KW_1303
+assert_fn_lit src/Tls13/RecordLayer.clef cipherSuiteKeyLengthOfWireCode 'else 16$' REC_KW_1301
 assert_lit proofs/smt/05_key_width_256_policy.smt2 '\(ite \(or \(= s 4866\) \(= s 4867\)\) 32 \(ite \(= s 4865\) 16 0\)\)\)' SMT05_KW_MAP
 assert_lit proofs/smt/05_key_width_256_policy.smt2 '\(or \(= p 1\) \(= p 2\) \(= p 3\)\)' SMT05_STRICT_MAP
 assert_lit proofs/rocq/SafrSslTier2Bridge.v '\| SuiteAes256GcmSha384 => 4866$' ROCQ_SUITE_4866
@@ -416,7 +465,74 @@ if [[ -n "$ROCQ_ASSUMPTIONS_LOG" ]]; then
 fi
 echo "ROCQ_BRIDGE_OK=1 THEOREMS_CLOSED=16 AXIOMS=0"
 
-echo "=== 5. CONTROLLED FAULT-INJECTION MUTATIONS (19 EXACT-REASON MUTANTS) ==="
+echo "=== 4b. COMPILER-EMITTED CLEF.ROCQ.V1 ZERO-AXIOM BRIDGES (5 ZONE-A PACKAGES) ==="
+mkdir -p "$WORK/rocq_emit"
+EMIT_TOTAL_THMS=0
+EMIT_SPECS=(
+    "src/Policy/SafrSSL.Policy.fidproj:SafrSslPolicy"
+    "src/Asn1/SafrSSL.Asn1.fidproj:SafrSslAsn1"
+    "src/CAbi/SafrSSL.CAbi.fidproj:SafrSslCAbi"
+    "src/Pkix/SafrSSL.Pkix.fidproj:SafrSslPkix"
+    "src/Tls13/SafrSSL.Tls13.fidproj:SafrSslTls13"
+)
+for spec in "${EMIT_SPECS[@]}"; do
+    proj="${spec%%:*}"
+    mod="${spec##*:}"
+    vfile="$WORK/rocq_emit/${mod}.v"
+    cfile="$WORK/rocq_emit/_check_${mod}.v"
+    elog="$WORK/rocq_emit/${mod}.log"
+    clef compile "$proj" --check-only --no-cache --emit-rocq "$vfile" > "$elog" 2>&1
+    if grep -qE '^\s*(Axiom|Admitted|Parameter)\b' "$vfile"; then
+        echo "FAIL: forbidden Rocq declaration (Axiom/Admitted/Parameter) in $vfile" >&2
+        exit 1
+    fi
+    mapfile -t thms < <(grep -oE '^Theorem [A-Za-z0-9_]+' "$vfile" | awk '{print $2}')
+    thm_cnt="${#thms[@]}"
+    test "$thm_cnt" -ge 1
+    {
+        echo "From ClefEmit Require Import ${mod}."
+        for t in "${thms[@]}"; do
+            echo "Print Assumptions ${t}."
+        done
+    } > "$cfile"
+    ec_rc=99
+    ek_rc=99
+    ea_rc=99
+    set +e
+    (cd "$WORK/rocq_emit" && rocq compile -Q . ClefEmit "${mod}.v") >> "$elog" 2>&1
+    ec_rc=$?
+    if [[ "$ec_rc" -eq 0 ]]; then
+        (cd "$WORK/rocq_emit" && rocq check -R . ClefEmit -norec "ClefEmit.${mod}") >> "$elog" 2>&1
+        ek_rc=$?
+    fi
+    if [[ "$ek_rc" -eq 0 ]]; then
+        (cd "$WORK/rocq_emit" && rocq compile -Q . ClefEmit "_check_${mod}.v") >> "$elog" 2>&1
+        ea_rc=$?
+    fi
+    set -e
+    e_chk_ok=0
+    e_has_ax=0
+    if grep -qF "Modules were successfully checked" "$elog"; then e_chk_ok=1; fi
+    e_closed="$(grep -cxF "Closed under the global context" "$elog" || true)"
+    if grep -qE '^Axioms:' "$elog"; then e_has_ax=1; fi
+    echo "CLEF_ROCQ_EMIT ${mod} compile=$ec_rc check=$ek_rc assumptions=$ea_rc chk_ok=$e_chk_ok theorems=$thm_cnt closed=$e_closed axioms=$e_has_ax"
+    test "$ec_rc" -eq 0
+    test "$ek_rc" -eq 0
+    test "$ea_rc" -eq 0
+    test "$e_chk_ok" -eq 1
+    test "$e_closed" -eq "$thm_cnt"
+    test "$e_has_ax" -eq 0
+    if [[ -n "$ROCQ_ASSUMPTIONS_LOG" ]]; then
+        {
+            echo "=== CLEF.ROCQ.V1 ${mod} (${proj}) ==="
+            grep -E 'Checking library:|checking cst:|Modules were successfully checked|Closed under the global context|^Axioms:' "$elog"
+        } >> "$ROCQ_ASSUMPTIONS_LOG"
+    fi
+    EMIT_TOTAL_THMS=$((EMIT_TOTAL_THMS + thm_cnt))
+done
+echo "CLEF_ROCQ_EMIT_ALL_5_OK=1 TOTAL_THEOREMS=${EMIT_TOTAL_THMS}"
+
+echo "=== 5. CONTROLLED FAULT-INJECTION MUTATIONS (21 EXACT-REASON MUTANTS) ==="
 PASS=0
 FAIL=0
 
@@ -636,6 +752,11 @@ run_clef_mutant M_M6_CABI_GEN_PRESERVE src/CAbi/CAbi.clef src/CAbi/SafrSSL.CAbi.
     's/(let nextGeneration.*?else )gen \+ 1/${1}gen/s || die "no match"' \
     cabi_gen_non_increment_rejected_by_proof_kernel
 
+run_clef_mutant M_M6_CABI_PACK_52BIT src/CAbi/CAbi.clef src/CAbi/SafrSSL.CAbi.fidproj \
+    packHandle 'error\[CCS8483\] \[PostconditionUnsettled\]' \
+    's/\(\(tableId &&& TABLE_MASK\) <<< 44\)/((tableId &&& TABLE_MASK) <<< 45)/ || die "no match"' \
+    cabi_pack_52bit_overflow_rejected_by_proof_kernel
+
 # 11-14: Discriminating live runtime production-transition mutants (ALL listed failures required)
 run_live_mutant M_M6_LIVE_ASN1_RETIRE_ASSIGN src/Asn1/Asn1.clef tests/Asn1CodecTests.fidproj tests/build/SafrSSL.Asn1CodecTests \
     'FAIL: tree_retire_child_retired|FAIL: tree_retire_parent_s1_retired|FAIL: tree_retire_converse_child_retired' \
@@ -787,4 +908,4 @@ if ! sha256sum -c "$WORK/art_before.sha256"; then
 fi
 echo "ART_HASH_MATCH=OK"
 echo "=== M6 MUTATION SUMMARY: $PASS killed, $FAIL failed ==="
-test "$PASS" -eq 20 && test "$FAIL" -eq 0
+test "$PASS" -eq 21 && test "$FAIL" -eq 0
