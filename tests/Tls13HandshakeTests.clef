@@ -5379,6 +5379,179 @@ let testAlertWarningUserCanceledAndKeyUpdateCap79
         | _ -> false
     ucAndWarnOk && kuCapOk
 
+let buildBogusAlertWire79 (key: int array) (iv12: int array) : option<int array> =
+    let defOpts = Policy.defaultOptions
+    let inner : int array = [ 0x42; 10; 21 ]
+    let aad : int array = [ 23; 3; 3; 0; 19 ]
+    let ct : int array = Array.zeroCreate 3
+    let tag : int array = Array.zeroCreate 16
+    match Symmetric.sealAes256GcmInto defOpts RoleTlsCipherSuite (toRo key) (toRo iv12) (toRo aad) (toRo inner) (View.ofArray ct) (View.ofArray tag) with
+    | Error _ -> None
+    | Ok _ ->
+        let wire : int array = Array.zeroCreate 24
+        let mutable i = 0
+        while i < 5 do
+            wire.[i] <- aad.[i]
+            i <- i + 1
+        i <- 0
+        while i < 3 do
+            wire.[5 + i] <- ct.[i]
+            i <- i + 1
+        i <- 0
+        while i < 16 do
+            wire.[8 + i] <- tag.[i]
+            i <- i + 1
+        Some wire
+
+let testEmptyAppDataCapAndBogusAlert79
+    (anchorsA: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (sniPq: int array) : bool =
+    let defOpts = Policy.defaultOptions
+    let appRec : int array = Array.zeroCreate 256
+    let oneByteApp : int array = [ 0x41 ]
+    let meta4 : int array = Array.zeroCreate 4
+    // Part A: flat path (processIncomingRecordHalfCloseFlatInto): 32 empty OK, 1B resets, 32 empty OK, 33rd fails alert 10
+    let flatOk =
+        match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity None,
+              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) None with
+        | Ok c, Ok s ->
+            Handshake.setConnectionNowMs c 1000
+            Handshake.setConnectionNowMs s 1000
+            fillPatternInto 931 s61RndC 32
+            fillPatternInto 932 s61EntC 96
+            fillPatternInto 933 s61RndS 32
+            fillPatternInto 934 s61EntS 64
+            let ok =
+                if not (completeHandshakePair61 c s 915) then false
+                else
+                    let mutable stepOk = true
+                    let mutable i = 0
+                    while i < 32 && stepOk do
+                        match Handshake.sendApplicationDataInto c (toRo emptyArr) (View.ofArray appRec) with
+                        | Error _ -> stepOk <- false
+                        | Ok rlen ->
+                            match Handshake.processIncomingRecordHalfCloseFlatInto s (sliceRoLen appRec rlen) (toRo s61RndS) (emptyMutView ()) (View.ofArray s61Flight1) (View.ofArray s61App) meta4 with
+                            | Ok 0 -> stepOk <- (meta4.[1] = 0 && not (Handshake.connIsRetired s))
+                            | _ -> stepOk <- false
+                        i <- i + 1
+                    if stepOk then
+                        match Handshake.sendApplicationDataInto c (toRo oneByteApp) (View.ofArray appRec) with
+                        | Error _ -> stepOk <- false
+                        | Ok rlen ->
+                            match Handshake.processIncomingRecordHalfCloseFlatInto s (sliceRoLen appRec rlen) (toRo s61RndS) (emptyMutView ()) (View.ofArray s61Flight1) (View.ofArray s61App) meta4 with
+                            | Ok 0 -> stepOk <- (meta4.[1] = 1 && s61App.[0] = 0x41 && not (Handshake.connIsRetired s))
+                            | _ -> stepOk <- false
+                    let mutable j = 0
+                    while j < 32 && stepOk do
+                        match Handshake.sendApplicationDataInto c (toRo emptyArr) (View.ofArray appRec) with
+                        | Error _ -> stepOk <- false
+                        | Ok rlen ->
+                            match Handshake.processIncomingRecordHalfCloseFlatInto s (sliceRoLen appRec rlen) (toRo s61RndS) (emptyMutView ()) (View.ofArray s61Flight1) (View.ofArray s61App) meta4 with
+                            | Ok 0 -> stepOk <- (meta4.[1] = 0 && not (Handshake.connIsRetired s))
+                            | _ -> stepOk <- false
+                        j <- j + 1
+                    if stepOk then
+                        match Handshake.sendApplicationDataInto c (toRo emptyArr) (View.ofArray appRec) with
+                        | Error _ -> stepOk <- false
+                        | Ok rlen ->
+                            match Handshake.processIncomingRecordHalfCloseFlatInto s (sliceRoLen appRec rlen) (toRo s61RndS) (emptyMutView ()) (View.ofArray s61Flight1) (View.ofArray s61App) meta4 with
+                            | Error HsUnexpectedMessage ->
+                                stepOk <- (Handshake.connIsRetired s && Handshake.connTerminalAlertCode s = 10)
+                            | _ -> stepOk <- false
+                    stepOk
+            Handshake.retireConnection c
+            Handshake.retireConnection s
+            ok
+        | _ -> false
+    // Part B: core path (processIncomingRecordInto): 32 empty OK, 1B resets, 32 empty OK, 33rd fails alert 10
+    let coreOk =
+        match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity None,
+              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) None with
+        | Ok c, Ok s ->
+            Handshake.setConnectionNowMs c 1000
+            Handshake.setConnectionNowMs s 1000
+            fillPatternInto 935 s61RndC 32
+            fillPatternInto 936 s61EntC 96
+            fillPatternInto 937 s61RndS 32
+            fillPatternInto 938 s61EntS 64
+            let ok =
+                if not (completeHandshakePair61 c s 915) then false
+                else
+                    let mutable stepOk = true
+                    let mutable i = 0
+                    while i < 32 && stepOk do
+                        match Handshake.sendApplicationDataInto c (toRo emptyArr) (View.ofArray appRec) with
+                        | Error _ -> stepOk <- false
+                        | Ok rlen ->
+                            match Handshake.processIncomingRecordInto s (sliceRoLen appRec rlen) (toRo s61RndS) (emptyMutView ()) (View.ofArray s61Flight1) (View.ofArray s61App) with
+                            | Ok st -> stepOk <- (st.OutAppDataLength = 0 && not (Handshake.connIsRetired s))
+                            | Error _ -> stepOk <- false
+                        i <- i + 1
+                    if stepOk then
+                        match Handshake.sendApplicationDataInto c (toRo oneByteApp) (View.ofArray appRec) with
+                        | Error _ -> stepOk <- false
+                        | Ok rlen ->
+                            match Handshake.processIncomingRecordInto s (sliceRoLen appRec rlen) (toRo s61RndS) (emptyMutView ()) (View.ofArray s61Flight1) (View.ofArray s61App) with
+                            | Ok st -> stepOk <- (st.OutAppDataLength = 1 && s61App.[0] = 0x41 && not (Handshake.connIsRetired s))
+                            | Error _ -> stepOk <- false
+                    let mutable j = 0
+                    while j < 32 && stepOk do
+                        match Handshake.sendApplicationDataInto c (toRo emptyArr) (View.ofArray appRec) with
+                        | Error _ -> stepOk <- false
+                        | Ok rlen ->
+                            match Handshake.processIncomingRecordInto s (sliceRoLen appRec rlen) (toRo s61RndS) (emptyMutView ()) (View.ofArray s61Flight1) (View.ofArray s61App) with
+                            | Ok st -> stepOk <- (st.OutAppDataLength = 0 && not (Handshake.connIsRetired s))
+                            | Error _ -> stepOk <- false
+                        j <- j + 1
+                    if stepOk then
+                        match Handshake.sendApplicationDataInto c (toRo emptyArr) (View.ofArray appRec) with
+                        | Error _ -> stepOk <- false
+                        | Ok rlen ->
+                            match Handshake.processIncomingRecordInto s (sliceRoLen appRec rlen) (toRo s61RndS) (emptyMutView ()) (View.ofArray s61Flight1) (View.ofArray s61App) with
+                            | Error HsUnexpectedMessage ->
+                                stepOk <- (Handshake.connIsRetired s && Handshake.connTerminalAlertCode s = 10)
+                            | _ -> stepOk <- false
+                    stepOk
+            Handshake.retireConnection c
+            Handshake.retireConnection s
+            ok
+        | _ -> false
+    // Part C: encrypted bogus alert level 0x42 on flat path -> RecIllegalParameter (alert 47)
+    let bogusAlertOk =
+        match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity None,
+              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) None with
+        | Ok c, Ok s ->
+            Handshake.setConnectionNowMs c 1000
+            Handshake.setConnectionNowMs s 1000
+            fillPatternInto 939 s61RndC 32
+            fillPatternInto 940 s61EntC 96
+            fillPatternInto 941 s61RndS 32
+            fillPatternInto 942 s61EntS 64
+            let ok =
+                if not (completeHandshakePair61 c s 915) then false
+                else
+                    let cliKey : int array = Array.zeroCreate 32
+                    let cliIv : int array = Array.zeroCreate 12
+                    match Handshake.exportTrafficSecretInto c true RoleClient (View.ofArray s61Fp1) with
+                    | Error _ -> false
+                    | Ok _ ->
+                        match KeySchedule.deriveTrafficKeyIvForSuiteInto defOpts SuiteAes256GcmSha384 (toRo s61Fp1) (View.ofArray cliKey) (View.ofArray cliIv) with
+                        | Error _ -> false
+                        | Ok _ ->
+                            match buildBogusAlertWire79 cliKey cliIv with
+                            | None -> false
+                            | Some wire ->
+                                match Handshake.processIncomingRecordHalfCloseFlatInto s (toRo wire) (toRo s61RndS) (emptyMutView ()) (View.ofArray s61Flight1) (View.ofArray s61App) meta4 with
+                                | Error (HsRecordErr RecIllegalParameter) ->
+                                    Handshake.connIsRetired s && Handshake.connTerminalAlertCode s = 47
+                                | _ -> false
+            Handshake.retireConnection c
+            Handshake.retireConnection s
+            ok
+        | _ -> false
+    flatOk && coreOk && bogusAlertOk
+
 let runWolfIsolationControls77
     (tc: TestCounts)
     (anchorsA: ParsedCertificate array)
@@ -5439,6 +5612,8 @@ let runWolfIsolationControls77
         (testEarlyServerAppKeyPreRetirementScratchWiped79 ())
     expect tc "bogo79T5.alertWarningUserCanceledAndKeyUpdateCap"
         (testAlertWarningUserCanceledAndKeyUpdateCap79 anchorsA srv65Id sniPq)
+    expect tc "tls13.emptyAppDataCapAndBogusAlert79"
+        (testEmptyAppDataCapAndBogusAlert79 anchorsA srv65Id sniPq)
 
 let zeroizeIntArrR2 (a: int array) : unit =
     let mutable i = 0
@@ -7836,7 +8011,7 @@ let main (args: string array) : int =
         let tc = { Passed = 0; Failed = 0 }
         runLoopbackSuite tc
         expect tc "capacity.fragKeyUpdateRequestedPreDecryptRetryOk" (runSslRecordsEncryptedFaultMode "test15_cap" = 0 && runSslRecordsEncryptedFaultMode "test15_short_nst" = 0 && runSslRecordsEncryptedFaultMode "test15_short_nst_hc" = 0 && runSslRecordsEncryptedFaultMode "test15_short_nst_flat" = 0)
-        let expected = 103
+        let expected = 104
         let p = tc.Passed
         let f = tc.Failed
         Console.writeln $"Tls13HandshakeTests: {p} passed, {f} failed, expected={expected}"

@@ -13,8 +13,8 @@ fi
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BOGO_PIN="f24cd3cd5e22fcfda0080cfe2da127db5b26e8d3"
 OSSL_BIN="${OSSL_BIN:-$(command -v openssl)}"
-EXPECTED_PASS_B=239
-EXPECTED_CATALOG_TOTAL=3008
+EXPECTED_PASS_B=243
+EXPECTED_CATALOG_TOTAL=3012
 
 mkdir -p "$ROOT_DIR/build" "$ROOT_DIR/tests/build"
 WORK="$(mktemp -d "$ROOT_DIR/build/.tmp-m5-bogo.XXXXXX")"
@@ -305,6 +305,7 @@ HelloRetryRequest-EmptyCookie-TLS13
 HelloRetryRequest-Unknown-TLS13
 IgnoreClientVersionOrder
 IgnoreLegacyVersion-TLS13
+InvalidPSKIdentity-TLS13
 JustConfiguringMLKEMWorks-MLKEM1024
 JustConfiguringMLKEMWorks-X25519MLKEM768
 KeyUpdate-FromClient
@@ -366,6 +367,8 @@ Resume-Server-PSKBinderFirstExtension
 Resume-Server-PSKBinderFirstExtension-SecondBinder
 SecondClientHelloMissingKeyShare-TLS13
 SecondClientHelloWrongCurve-TLS13
+SendBogusAlertType
+SendEmptyRecords
 SendEmptyRecords-Pass
 SendInvalidRecordType
 SendPostHandshakeChangeCipherSpec-TLS13
@@ -395,6 +398,7 @@ Server-Verify-ML-DSA-87-TLS13
 Server-VerifyDefault-ML-DSA-44-TLS13
 Server-VerifyDefault-ML-DSA-65-TLS13
 Server-VerifyDefault-ML-DSA-87-TLS13
+ServerAuth-NoFallback-TLS13
 ServerBogusVersion
 ServerHelloBogusCipher-TLS13
 ServerNameExtensionClientMismatch-TLS-TLS13
