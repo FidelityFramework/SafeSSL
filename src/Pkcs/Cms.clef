@@ -589,30 +589,24 @@ module Cms : gradeZero =
         Octets.zeroize (View.ofArray recip.PublicKey)
         Octets.zeroize (View.ofArray recip.Ski)
 
+    let skipOptionalContextPrimitive (dec: FlatDecoder) (tagNum: int) : Result<unit, CmsError> =
+        match DerCodec.peekTag dec with
+        | Error ae -> Error (CmsAsn1Error ae)
+        | Ok (Some t) when t.TagClass = DerCodec.classContext && not t.Constructed && t.TagNumber = tagNum ->
+            match DerCodec.readContextImplicitPrimitive dec tagNum with
+            | Error ae -> Error (CmsAsn1Error ae)
+            | Ok _ -> Ok ()
+        | Ok _ -> Ok ()
+
     // Parse remaining optional TBSCertificate fields after SubjectPublicKeyInfo ([1] issuerUniqueID,
     // [2] subjectUniqueID, [3] EXPLICIT SEQUENCE OF Extension) and extract SubjectKeyIdentifier if present.
     let extractOptionalSkiFromRemainingTbs (rootDec: FlatDecoder) (tbsDec: FlatDecoder) : Result<int array, CmsError> =
-        let mutable preErr : Option<CmsError> = None
-        match DerCodec.peekTag tbsDec with
-        | Error ae -> preErr <- Some (CmsAsn1Error ae)
-        | Ok (Some t1) when t1.TagClass = DerCodec.classContext && not t1.Constructed && t1.TagNumber = 1 ->
-            match DerCodec.readContextImplicitPrimitive tbsDec 1 with
-            | Error ae -> preErr <- Some (CmsAsn1Error ae)
-            | Ok _ -> ()
-        | Ok _ -> ()
-        match preErr with
-        | Some ce -> Error ce
-        | None ->
-            match DerCodec.peekTag tbsDec with
-            | Error ae -> preErr <- Some (CmsAsn1Error ae)
-            | Ok (Some t2) when t2.TagClass = DerCodec.classContext && not t2.Constructed && t2.TagNumber = 2 ->
-                match DerCodec.readContextImplicitPrimitive tbsDec 2 with
-                | Error ae -> preErr <- Some (CmsAsn1Error ae)
-                | Ok _ -> ()
-            | Ok _ -> ()
-            match preErr with
-            | Some ce -> Error ce
-            | None ->
+        match skipOptionalContextPrimitive tbsDec 1 with
+        | Error ce -> Error ce
+        | Ok () ->
+            match skipOptionalContextPrimitive tbsDec 2 with
+            | Error ce -> Error ce
+            | Ok () ->
                 match DerCodec.peekTag tbsDec with
                 | Error ae -> Error (CmsAsn1Error ae)
                 | Ok None -> Ok (Array.zeroCreate 0)
@@ -1883,6 +1877,62 @@ module Cms : gradeZero =
                                     Octets.zeroize (View.ofArray msgToVerify)
                                     vr
 
+    let skipSignedDataOptionalCerts (sdDec: FlatDecoder) : Result<unit, CmsError> =
+        match DerCodec.peekTag sdDec with
+        | Error ae -> Error (CmsAsn1Error ae)
+        | Ok (Some t) when t.TagClass = DerCodec.classContext && t.Constructed && t.TagNumber = 0 ->
+            match DerCodec.enterContextImplicitConstructed sdDec 0 with
+            | Error ae -> Error (CmsAsn1Error ae)
+            | Ok certsDec ->
+                let mutable errOpt : Option<CmsError> = None
+                let mutable cont = true
+                while cont && (match errOpt with | None -> true | Some _ -> false) do
+                    match Asn1.remaining certsDec with
+                    | Error ae -> errOpt <- Some (CmsAsn1Error ae)
+                    | Ok 0 -> cont <- false
+                    | Ok _ ->
+                        match DerCodec.peekTag certsDec with
+                        | Error ae -> errOpt <- Some (CmsAsn1Error ae)
+                        | Ok None -> cont <- false
+                        | Ok (Some ct) when ct.TagClass = DerCodec.classUniversal && ct.Constructed && ct.TagNumber = DerCodec.tagNumSequence ->
+                            match DerCodec.readTlv certsDec with | Ok _ -> () | Error ae -> errOpt <- Some (CmsAsn1Error ae)
+                        | Ok (Some ct) when ct.TagClass = DerCodec.classContext && (ct.TagNumber = 1 || ct.TagNumber = 2 || ct.TagNumber = 3) ->
+                            errOpt <- Some CmsUnsupportedVersion
+                        | Ok (Some _) ->
+                            errOpt <- Some CmsMalformedStructure
+                match errOpt with
+                | Some ce -> Error ce
+                | None -> Ok ()
+        | Ok _ -> Ok ()
+
+    let skipSignedDataOptionalCrls (sdDec: FlatDecoder) : Result<unit, CmsError> =
+        match DerCodec.peekTag sdDec with
+        | Error ae -> Error (CmsAsn1Error ae)
+        | Ok (Some t) when t.TagClass = DerCodec.classContext && t.Constructed && t.TagNumber = 1 ->
+            match DerCodec.enterContextImplicitConstructed sdDec 1 with
+            | Error ae -> Error (CmsAsn1Error ae)
+            | Ok crlsDec ->
+                let mutable errOpt : Option<CmsError> = None
+                let mutable cont = true
+                while cont && (match errOpt with | None -> true | Some _ -> false) do
+                    match Asn1.remaining crlsDec with
+                    | Error ae -> errOpt <- Some (CmsAsn1Error ae)
+                    | Ok 0 -> cont <- false
+                    | Ok _ ->
+                        match DerCodec.peekTag crlsDec with
+                        | Error ae -> errOpt <- Some (CmsAsn1Error ae)
+                        | Ok None -> cont <- false
+                        | Ok (Some rt) when rt.TagClass = DerCodec.classUniversal && rt.Constructed && rt.TagNumber = DerCodec.tagNumSequence ->
+                            match DerCodec.readTlv crlsDec with | Ok _ -> () | Error ae -> errOpt <- Some (CmsAsn1Error ae)
+                        | Ok (Some rt) when rt.TagClass = DerCodec.classContext && rt.TagNumber = 1 ->
+                            errOpt <- Some CmsUnsupportedVersion
+                        | Ok (Some _) ->
+                            errOpt <- Some CmsMalformedStructure
+                match errOpt with
+                | Some ce -> Error ce
+                | None -> Ok ()
+        | Ok _ -> Ok ()
+
     let verifyCmsSignedDataDer (opts: PolicyOptions) (signerCertDer: ReadOnlyView<int>) (cmsDer: ReadOnlyView<int>) : Result<VerifiedCmsSignedData, CmsError> =
         if View.length cmsDer <= 0 || View.length cmsDer > maxCmsDerBytes then
             Error CmsInvalidLength
@@ -1986,57 +2036,15 @@ module Cms : gradeZero =
                                                                                         // 3. Optional certificates [0] IMPLICIT (CertificateChoices) and crls [1] IMPLICIT (RevocationInfoChoice)
                                                                                         // Per RFC 5652 §5.1, only standard X.509 Certificate (SEQUENCE) and CertificateList (SEQUENCE) are admitted;
                                                                                         // attribute certs [1]/[2]/[3] and other revocation choices [1] require higher/unsupported SignedData versions.
-                                                                                        let mutable skipErr : Option<CmsError> = None
-                                                                                        match DerCodec.peekTag sdDec with
-                                                                                        | Ok (Some t) when t.TagClass = DerCodec.classContext && t.Constructed && t.TagNumber = 0 ->
-                                                                                            match DerCodec.enterContextImplicitConstructed sdDec 0 with
-                                                                                            | Error ae -> skipErr <- Some (CmsAsn1Error ae)
-                                                                                            | Ok certsDec ->
-                                                                                                let mutable cCont = true
-                                                                                                while cCont && (match skipErr with | None -> true | Some _ -> false) do
-                                                                                                    match Asn1.remaining certsDec with
-                                                                                                    | Error ae -> skipErr <- Some (CmsAsn1Error ae)
-                                                                                                    | Ok 0 -> cCont <- false
-                                                                                                    | Ok _ ->
-                                                                                                        match DerCodec.peekTag certsDec with
-                                                                                                        | Error ae -> skipErr <- Some (CmsAsn1Error ae)
-                                                                                                        | Ok None -> cCont <- false
-                                                                                                        | Ok (Some ct) when ct.TagClass = DerCodec.classUniversal && ct.Constructed && ct.TagNumber = DerCodec.tagNumSequence ->
-                                                                                                            match DerCodec.readTlv certsDec with | Ok _ -> () | Error ae -> skipErr <- Some (CmsAsn1Error ae)
-                                                                                                        | Ok (Some ct) when ct.TagClass = DerCodec.classContext && (ct.TagNumber = 1 || ct.TagNumber = 2 || ct.TagNumber = 3) ->
-                                                                                                            skipErr <- Some CmsUnsupportedVersion
-                                                                                                        | Ok (Some _) ->
-                                                                                                            skipErr <- Some CmsMalformedStructure
-                                                                                        | Ok _ -> ()
-                                                                                        | Error ae -> skipErr <- Some (CmsAsn1Error ae)
-                                                                                        if (match skipErr with | None -> true | Some _ -> false) then
-                                                                                            match DerCodec.peekTag sdDec with
-                                                                                            | Ok (Some t) when t.TagClass = DerCodec.classContext && t.Constructed && t.TagNumber = 1 ->
-                                                                                                match DerCodec.enterContextImplicitConstructed sdDec 1 with
-                                                                                                | Error ae -> skipErr <- Some (CmsAsn1Error ae)
-                                                                                                | Ok crlsDec ->
-                                                                                                    let mutable rCont = true
-                                                                                                    while rCont && (match skipErr with | None -> true | Some _ -> false) do
-                                                                                                        match Asn1.remaining crlsDec with
-                                                                                                        | Error ae -> skipErr <- Some (CmsAsn1Error ae)
-                                                                                                        | Ok 0 -> rCont <- false
-                                                                                                        | Ok _ ->
-                                                                                                            match DerCodec.peekTag crlsDec with
-                                                                                                            | Error ae -> skipErr <- Some (CmsAsn1Error ae)
-                                                                                                            | Ok None -> rCont <- false
-                                                                                                            | Ok (Some rt) when rt.TagClass = DerCodec.classUniversal && rt.Constructed && rt.TagNumber = DerCodec.tagNumSequence ->
-                                                                                                                match DerCodec.readTlv crlsDec with | Ok _ -> () | Error ae -> skipErr <- Some (CmsAsn1Error ae)
-                                                                                                            | Ok (Some rt) when rt.TagClass = DerCodec.classContext && rt.TagNumber = 1 ->
-                                                                                                                skipErr <- Some CmsUnsupportedVersion
-                                                                                                            | Ok (Some _) ->
-                                                                                                                skipErr <- Some CmsMalformedStructure
-                                                                                            | Ok _ -> ()
-                                                                                            | Error ae -> skipErr <- Some (CmsAsn1Error ae)
-                                                                                        match skipErr with
-                                                                                        | Some ce ->
+                                                                                        let skipRes : Result<unit, CmsError> =
+                                                                                            match skipSignedDataOptionalCerts sdDec with
+                                                                                            | Error ce -> Error ce
+                                                                                            | Ok () -> skipSignedDataOptionalCrls sdDec
+                                                                                        match skipRes with
+                                                                                        | Error ce ->
                                                                                             Octets.zeroize (View.ofArray contentBuf)
                                                                                             failRetireVerified rootDec ce
-                                                                                        | None ->
+                                                                                        | Ok () ->
                                                                                             // 4. signerInfos SET OF SignerInfo + strict outer trailing-garbage checks
                                                                                             match DerCodec.enterCanonicalSetOf sdDec, Asn1.expectEnd sdDec, Asn1.expectEnd c0Dec, Asn1.expectEnd ciDec, Asn1.expectEnd rootDec with
                                                                                             | Ok siSet, Ok (), Ok (), Ok (), Ok () ->
