@@ -226,6 +226,9 @@ let literal SAFRSSL_CTRL_OCSP_SET_CACHE_ON           = 0x53410016
 let literal SAFRSSL_CTRL_OCSP_CACHE_STATS            = 0x53410017
 let literal SAFRSSL_CTRL_ADD_CRL_DER                 = 0x53410018
 let literal SAFRSSL_CTRL_OCSP_PEER_STAPLE_LEN        = 0x53410019
+let literal SAFRSSL_CTRL_SET_POST_HANDSHAKE_AUTH     = 0x53410021
+let literal SAFRSSL_CTRL_VERIFY_CLIENT_POST_HANDSHAKE = 0x53410022
+let literal SAFRSSL_CTRL_GET_PHA_STATE               = 0x53410023
 
 let literal MAX_SSL_SNAPSHOT_BYTES = 16777216
 let literal MAX_SSL_STR_BYTES      = 4096
@@ -734,7 +737,10 @@ let fsSslMarshalCtrlIn (okIn: bool) (pargAddr: int) (maxBytes: int) (cmd: int) (
          || cmd = SAFRSSL_CTRL_OCSP_REQUIRE
          || cmd = SAFRSSL_CTRL_OCSP_SET_CACHE_ON
          || cmd = SAFRSSL_CTRL_OCSP_CACHE_STATS
-         || cmd = SAFRSSL_CTRL_OCSP_PEER_STAPLE_LEN then
+         || cmd = SAFRSSL_CTRL_OCSP_PEER_STAPLE_LEN
+         || cmd = SAFRSSL_CTRL_SET_POST_HANDSHAKE_AUTH
+         || cmd = SAFRSSL_CTRL_VERIFY_CLIENT_POST_HANDSHAKE
+         || cmd = SAFRSSL_CTRL_GET_PHA_STATE then
         if pargAddr <> 0 then (ERR_R_PASSED_INVALID_ARGUMENT, Array.zeroCreate 0)
         else (0, Array.zeroCreate 0)
     elif cmd = SSL_CTRL_GET_TLSEXT_STATUS_REQ_OCSP_RESP then
@@ -832,6 +838,98 @@ let fsSslAlpnPtrWrite (dataAddr: int) (sslHandle: int) (stage: int array) : int 
                         | Error r -> r
                 sslSpinRelease sslCstrLock
                 rc
+
+// SafrSSL#64: Volatile-zeroize caller EKM output buffer unconditionally on entry (covers okIn=false,
+// NULL/invalid/retired handles, bad label/context args, and any runtime derivation failure).
+// Steady-state calls (olen <= 256) borrow from an 8-slot spinlocked static pool with ownership
+// carried out-of-band in EkmOutStage.PoolSlot (independent of mutable buffer contents or length)
+// so Clef does not retain per-call tuple-returned memrefs (N50/N100 = 0).
+type EkmOutStage = {
+    Buf: int array
+    PoolSlot: int
+}
+
+let literal EKM_POOL_SLOTS = 8
+let literal EKM_POOL_DATA_LEN = 256
+let literal EKM_POOL_BUF_LEN = 256
+let ekmEmptyBuf : int array = Array.zeroCreate 0
+let ekmEmptyStage : EkmOutStage = { Buf = ekmEmptyBuf; PoolSlot = -1 }
+let ekmPoolLock : int array = Array.zeroCreate 1
+let ekmPoolBusy : int array = Array.zeroCreate EKM_POOL_SLOTS
+let ekmSlot0 : int array = Array.zeroCreate EKM_POOL_BUF_LEN
+let ekmSlot1 : int array = Array.zeroCreate EKM_POOL_BUF_LEN
+let ekmSlot2 : int array = Array.zeroCreate EKM_POOL_BUF_LEN
+let ekmSlot3 : int array = Array.zeroCreate EKM_POOL_BUF_LEN
+let ekmSlot4 : int array = Array.zeroCreate EKM_POOL_BUF_LEN
+let ekmSlot5 : int array = Array.zeroCreate EKM_POOL_BUF_LEN
+let ekmSlot6 : int array = Array.zeroCreate EKM_POOL_BUF_LEN
+let ekmSlot7 : int array = Array.zeroCreate EKM_POOL_BUF_LEN
+let ekmStage0 : EkmOutStage = { Buf = ekmSlot0; PoolSlot = 0 }
+let ekmStage1 : EkmOutStage = { Buf = ekmSlot1; PoolSlot = 1 }
+let ekmStage2 : EkmOutStage = { Buf = ekmSlot2; PoolSlot = 2 }
+let ekmStage3 : EkmOutStage = { Buf = ekmSlot3; PoolSlot = 3 }
+let ekmStage4 : EkmOutStage = { Buf = ekmSlot4; PoolSlot = 4 }
+let ekmStage5 : EkmOutStage = { Buf = ekmSlot5; PoolSlot = 5 }
+let ekmStage6 : EkmOutStage = { Buf = ekmSlot6; PoolSlot = 6 }
+let ekmStage7 : EkmOutStage = { Buf = ekmSlot7; PoolSlot = 7 }
+
+let ekmGetSlotStage (slotIdx: int) : EkmOutStage =
+    if slotIdx = 0 then ekmStage0
+    elif slotIdx = 1 then ekmStage1
+    elif slotIdx = 2 then ekmStage2
+    elif slotIdx = 3 then ekmStage3
+    elif slotIdx = 4 then ekmStage4
+    elif slotIdx = 5 then ekmStage5
+    elif slotIdx = 6 then ekmStage6
+    else ekmStage7
+
+let ekmAcquirePoolBuf () : EkmOutStage =
+    sslSpinAcquire ekmPoolLock
+    let mutable found = -1
+    let mutable i = 0
+    while i >= 0 && i < EKM_POOL_SLOTS && i < ekmPoolBusy.Length && found < 0 do
+        if ekmPoolBusy.[i] = 0 then
+            ekmPoolBusy.[i] <- 1
+            found <- i
+        i <- i + 1
+    sslSpinRelease ekmPoolLock
+    if found >= 0 then
+        let st = ekmGetSlotStage found
+        zeroizeIntBuf st.Buf
+        st
+    else
+        ekmEmptyStage
+
+let fsSslEkmOutPrep (okIn: bool) (outAddr: int) (maxBytes: int) (olen: int) : int * EkmOutStage =
+    if outAddr > 0 && outAddr <= 9223372036854775807 && olen > 0 && olen <= maxBytes && olen <= 16384 then
+        c_explicit_bzero_addr outAddr olen
+    if not okIn then (0, ekmEmptyStage)
+    elif outAddr = 0 then (ERR_R_PASSED_NULL_PARAMETER, ekmEmptyStage)
+    elif olen <= 0 || olen > maxBytes || olen > 16384 then (ERR_R_PASSED_INVALID_ARGUMENT, ekmEmptyStage)
+    elif olen <= EKM_POOL_DATA_LEN then
+        let ps = ekmAcquirePoolBuf ()
+        if ps.PoolSlot >= 0 then (0, ps)
+        else (0, { Buf = Array.zeroCreate olen; PoolSlot = -1 })
+    else (0, { Buf = Array.zeroCreate olen; PoolSlot = -1 })
+
+let fsSslEkmOutWrite (outAddr: int) (olen: int) (stage: EkmOutStage) : int =
+    if outAddr = 0 then ERR_R_PASSED_NULL_PARAMETER
+    elif olen <= 0 || olen > 16384 then ERR_R_PASSED_INVALID_ARGUMENT
+    elif olen <= stage.Buf.Length then
+        fsMarshalWriteOut outAddr stage.Buf olen
+        0
+    else
+        if outAddr > 0 && outAddr <= 9223372036854775807 then
+            c_explicit_bzero_addr outAddr olen
+        ERR_R_INTERNAL_ERROR
+
+let fsSslEkmOutRelease (stage: EkmOutStage) : unit =
+    if stage.Buf.Length > 0 then
+        zeroizeIntBuf stage.Buf
+    if stage.PoolSlot >= 0 && stage.PoolSlot < EKM_POOL_SLOTS && stage.PoolSlot < ekmPoolBusy.Length then
+        sslSpinAcquire ekmPoolLock
+        ekmPoolBusy.[stage.PoolSlot] <- 0
+        sslSpinRelease ekmPoolLock
 
 // =========================================================================
 // Zone-B Transport & Cross-Library libcrypto Adapters for Zone-A LibSslCore

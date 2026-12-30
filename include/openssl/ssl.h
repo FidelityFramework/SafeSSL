@@ -247,6 +247,17 @@ int SSL_session_reused(const SSL *s);
 #define SAFRSSL_CTRL_ADD_CRL_DER                    0x53410018
 #define SAFRSSL_CTRL_OCSP_PEER_STAPLE_LEN           0x53410019
 
+/* OpenSSL 3.5+ & SafrSSL RFC 8446 §4.6.2 Post-Handshake Authentication controls (SafrSSL#64) */
+#define SAFRSSL_CTRL_SET_POST_HANDSHAKE_AUTH        0x53410021
+#define SAFRSSL_CTRL_VERIFY_CLIENT_POST_HANDSHAKE    0x53410022
+#define SAFRSSL_CTRL_GET_PHA_STATE                  0x53410023
+#define SSL_CTX_set_post_handshake_auth(ctx, val) \
+    ((void)SSL_CTX_ctrl((ctx), SAFRSSL_CTRL_SET_POST_HANDSHAKE_AUTH, (long)(val), NULL))
+#define SSL_set_post_handshake_auth(ssl, val) \
+    ((void)SSL_ctrl((ssl), SAFRSSL_CTRL_SET_POST_HANDSHAKE_AUTH, (long)(val), NULL))
+#define SSL_verify_client_post_handshake(ssl) \
+    ((int)SSL_ctrl((ssl), SAFRSSL_CTRL_VERIFY_CLIENT_POST_HANDSHAKE, 0, NULL))
+
 /* SafrSSL explicit policy & Tier Amber extensions on SSL_CTX / SSL */
 int SAFRSSL_SSL_CTX_set_security_profile(SSL_CTX *ctx, int profile);
 int SAFRSSL_SSL_CTX_set_amber_opt_in(SSL_CTX *ctx, unsigned int mask);

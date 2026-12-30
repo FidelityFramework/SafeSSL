@@ -112,7 +112,7 @@ RC_TRAN="$(grep -Ec "callq?[[:space:]].*<${ZERO_TRAN_FN}>" "$WORKDIR/ret_conn.tx
 RC_MALLOC="$(grep -Ec "callq?[[:space:]].*<malloc@plt>" "$WORKDIR/ret_conn.txt" || true)"
 assert_exact "elf_retireConnection_exact_erasure" \
     "w=$RC_WIPE tick=$RC_TICK rec=$RC_REC ks=$RC_KS ts=$RC_TS kex=$RC_KEX tran=$RC_TRAN m=$RC_MALLOC" \
-    "w=13 tick=2 rec=8 ks=7 ts=7 kex=2 tran=1 m=0"
+    "w=15 tick=2 rec=8 ks=7 ts=8 kex=2 tran=1 m=0"
 
 llvm-objdump -d --disassemble-symbols="$ZERO_TRAN_FN" "$BIN" > "$WORKDIR/zero_tran.txt"
 ZT_WIPE="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/zero_tran.txt" || true)"

@@ -579,8 +579,8 @@ verify_taint_elf() {
     if [[ "$label" == "libssl.so.3" ]]; then
         local m72_cnt
         m72_cnt="$(awk '/^[0-9a-f]+ <clef_m72_.*>:$/ {n++} END {print n+0}' "$disasm")"
-        test "$m72_cnt" -eq 87 || { echo "FAIL: expected 87 KeySchedule m72 symbols in libssl disasm, got $m72_cnt" >&2; exit 1; }
-        echo "KEYSCHEDULE_M72_COVERAGE=${m72_cnt}/87 tainted_loads=0"
+        test "$m72_cnt" -eq 95 || { echo "FAIL: expected 95 KeySchedule m72 symbols in libssl disasm, got $m72_cnt" >&2; exit 1; }
+        echo "KEYSCHEDULE_M72_COVERAGE=${m72_cnt}/95 tainted_loads=0"
     fi
 }
 

@@ -1,0 +1,874 @@
+///{ SafrSSL#64 M9 Tranche 1 unit suite:
+     Covers RFC 8448 §3 / RFC 8446 §7.5 TLS-Exporter KATs (SHA-256 & SHA-384, error/retirement
+     buffer zeroization), EXT_POST_HANDSHAKE_AUTH (0x0031) encode/parse + non-empty/duplicate
+     rejection, and Zone-A RFC 8446 §4.6.2 Post-Handshake Authentication positive/negative/tamper
+     state-machine controls over real ephemeral ML-DSA-65 TLS 1.3 handshakes.
+}///
+module SafrSSL.M9EkmPhaTests
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Sha256
+open Fidelity.Cryptography.Kdf.HkdfSha256
+open Fidelity.Cryptography.Kdf.Tls13Hkdf
+open SafrSSL.Policy.Policy
+open SafrSSL.Pkix.Pkix
+open SafrSSL.Pkix.X509Parser
+open SafrSSL.Pkcs.Pkcs
+open SafrSSL.Pkcs.Pkcs8
+open SafrSSL.Tls13.Tls13
+open SafrSSL.Tls13.RecordLayer
+open SafrSSL.Tls13.KeySchedule
+open SafrSSL.Tls13.HandshakeCodec
+open SafrSSL.Tls13.Handshake
+
+let mutable gPassed = 0
+let mutable gFailed = 0
+
+let assertTrue (name: string) (cond: bool) : unit =
+    if cond then
+        gPassed <- gPassed + 1
+        Console.writeln ("PASS [" + name + "]")
+    else
+        gFailed <- gFailed + 1
+        Console.ewriteln ("FAIL [" + name + "]")
+
+let emptyArr : int array = Array.zeroCreate 0
+let toRo (a: int array) : ReadOnlyView<int> = View.asReadOnly (View.ofArray a)
+
+let hexVal (b: int) : int =
+    if b >= 48 && b <= 57 then b - 48
+    elif b >= 97 && b <= 102 then b - 97 + 10
+    elif b >= 65 && b <= 70 then b - 65 + 10
+    else -1
+
+let hexToBytes (s: string) : Result<int array, string> =
+    let bs = String.toBytes s
+    let n = bs.Length
+    if n <= 0 || (n &&& 1) <> 0 then Error "odd_or_empty_hex"
+    else
+        let outLen = n / 2
+        let out : int array = Array.zeroCreate outLen
+        let mutable ok = true
+        let mutable i = 0
+        while i >= 0 && i < outLen && ok do
+            let hi = hexVal (bs.[i * 2] &&& 255)
+            let lo = hexVal (bs.[i * 2 + 1] &&& 255)
+            if hi < 0 || lo < 0 then ok <- false
+            else out.[i] <- (hi <<< 4) ||| lo
+            i <- i + 1
+        if ok then Ok out else Error "bad_hex_char"
+
+let parseUtcTime (s: string) : Result<DerTime, string> =
+    let bs = String.toBytes s
+    if bs.Length < 20 then Error "bad_time_len"
+    else
+        let dig (i: int) : int = (bs.[i] &&& 255) - 48
+        Ok {
+            Year = dig 0 * 1000 + dig 1 * 100 + dig 2 * 10 + dig 3
+            Month = dig 5 * 10 + dig 6
+            Day = dig 8 * 10 + dig 9
+            Hour = dig 11 * 10 + dig 12
+            Minute = dig 14 * 10 + dig 15
+            Second = dig 17 * 10 + dig 18
+            Nanoseconds = 0
+        }
+
+let makePat (len: int) (seed: int) : int array =
+    let n = if len > 0 then len else 0
+    let out : int array = Array.zeroCreate n
+    let mutable i = 0
+    while i >= 0 && i < n && i < out.Length do
+        out.[i] <- (seed + i * 29 + 13) &&& 255
+        i <- i + 1
+    out
+
+let fillByte (a: int array) (v: int) : unit =
+    let mutable i = 0
+    while i >= 0 && i < a.Length do
+        a.[i] <- v &&& 255
+        i <- i + 1
+
+let isAllZero (a: int array) (len: int) : bool =
+    let mutable ok = true
+    let mutable i = 0
+    while i >= 0 && i < len && i < a.Length do
+        if a.[i] <> 0 then ok <- false
+        i <- i + 1
+    ok
+
+let arrEq (a: int array) (b: int array) (len: int) : bool =
+    if a.Length < len || b.Length < len then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i >= 0 && i < len do
+            if (a.[i] &&& 255) <> (b.[i] &&& 255) then ok <- false
+            i <- i + 1
+        ok
+
+let copySlice (src: int array) (start: int) (len: int) : int array =
+    let n = if len > 0 then len else 0
+    let out : int array = Array.zeroCreate n
+    let mutable i = 0
+    while i >= 0 && i < n && i < out.Length && start + i >= 0 && start + i < src.Length do
+        out.[i] <- src.[start + i] &&& 255
+        i <- i + 1
+    out
+
+let sliceArrRo (a: int array) (lo: int) (len: int) : ReadOnlyView<int> =
+    let hi = lo + len - 1
+    if lo >= 0 && len > 0 && hi >= lo && hi < a.Length then
+        View.slice lo hi (View.asReadOnly (View.ofArray a))
+    else
+        toRo emptyArr
+
+let readU16 (a: int array) (off: int) : int =
+    if off < 0 || off + 1 >= a.Length then 0
+    else ((a.[off] &&& 255) <<< 8) ||| (a.[off + 1] &&& 255)
+
+let readU24 (a: int array) (off: int) : int =
+    if off < 0 || off + 2 >= a.Length then 0
+    else ((a.[off] &&& 255) <<< 16) ||| ((a.[off + 1] &&& 255) <<< 8) ||| (a.[off + 2] &&& 255)
+
+let recordLenAt (a: int array) (off: int) : int =
+    if off < 0 || off + 5 > a.Length then -1
+    else 5 + readU16 a (off + 3)
+
+let runEkmKatTests () : unit =
+    let opts = Policy.defaultOptions
+    let optsAmber = { Policy.defaultOptions with AllowAes128 = true }
+    let rfcChSh = "860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8"
+    let rfcChSf = "9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13"
+    let rfcDhe = "8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d"
+    let rfcExpMs = "fe22f881176eda18eb8f44529e6792c50c9a3f89452f68d8ae311b4309d3cf50"
+    match hexToBytes rfcChSh, hexToBytes rfcChSf, hexToBytes rfcDhe, hexToBytes rfcExpMs with
+    | Ok chSh, Ok chSf, Ok dhe, Ok wantExpMs ->
+        match KeySchedule.createKeySchedule optsAmber SuiteAes128GcmSha256 with
+        | Error _ -> assertTrue "ekm.kat_sha256_init" false
+        | Ok ks ->
+            let z32 : int array = Array.zeroCreate 32
+            let _ = KeySchedule.advanceToEarlySecret ks (toRo z32)
+            let _ = KeySchedule.advanceToHandshakeSecret ks (toRo dhe)
+            let _ = KeySchedule.deriveHandshakeTrafficSecrets ks (toRo chSh)
+            let _ = KeySchedule.advanceToMasterSecret ks
+            let _ = KeySchedule.deriveApplicationTrafficSecrets ks (toRo chSf)
+            let gotExpMs : int array = Array.zeroCreate 32
+            let _ = KeySchedule.copyExporterMasterSecretInto ks (View.ofArray gotExpMs)
+            assertTrue "ekm.rfc8448s3_exporter_master_exact" (arrEq gotExpMs wantExpMs 32)
+
+            // Cross-check deriveExporterInto against direct RFC 8446 §7.5 SHA-256 formula:
+            //   derived = Derive-Secret(exporter_master_secret, label, "")
+            //   out = HKDF-Expand-Label(derived, "exporter", SHA256(context), 32)
+            let lbl = String.toBytes "EXPORTER-safrssl-test"
+            let ctx = String.toBytes "ctx42"
+            let emptyH : int array = Array.zeroCreate 32
+            let ctxH : int array = Array.zeroCreate 32
+            let derived : int array = Array.zeroCreate 32
+            let refOut : int array = Array.zeroCreate 32
+            let gotOut : int array = Array.zeroCreate 32
+            let gotNoCtx : int array = Array.zeroCreate 32
+            let refNoCtx : int array = Array.zeroCreate 32
+            let expLbl = String.toBytes "exporter"
+            let _ = Sha256.hashViewInto (toRo emptyArr) (View.ofArray emptyH)
+            let _ = Sha256.hashViewInto (toRo ctx) (View.ofArray ctxH)
+            let _ = Tls13Hkdf.deriveSecretSha256Into (toRo wantExpMs) (toRo lbl) (toRo emptyArr) (View.ofArray derived)
+            let _ = KeySchedule.hkdfExpandLabelForSuiteInto optsAmber SuiteAes128GcmSha256 (toRo derived) (toRo expLbl) (toRo ctxH) (View.ofArray refOut)
+            let _ = KeySchedule.hkdfExpandLabelForSuiteInto optsAmber SuiteAes128GcmSha256 (toRo derived) (toRo expLbl) (toRo emptyH) (View.ofArray refNoCtx)
+            let r1 = KeySchedule.deriveExporterInto ks (toRo lbl) (toRo ctx) (View.ofArray gotOut)
+            let r2 = KeySchedule.deriveExporterInto ks (toRo lbl) (toRo emptyArr) (View.ofArray gotNoCtx)
+            assertTrue "ekm.rfc8446_s75_sha256_ctx_and_empty_exact" (
+                (match r1 with | Ok 32 -> true | _ -> false)
+                && (match r2 with | Ok 32 -> true | _ -> false)
+                && arrEq gotOut refOut 32
+                && arrEq gotNoCtx refNoCtx 32
+                && not (arrEq gotOut gotNoCtx 32))
+
+            // Invalid label must fail AND zeroize caller's 0xA5 buffer
+            let badOut : int array = Array.zeroCreate 32
+            fillByte badOut 0xA5
+            let rBad = KeySchedule.deriveExporterInto ks (toRo emptyArr) (toRo ctx) (View.ofArray badOut)
+            assertTrue "ekm.invalid_label_zeroizes_out" (
+                (match rBad with | Error KsInvalidLabel -> true | _ -> false)
+                && isAllZero badOut 32)
+
+            // Retired schedule must fail AND zeroize caller's 0xA5 buffer
+            fillByte badOut 0xA5
+            let rRet = KeySchedule.deriveExporterInto ks (toRo lbl) (toRo ctx) (View.ofArray badOut)
+            assertTrue "ekm.retired_zeroizes_out" (
+                (match rRet with | Error KsScheduleRetired -> true | _ -> false)
+                && isAllZero badOut 32)
+            KeySchedule.retireKeySchedule ks
+    | _ -> assertTrue "ekm.decode_kat_hex" false
+
+let runPhaCodecTests () : unit =
+    let opts = Policy.defaultOptions
+    let rand32 = makePat 32 1
+    let sid = makePat 32 2
+    let suites : int array = [ 0x1302; 0x1303 ]
+    let groups : int array = [ Tls13.groupX25519MlKem768 ]
+    let sigs : int array = [ 0x0905 ]
+    let ksPay = makePat 1216 3
+    let sni = String.toBytes "srv.safrssl.test"
+    let p : ClientHelloBuildParams = {
+        Random32 = toRo rand32
+        SessionId = toRo sid
+        CipherSuites = toRo suites
+        SupportedGroups = toRo groups
+        SignatureAlgorithms = toRo sigs
+        KeyShareGroup = Tls13.groupX25519MlKem768
+        KeySharePayload = toRo ksPay
+        SniHost = toRo sni
+        AlpnProtocol = toRo emptyArr
+        IncludePskDheKe = true
+        RequestOcspStaple = false
+        OfferPostHandshakeAuth = true
+        Cookie = toRo emptyArr
+        QuicTransportParams = toRo emptyArr
+        PskIdentity = toRo emptyArr
+        PskObfuscatedAge = 0
+        PskBinder = toRo emptyArr
+    }
+    let chBuf : int array = Array.zeroCreate 4096
+    match HandshakeCodec.encodeClientHelloInto opts p (View.ofArray chBuf) with
+    | Error _ -> assertTrue "pha.codec_encode_parse_ok" false
+    | Ok res ->
+        let wLen = res.BytesWritten
+        if wLen <= 0 || wLen + 5 > chBuf.Length then
+            assertTrue "pha.codec_encode_parse_ok" false
+            assertTrue "pha.codec_reject_nonempty" false
+            assertTrue "pha.codec_reject_duplicate" false
+        else
+        let chRo = sliceArrRo chBuf 0 wLen
+        match HandshakeCodec.parseClientHello opts chRo with
+        | Error _ -> assertTrue "pha.codec_encode_parse_ok" false
+        | Ok pch -> assertTrue "pha.codec_encode_parse_ok" pch.HasPostHandshakeAuth
+
+        let badLen = wLen + 5
+        let bad1 : int array = Array.zeroCreate badLen
+        let mutable i = 0
+        while i >= 0 && i < wLen && i < bad1.Length && i < chBuf.Length do bad1.[i] <- chBuf.[i]; i <- i + 1
+        let mutPos = wLen - 10
+        let mutable foundPha = -1
+        let mutable j = 40
+        while j >= 0 && j + 4 <= wLen && j + 4 <= bad1.Length && foundPha < 0 do
+            if bad1.[j] = 0x00 && bad1.[j + 1] = 0x31 && bad1.[j + 2] = 0x00 && bad1.[j + 3] = 0x00 then
+                foundPha <- j
+            j <- j + 1
+        let _ = mutPos
+        if foundPha < 0 then
+            assertTrue "pha.codec_reject_nonempty" false
+            assertTrue "pha.codec_reject_duplicate" false
+        else
+            let mutable extLenOff = -1
+            let mutable k = 40
+            while k >= 0 && k + 6 <= wLen && k + 6 <= bad1.Length && extLenOff < 0 do
+                if bad1.[k + 2] = 0x00 && bad1.[k + 3] = 0x2b && bad1.[k + 4] = 0x00 && bad1.[k + 5] = 0x03 then
+                    extLenOff <- k
+                k <- k + 1
+            let ne : int array = Array.zeroCreate (wLen + 1)
+            let mutable t = 0
+            while t >= 0 && t < foundPha + 4 && t < ne.Length && t < chBuf.Length do ne.[t] <- chBuf.[t]; t <- t + 1
+            if foundPha + 4 < ne.Length then
+                ne.[foundPha + 2] <- 0; ne.[foundPha + 3] <- 1; ne.[foundPha + 4] <- 0
+            while t >= 0 && t < wLen && t + 1 < ne.Length && t < chBuf.Length do ne.[t + 1] <- chBuf.[t]; t <- t + 1
+            let bodyNe = readU24 ne 1 + 1
+            if ne.Length > 3 then
+                ne.[1] <- (bodyNe >>> 16) &&& 255; ne.[2] <- (bodyNe >>> 8) &&& 255; ne.[3] <- bodyNe &&& 255
+            if extLenOff >= 0 && extLenOff + 1 < ne.Length then
+                let elNe = readU16 ne extLenOff + 1
+                ne.[extLenOff] <- (elNe >>> 8) &&& 255; ne.[extLenOff + 1] <- elNe &&& 255
+            assertTrue "pha.codec_reject_nonempty" (
+                match HandshakeCodec.parseClientHello opts (toRo ne) with | Error HsDecodeError -> true | _ -> false)
+
+            let dp : int array = Array.zeroCreate (wLen + 4)
+            let mutable d = 0
+            while d >= 0 && d < wLen && d < dp.Length && d < chBuf.Length do dp.[d] <- chBuf.[d]; d <- d + 1
+            if wLen + 3 < dp.Length then
+                dp.[wLen] <- 0; dp.[wLen + 1] <- 0x31
+                dp.[wLen + 2] <- 0; dp.[wLen + 3] <- 0
+            let bodyDp = readU24 dp 1 + 4
+            if dp.Length > 3 then
+                dp.[1] <- (bodyDp >>> 16) &&& 255; dp.[2] <- (bodyDp >>> 8) &&& 255; dp.[3] <- bodyDp &&& 255
+            if extLenOff >= 0 && extLenOff + 1 < dp.Length then
+                let elDp = readU16 dp extLenOff + 4
+                dp.[extLenOff] <- (elDp >>> 8) &&& 255; dp.[extLenOff + 1] <- elDp &&& 255
+            assertTrue "pha.codec_reject_duplicate" (
+                match HandshakeCodec.parseClientHello opts (toRo dp) with | Error HsDuplicateExtension -> true | _ -> false)
+
+let feedAllRecords (conn: TlsConnection) (buf: int array) (totalLen: int) (srvRand: ReadOnlyView<int>) (ent: int array) (outFl: int array) (outApp: int array) : Result<int * int, HandshakeError> =
+    let mutable off = 0
+    let mutable flOut = 0
+    let mutable appOut = 0
+    let mutable errOpt : option<HandshakeError> = None
+    let tmpFl : int array = Array.zeroCreate 65536
+    let tmpApp : int array = Array.zeroCreate 16384
+    while off < totalLen && (match errOpt with | None -> true | Some _ -> false) do
+        let rl = recordLenAt buf off
+        if rl <= 0 || off + rl > totalLen then
+            errOpt <- Some HsUnexpectedMessage
+        else
+            let recRo = sliceArrRo buf off rl
+            let entV = View.ofArray ent
+            match Handshake.processIncomingRecordInto conn recRo srvRand entV (View.ofArray tmpFl) (View.ofArray tmpApp) with
+            | Error e -> errOpt <- Some e
+            | Ok so ->
+                if so.OutFlightLength > 0 then
+                    let mutable i = 0
+                    while i >= 0 && i < so.OutFlightLength && i < tmpFl.Length && flOut + i >= 0 && flOut + i < outFl.Length do
+                        outFl.[flOut + i] <- tmpFl.[i]
+                        i <- i + 1
+                    flOut <- flOut + so.OutFlightLength
+                if so.OutAppDataLength > 0 then
+                    let mutable i = 0
+                    while i >= 0 && i < so.OutAppDataLength && i < tmpApp.Length && appOut + i >= 0 && appOut + i < outApp.Length do
+                        outApp.[appOut + i] <- tmpApp.[i]
+                        i <- i + 1
+                    appOut <- appOut + so.OutAppDataLength
+                off <- off + rl
+    match errOpt with
+    | Some e -> Error e
+    | None -> Ok (flOut, appOut)
+
+let countRecords (buf: int array) (totalLen: int) : int =
+    let mutable off = 0
+    let mutable n = 0
+    let mutable ok = true
+    while ok && off < totalLen do
+        let rl = recordLenAt buf off
+        if rl <= 0 || off + rl > totalLen then ok <- false
+        else
+            n <- n + 1
+            off <- off + rl
+    if ok then n else -1
+
+let decryptWithSecret (suite: TlsCipherSuite) (secBuf: int array) (secLen: int) (seqLo: int) (recBytes: int array) (recLen: int) (outPlain: int array) : Result<int, HandshakeError> =
+    let keyBuf : int array = Array.zeroCreate 32
+    let ivBuf : int array = Array.zeroCreate 12
+    let secRo = sliceArrRo secBuf 0 secLen
+    match KeySchedule.deriveTrafficKeyIvForSuiteInto Policy.defaultOptions suite secRo (View.ofArray keyBuf) (View.ofArray ivBuf) with
+    | Error ke -> Error (HsKeyScheduleErr ke)
+    | Ok _ ->
+        let klen = KeySchedule.keyLengthForSuite suite
+        let keyRo = sliceArrRo keyBuf 0 klen
+        match RecordLayer.createRecordStateAtSeq Policy.defaultOptions suite keyRo (toRo ivBuf) 0 seqLo with
+        | Error re -> Error (HsRecordErr re)
+        | Ok rs ->
+            let r = RecordLayer.decryptRecordInto rs Policy.defaultOptions (sliceArrRo recBytes 0 recLen) (View.ofArray outPlain)
+            RecordLayer.retireRecordState rs
+            match r with
+            | Ok dr -> Ok dr.BytesWritten
+            | Error re -> Error (HsRecordErr re)
+
+let feedTranscriptRecords (ts: TranscriptState) (suite: TlsCipherSuite) (secBuf: int array) (secLen: int) (buf: int array) (startOff: int) (totalLen: int) : Result<unit, HandshakeError> =
+    let mutable off = startOff
+    let mutable seqLo = 0
+    let mutable errOpt : option<HandshakeError> = None
+    let plain : int array = Array.zeroCreate 65536
+    while off < totalLen && (match errOpt with | None -> true | Some _ -> false) do
+        let rl = recordLenAt buf off
+        if rl <= 0 || off + rl > totalLen then
+            errOpt <- Some HsUnexpectedMessage
+        else
+            let recBytes = copySlice buf off rl
+            match decryptWithSecret suite secBuf secLen seqLo recBytes rl plain with
+            | Error e -> errOpt <- Some e
+            | Ok pLen ->
+                if pLen > 0 then
+                    match KeySchedule.transcriptUpdate ts (sliceArrRo plain 0 pLen) with
+                    | Error ke -> errOpt <- Some (HsKeyScheduleErr ke)
+                    | Ok () -> ()
+                seqLo <- seqLo + 1
+                off <- off + rl
+    match errOpt with
+    | Some e -> Error e
+    | None -> Ok ()
+
+let makeConnectedPairWithBaseTranscript
+    (caCert: ParsedCertificate)
+    (srvId: LocalIdentity)
+    (cliId: LocalIdentity)
+    (nowDt: DerTime)
+    (cliOfferPha: bool) : Result<TlsConnection * TlsConnection * TranscriptState, HandshakeError> =
+    let opts = Policy.defaultOptions
+    let sni = String.toBytes "srv.safrssl.test"
+    let suites : int array = [ 0x1302 ]
+    let groups : int array = [ Tls13.groupX25519MlKem768 ]
+    let sigs : int array = [ 0x0905 ]
+    let anchors : ParsedCertificate array = [ caCert ]
+    match Handshake.createClientConnection opts false (toRo suites) (toRo groups) (toRo sigs) Tls13.groupX25519MlKem768 (toRo sni) (toRo emptyArr) (AuthX509 (anchors, nowDt, toRo sni)) cliId None,
+          Handshake.createServerConnection opts false (toRo emptyArr) true srvId ClientAuthNone (toRo emptyArr) (toRo sigs) None (toRo emptyArr) None,
+          KeySchedule.createTranscript opts SuiteAes256GcmSha384 with
+    | Ok cli, Ok srv, Ok baseTs ->
+        let _ = Handshake.setPostHandshakeAuth cli cliOfferPha
+        let cliRand = makePat 32 10
+        let srvRand = makePat 32 20
+        let sid = makePat 32 30
+        let cliEnt = makePat 96 40
+        let srvEnt = makePat 96 50
+        let chBuf : int array = Array.zeroCreate 8192
+        let sfBuf : int array = Array.zeroCreate 65536
+        let cfBuf : int array = Array.zeroCreate 65536
+        let sink : int array = Array.zeroCreate 16384
+        let srvHsSec : int array = Array.zeroCreate 48
+        let cliHsSec : int array = Array.zeroCreate 48
+        match Handshake.clientStartHandshakeInto cli (toRo cliRand) (toRo sid) (View.ofArray cliEnt) (View.ofArray chBuf) with
+        | Error e -> KeySchedule.retireTranscript baseTs; Error e
+        | Ok chLen ->
+            if chLen <= 5 then KeySchedule.retireTranscript baseTs; Error HsUnexpectedMessage
+            else
+            let _ = KeySchedule.transcriptUpdate baseTs (sliceArrRo chBuf 5 (chLen - 5))
+            match feedAllRecords srv chBuf chLen (toRo srvRand) srvEnt sfBuf sink with
+            | Error e -> KeySchedule.retireTranscript baseTs; Error e
+            | Ok (sfLen, _) ->
+                let shRl = recordLenAt sfBuf 0
+                match Handshake.exportTrafficSecretInto srv false RoleServer (View.ofArray srvHsSec),
+                      Handshake.exportTrafficSecretInto srv false RoleClient (View.ofArray cliHsSec) with
+                | Ok sSecLen, Ok cSecLen when shRl > 5 && shRl <= sfLen ->
+                    let _ = KeySchedule.transcriptUpdate baseTs (sliceArrRo sfBuf 5 (shRl - 5))
+                    match feedTranscriptRecords baseTs SuiteAes256GcmSha384 srvHsSec sSecLen sfBuf shRl sfLen with
+                    | Error e -> KeySchedule.retireTranscript baseTs; Error e
+                    | Ok () ->
+                        match feedAllRecords cli sfBuf sfLen (toRo srvRand) srvEnt cfBuf sink with
+                        | Error e -> KeySchedule.retireTranscript baseTs; Error e
+                        | Ok (cfLen, _) ->
+                            match feedTranscriptRecords baseTs SuiteAes256GcmSha384 cliHsSec cSecLen cfBuf 0 cfLen with
+                            | Error e -> KeySchedule.retireTranscript baseTs; Error e
+                            | Ok () ->
+                                match feedAllRecords srv cfBuf cfLen (toRo srvRand) srvEnt sfBuf sink with
+                                | Error e -> KeySchedule.retireTranscript baseTs; Error e
+                                | Ok _ -> Ok (cli, srv, baseTs)
+                | _ -> KeySchedule.retireTranscript baseTs; Error HsUnexpectedMessage
+    | Error e, _, _ -> Error e
+    | _, Error e, _ -> Error e
+    | _, _, Error ke -> Error (HsKeyScheduleErr ke)
+
+let makeConnectedPair
+    (caCert: ParsedCertificate)
+    (srvId: LocalIdentity)
+    (cliId: LocalIdentity)
+    (nowDt: DerTime)
+    (cliOfferPha: bool) : Result<TlsConnection * TlsConnection, HandshakeError> =
+    let opts = Policy.defaultOptions
+    let sni = String.toBytes "srv.safrssl.test"
+    let suites : int array = [ 0x1302 ]
+    let groups : int array = [ Tls13.groupX25519MlKem768 ]
+    let sigs : int array = [ 0x0905 ]
+    let anchors : ParsedCertificate array = [ caCert ]
+    match Handshake.createClientConnection opts false (toRo suites) (toRo groups) (toRo sigs) Tls13.groupX25519MlKem768 (toRo sni) (toRo emptyArr) (AuthX509 (anchors, nowDt, toRo sni)) cliId None,
+          Handshake.createServerConnection opts false (toRo emptyArr) true srvId ClientAuthNone (toRo emptyArr) (toRo sigs) None (toRo emptyArr) None with
+    | Ok cli, Ok srv ->
+        let _ = Handshake.setPostHandshakeAuth cli cliOfferPha
+        let cliRand = makePat 32 10
+        let srvRand = makePat 32 20
+        let sid = makePat 32 30
+        let cliEnt = makePat 96 40
+        let srvEnt = makePat 96 50
+        let chBuf : int array = Array.zeroCreate 8192
+        let sfBuf : int array = Array.zeroCreate 65536
+        let cfBuf : int array = Array.zeroCreate 65536
+        let sink : int array = Array.zeroCreate 16384
+        match Handshake.clientStartHandshakeInto cli (toRo cliRand) (toRo sid) (View.ofArray cliEnt) (View.ofArray chBuf) with
+        | Error e -> Console.ewriteln ("DBG ch: " + Handshake.hsAutomatonErrTag e); Error e
+        | Ok chLen ->
+            match feedAllRecords srv chBuf chLen (toRo srvRand) srvEnt sfBuf sink with
+            | Error e -> Console.ewriteln ("DBG sf: " + Handshake.hsAutomatonErrTag e); Error e
+            | Ok (sfLen, _) ->
+                match feedAllRecords cli sfBuf sfLen (toRo srvRand) srvEnt cfBuf sink with
+                | Error e -> Console.ewriteln ("DBG cf: " + Handshake.hsAutomatonErrTag e); Error e
+                | Ok (cfLen, _) ->
+                    match feedAllRecords srv cfBuf cfLen (toRo srvRand) srvEnt sfBuf sink with
+                    | Error e -> Console.ewriteln ("DBG fin: " + Handshake.hsAutomatonErrTag e); Error e
+                    | Ok _ -> Ok (cli, srv)
+    | Error e, _ -> Error e
+    | _, Error e -> Error e
+
+let decryptWithAppKey (conn: TlsConnection) (role: TrafficRole) (seqLo: int) (recBytes: int array) (recLen: int) (outPlain: int array) : Result<int, HandshakeError> =
+    let secBuf : int array = Array.zeroCreate 48
+    let keyBuf : int array = Array.zeroCreate 32
+    let ivBuf : int array = Array.zeroCreate 12
+    match Handshake.exportTrafficSecretInto conn true role (View.ofArray secBuf) with
+    | Error e -> Error e
+    | Ok slen ->
+        let suite = Handshake.connSelectedSuite conn
+        let secRo = sliceArrRo secBuf 0 slen
+        match KeySchedule.deriveTrafficKeyIvForSuiteInto Policy.defaultOptions suite secRo (View.ofArray keyBuf) (View.ofArray ivBuf) with
+        | Error ke -> Error (HsKeyScheduleErr ke)
+        | Ok _ ->
+            let klen = KeySchedule.keyLengthForSuite suite
+            let keyRo = sliceArrRo keyBuf 0 klen
+            match RecordLayer.createRecordStateAtSeq Policy.defaultOptions suite keyRo (toRo ivBuf) 0 seqLo with
+            | Error re -> Error (HsRecordErr re)
+            | Ok rs ->
+                let r = RecordLayer.decryptRecordInto rs Policy.defaultOptions (sliceArrRo recBytes 0 recLen) (View.ofArray outPlain)
+                RecordLayer.retireRecordState rs
+                match r with
+                | Ok dr -> Ok dr.BytesWritten
+                | Error re -> Error (HsRecordErr re)
+
+let encryptWithAppKey (conn: TlsConnection) (role: TrafficRole) (seqLo: int) (plain: int array) (plainLen: int) (outRec: int array) : Result<int, HandshakeError> =
+    let secBuf : int array = Array.zeroCreate 48
+    let keyBuf : int array = Array.zeroCreate 32
+    let ivBuf : int array = Array.zeroCreate 12
+    match Handshake.exportTrafficSecretInto conn true role (View.ofArray secBuf) with
+    | Error e -> Error e
+    | Ok slen ->
+        let suite = Handshake.connSelectedSuite conn
+        let secRo = sliceArrRo secBuf 0 slen
+        match KeySchedule.deriveTrafficKeyIvForSuiteInto Policy.defaultOptions suite secRo (View.ofArray keyBuf) (View.ofArray ivBuf) with
+        | Error ke -> Error (HsKeyScheduleErr ke)
+        | Ok _ ->
+            let klen = KeySchedule.keyLengthForSuite suite
+            let keyRo = sliceArrRo keyBuf 0 klen
+            match RecordLayer.createRecordStateAtSeq Policy.defaultOptions suite keyRo (toRo ivBuf) 0 seqLo with
+            | Error re -> Error (HsRecordErr re)
+            | Ok rs ->
+                let r = RecordLayer.encryptRecordBytesInto rs Policy.defaultOptions ContentHandshake (sliceArrRo plain 0 plainLen) 0 (View.ofArray outRec)
+                RecordLayer.retireRecordState rs
+                match r with
+                | Ok n -> Ok n
+                | Error re -> Error (HsRecordErr re)
+
+let runPhaStateMachineTests (caDer: int array) (srvDer: int array) (srvKeyDer: int array) (cliDer: int array) (cliKeyDer: int array) (nowDt: DerTime) : unit =
+    let opts = Policy.defaultOptions
+    let srvSeed : int array = Array.zeroCreate 32
+    let srvExp : int array = Array.zeroCreate 4032
+    let srvPk : int array = Array.zeroCreate 1952
+    let cliSeed : int array = Array.zeroCreate 32
+    let cliExp : int array = Array.zeroCreate 4032
+    let cliPk : int array = Array.zeroCreate 1952
+    match X509Parser.parseCertificate (toRo caDer),
+          Pkcs8.decodePkcs8DerIntoWithWipe (fun b -> Octets.zeroize (View.ofArray b)) opts (toRo srvKeyDer) (View.ofArray srvSeed) (View.ofArray srvExp) (View.ofArray srvPk),
+          Pkcs8.decodePkcs8DerIntoWithWipe (fun b -> Octets.zeroize (View.ofArray b)) opts (toRo cliKeyDer) (View.ofArray cliSeed) (View.ofArray cliExp) (View.ofArray cliPk) with
+    | Ok caCert, Ok srvMeta, Ok cliMeta ->
+        let srvChain : ReadOnlyView<int> array = [ toRo srvDer ]
+        let cliChain : ReadOnlyView<int> array = [ toRo cliDer ]
+        let srvPrivV = sliceArrRo srvExp 0 srvMeta.ExpandedLen
+        let cliPrivV = sliceArrRo cliExp 0 cliMeta.ExpandedLen
+        let srvRnd = makePat 32 101
+        let cliRnd = makePat 32 202
+        let srvId = PqSigningIdentity (AlgMlDsa65, srvChain, srvPrivV, toRo srvRnd)
+        let cliId = PqSigningIdentity (AlgMlDsa65, cliChain, cliPrivV, toRo cliRnd)
+        let anchors : ParsedCertificate array = [ caCert ]
+        let srvAuth = Some (AuthX509AllowEmptyHost (anchors, nowDt))
+        let crCtx = makePat 32 77
+        let srvEnt = makePat 96 99
+        let srvRand = makePat 32 88
+        let crRec : int array = Array.zeroCreate 4096
+        let respBuf : int array = Array.zeroCreate 65536
+        let sink : int array = Array.zeroCreate 16384
+
+        // 1. Positive mTLS PHA + EKM connected match + retirement zeroization
+        match makeConnectedPair caCert srvId cliId nowDt true with
+        | Error _ -> assertTrue "pha.positive_mtls_completed" false
+        | Ok (cli, srv) ->
+            let lbl = String.toBytes "EXPORTER-safrssl-zonea"
+            let eCtx = String.toBytes "route-a"
+            let ekmC : int array = Array.zeroCreate 32
+            let ekmS : int array = Array.zeroCreate 32
+            let ec = Handshake.exportKeyingMaterialInto cli (toRo lbl) (toRo eCtx) (View.ofArray ekmC)
+            let es = Handshake.exportKeyingMaterialInto srv (toRo lbl) (toRo eCtx) (View.ofArray ekmS)
+            assertTrue "ekm.connected_pair_match" (
+                (match ec, es with | Ok 32, Ok 32 -> true | _ -> false) && arrEq ekmC ekmS 32)
+
+            let _ = Handshake.updateServerClientAuth srv ClientAuthRequired srvAuth
+            match Handshake.serverStartPostHandshakeAuthInto srv (toRo crCtx) (View.ofArray crRec) with
+            | Error _ -> assertTrue "pha.positive_mtls_completed" false
+            | Ok crLen ->
+                // Second PHA must be rejected cleanly
+                let cr2 : int array = Array.zeroCreate 4096
+                assertTrue "pha.server_rejects_second_pha" (
+                    match Handshake.serverStartPostHandshakeAuthInto srv (toRo crCtx) (View.ofArray cr2) with
+                    | Error HsUnexpectedMessage -> true | _ -> false)
+                match feedAllRecords cli crRec crLen (toRo srvRand) srvEnt respBuf sink with
+                | Error _ -> assertTrue "pha.positive_mtls_completed" false
+                | Ok (respLen, _) ->
+                    match feedAllRecords srv respBuf respLen (toRo srvRand) srvEnt crRec sink with
+                    | Error _ -> assertTrue "pha.positive_mtls_completed" false
+                    | Ok _ ->
+                        assertTrue "pha.positive_mtls_completed" (
+                            Handshake.connPostHandshakeAuthState srv = 4
+                            && Handshake.connPostHandshakeAuthVerified srv
+                            && Handshake.connPeerCertValidated srv)
+                        // B2: Second sequential PHA exchange on the same connection with a distinct context
+                        let crCtx2 = makePat 32 133
+                        match Handshake.serverStartPostHandshakeAuthInto srv (toRo crCtx2) (View.ofArray crRec) with
+                        | Error _ -> assertTrue "pha.second_sequential_pha_ok" false
+                        | Ok crLen2 ->
+                            match feedAllRecords cli crRec crLen2 (toRo srvRand) srvEnt respBuf sink with
+                            | Error _ -> assertTrue "pha.second_sequential_pha_ok" false
+                            | Ok (respLen2, _) ->
+                                match feedAllRecords srv respBuf respLen2 (toRo srvRand) srvEnt crRec sink with
+                                | Error _ -> assertTrue "pha.second_sequential_pha_ok" false
+                                | Ok _ ->
+                                    assertTrue "pha.second_sequential_pha_ok" (
+                                        Handshake.connPostHandshakeAuthState srv = 4
+                                        && Handshake.connPostHandshakeAuthVerified srv
+                                        && Handshake.connPeerCertValidated srv)
+
+            // Retired connection EKM must fail and zeroize caller 0xA5 buffer
+            Handshake.retireConnection cli
+            fillByte ekmC 0xA5
+            let rRet = Handshake.exportKeyingMaterialInto cli (toRo lbl) (toRo eCtx) (View.ofArray ekmC)
+            assertTrue "ekm.retired_conn_zeroizes_out" (
+                (match rRet with | Error HsConnectionRetired -> true | _ -> false) && isAllZero ekmC 32)
+            Handshake.retireConnection srv
+
+        // 1b. Executed QUIC PHA refusal control (RFC 9001 §4.1.3 / §4.4)
+        let qSni = String.toBytes "srv.safrssl.test"
+        let qSuites : int array = [ 0x1302 ]
+        let qGroups : int array = [ Tls13.groupX25519MlKem768 ]
+        let qSigs : int array = [ 0x0905 ]
+        match Handshake.createClientConnection opts true (toRo qSuites) (toRo qGroups) (toRo qSigs) Tls13.groupX25519MlKem768 (toRo qSni) (toRo emptyArr) (AuthX509 (anchors, nowDt, toRo qSni)) cliId None with
+        | Error _ -> assertTrue "pha.quic_refusal" false
+        | Ok quicCli ->
+            assertTrue "pha.quic_refusal" (
+                match Handshake.setPostHandshakeAuth quicCli true with
+                | Error HsInvalidConfig -> true | _ -> false)
+            Handshake.retireConnection quicCli
+
+        // 1c. Sequential authenticated PHA #1 -> restart clears prior auth -> optional empty-cert PHA #2 clears cert validation
+        match makeConnectedPairWithBaseTranscript caCert srvId cliId nowDt true with
+        | Error _ ->
+            assertTrue "pha.restart_clears_prior_auth" false
+            assertTrue "pha.seq_auth_then_empty_clears_cert" false
+        | Ok (cli, srv, baseTs) ->
+            let _ = Handshake.updateServerClientAuth srv ClientAuthRequired srvAuth
+            match Handshake.serverStartPostHandshakeAuthInto srv (toRo crCtx) (View.ofArray crRec) with
+            | Error _ ->
+                assertTrue "pha.restart_clears_prior_auth" false
+                assertTrue "pha.seq_auth_then_empty_clears_cert" false
+            | Ok crLen ->
+                match feedAllRecords cli crRec crLen (toRo srvRand) srvEnt respBuf sink with
+                | Error _ ->
+                    assertTrue "pha.restart_clears_prior_auth" false
+                    assertTrue "pha.seq_auth_then_empty_clears_cert" false
+                | Ok (respLen, _) ->
+                    let nextCliSeq = countRecords respBuf respLen
+                    match feedAllRecords srv respBuf respLen (toRo srvRand) srvEnt crRec sink with
+                    | Error _ ->
+                        assertTrue "pha.restart_clears_prior_auth" false
+                        assertTrue "pha.seq_auth_then_empty_clears_cert" false
+                    | Ok _ ->
+                        let pha1Ok =
+                            Handshake.connPostHandshakeAuthState srv = 4
+                            && Handshake.connPostHandshakeAuthVerified srv
+                            && Handshake.connPeerCertValidated srv
+                            && Handshake.connHasPeerLeafFingerprint srv
+                        let _ = Handshake.updateServerClientAuth srv ClientAuthOptional srvAuth
+                        let crCtx2 = makePat 32 133
+                        match Handshake.serverStartPostHandshakeAuthInto srv (toRo crCtx2) (View.ofArray crRec) with
+                        | Error _ ->
+                            assertTrue "pha.restart_clears_prior_auth" false
+                            assertTrue "pha.seq_auth_then_empty_clears_cert" false
+                        | Ok crLen2 ->
+                            assertTrue "pha.restart_clears_prior_auth" (
+                                pha1Ok
+                                && Handshake.connPostHandshakeAuthState srv = 1
+                                && not (Handshake.connPostHandshakeAuthVerified srv)
+                                && not (Handshake.connPeerCertValidated srv)
+                                && not (Handshake.connHasPeerLeafFingerprint srv))
+                            // Decrypt PHA #2 CertificateRequest (server app seq=1), reply with valid empty Certificate + Finished
+                            let cr2Plain : int array = Array.zeroCreate 4096
+                            match decryptWithAppKey srv RoleServer 1 crRec crLen2 cr2Plain with
+                            | Error _ -> assertTrue "pha.seq_auth_then_empty_clears_cert" false
+                            | Ok cr2PlainLen ->
+                                let _ = KeySchedule.transcriptUpdate baseTs (sliceArrRo cr2Plain 0 cr2PlainLen)
+                                let emptyCert : int array = Array.zeroCreate 40
+                                emptyCert.[0] <- 11
+                                emptyCert.[1] <- 0
+                                emptyCert.[2] <- 0
+                                emptyCert.[3] <- 36
+                                emptyCert.[4] <- 32
+                                let mutable ci = 0
+                                while ci < 32 do
+                                    emptyCert.[5 + ci] <- crCtx2.[ci] &&& 255
+                                    ci <- ci + 1
+                                emptyCert.[37] <- 0; emptyCert.[38] <- 0; emptyCert.[39] <- 0
+                                let _ = KeySchedule.transcriptUpdate baseTs (toRo emptyCert)
+                                let suite = Handshake.connSelectedSuite cli
+                                let hlen = KeySchedule.hashLengthForSuite suite
+                                if hlen <= 0 || hlen > 48 then
+                                    assertTrue "pha.seq_auth_then_empty_clears_cert" false
+                                else
+                                let thFin : int array = Array.zeroCreate hlen
+                                let appSec : int array = Array.zeroCreate 48
+                                let vdBuf : int array = Array.zeroCreate hlen
+                                let finMsg : int array = Array.zeroCreate 52
+                                let ecRec : int array = Array.zeroCreate 512
+                                let finRec : int array = Array.zeroCreate 512
+                                match KeySchedule.transcriptSnapshotInto baseTs (View.ofArray thFin),
+                                      Handshake.exportTrafficSecretInto cli true RoleClient (View.ofArray appSec) with
+                                | Ok _, Ok appSecLen ->
+                                    match KeySchedule.computeFinishedVerifyDataForSuiteInto opts suite (sliceArrRo appSec 0 appSecLen) (toRo thFin) (View.ofArray vdBuf) with
+                                    | Error _ -> assertTrue "pha.seq_auth_then_empty_clears_cert" false
+                                    | Ok _ ->
+                                        match HandshakeCodec.encodeFinishedInto (toRo vdBuf) (View.ofArray finMsg) with
+                                        | Error _ -> assertTrue "pha.seq_auth_then_empty_clears_cert" false
+                                        | Ok finLen ->
+                                            match encryptWithAppKey cli RoleClient nextCliSeq emptyCert emptyCert.Length ecRec,
+                                                  encryptWithAppKey cli RoleClient (nextCliSeq + 1) finMsg finLen finRec with
+                                            | Ok ecLen, Ok fRecLen when nextCliSeq > 0 ->
+                                                match feedAllRecords srv ecRec ecLen (toRo srvRand) srvEnt crRec sink with
+                                                | Error _ -> assertTrue "pha.seq_auth_then_empty_clears_cert" false
+                                                | Ok _ ->
+                                                    match feedAllRecords srv finRec fRecLen (toRo srvRand) srvEnt crRec sink with
+                                                    | Error _ -> assertTrue "pha.seq_auth_then_empty_clears_cert" false
+                                                    | Ok _ ->
+                                                        assertTrue "pha.seq_auth_then_empty_clears_cert" (
+                                                            Handshake.connPostHandshakeAuthState srv = 4
+                                                            && Handshake.connPostHandshakeAuthVerified srv
+                                                            && not (Handshake.connPeerCertValidated srv)
+                                                            && not (Handshake.connHasPeerLeafFingerprint srv))
+                                            | _ -> assertTrue "pha.seq_auth_then_empty_clears_cert" false
+                                | _ -> assertTrue "pha.seq_auth_then_empty_clears_cert" false
+            KeySchedule.retireTranscript baseTs
+            Handshake.retireConnection cli
+            Handshake.retireConnection srv
+
+        // 2. Optional empty client cert succeeds with PhaVerified=true, PeerCertValidated=false
+        match makeConnectedPair caCert srvId NoIdentity nowDt true with
+        | Error _ -> assertTrue "pha.optional_empty_cert_ok" false
+        | Ok (cli, srv) ->
+            let _ = Handshake.updateServerClientAuth srv ClientAuthOptional srvAuth
+            match Handshake.serverStartPostHandshakeAuthInto srv (toRo crCtx) (View.ofArray crRec) with
+            | Error _ -> assertTrue "pha.optional_empty_cert_ok" false
+            | Ok crLen ->
+                match feedAllRecords cli crRec crLen (toRo srvRand) srvEnt respBuf sink with
+                | Error _ -> assertTrue "pha.optional_empty_cert_ok" false
+                | Ok (respLen, _) ->
+                    match feedAllRecords srv respBuf respLen (toRo srvRand) srvEnt crRec sink with
+                    | Error _ -> assertTrue "pha.optional_empty_cert_ok" false
+                    | Ok _ ->
+                        assertTrue "pha.optional_empty_cert_ok" (
+                            Handshake.connPostHandshakeAuthState srv = 4
+                            && Handshake.connPostHandshakeAuthVerified srv
+                            && not (Handshake.connPeerCertValidated srv))
+            Handshake.retireConnection cli
+            Handshake.retireConnection srv
+
+        // 3. Server refuses PHA when client did not offer post_handshake_auth
+        match makeConnectedPair caCert srvId cliId nowDt false with
+        | Error _ -> assertTrue "pha.server_rejects_without_peer_offer" false
+        | Ok (cli, srv) ->
+            let _ = Handshake.updateServerClientAuth srv ClientAuthRequired srvAuth
+            assertTrue "pha.server_rejects_without_peer_offer" (
+                match Handshake.serverStartPostHandshakeAuthInto srv (toRo crCtx) (View.ofArray crRec) with
+                | Error HsInvalidConfig -> true | _ -> false)
+            // Unsolicited CertificateRequest sent directly to client that did NOT offer PHA (checked by mutant M_PHA_ALLOW_UNSOLICITED_CR!)
+            let forgedCr : int array = [ 13; 0; 0; 13; 2; 0xAA; 0xBB; 0; 8; 0x00; 0x0d; 0x00; 0x04; 0x00; 0x02; 0x09; 0x05 ]
+            let encCr : int array = Array.zeroCreate 512
+            match encryptWithAppKey srv RoleServer 0 forgedCr forgedCr.Length encCr with
+            | Error _ -> assertTrue "pha.unsolicited_cr_rejected" false
+            | Ok encLen ->
+                let r = feedAllRecords cli encCr encLen (toRo srvRand) srvEnt respBuf sink
+                assertTrue "pha.unsolicited_cr_rejected" (
+                    match r with | Error HsUnexpectedMessage -> true | _ -> false)
+            Handshake.retireConnection cli
+            Handshake.retireConnection srv
+
+        // 4. Empty certificate_request_context rejected with HsIllegalParameter
+        match makeConnectedPair caCert srvId cliId nowDt true with
+        | Error _ -> assertTrue "pha.empty_ctx_rejected" false
+        | Ok (cli, srv) ->
+            let emptyCr : int array = [ 13; 0; 0; 11; 0; 0; 8; 0x00; 0x0d; 0x00; 0x04; 0x00; 0x02; 0x09; 0x05 ]
+            let encCr : int array = Array.zeroCreate 512
+            match encryptWithAppKey srv RoleServer 0 emptyCr emptyCr.Length encCr with
+            | Error _ -> assertTrue "pha.empty_ctx_rejected" false
+            | Ok encLen ->
+                let r = feedAllRecords cli encCr encLen (toRo srvRand) srvEnt respBuf sink
+                assertTrue "pha.empty_ctx_rejected" (
+                    match r with | Error (HsCodecErr HsIllegalParameter) -> true | _ -> false)
+            Handshake.retireConnection cli
+            Handshake.retireConnection srv
+
+        // 5. Wrong certificate_request_context in client Certificate rejected with HsIllegalParameter (checked by mutant M_PHA_SKIP_CTX_MATCH!)
+        match makeConnectedPair caCert srvId cliId nowDt true with
+        | Error _ -> assertTrue "pha.wrong_context_rejected" false
+        | Ok (cli, srv) ->
+            let _ = Handshake.updateServerClientAuth srv ClientAuthRequired srvAuth
+            match Handshake.serverStartPostHandshakeAuthInto srv (toRo crCtx) (View.ofArray crRec) with
+            | Error _ -> assertTrue "pha.wrong_context_rejected" false
+            | Ok crLen ->
+                match feedAllRecords cli crRec crLen (toRo srvRand) srvEnt respBuf sink with
+                | Error _ -> assertTrue "pha.wrong_context_rejected" false
+                | Ok (respLen, _) ->
+                    let firstRl = recordLenAt respBuf 0
+                    let plain0 : int array = Array.zeroCreate 65536
+                    match decryptWithAppKey cli RoleClient 0 respBuf firstRl plain0 with
+                    | Error _ -> assertTrue "pha.wrong_context_rejected" false
+                    | Ok p0Len ->
+                        // Handshake Certificate msg: [11; len(3); ctxLen(1); ctx[0]...] -> flip byte 5 (ctx[0])
+                        if p0Len > 6 then plain0.[5] <- plain0.[5] ^^^ 0xFF
+                        let badRec : int array = Array.zeroCreate 65536
+                        match encryptWithAppKey cli RoleClient 0 plain0 p0Len badRec with
+                        | Error _ -> assertTrue "pha.wrong_context_rejected" false
+                        | Ok badLen ->
+                            let r = feedAllRecords srv badRec badLen (toRo srvRand) srvEnt crRec sink
+                            assertTrue "pha.wrong_context_rejected" (
+                                match r with | Error (HsCodecErr HsIllegalParameter) -> true | _ -> false)
+            Handshake.retireConnection cli
+            Handshake.retireConnection srv
+
+        // 6. Tampered post-handshake Finished verify_data rejected with KsFinishedVerifyFailed
+        match makeConnectedPair caCert srvId NoIdentity nowDt true with
+        | Error _ -> assertTrue "pha.tampered_finished_rejected" false
+        | Ok (cli, srv) ->
+            let _ = Handshake.updateServerClientAuth srv ClientAuthOptional srvAuth
+            match Handshake.serverStartPostHandshakeAuthInto srv (toRo crCtx) (View.ofArray crRec) with
+            | Error _ -> assertTrue "pha.tampered_finished_rejected" false
+            | Ok crLen ->
+                match feedAllRecords cli crRec crLen (toRo srvRand) srvEnt respBuf sink with
+                | Error _ -> assertTrue "pha.tampered_finished_rejected" false
+                | Ok (respLen, _) ->
+                    let r0 = recordLenAt respBuf 0
+                    let r1 = if r0 > 0 && r0 < respLen then recordLenAt respBuf r0 else -1
+                    if r0 <= 0 || r1 <= 0 || r0 + r1 > respLen then
+                        assertTrue "pha.tampered_finished_rejected" false
+                    else
+                        let _ = feedAllRecords srv respBuf r0 (toRo srvRand) srvEnt crRec sink
+                        let plain1 : int array = Array.zeroCreate 4096
+                        let rec1 = copySlice respBuf r0 r1
+                        match decryptWithAppKey cli RoleClient 1 rec1 r1 plain1 with
+                        | Error _ -> assertTrue "pha.tampered_finished_rejected" false
+                        | Ok p1Len ->
+                            if p1Len > 10 && p1Len <= plain1.Length then plain1.[p1Len - 1] <- plain1.[p1Len - 1] ^^^ 0x01
+                            let badFin : int array = Array.zeroCreate 4096
+                            match encryptWithAppKey cli RoleClient 1 plain1 p1Len badFin with
+                            | Error _ -> assertTrue "pha.tampered_finished_rejected" false
+                            | Ok badLen ->
+                                let r = feedAllRecords srv badFin badLen (toRo srvRand) srvEnt crRec sink
+                                assertTrue "pha.tampered_finished_rejected" (
+                                    match r with | Error (HsKeyScheduleErr KsFinishedVerifyFailed) -> true | _ -> false)
+            Handshake.retireConnection cli
+            Handshake.retireConnection srv
+
+        // 7. Unsolicited post-handshake Certificate sent to server in PhaIdle rejected
+        match makeConnectedPair caCert srvId cliId nowDt true with
+        | Error _ -> assertTrue "pha.unsolicited_server_cert_rejected" false
+        | Ok (cli, srv) ->
+            let fakeCert : int array = [ 11; 0; 0; 4; 0; 0; 0; 0 ]
+            let encCert : int array = Array.zeroCreate 512
+            match encryptWithAppKey cli RoleClient 0 fakeCert fakeCert.Length encCert with
+            | Error _ -> assertTrue "pha.unsolicited_server_cert_rejected" false
+            | Ok encLen ->
+                let r = feedAllRecords srv encCert encLen (toRo srvRand) srvEnt crRec sink
+                assertTrue "pha.unsolicited_server_cert_rejected" (
+                    match r with | Error HsUnexpectedMessage -> true | _ -> false)
+            Handshake.retireConnection cli
+            Handshake.retireConnection srv
+    | _ -> assertTrue "pha.decode_pki_inputs" false
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    runEkmKatTests ()
+    runPhaCodecTests ()
+    if argv.Length >= 6 then
+        match hexToBytes argv.[0], hexToBytes argv.[1], hexToBytes argv.[2], hexToBytes argv.[3], hexToBytes argv.[4], parseUtcTime argv.[5] with
+        | Ok caDer, Ok srvDer, Ok srvKeyDer, Ok cliDer, Ok cliKeyDer, Ok nowDt ->
+            runPhaStateMachineTests caDer srvDer srvKeyDer cliDer cliKeyDer nowDt
+        | _ ->
+            assertTrue "pha.parse_argv" false
+    else
+        assertTrue "pha.argv_count" false
+    Console.writeln $"=== M9EkmPhaTests Summary: {gPassed} passed, {gFailed} failed ==="
+    if gFailed = 0 then 0 else 1

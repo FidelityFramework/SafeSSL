@@ -410,11 +410,19 @@ signature
     val connCopyPeerLeafDerInto (conn: TlsConnection) (outBuf: View<int>) : Result<int, HandshakeError>
     val connHasPeerLeafFingerprint (conn: TlsConnection) : bool
     val connCopyPeerLeafFingerprintInto (conn: TlsConnection) (outBuf: View<int>) : Result<int, HandshakeError>
+    // RFC 8446 §4.6.2 Post-Handshake Authentication (SafrSSL#64)
+    val setPostHandshakeAuth (conn: TlsConnection) (enabled: bool) : Result<unit, HandshakeError>
+    val updateServerClientAuth (conn: TlsConnection) (pol: ClientAuthPolicy) (peerAuthOpt: option<PeerAuthMode>) : Result<unit, HandshakeError>
+    val connPeerOfferedPostHandshakeAuth (conn: TlsConnection) : bool
+    val connPostHandshakeAuthState (conn: TlsConnection) : int
+    val connPostHandshakeAuthVerified (conn: TlsConnection) : bool
+    val serverStartPostHandshakeAuthInto (conn: TlsConnection) (crCtx: ReadOnlyView<int>) (outRecord: View<int>) : Result<int, HandshakeError>
 end
 
 module Handshake : gradeZero =
     let literal MAX_REASM_BYTES = 262144
     let literal MAX_WORK_BYTES = 262144
+    let literal MAX_PHA_BASE_TRANSCRIPT = 131072
     let literal MAX_TICKET_STORE = 8
     let literal MAX_TICKET_ID_LEN = 128
     let literal MAX_CLIENT_TICKET_ID_LEN = 32768
@@ -550,6 +558,8 @@ module Handshake : gradeZero =
         Ch1: BoundedBuf
         HrrCookieEcho: BoundedBuf
         ExpectedClientCertCtx: BoundedBuf
+        PhaCtx: BoundedBuf
+        PhaBaseTranscript: BoundedBuf
         PeerLeafPk: BoundedBuf
         PeerLeafDer: BoundedBuf
         PeerLeafFingerprintBuf: int array
@@ -571,6 +581,13 @@ module Handshake : gradeZero =
         mutable OwnerGen: int
         mutable InUse: bool
     }
+
+    type PostHandshakeAuthState =
+        | PhaIdle
+        | PhaSrvWaitCert
+        | PhaSrvWaitCertVerify
+        | PhaSrvWaitFinished
+        | PhaCompleted
 
     type ClientHsWaitStep =
         | CliWaitEncryptedExtensions
@@ -634,9 +651,9 @@ module Handshake : gradeZero =
         Alpn: BoundedBuf
         AlpnWire: BoundedBuf
         AckSni: bool
-        PeerAuthOpt: option<PeerAuthMode>
+        mutable PeerAuthOpt: option<PeerAuthMode>
         LocalId: LocalIdentity
-        ClientAuthPol: ClientAuthPolicy
+        mutable ClientAuthPol: ClientAuthPolicy
         mutable HasClientTrustCtx: bool
         ClientTrustCtxDigest: int array
         CrCtx: BoundedBuf
@@ -667,6 +684,14 @@ module Handshake : gradeZero =
         HrrCookieEcho: BoundedBuf
         ExpectedClientCertCtx: BoundedBuf
         mutable ClientRequestedCert: bool
+        PhaCtx: BoundedBuf
+        PhaBaseTranscript: BoundedBuf
+        mutable PhaBaseOverflow: bool
+        mutable PhaTsOpt: option<TranscriptState>
+        mutable OfferPostHandshakeAuth: bool
+        mutable PeerOfferedPostHandshakeAuth: bool
+        mutable PhaState: PostHandshakeAuthState
+        mutable PhaVerified: bool
         // Peer leaf public key & validated X.509 DER extracted from validated X.509 or PLANTS MTC
         mutable PeerLeafAlg: PqSignatureAlg
         mutable HasPeerLeafKey: bool
@@ -1273,6 +1298,7 @@ module Handshake : gradeZero =
 
     let stekRingNone : option<StekKeyRing> = None
     let revCacheNone : option<RevocationCache> = None
+    let phaTsNone : option<TranscriptState> = None
     let emptyCrlArr : int array array = [ ]
 
     let stekSuiteCode (suite: TlsCipherSuite) : int =
@@ -1335,6 +1361,44 @@ module Handshake : gradeZero =
             | None ->
                 conn.StekRingOpt <- stekRingNone
                 Ok ()
+
+    let setPostHandshakeAuth (conn: TlsConnection) (enabled: bool) : Result<unit, HandshakeError> =
+        if stateIsRetired conn.State then
+            Error HsConnectionRetired
+        elif not (stateIsStart conn.State) then
+            Error HsInvalidConfig
+        elif enabled && conn.IsQuic then
+            // RFC 9001 §4.1.3: post-handshake authentication is forbidden in QUIC
+            Error HsInvalidConfig
+        else
+            conn.OfferPostHandshakeAuth <- enabled
+            Ok ()
+
+    let updateServerClientAuth (conn: TlsConnection) (pol: ClientAuthPolicy) (peerAuthOpt: option<PeerAuthMode>) : Result<unit, HandshakeError> =
+        if stateIsRetired conn.State then
+            Error HsConnectionRetired
+        elif (match conn.Role with | TlsServer -> false | TlsClient -> true) then
+            Error HsInvalidConfig
+        else
+            conn.ClientAuthPol <- pol
+            match peerAuthOpt with
+            | Some _ -> conn.PeerAuthOpt <- peerAuthOpt
+            | None -> ()
+            Ok ()
+
+    let connPeerOfferedPostHandshakeAuth (conn: TlsConnection) : bool =
+        conn.PeerOfferedPostHandshakeAuth
+
+    let connPostHandshakeAuthState (conn: TlsConnection) : int =
+        let st = conn.PhaState
+        if st = PhaIdle then 0
+        elif st = PhaSrvWaitCert then 1
+        elif st = PhaSrvWaitCertVerify then 2
+        elif st = PhaSrvWaitFinished then 3
+        else 4
+
+    let connPostHandshakeAuthVerified (conn: TlsConnection) : bool =
+        conn.PhaVerified
 
     let setClientOcspStatusRequest (conn: TlsConnection) (enable: bool) (requireStaple: bool) : Result<unit, HandshakeError> =
         if stateIsRetired conn.State then
@@ -1731,6 +1795,8 @@ module Handshake : gradeZero =
             Ch1 = { Data = Array.zeroCreate 69632; Len = 0 }
             HrrCookieEcho = { Data = Array.zeroCreate MAX_COOKIE_LEN; Len = 0 }
             ExpectedClientCertCtx = { Data = Array.zeroCreate 255; Len = 0 }
+            PhaCtx = { Data = Array.zeroCreate 255; Len = 0 }
+            PhaBaseTranscript = { Data = Array.zeroCreate MAX_PHA_BASE_TRANSCRIPT; Len = 0 }
             PeerLeafPk = { Data = Array.zeroCreate MAX_PK_LEN; Len = 0 }
             PeerLeafDer = { Data = Array.zeroCreate MAX_PEER_CERT_DER; Len = 0 }
             PeerLeafFingerprintBuf = Array.zeroCreate MAX_HASH_LEN
@@ -1785,6 +1851,10 @@ module Handshake : gradeZero =
             ws.HrrCookieEcho.Len <- 0
             wipe ws.ExpectedClientCertCtx.Data
             ws.ExpectedClientCertCtx.Len <- 0
+            wipe ws.PhaCtx.Data
+            ws.PhaCtx.Len <- 0
+            wipe ws.PhaBaseTranscript.Data
+            ws.PhaBaseTranscript.Len <- 0
             wipe ws.PeerLeafPk.Data
             ws.PeerLeafPk.Len <- 0
             wipe ws.PeerLeafDer.Data
@@ -1865,6 +1935,12 @@ module Handshake : gradeZero =
         conn.LastIssuedTicketGen <- 0
         conn.PeerOcspStapleLen <- 0
         conn.ClientOfferedStatusRequest <- false
+        conn.OfferPostHandshakeAuth <- false
+        conn.PeerOfferedPostHandshakeAuth <- false
+        conn.PhaState <- PhaIdle
+        conn.PhaVerified <- false
+        conn.PhaBaseOverflow <- false
+        conn.PhaTsOpt <- phaTsNone
         if ownsWs then
             conn.HsReasm.Len <- 0
             conn.Sni.Len <- 0
@@ -1876,6 +1952,8 @@ module Handshake : gradeZero =
             conn.SessionId.Len <- 0
             conn.HrrCookieEcho.Len <- 0
             conn.ExpectedClientCertCtx.Len <- 0
+            conn.PhaCtx.Len <- 0
+            conn.PhaBaseTranscript.Len <- 0
             conn.LocalQuicTp.Len <- 0
             conn.PeerQuicTp.Len <- 0
             conn.PeerLeafPk.Len <- 0
@@ -1890,10 +1968,17 @@ module Handshake : gradeZero =
 
     let retireConnection (conn: TlsConnection) : unit =
         let prevState = conn.State
+        let prevPhaTsOpt = conn.PhaTsOpt
         let ownsWs = connOwnsWorkspace conn
         clearConnNonStateFields conn ownsWs
         let handlesZeroed =
             if ownsWs then
+                let phaTsZero =
+                    match prevPhaTsOpt with
+                    | Some pts ->
+                        KeySchedule.retireTranscript pts
+                        KeySchedule.transcriptStateZeroed pts
+                    | None -> true
                 let stZero =
                     match prevState with
                     | StStart -> true
@@ -1974,13 +2059,15 @@ module Handshake : gradeZero =
                 conn.WipeBuf conn.PeerLeafDer.Data
                 conn.WipeBuf conn.PeerLeafFingerprintBuf
                 conn.WipeBuf conn.ClientTrustCtxDigest
+                conn.WipeBuf conn.PhaCtx.Data
+                conn.WipeBuf conn.PhaBaseTranscript.Data
                 conn.WipeBuf conn.Ch1.Data
                 conn.WipeBuf conn.Sni.Data
                 conn.WipeBuf conn.Alpn.Data
                 conn.WipeBuf conn.AlpnWire.Data
                 zeroizeTransientSecrets conn
                 conn.Workspace.InUse <- false
-                stZero
+                stZero && phaTsZero
             else
                 match prevState with
                 | StRetired (_, _, prevZero) -> prevZero
@@ -2003,10 +2090,17 @@ module Handshake : gradeZero =
 
     let retireConnectionWith (wipe: int array -> unit) (conn: TlsConnection) : unit =
         let prevState = conn.State
+        let prevPhaTsOpt = conn.PhaTsOpt
         let ownsWs = connOwnsWorkspace conn
         clearConnNonStateFields conn ownsWs
         let handlesZeroed =
             if ownsWs then
+                let phaTsZero =
+                    match prevPhaTsOpt with
+                    | Some pts ->
+                        KeySchedule.retireTranscript pts
+                        KeySchedule.transcriptStateZeroed pts
+                    | None -> true
                 let stZero =
                     match prevState with
                     | StStart -> true
@@ -2087,6 +2181,8 @@ module Handshake : gradeZero =
                 wipe conn.PeerLeafDer.Data
                 wipe conn.PeerLeafFingerprintBuf
                 wipe conn.ClientTrustCtxDigest
+                wipe conn.PhaCtx.Data
+                wipe conn.PhaBaseTranscript.Data
                 wipe conn.Ch1.Data
                 wipe conn.KeyScratch
                 wipe conn.IvScratch
@@ -2094,7 +2190,7 @@ module Handshake : gradeZero =
                 wipe conn.InputScratch146
                 conn.Workspace.InUse <- false
                 zeroizeConnectionWorkspaceWith wipe conn.Workspace
-                stZero
+                stZero && phaTsZero
             else
                 match prevState with
                 | StRetired (_, _, prevZero) -> prevZero
@@ -2459,6 +2555,14 @@ module Handshake : gradeZero =
             HrrCookieEcho = ws.HrrCookieEcho
             ExpectedClientCertCtx = ws.ExpectedClientCertCtx
             ClientRequestedCert = false
+            PhaCtx = ws.PhaCtx
+            PhaBaseTranscript = ws.PhaBaseTranscript
+            PhaBaseOverflow = false
+            PhaTsOpt = phaTsNone
+            OfferPostHandshakeAuth = false
+            PeerOfferedPostHandshakeAuth = false
+            PhaState = PhaIdle
+            PhaVerified = false
             PeerLeafAlg = AlgMlDsa65
             HasPeerLeafKey = false
             PeerLeafPk = ws.PeerLeafPk
@@ -2794,6 +2898,82 @@ module Handshake : gradeZero =
             if hasErr then Error errVal
             else Ok curOut
 
+    let phaBaseAppend (conn: TlsConnection) (msgRo: ReadOnlyView<int>) : unit =
+        if not conn.PhaBaseOverflow then
+            let n = View.length msgRo
+            if n < 0 || conn.PhaBaseTranscript.Len < 0 || n > conn.PhaBaseTranscript.Data.Length - conn.PhaBaseTranscript.Len then
+                conn.PhaBaseOverflow <- true
+                conn.WipeBuf conn.PhaBaseTranscript.Data
+                conn.PhaBaseTranscript.Len <- 0
+            elif n > 0 then
+                copyRoRangeToArr msgRo 0 conn.PhaBaseTranscript.Data conn.PhaBaseTranscript.Len n
+                conn.PhaBaseTranscript.Len <- conn.PhaBaseTranscript.Len + n
+
+    let updateMainTranscript (conn: TlsConnection) (ts: TranscriptState) (msgRo: ReadOnlyView<int>) : Result<unit, HandshakeError> =
+        match KeySchedule.transcriptUpdate ts msgRo with
+        | Error ke -> Error (HsKeyScheduleErr ke)
+        | Ok () ->
+            phaBaseAppend conn msgRo
+            Ok ()
+
+    let phaBaseReplaceWithMessageHash (conn: TlsConnection) (ts: TranscriptState) : Result<unit, HandshakeError> =
+        let hlen = KeySchedule.transcriptHashLength ts
+        if hlen <= 0 || hlen > MAX_HASH_LEN then
+            Error HsInvalidConfig
+        else
+            let ch1Hash : int array = Array.zeroCreate hlen
+            let res : Result<unit, HandshakeError> =
+                match KeySchedule.transcriptSnapshotInto ts (View.ofArray ch1Hash) with
+                | Error ke -> Error (HsKeyScheduleErr ke)
+                | Ok _ ->
+                    match KeySchedule.transcriptReplaceWithMessageHash ts with
+                    | Error ke -> Error (HsKeyScheduleErr ke)
+                    | Ok () ->
+                        if 4 + hlen > conn.PhaBaseTranscript.Data.Length then
+                            conn.PhaBaseOverflow <- true
+                            conn.WipeBuf conn.PhaBaseTranscript.Data
+                            conn.PhaBaseTranscript.Len <- 0
+                        else
+                            conn.WipeBuf conn.PhaBaseTranscript.Data
+                            conn.PhaBaseTranscript.Data.[0] <- 254
+                            conn.PhaBaseTranscript.Data.[1] <- 0
+                            conn.PhaBaseTranscript.Data.[2] <- 0
+                            conn.PhaBaseTranscript.Data.[3] <- hlen
+                            let mutable i = 0
+                            while i < hlen && i < ch1Hash.Length && 4 + i < conn.PhaBaseTranscript.Data.Length do
+                                conn.PhaBaseTranscript.Data.[4 + i] <- ch1Hash.[i] &&& 255
+                                i <- i + 1
+                            conn.PhaBaseTranscript.Len <- 4 + hlen
+                            conn.PhaBaseOverflow <- false
+                        Ok ()
+            conn.WipeBuf ch1Hash
+            res
+
+    let createPhaTranscript (conn: TlsConnection) : Result<TranscriptState, HandshakeError> =
+        if conn.PhaBaseOverflow || conn.PhaBaseTranscript.Len <= 0 || conn.PhaBaseTranscript.Len > conn.PhaBaseTranscript.Data.Length then
+            Error HsInvalidConfig
+        else
+            match KeySchedule.createTranscript conn.Opts conn.SelectedSuite with
+            | Error ke -> Error (HsKeyScheduleErr ke)
+            | Ok pts ->
+                let baseRo = View.slice 0 (conn.PhaBaseTranscript.Len - 1) (View.asReadOnly (View.ofArray conn.PhaBaseTranscript.Data))
+                match KeySchedule.transcriptUpdate pts baseRo with
+                | Error ke ->
+                    KeySchedule.retireTranscript pts
+                    Error (HsKeyScheduleErr ke)
+                | Ok () -> Ok pts
+
+    let updatePhaTranscriptAndEmitEncrypted
+        (conn: TlsConnection)
+        (phaTs: TranscriptState)
+        (wr: RecordLayerState)
+        (msgRo: ReadOnlyView<int>)
+        (outFlight: View<int>)
+        (outOff: int) : Result<int, HandshakeError> =
+        match KeySchedule.transcriptUpdate phaTs msgRo with
+        | Error ke -> Error (HsKeyScheduleErr ke)
+        | Ok () -> emitEncryptedHandshakeToOut conn wr msgRo outFlight outOff
+
     let updateTranscriptAndEmitPlaintext
         (conn: TlsConnection)
         (ts: TranscriptState)
@@ -2802,7 +2982,9 @@ module Handshake : gradeZero =
         (outOff: int) : Result<int, HandshakeError> =
         match KeySchedule.transcriptUpdate ts msgRo with
         | Error ke -> Error (HsKeyScheduleErr ke)
-        | Ok () -> emitPlaintextHandshakeToOut conn false msgRo outFlight outOff
+        | Ok () ->
+            phaBaseAppend conn msgRo
+            emitPlaintextHandshakeToOut conn false msgRo outFlight outOff
 
     let updateTranscriptAndEmitEncrypted
         (conn: TlsConnection)
@@ -2813,7 +2995,9 @@ module Handshake : gradeZero =
         (outOff: int) : Result<int, HandshakeError> =
         match KeySchedule.transcriptUpdate ts msgRo with
         | Error ke -> Error (HsKeyScheduleErr ke)
-        | Ok () -> emitEncryptedHandshakeToOut conn wr msgRo outFlight outOff
+        | Ok () ->
+            phaBaseAppend conn msgRo
+            emitEncryptedHandshakeToOut conn wr msgRo outFlight outOff
 
     let createHandshakeRecordPair
         (conn: TlsConnection)
@@ -3466,6 +3650,7 @@ module Handshake : gradeZero =
                 AlpnProtocol = alpnRo
                 IncludePskDheKe = true
                 RequestOcspStaple = conn.RequestOcspStaple
+                OfferPostHandshakeAuth = conn.OfferPostHandshakeAuth
                 Cookie = cookieRo
                 QuicTransportParams = quicTpRo
                 PskIdentity = pskIdRo
@@ -3515,6 +3700,7 @@ module Handshake : gradeZero =
                                     match KeySchedule.transcriptUpdate ts truncChRo with
                                     | Error ke -> Error (HsKeyScheduleErr ke)
                                     | Ok () ->
+                                        phaBaseAppend conn truncChRo
                                         match KeySchedule.transcriptSnapshotInto ts (View.ofArray partialHashBuf) with
                                         | Error ke -> Error (HsKeyScheduleErr ke)
                                         | Ok hl -> Ok hl
@@ -3544,8 +3730,8 @@ module Handshake : gradeZero =
                                         if truncLen < 0 || chLen <= truncLen || chLen > conn.WorkBuf.Length then Error HsOutputBufferTooSmall
                                         else
                                         let tailRo = View.slice truncLen (chLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
-                                        match KeySchedule.transcriptUpdate ts tailRo with
-                                        | Error ke -> Error (HsKeyScheduleErr ke)
+                                        match updateMainTranscript conn ts tailRo with
+                                        | Error e -> Error e
                                         | Ok () -> Ok ()
                                     | _ -> Error HsUnexpectedMessage
                                 else Ok ()
@@ -3573,8 +3759,8 @@ module Handshake : gradeZero =
                             let ch2TsRes : Result<unit, HandshakeError> =
                                 if hasPsk then Ok ()
                                 else
-                                    match KeySchedule.transcriptUpdate ts chRo with
-                                    | Error ke -> Error (HsKeyScheduleErr ke)
+                                    match updateMainTranscript conn ts chRo with
+                                    | Error e -> Error e
                                     | Ok () -> Ok ()
                             match ch2TsRes with
                             | Error e -> Error e
@@ -3886,14 +4072,14 @@ module Handshake : gradeZero =
                                     else
                                     let ch1Ro = View.slice 0 (conn.Ch1.Len - 1) (View.asReadOnly (View.ofArray conn.Ch1.Data))
                                     let tsResCookie : Result<unit, HandshakeError> =
-                                        match KeySchedule.transcriptUpdate ts ch1Ro with
-                                        | Error ke -> Error (HsKeyScheduleErr ke)
+                                        match updateMainTranscript conn ts ch1Ro with
+                                        | Error e -> Error e
                                         | Ok () ->
-                                            match KeySchedule.transcriptReplaceWithMessageHash ts with
-                                            | Error ke -> Error (HsKeyScheduleErr ke)
+                                            match phaBaseReplaceWithMessageHash conn ts with
+                                            | Error e -> Error e
                                             | Ok () ->
-                                                match KeySchedule.transcriptUpdate ts msgRo with
-                                                | Error ke -> Error (HsKeyScheduleErr ke)
+                                                match updateMainTranscript conn ts msgRo with
+                                                | Error e -> Error e
                                                 | Ok () -> Ok ()
                                     let ch2Res : Result<int, HandshakeError> =
                                         match tsResCookie with
@@ -3937,14 +4123,14 @@ module Handshake : gradeZero =
                                 else
                                 let ch1Ro = View.slice 0 (conn.Ch1.Len - 1) (View.asReadOnly (View.ofArray conn.Ch1.Data))
                                 let tsResNoCookie : Result<unit, HandshakeError> =
-                                    match KeySchedule.transcriptUpdate ts ch1Ro with
-                                    | Error ke -> Error (HsKeyScheduleErr ke)
+                                    match updateMainTranscript conn ts ch1Ro with
+                                    | Error e -> Error e
                                     | Ok () ->
-                                        match KeySchedule.transcriptReplaceWithMessageHash ts with
-                                        | Error ke -> Error (HsKeyScheduleErr ke)
+                                        match phaBaseReplaceWithMessageHash conn ts with
+                                        | Error e -> Error e
                                         | Ok () ->
-                                            match KeySchedule.transcriptUpdate ts msgRo with
-                                            | Error ke -> Error (HsKeyScheduleErr ke)
+                                            match updateMainTranscript conn ts msgRo with
+                                            | Error e -> Error e
                                             | Ok () -> Ok ()
                                 conn.Ch1.Len <- 0
                                 Octets.zeroize (View.ofArray conn.Ch1.Data)
@@ -3985,6 +4171,7 @@ module Handshake : gradeZero =
                             match KeySchedule.transcriptUpdate hrrTs msgRo with
                             | Error ke -> Error (HsKeyScheduleErr ke)
                             | Ok () ->
+                                phaBaseAppend conn msgRo
                                 match clientFinishRealServerHello conn msgRo psh ksSec psk hrrTs false with
                                 | Error e -> Error e
                                 | Ok () -> Ok outOff
@@ -3997,11 +4184,11 @@ module Handshake : gradeZero =
                                 | Ok ts ->
                                     let ch1Ro = View.slice 0 (conn.Ch1.Len - 1) (View.asReadOnly (View.ofArray conn.Ch1.Data))
                                     let r : Result<unit, HandshakeError> =
-                                        match KeySchedule.transcriptUpdate ts ch1Ro with
-                                        | Error ke -> Error (HsKeyScheduleErr ke)
+                                        match updateMainTranscript conn ts ch1Ro with
+                                        | Error e -> Error e
                                         | Ok () ->
-                                            match KeySchedule.transcriptUpdate ts msgRo with
-                                            | Error ke -> Error (HsKeyScheduleErr ke)
+                                            match updateMainTranscript conn ts msgRo with
+                                            | Error e -> Error e
                                             | Ok () -> Ok ()
                                     conn.Ch1.Len <- 0
                                     Octets.zeroize (View.ofArray conn.Ch1.Data)
@@ -4072,8 +4259,8 @@ module Handshake : gradeZero =
                     copyRoRangeToArr msgRo pee.QuicTransportParamsOffset conn.PeerQuicTp.Data 0 pee.QuicTransportParamsLength
                     conn.PeerQuicTp.Len <- pee.QuicTransportParamsLength
                     conn.HasPeerQuicTp <- true
-                match KeySchedule.transcriptUpdate ts msgRo with
-                | Error ke -> Error (HsKeyScheduleErr ke)
+                match updateMainTranscript conn ts msgRo with
+                | Error e -> Error e
                 | Ok () ->
                     let nextStep = if conn.PskResumed then CliWaitFinished else CliWaitCertOrCr
                     conn.State <- StClientHandshake (nextStep, ks, ts, rr, wr)
@@ -4096,8 +4283,8 @@ module Handshake : gradeZero =
                 conn.ExpectedClientCertCtx.Len <- 0
                 conn.ClientRequestedCert <- true
                 recordPeerSigAlgs conn msgRo pcr.SigAlgsOffset pcr.SigAlgsLength
-                match KeySchedule.transcriptUpdate ts msgRo with
-                | Error ke -> Error (HsKeyScheduleErr ke)
+                match updateMainTranscript conn ts msgRo with
+                | Error e -> Error e
                 | Ok () ->
                     conn.State <- StClientHandshake (CliWaitCertificate, ks, ts, rr, wr)
                     Ok ()
@@ -4119,8 +4306,8 @@ module Handshake : gradeZero =
                 match validatePeerCertificateMessage conn PurposeServerAuth msgRo pcm with
                 | Error e -> Error e
                 | Ok () ->
-                    match KeySchedule.transcriptUpdate ts msgRo with
-                    | Error ke -> Error (HsKeyScheduleErr ke)
+                    match updateMainTranscript conn ts msgRo with
+                    | Error e -> Error e
                     | Ok () ->
                         conn.State <- StClientHandshake (CliWaitCertVerify, ks, ts, rr, wr)
                         Ok ()
@@ -4153,8 +4340,8 @@ module Handshake : gradeZero =
                         match HandshakeCodec.verifyCertificateVerifyPq conn.Opts pcv.Algorithm RoleServer pkRo (View.asReadOnly (View.ofArray thBuf)) sigRo (View.ofArray conn.InputScratch146) with
                         | Error ce -> Error (HsCodecErr ce)
                         | Ok () ->
-                            match KeySchedule.transcriptUpdate ts msgRo with
-                            | Error ke -> Error (HsKeyScheduleErr ke)
+                            match updateMainTranscript conn ts msgRo with
+                            | Error e -> Error e
                             | Ok () -> Ok ()
                 Octets.zeroize (View.ofArray thBuf)
                 match verRes with
@@ -4197,6 +4384,7 @@ module Handshake : gradeZero =
                         match KeySchedule.transcriptUpdate ts msgRo with
                         | Error ke -> Error (HsKeyScheduleErr ke)
                         | Ok () ->
+                            phaBaseAppend conn msgRo
                             match KeySchedule.transcriptSnapshotInto ts (View.ofArray sfHashBuf) with
                             | Error ke -> Error (HsKeyScheduleErr ke)
                             | Ok _ ->
@@ -4495,8 +4683,8 @@ module Handshake : gradeZero =
                                 if isCh2 then
                                     match conn.State with
                                     | StServerWaitClientHello2 ts ->
-                                        match KeySchedule.transcriptUpdate ts truncChRo with
-                                        | Error ke -> pHashErr <- HsKeyScheduleErr ke
+                                        match updateMainTranscript conn ts truncChRo with
+                                        | Error e -> pHashErr <- e
                                         | Ok () ->
                                             match KeySchedule.transcriptSnapshotInto ts (View.ofArray partialHashBuf) with
                                             | Error ke -> pHashErr <- HsKeyScheduleErr ke
@@ -4505,8 +4693,8 @@ module Handshake : gradeZero =
                                                     pHashErr <- HsUnexpectedMessage
                                                 else
                                                     let tailRo = View.slice pch.PskTruncatedChLength (View.length msgRo - 1) msgRo
-                                                    match KeySchedule.transcriptUpdate ts tailRo with
-                                                    | Error ke -> pHashErr <- HsKeyScheduleErr ke
+                                                    match updateMainTranscript conn ts tailRo with
+                                                    | Error e -> pHashErr <- e
                                                     | Ok () -> pHashOk <- true
                                     | _ ->
                                         pHashErr <- HsUnexpectedMessage
@@ -4664,8 +4852,8 @@ module Handshake : gradeZero =
                                 if isCh2 then
                                     match conn.State with
                                     | StServerWaitClientHello2 ts ->
-                                        match KeySchedule.transcriptUpdate ts truncChRo with
-                                        | Error ke -> pHashErr <- HsKeyScheduleErr ke
+                                        match updateMainTranscript conn ts truncChRo with
+                                        | Error e -> pHashErr <- e
                                         | Ok () ->
                                             match KeySchedule.transcriptSnapshotInto ts (View.ofArray partialHashBuf) with
                                             | Error ke -> pHashErr <- HsKeyScheduleErr ke
@@ -4674,8 +4862,8 @@ module Handshake : gradeZero =
                                                     pHashErr <- HsUnexpectedMessage
                                                 else
                                                     let tailRo = View.slice pch.PskTruncatedChLength (View.length msgRo - 1) msgRo
-                                                    match KeySchedule.transcriptUpdate ts tailRo with
-                                                    | Error ke -> pHashErr <- HsKeyScheduleErr ke
+                                                    match updateMainTranscript conn ts tailRo with
+                                                    | Error e -> pHashErr <- e
                                                     | Ok () -> pHashOk <- true
                                     | _ ->
                                         pHashErr <- HsUnexpectedMessage
@@ -4788,14 +4976,14 @@ module Handshake : gradeZero =
                 | Error ke -> Error (HsKeyScheduleErr ke)
                 | Ok ts ->
                     let tsRes : Result<unit, HandshakeError> =
-                        match KeySchedule.transcriptUpdate ts msgRo with
-                        | Error ke -> Error (HsKeyScheduleErr ke)
+                        match updateMainTranscript conn ts msgRo with
+                        | Error e -> Error e
                         | Ok () ->
-                            match KeySchedule.transcriptReplaceWithMessageHash ts with
-                            | Error ke -> Error (HsKeyScheduleErr ke)
+                            match phaBaseReplaceWithMessageHash conn ts with
+                            | Error e -> Error e
                             | Ok () ->
-                                match KeySchedule.transcriptUpdate ts hrrRo with
-                                | Error ke -> Error (HsKeyScheduleErr ke)
+                                match updateMainTranscript conn ts hrrRo with
+                                | Error e -> Error e
                                 | Ok () -> Ok ()
                     match tsRes with
                     | Error e ->
@@ -4862,6 +5050,7 @@ module Handshake : gradeZero =
                         copyRoRangeToArr msgRo pch.SniOffset conn.Sni.Data 0 pch.SniLength
                         conn.Sni.Len <- pch.SniLength
                     conn.ClientOfferedStatusRequest <- pch.HasStatusRequest
+                    conn.PeerOfferedPostHandshakeAuth <- (not conn.IsQuic && pch.HasPostHandshakeAuth)
                 recordPeerSigAlgs conn msgRo pch.SigAlgsOffset pch.SigAlgsLength
 
                 let alpnSelected = pch.HasAlpn && serverMatchAlpn conn msgRo pch.AlpnListOffset pch.AlpnListLength
@@ -4888,14 +5077,18 @@ module Handshake : gradeZero =
                                     else
                                         match KeySchedule.transcriptUpdate ts msgRo with
                                         | Error ke -> Error (HsKeyScheduleErr ke)
-                                        | Ok () -> Ok ts
+                                        | Ok () ->
+                                            phaBaseAppend conn msgRo
+                                            Ok ts
                                 | _ ->
                                     match KeySchedule.createTranscript conn.Opts pch.SelectedSuite with
                                     | Error ke -> Error (HsKeyScheduleErr ke)
                                     | Ok ts ->
                                         match KeySchedule.transcriptUpdate ts msgRo with
                                         | Error ke -> KeySchedule.retireTranscript ts; Error (HsKeyScheduleErr ke)
-                                        | Ok () -> Ok ts
+                                        | Ok () ->
+                                            phaBaseAppend conn msgRo
+                                            Ok ts
                             let tsIsNew = not isCh2
                             match tsSetup with
                             | Error e ->
@@ -5107,8 +5300,8 @@ module Handshake : gradeZero =
                         | _ -> true
                     if not optDigestOk then Error HsInvalidConfig
                     else
-                        match KeySchedule.transcriptUpdate ts msgRo with
-                        | Error ke -> Error (HsKeyScheduleErr ke)
+                        match updateMainTranscript conn ts msgRo with
+                        | Error e -> Error e
                         | Ok () ->
                             conn.State <- StServerHandshake (SrvWaitClientFinished, ks, ts, rr, wr, earlySrvAppWrite)
                             Ok ()
@@ -5116,8 +5309,8 @@ module Handshake : gradeZero =
                 match validatePeerCertificateMessage conn PurposeClientAuth msgRo pcm with
                 | Error e -> Error e
                 | Ok () ->
-                    match KeySchedule.transcriptUpdate ts msgRo with
-                    | Error ke -> Error (HsKeyScheduleErr ke)
+                    match updateMainTranscript conn ts msgRo with
+                    | Error e -> Error e
                     | Ok () ->
                         conn.State <- StServerHandshake (SrvWaitClientCertVerify, ks, ts, rr, wr, earlySrvAppWrite)
                         Ok ()
@@ -5151,8 +5344,8 @@ module Handshake : gradeZero =
                         match HandshakeCodec.verifyCertificateVerifyPq conn.Opts pcv.Algorithm RoleClient pkRo (View.asReadOnly (View.ofArray thBuf)) sigRo (View.ofArray conn.InputScratch146) with
                         | Error ce -> Error (HsCodecErr ce)
                         | Ok () ->
-                            match KeySchedule.transcriptUpdate ts msgRo with
-                            | Error ke -> Error (HsKeyScheduleErr ke)
+                            match updateMainTranscript conn ts msgRo with
+                            | Error e -> Error e
                             | Ok () -> Ok ()
                 Octets.zeroize (View.ofArray thBuf)
                 match verRes with
@@ -5189,8 +5382,8 @@ module Handshake : gradeZero =
                     match KeySchedule.verifyHandshakeFinished ks RoleClient (View.asReadOnly (View.ofArray preCfTh)) peerVd with
                     | Error ke -> Error (HsKeyScheduleErr ke)
                     | Ok () ->
-                        match KeySchedule.transcriptUpdate ts msgRo with
-                        | Error ke -> Error (HsKeyScheduleErr ke)
+                        match updateMainTranscript conn ts msgRo with
+                        | Error e -> Error e
                         | Ok () ->
                             match KeySchedule.transcriptSnapshotInto ts (View.ofArray cfTh) with
                             | Error ke -> Error (HsKeyScheduleErr ke)
@@ -5222,6 +5415,312 @@ module Handshake : gradeZero =
             conn.WipeBuf preCfTh
             conn.WipeBuf cfTh
             res
+
+    // =========================================================================
+    // Post-Handshake Authentication (RFC 8446 §4.6.2; Forbidden in QUIC RFC 9001 §4.1.3)
+    // =========================================================================
+
+    let phaStateCanStart (st: PostHandshakeAuthState) : bool =
+        match st with
+        | PhaIdle -> true
+        | PhaCompleted -> true
+        | _ -> false
+
+    let clearServerPhaPeerAuthState (conn: TlsConnection) : unit =
+        conn.PhaVerified <- false
+        conn.PeerCertValidated <- false
+        conn.HasPeerLeafKey <- false
+        conn.HasPeerLeafFingerprint <- false
+        conn.WipeBuf conn.PeerLeafPk.Data
+        conn.PeerLeafPk.Len <- 0
+        conn.WipeBuf conn.PeerLeafDer.Data
+        conn.PeerLeafDer.Len <- 0
+        conn.WipeBuf conn.PeerLeafFingerprintBuf
+
+    let serverStartPostHandshakeAuthWithWriter
+        (conn: TlsConnection)
+        (wr: RecordLayerState)
+        (crCtx: ReadOnlyView<int>)
+        (outRecord: View<int>) : Result<int, HandshakeError> =
+        match conn.PhaTsOpt with
+        | Some oldTs ->
+            KeySchedule.retireTranscript oldTs
+            conn.PhaTsOpt <- phaTsNone
+        | None -> ()
+        match createPhaTranscript conn with
+        | Error e -> Error e
+        | Ok phaTs ->
+            let ctxLen = View.length crCtx
+            copyRoToArr crCtx conn.PhaCtx.Data ctxLen
+            conn.PhaCtx.Len <- ctxLen
+            let crSigsRo =
+                if conn.CrSigs.Len > 0 && conn.CrSigs.Len <= conn.CrSigs.Data.Length then
+                    View.slice 0 (conn.CrSigs.Len - 1) (View.asReadOnly (View.ofArray conn.CrSigs.Data))
+                else emptyOctets ()
+            match HandshakeCodec.encodeCertificateRequestInto conn.Opts crCtx crSigsRo (View.ofArray conn.WorkBuf) with
+            | Error ce ->
+                KeySchedule.retireTranscript phaTs
+                conn.WipeBuf conn.PhaCtx.Data
+                conn.PhaCtx.Len <- 0
+                Error (HsCodecErr ce)
+            | Ok crLen ->
+                if crLen <= 0 || crLen > conn.WorkBuf.Length then
+                    KeySchedule.retireTranscript phaTs
+                    conn.WipeBuf conn.PhaCtx.Data
+                    conn.PhaCtx.Len <- 0
+                    Error HsOutputBufferTooSmall
+                else
+                    let crRo = View.slice 0 (crLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                    match updatePhaTranscriptAndEmitEncrypted conn phaTs wr crRo outRecord 0 with
+                    | Error e ->
+                        KeySchedule.retireTranscript phaTs
+                        conn.WipeBuf conn.PhaCtx.Data
+                        conn.PhaCtx.Len <- 0
+                        Error e
+                    | Ok written ->
+                        clearServerPhaPeerAuthState conn
+                        conn.PhaTsOpt <- Some phaTs
+                        conn.PhaState <- PhaSrvWaitCert
+                        Ok written
+
+    let serverStartPostHandshakeAuthInto
+        (conn: TlsConnection)
+        (crCtx: ReadOnlyView<int>)
+        (outRecord: View<int>) : Result<int, HandshakeError> =
+        if not (connOwnsWorkspace conn) then Error HsConnectionRetired
+        elif conn.IsQuic then Error HsInvalidConfig
+        elif (match conn.Role with | TlsServer -> false | TlsClient -> true) then Error HsInvalidConfig
+        elif not conn.PeerOfferedPostHandshakeAuth then Error HsInvalidConfig
+        elif not (phaStateCanStart conn.PhaState) then Error HsUnexpectedMessage
+        elif (match conn.ClientAuthPol with | ClientAuthNone -> true | _ -> false) then Error HsInvalidConfig
+        elif View.length crCtx <= 0 || View.length crCtx > 255 || not (Octets.allOctetsValid crCtx) then Error HsInvalidConfig
+        else
+            match conn.State with
+            | StConnected (_, _, TrafficOpen (_, wr)) ->
+                serverStartPostHandshakeAuthWithWriter conn wr crCtx outRecord
+            | StConnected (_, _, TrafficReadClosed (wr, _)) ->
+                serverStartPostHandshakeAuthWithWriter conn wr crCtx outRecord
+            | StRetired _ -> Error HsConnectionRetired
+            | _ -> Error HsUnexpectedMessage
+
+    let clientHandlePhaCertificateRequest
+        (conn: TlsConnection)
+        (ks: KeyScheduleState)
+        (traffic: ConnectedTrafficState)
+        (msgRo: ReadOnlyView<int>)
+        (outFlight: View<int>)
+        (outOff: int) : Result<int, HandshakeError> =
+        if not conn.OfferPostHandshakeAuth || conn.IsQuic || not (phaStateCanStart conn.PhaState) then
+            Error HsUnexpectedMessage
+        else
+            match traffic with
+            | TrafficOpen (_, wr) ->
+                match HandshakeCodec.parseCertificateRequest conn.Opts msgRo with
+                | Error ce -> Error (HsCodecErr ce)
+                | Ok pcr ->
+                    if pcr.ContextLength <= 0 || pcr.ContextLength > 255 || pcr.ContextOffset < 0 || pcr.ContextOffset + pcr.ContextLength > View.length msgRo then
+                        Error (HsCodecErr HsIllegalParameter)
+                    else
+                        let hlen = KeySchedule.hashLengthForSuite conn.SelectedSuite
+                        if hlen <= 0 || hlen > MAX_HASH_LEN then Error HsInvalidConfig
+                        else
+                        match createPhaTranscript conn with
+                        | Error e -> Error e
+                        | Ok phaTs ->
+                            recordPeerSigAlgs conn msgRo pcr.SigAlgsOffset pcr.SigAlgsLength
+                            let res : Result<int, HandshakeError> =
+                                match KeySchedule.transcriptUpdate phaTs msgRo with
+                                | Error ke -> Error (HsKeyScheduleErr ke)
+                                | Ok () ->
+                                    let ctxRo = View.slice pcr.ContextOffset (pcr.ContextOffset + pcr.ContextLength - 1) msgRo
+                                    match encodeLocalCertificateInto conn true ctxRo (View.ofArray conn.WorkBuf) with
+                                    | Error e -> Error e
+                                    | Ok certLen ->
+                                        if certLen <= 0 || certLen > conn.WorkBuf.Length then Error HsOutputBufferTooSmall
+                                        else
+                                        let certRo = View.slice 0 (certLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                                        match updatePhaTranscriptAndEmitEncrypted conn phaTs wr certRo outFlight outOff with
+                                        | Error e -> Error e
+                                        | Ok afterCert ->
+                                            let mutable curOut = afterCert
+                                            let mutable cvErr : option<HandshakeError> = hsErrNone
+                                            let hasClientCert = match conn.LocalId with | NoIdentity -> false | _ -> true
+                                            if hasClientCert then
+                                                let thCv : int array = Array.zeroCreate hlen
+                                                match KeySchedule.transcriptSnapshotInto phaTs (View.ofArray thCv) with
+                                                | Error ke -> cvErr <- Some (HsKeyScheduleErr ke)
+                                                | Ok _ ->
+                                                    match signLocalCertificateVerifyInto conn RoleClient (View.asReadOnly (View.ofArray thCv)) (View.ofArray conn.WorkBuf) with
+                                                    | Error e -> cvErr <- Some e
+                                                    | Ok cvLen ->
+                                                        if cvLen <= 0 || cvLen > conn.WorkBuf.Length then cvErr <- Some HsOutputBufferTooSmall
+                                                        else
+                                                            let cvRo = View.slice 0 (cvLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                                                            match updatePhaTranscriptAndEmitEncrypted conn phaTs wr cvRo outFlight curOut with
+                                                            | Error e -> cvErr <- Some e
+                                                            | Ok nextOut -> curOut <- nextOut
+                                                conn.WipeBuf thCv
+                                            match cvErr with
+                                            | Some e -> Error e
+                                            | None ->
+                                                let thFin : int array = Array.zeroCreate hlen
+                                                let appSec : int array = Array.zeroCreate hlen
+                                                let vdBuf : int array = Array.zeroCreate hlen
+                                                let finRes : Result<int, HandshakeError> =
+                                                    match KeySchedule.transcriptSnapshotInto phaTs (View.ofArray thFin) with
+                                                    | Error ke -> Error (HsKeyScheduleErr ke)
+                                                    | Ok _ ->
+                                                        match KeySchedule.copyApplicationTrafficSecretInto ks RoleClient (View.ofArray appSec) with
+                                                        | Error ke -> Error (HsKeyScheduleErr ke)
+                                                        | Ok _ ->
+                                                            match KeySchedule.computeFinishedVerifyDataForSuiteInto conn.Opts conn.SelectedSuite (View.asReadOnly (View.ofArray appSec)) (View.asReadOnly (View.ofArray thFin)) (View.ofArray vdBuf) with
+                                                            | Error ke -> Error (HsKeyScheduleErr ke)
+                                                            | Ok _ ->
+                                                                match HandshakeCodec.encodeFinishedInto (View.asReadOnly (View.ofArray vdBuf)) (View.ofArray conn.WorkBuf) with
+                                                                | Error ce -> Error (HsCodecErr ce)
+                                                                | Ok finLen ->
+                                                                    if finLen <= 0 || finLen > conn.WorkBuf.Length then Error HsOutputBufferTooSmall
+                                                                    else
+                                                                        let finRo = View.slice 0 (finLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                                                                        updatePhaTranscriptAndEmitEncrypted conn phaTs wr finRo outFlight curOut
+                                                conn.WipeBuf appSec
+                                                conn.WipeBuf thFin
+                                                conn.WipeBuf vdBuf
+                                                match finRes with
+                                                | Error e -> Error e
+                                                | Ok finalOut ->
+                                                    conn.PhaState <- PhaCompleted
+                                                    Ok finalOut
+                            KeySchedule.retireTranscript phaTs
+                            res
+            | _ -> Error HsUnexpectedMessage
+
+    let serverHandlePhaCertificate
+        (conn: TlsConnection)
+        (msgRo: ReadOnlyView<int>) : Result<unit, HandshakeError> =
+        if conn.IsQuic || (match conn.PhaState with | PhaSrvWaitCert -> false | _ -> true) then
+            Error HsUnexpectedMessage
+        else
+            match conn.PhaTsOpt with
+            | None -> Error HsUnexpectedMessage
+            | Some phaTs ->
+                match HandshakeCodec.parseCertificate true msgRo with
+                | Error ce -> Error (HsCodecErr ce)
+                | Ok pcm ->
+                    if not (ctEqualArrAndRo conn.PhaCtx.Data conn.PhaCtx.Len msgRo pcm.ContextOffset pcm.ContextLength) then
+                        Error (HsCodecErr HsIllegalParameter)
+                    elif pcm.EntryCount = 0 then
+                        match conn.ClientAuthPol with
+                        | ClientAuthRequired -> Error HsCertificateRequired
+                        | _ ->
+                            match KeySchedule.transcriptUpdate phaTs msgRo with
+                            | Error ke -> Error (HsKeyScheduleErr ke)
+                            | Ok () ->
+                                clearServerPhaPeerAuthState conn
+                                conn.PhaState <- PhaSrvWaitFinished
+                                Ok ()
+                    else
+                        match validatePeerCertificateMessage conn PurposeClientAuth msgRo pcm with
+                        | Error e -> Error e
+                        | Ok () ->
+                            match KeySchedule.transcriptUpdate phaTs msgRo with
+                            | Error ke -> Error (HsKeyScheduleErr ke)
+                            | Ok () ->
+                                conn.PhaState <- PhaSrvWaitCertVerify
+                                Ok ()
+
+    let serverHandlePhaCertVerify
+        (conn: TlsConnection)
+        (msgRo: ReadOnlyView<int>) : Result<unit, HandshakeError> =
+        if conn.IsQuic || (match conn.PhaState with | PhaSrvWaitCertVerify -> false | _ -> true) then
+            Error HsUnexpectedMessage
+        else
+            match conn.PhaTsOpt with
+            | None -> Error HsUnexpectedMessage
+            | Some phaTs ->
+                match HandshakeCodec.parseCertificateVerify conn.Opts msgRo with
+                | Error ce -> Error (HsCodecErr ce)
+                | Ok pcv ->
+                    let sigAllowed = peerSigContainsLoop conn.CrSigs.Data 0 conn.CrSigs.Len pcv.WireSchemeCode
+                    if not conn.HasPeerLeafKey || pcv.Algorithm <> conn.PeerLeafAlg || not sigAllowed then
+                        Error HsCertVerifyAlgMismatch
+                    else
+                        let hlen = KeySchedule.hashLengthForSuite conn.SelectedSuite
+                        if hlen <= 0 || conn.PeerLeafPk.Len <= 0 || conn.PeerLeafPk.Len > conn.PeerLeafPk.Data.Length || pcv.SigOffset < 0 || pcv.SigLength <= 0 || pcv.SigOffset + pcv.SigLength > View.length msgRo then
+                            Error HsCertVerifyAlgMismatch
+                        else
+                            let thBuf : int array = Array.zeroCreate hlen
+                            let verRes : Result<unit, HandshakeError> =
+                                match KeySchedule.transcriptSnapshotInto phaTs (View.ofArray thBuf) with
+                                | Error ke -> Error (HsKeyScheduleErr ke)
+                                | Ok _ ->
+                                    let pkRo = View.slice 0 (conn.PeerLeafPk.Len - 1) (View.asReadOnly (View.ofArray conn.PeerLeafPk.Data))
+                                    let sigRo = View.slice pcv.SigOffset (pcv.SigOffset + pcv.SigLength - 1) msgRo
+                                    match HandshakeCodec.verifyCertificateVerifyPq conn.Opts pcv.Algorithm RoleClient pkRo (View.asReadOnly (View.ofArray thBuf)) sigRo (View.ofArray conn.InputScratch146) with
+                                    | Error ce -> Error (HsCodecErr ce)
+                                    | Ok () ->
+                                        match KeySchedule.transcriptUpdate phaTs msgRo with
+                                        | Error ke -> Error (HsKeyScheduleErr ke)
+                                        | Ok () -> Ok ()
+                            conn.WipeBuf thBuf
+                            match verRes with
+                            | Error e -> Error e
+                            | Ok () ->
+                                conn.PhaState <- PhaSrvWaitFinished
+                                Ok ()
+
+    let serverHandlePhaFinished
+        (conn: TlsConnection)
+        (ks: KeyScheduleState)
+        (msgRo: ReadOnlyView<int>) : Result<unit, HandshakeError> =
+        if conn.IsQuic || (match conn.PhaState with | PhaSrvWaitFinished -> false | _ -> true) then
+            Error HsUnexpectedMessage
+        else
+            match conn.PhaTsOpt with
+            | None -> Error HsUnexpectedMessage
+            | Some phaTs ->
+                let hlen = KeySchedule.hashLengthForSuite conn.SelectedSuite
+                if hlen <= 0 || hlen > MAX_HASH_LEN then Error HsInvalidConfig
+                else
+                    match HandshakeCodec.parseFinished hlen msgRo with
+                    | Error ce -> Error (HsCodecErr ce)
+                    | Ok (vdOff, vdLen) ->
+                        if vdOff < 0 || vdLen <= 0 || vdOff + vdLen > View.length msgRo then Error HsUnexpectedMessage
+                        else
+                            let thBuf : int array = Array.zeroCreate hlen
+                            let appSec : int array = Array.zeroCreate hlen
+                            let verRes : Result<unit, HandshakeError> =
+                                match KeySchedule.transcriptSnapshotInto phaTs (View.ofArray thBuf) with
+                                | Error ke -> Error (HsKeyScheduleErr ke)
+                                | Ok _ ->
+                                    match KeySchedule.copyApplicationTrafficSecretInto ks RoleClient (View.ofArray appSec) with
+                                    | Error ke -> Error (HsKeyScheduleErr ke)
+                                    | Ok _ ->
+                                        let peerVd = View.slice vdOff (vdOff + vdLen - 1) msgRo
+                                        match KeySchedule.verifyFinishedVerifyDataForSuite conn.Opts conn.SelectedSuite (View.asReadOnly (View.ofArray appSec)) (View.asReadOnly (View.ofArray thBuf)) peerVd with
+                                        | Error ke -> Error (HsKeyScheduleErr ke)
+                                        | Ok _ ->
+                                            match KeySchedule.transcriptUpdate phaTs msgRo with
+                                            | Error ke -> Error (HsKeyScheduleErr ke)
+                                            | Ok () -> Ok ()
+                            conn.WipeBuf appSec
+                            conn.WipeBuf thBuf
+                            match verRes with
+                            | Error e -> Error e
+                            | Ok () ->
+                                KeySchedule.retireTranscript phaTs
+                                conn.PhaTsOpt <- phaTsNone
+                                conn.WipeBuf conn.PhaCtx.Data
+                                conn.PhaCtx.Len <- 0
+                                conn.PhaState <- PhaCompleted
+                                conn.PhaVerified <- true
+                                if conn.HasPeerLeafKey then
+                                    conn.PeerCertValidated <- true
+                                    conn.HasPeerLeafFingerprint <- true
+                                else
+                                    conn.PeerCertValidated <- false
+                                    conn.HasPeerLeafFingerprint <- false
+                                Ok ()
 
     // =========================================================================
     // Post-Handshake KeyUpdate (RFC 8446 §4.6.3; Forbidden in QUIC RFC 9001 §6)
@@ -5333,6 +5832,10 @@ module Handshake : gradeZero =
                 match clientHandleNewSessionTicket conn ks msgRo with
                 | Error e -> Error e
                 | Ok stored -> Ok (outOff, outOff, outOff, false, stored)
+            | TlsClient, StConnected (ks, _, traffic), HsMsgCertificateRequest ->
+                match clientHandlePhaCertificateRequest conn ks traffic msgRo outFlight outOff with
+                | Error e -> Error e
+                | Ok nextOut -> Ok (nextOut, nextOut, nextOut, false, false)
             | TlsClient, StConnected (ks, _, traffic), HsMsgKeyUpdate ->
                 match traffic with
                 | TrafficOpen (rr, _) ->
@@ -5362,6 +5865,18 @@ module Handshake : gradeZero =
                 | Ok () -> Ok (outOff, outOff, outOff, false, false)
             | TlsServer, StServerHandshake (SrvWaitClientFinished, ks, ts, rr, wr, earlySrvAppWrite), HsMsgFinished ->
                 match serverHandleClientFinished conn ks ts rr wr earlySrvAppWrite msgRo with
+                | Error e -> Error e
+                | Ok () -> Ok (outOff, outOff, outOff, false, false)
+            | TlsServer, StConnected (_, _, _), HsMsgCertificate ->
+                match serverHandlePhaCertificate conn msgRo with
+                | Error e -> Error e
+                | Ok () -> Ok (outOff, outOff, outOff, false, false)
+            | TlsServer, StConnected (_, _, _), HsMsgCertificateVerify ->
+                match serverHandlePhaCertVerify conn msgRo with
+                | Error e -> Error e
+                | Ok () -> Ok (outOff, outOff, outOff, false, false)
+            | TlsServer, StConnected (ks, _, _), HsMsgFinished ->
+                match serverHandlePhaFinished conn ks msgRo with
                 | Error e -> Error e
                 | Ok () -> Ok (outOff, outOff, outOff, false, false)
             | TlsServer, StConnected (ks, _, traffic), HsMsgKeyUpdate ->
