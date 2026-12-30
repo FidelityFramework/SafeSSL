@@ -1505,13 +1505,50 @@ module HandshakeCodec : gradeZero =
                                             BodyLength = bodyLen
                                         }
 
+    type ServerHelloVersionState =
+        | ShVerNone
+        | ShVerTls13Only
+        | ShVerUnsolicitedOnly
+        | ShVerTls13AndUnsolicited
+
+    let markShVerTls13 (st: ServerHelloVersionState) : ServerHelloVersionState =
+        match st with
+        | ShVerNone -> ShVerTls13Only
+        | ShVerTls13Only -> ShVerTls13Only
+        | ShVerUnsolicitedOnly -> ShVerTls13AndUnsolicited
+        | ShVerTls13AndUnsolicited -> ShVerTls13AndUnsolicited
+
+    let markShVerUnsolicited (st: ServerHelloVersionState) : ServerHelloVersionState =
+        match st with
+        | ShVerNone -> ShVerUnsolicitedOnly
+        | ShVerTls13Only -> ShVerTls13AndUnsolicited
+        | ShVerUnsolicitedOnly -> ShVerUnsolicitedOnly
+        | ShVerTls13AndUnsolicited -> ShVerTls13AndUnsolicited
+
+    type ServerHelloVerCheck =
+        | ShVerCheckOk
+        | ShVerCheckBadVersion
+        | ShVerCheckUnsolicited
+
+    let validateServerHelloVersionState (st: ServerHelloVersionState) : ServerHelloVerCheck =
+        match st with
+        | ShVerNone ->
+            ShVerCheckBadVersion
+        | ShVerUnsolicitedOnly ->
+            // RFC 8446 §4.1.3: ServerHello without supported_versions=0x0304 MUST abort with protocol_version (alert 70)
+            ShVerCheckBadVersion
+        | ShVerTls13AndUnsolicited ->
+            // RFC 8446 §4.1.3: TLS 1.3 ServerHello MUST NOT carry unsolicited extensions
+            ShVerCheckUnsolicited
+        | ShVerTls13Only -> ShVerCheckOk
+
+    let rec seenContainsAt (arr: int array) (i: int) (count: int) (code: int) : bool =
+        if i < 0 || i >= count || i >= arr.Length then false
+        elif arr.[i] = code then true
+        else seenContainsAt arr (i + 1) count code
+
     let seenContains (arr: int array) (count: int) (code: int) : bool =
-        let mutable found = false
-        let mutable i = 0
-        while i >= 0 && i < count && i < arr.Length && not found do
-            if arr.[i] = code then found <- true
-            i <- i + 1
-        found
+        seenContainsAt arr 0 count code
 
     let suitePreferenceRank (suite: TlsCipherSuite) : int =
         match suite with
@@ -1539,20 +1576,18 @@ module HandshakeCodec : gradeZero =
 
     let emptyCodecArr : int array = Array.zeroCreate 0
 
+    let rec checkAlpnWireAt (w: ReadOnlyView<int>) (n: int) (pos: int) (entries: int) : bool =
+        if pos = n then entries > 0
+        elif pos < 0 || pos >= n || pos >= View.length w || entries >= 8 then false
+        else
+            let elen = w.[pos] &&& 255
+            if elen <= 0 || elen > n - pos - 1 then false
+            else checkAlpnWireAt w n (pos + 1 + elen) (entries + 1)
+
     let isValidAlpnWireList (w: ReadOnlyView<int>) : bool =
         let n = View.length w
         if n <= 0 || n > 1024 then false
-        else
-            let mutable pos = 0
-            let mutable entries = 0
-            let mutable ok = true
-            while pos < n && ok do
-                let elen = w.[pos] &&& 255
-                if elen <= 0 || pos + 1 + elen > n || entries >= 8 then ok <- false
-                else
-                    entries <- entries + 1
-                    pos <- pos + 1 + elen
-            ok && entries > 0 && pos = n
+        else checkAlpnWireAt w n 0 0
 
     let encodeClientHelloWithAlpnWireInto
         (opts: PolicyOptions)
@@ -1789,11 +1824,14 @@ module HandshakeCodec : gradeZero =
     let viewIndexOfCode (v: ReadOnlyView<int>) (target: int) : int =
         let n = View.length v
         let mutable i = 0
-        let mutable found = -1
-        while i < n && found < 0 do
-            if v.[i] = target then found <- i
+        while i >= 0 && i < n && i < View.length v && v.[i] <> target do
             i <- i + 1
-        found
+        if i >= 0 && i < n then i else -1
+
+    let isTls13CipherSuiteCode (code: int) : bool =
+        code = RecordLayer.cipherSuiteWireCode SuiteAes128GcmSha256
+        || code = RecordLayer.cipherSuiteWireCode SuiteAes256GcmSha384
+        || code = RecordLayer.cipherSuiteWireCode SuiteChaCha20Poly1305Sha256
 
     // Helper: parse ClientHello cipher_suites list skipping unrecognized / SCSV 0x00FF codes
     // while preferring highest-tier admitted TLS 1.3 suite (or server-configured order when allowedSuites is non-empty).
@@ -1816,8 +1854,8 @@ module HandshakeCodec : gradeZero =
             let endOff = off + lenBytes
             while p < endOff do
                 let code = readU16BE msg p
-                // Skip TLS_EMPTY_RENEGOTIATION_INFO_SCSV (0x00FF) and non-0x13xx suites during negotiation
-                if code = 0x1301 || code = 0x1302 || code = 0x1303 then
+                // Skip TLS_EMPTY_RENEGOTIATION_INFO_SCSV (0x00FF) and non-TLS-1.3 suites during negotiation
+                if isTls13CipherSuiteCode code then
                     let allowIdx = if hasFilter then viewIndexOfCode allowedSuites code else 0
                     if (not hasFilter) || allowIdx >= 0 then
                         match admitSuiteCode opts code with
@@ -1994,6 +2032,16 @@ module HandshakeCodec : gradeZero =
                 | Some e -> Error e
                 | None -> Ok (found, matchOff, matchLen)
 
+    // RFC 6066 §3: host_name MUST be a non-empty ASCII DNS hostname without embedded NUL/control/non-ASCII bytes
+    let isValidAsciiHostname (msg: ReadOnlyView<int>) (off: int) (nameLen: int) : bool =
+        let n = View.length msg
+        if off < 0 || nameLen < 0 || off > n || nameLen > n - off then false
+        else
+            let mutable i = 0
+            while i >= 0 && i < nameLen && off + i < n && (msg.[off + i] &&& 255) >= 0x21 && (msg.[off + i] &&& 255) <= 0x7E do
+                i <- i + 1
+            i = nameLen
+
     // Helper: parse ClientHello server_name extension (RFC 6066 §3 + OpenSSL ASCII/no-NUL host_name hygiene)
     let parseSniExt (msg: ReadOnlyView<int>) (extOff: int) (extLen: int) : Result<int * int, HandshakeCodecError> =
         if extOff < 0 || extLen < 6 || extOff + extLen > View.length msg then
@@ -2007,16 +2055,19 @@ module HandshakeCodec : gradeZero =
                 let nameLen = readU16BE msg (extOff + 3)
                 if nameType <> 0 || nameLen <= 0 || nameLen > 255 || 5 + nameLen <> extLen then
                     Error HsDecodeError
+                elif not (isValidAsciiHostname msg (extOff + 5) nameLen) then
+                    Error HsDecodeError
                 else
-                    // RFC 6066 §3: host_name MUST be a non-empty ASCII DNS hostname without embedded NUL/control/non-ASCII bytes
-                    let mutable valid = true
-                    let mutable i = 0
-                    while i >= 0 && i < nameLen && extOff + 5 + i < View.length msg do
-                        let b = msg.[extOff + 5 + i] &&& 255
-                        if b < 0x21 || b > 0x7E then valid <- false
-                        i <- i + 1
-                    if not valid then Error HsDecodeError
-                    else Ok (extOff + 5, nameLen)
+                    Ok (extOff + 5, nameLen)
+
+    let scanAlpnList (msg: ReadOnlyView<int>) (startOff: int) (endOff: int) : bool =
+        let n = View.length msg
+        if startOff < 0 || endOff < startOff || endOff > n then false
+        else
+            let mutable p = startOff
+            while p >= 0 && p < endOff && p < n && (msg.[p] &&& 255) > 0 && (msg.[p] &&& 255) <= endOff - p - 1 do
+                p <- p + 1 + (msg.[p] &&& 255)
+            p = endOff
 
     // Helper: validate ClientHello ALPN protocol_name_list (RFC 7301 §3.1)
     let parseAlpnListExt (msg: ReadOnlyView<int>) (extOff: int) (extLen: int) : Result<int * int, HandshakeCodecError> =
@@ -2026,18 +2077,10 @@ module HandshakeCodec : gradeZero =
             let listLen = readU16BE msg extOff
             if listLen < 2 || 2 + listLen <> extLen then
                 Error HsDecodeError
+            elif scanAlpnList msg (extOff + 2) (extOff + extLen) then
+                Ok (extOff + 2, listLen)
             else
-                let mutable p = extOff + 2
-                let endOff = extOff + extLen
-                let mutable ok = true
-                while p >= 0 && p < endOff && p < View.length msg && ok do
-                    let pl = msg.[p] &&& 255
-                    if pl <= 0 || p + 1 + pl > endOff then
-                        ok <- false
-                    else
-                        p <- p + 1 + pl
-                if ok && p = endOff then Ok (extOff + 2, listLen)
-                else Error HsDecodeError
+                Error HsDecodeError
 
     // Helper: parse ClientHello pre_shared_key extension (RFC 8446 §4.2.11)
     let parseClientPskExt
@@ -2097,6 +2140,15 @@ module HandshakeCodec : gradeZero =
                         else
                             Ok (firstIdOff, firstIdLen, firstAge, firstBOff, firstBLen, bindersLenOff)
 
+    let validateCertAuthorities (msg: ReadOnlyView<int>) (startOff: int) (endOff: int) : bool =
+        let n = View.length msg
+        if startOff < 0 || endOff < startOff || endOff > n then false
+        else
+            let mutable pos = startOff
+            while pos >= 0 && pos + 2 <= endOff && readU16BE msg pos >= 1 && readU16BE msg pos <= endOff - pos - 2 do
+                pos <- pos + 2 + readU16BE msg pos
+            pos = endOff
+
     // Helper: validate RFC 8446 §4.2.4 certificate_authorities extension (non-empty list, non-empty DNs, no trailing bytes)
     let validateCertAuthoritiesExt (msg: ReadOnlyView<int>) (off: int) (len: int) : Result<unit, HandshakeCodecError> =
         if off < 0 || len < 5 || off + len > View.length msg then
@@ -2106,20 +2158,28 @@ module HandshakeCodec : gradeZero =
             let listLen = readU16BE msg off
             if listLen < 3 || off + 2 + listLen <> endOff then
                 Error HsDecodeError
+            elif validateCertAuthorities msg (off + 2) endOff then
+                Ok ()
             else
-                let mutable pos = off + 2
-                let mutable bad = false
-                while pos < endOff && not bad do
-                    if pos + 2 > endOff then
-                        bad <- true
-                    else
-                        let dnLen = readU16BE msg pos
-                        if dnLen < 1 || pos + 2 + dnLen > endOff then
-                            bad <- true
-                        else
-                            pos <- pos + 2 + dnLen
-                if bad || pos <> endOff then Error HsDecodeError
-                else Ok ()
+                Error HsDecodeError
+
+    let hasTls13SupportedVersion (msg: ReadOnlyView<int>) (startOff: int) (endOff: int) : bool =
+        let n = View.length msg
+        if startOff < 0 || endOff < startOff || endOff > n then false
+        else
+            let mutable pos = startOff
+            while pos >= 0 && pos + 2 <= endOff && readU16BE msg pos <> TLS_VERSION_13 do
+                pos <- pos + 2
+            pos + 2 <= endOff
+
+    let hasPskDheKeMode (msg: ReadOnlyView<int>) (startOff: int) (endOff: int) : bool =
+        let n = View.length msg
+        if startOff < 0 || endOff < startOff || endOff > n then false
+        else
+            let mutable pos = startOff
+            while pos >= 0 && pos < endOff && pos < n && (msg.[pos] &&& 255) <> 1 do
+                pos <- pos + 1
+            pos < endOff
 
     let parseClientHelloWithFilter
         (opts: PolicyOptions)
@@ -2221,11 +2281,8 @@ module HandshakeCodec : gradeZero =
                                                         let svListLen = msg.[dataOff] &&& 255
                                                         if svListLen < 2 || (svListLen &&& 1) <> 0 || 1 + svListLen <> el then
                                                             err <- Some HsDecodeError
-                                                        else
-                                                            let mutable sp = dataOff + 1
-                                                            while sp < dataOff + el do
-                                                                if readU16BE msg sp = TLS_VERSION_13 then hasSv13 <- true
-                                                                sp <- sp + 2
+                                                        elif hasTls13SupportedVersion msg (dataOff + 1) (dataOff + el) then
+                                                            hasSv13 <- true
                                                 elif et = EXT_SUPPORTED_GROUPS then
                                                     grpOff <- dataOff
                                                     grpLen <- el
@@ -2260,11 +2317,8 @@ module HandshakeCodec : gradeZero =
                                                     else
                                                         let ml = msg.[dataOff] &&& 255
                                                         if ml <= 0 || 1 + ml <> el then err <- Some HsDecodeError
-                                                        else
-                                                            let mutable mp = dataOff + 1
-                                                            while mp >= 0 && mp < dataOff + el && mp < View.length msg do
-                                                                if (msg.[mp] &&& 255) = 1 then hasPskDheKe <- true
-                                                                mp <- mp + 1
+                                                        elif hasPskDheKeMode msg (dataOff + 1) (dataOff + el) then
+                                                            hasPskDheKe <- true
                                                 elif et = EXT_CERTIFICATE_AUTHORITIES then
                                                     match validateCertAuthoritiesExt msg dataOff el with
                                                     | Ok () -> ()
@@ -2543,7 +2597,7 @@ module HandshakeCodec : gradeZero =
                 // RFC 8446 §4.1.3: check mandatory downgrade sentinels in random[24..31] BEFORE
                 // rejecting legacy TLS <= 1.2 versions or extensionless ServerHello framing!
                 let randOff = 6
-                let randView = View.slice 6 37 msg
+                let randView = Asn1.sliceRoClamped msg 6 32
                 let isHrr = isHrrMagicRandom randView
                 if not isHrr && hasDowngradeSentinel randView then
                     Error HsDowngradeDetected
@@ -2581,7 +2635,7 @@ module HandshakeCodec : gradeZero =
                                     let mutable seenCount = 0
                                     let mutable p = extLenOff + 2
                                     let mutable err : option<HandshakeCodecError> = hsCodecErrNone
-                                    let mutable svFlags = 0
+                                    let mutable verState = ShVerNone
                                     let mutable hasKs = false
                                     let mutable selGroup = 0
                                     let mutable ksOff = 0
@@ -2610,7 +2664,7 @@ module HandshakeCodec : gradeZero =
                                                 if et = EXT_SUPPORTED_VERSIONS then
                                                     if el <> 2 then err <- Some HsDecodeError
                                                     elif readU16BE msg dataOff <> TLS_VERSION_13 then err <- Some HsProtocolVersionRejected
-                                                    else svFlags <- svFlags ||| 1
+                                                    else verState <- markShVerTls13 verState
                                                 elif et = EXT_KEY_SHARE then
                                                     hasKs <- true
                                                     if isHrr then
@@ -2627,7 +2681,7 @@ module HandshakeCodec : gradeZero =
                                                                 ksOff <- dataOff + 4
                                                                 ksLen <- kl
                                                 elif et = EXT_COOKIE then
-                                                    if not isHrr then svFlags <- svFlags ||| 2
+                                                    if not isHrr then verState <- markShVerUnsolicited verState
                                                     elif el < 3 then err <- Some HsDecodeError
                                                     else
                                                         let cl = readU16BE msg dataOff
@@ -2644,18 +2698,15 @@ module HandshakeCodec : gradeZero =
                                                         selPskId <- readU16BE msg dataOff
                                                 else
                                                     // RFC 8446 §4.1.3: defer unsolicited-extension failure until after supported_versions=0x0304 check
-                                                    svFlags <- svFlags ||| 2
+                                                    verState <- markShVerUnsolicited verState
                                                 p <- dataOff + el
                                     match err with
                                     | Some e -> Error e
                                     | None ->
-                                        if (svFlags &&& 1) = 0 then
-                                            // RFC 8446 §4.1.3: ServerHello without supported_versions=0x0304 MUST abort with protocol_version (alert 70)
-                                            Error HsProtocolVersionRejected
-                                        elif (svFlags &&& 2) <> 0 then
-                                            // RFC 8446 §4.1.3: TLS 1.3 ServerHello MUST NOT carry unsolicited extensions
-                                            Error HsUnsupportedExtension
-                                        else
+                                        match validateServerHelloVersionState verState with
+                                        | ShVerCheckBadVersion -> Error HsProtocolVersionRejected
+                                        | ShVerCheckUnsolicited -> Error HsUnsupportedExtension
+                                        | ShVerCheckOk ->
                                             match admitSuiteCode opts suiteCode with
                                             | Error e -> Error e
                                             | Ok (selSuite, suiteAdm) ->
