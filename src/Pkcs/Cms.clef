@@ -1393,6 +1393,39 @@ module Cms : gradeZero =
                     Octets.zeroize outCmsDer
                     Error CmsUnsupportedAlgorithm
 
+    let retagSetOfDer (rawBody: int array) (bodyLen: int) : Result<int array, CmsError> =
+        if bodyLen < 0 || bodyLen <> rawBody.Length || bodyLen > 0xFFFFFF then Error CmsMalformedStructure
+        elif bodyLen < 0x80 then
+            let outArr : int array = Array.zeroCreate (2 + bodyLen)
+            outArr.[0] <- 0x31
+            outArr.[1] <- bodyLen
+            copyRawIntoArrUnit (View.asReadOnly (View.ofArray rawBody)) outArr 2
+            Ok outArr
+        elif bodyLen <= 0xFF then
+            let outArr : int array = Array.zeroCreate (3 + bodyLen)
+            outArr.[0] <- 0x31
+            outArr.[1] <- 0x81
+            outArr.[2] <- bodyLen
+            copyRawIntoArrUnit (View.asReadOnly (View.ofArray rawBody)) outArr 3
+            Ok outArr
+        elif bodyLen <= 0xFFFF then
+            let outArr : int array = Array.zeroCreate (4 + bodyLen)
+            outArr.[0] <- 0x31
+            outArr.[1] <- 0x82
+            outArr.[2] <- (bodyLen >>> 8) &&& 255
+            outArr.[3] <- bodyLen &&& 255
+            copyRawIntoArrUnit (View.asReadOnly (View.ofArray rawBody)) outArr 4
+            Ok outArr
+        else
+            let outArr : int array = Array.zeroCreate (5 + bodyLen)
+            outArr.[0] <- 0x31
+            outArr.[1] <- 0x83
+            outArr.[2] <- (bodyLen >>> 16) &&& 255
+            outArr.[3] <- (bodyLen >>> 8) &&& 255
+            outArr.[4] <- bodyLen &&& 255
+            copyRawIntoArrUnit (View.asReadOnly (View.ofArray rawBody)) outArr 5
+            Ok outArr
+
     // Verify CMS signedAttrs: require id-contentType == id-data AND id-messageDigest == H(eContent), return re-tagged 0x31 SET OF DER bytes.
     let validateAndRetagSignedAttrs (rootDec: FlatDecoder) (saDec: FlatDecoder) (saBodyStart: int) (saBodyLen: int) (digestAlg: CmsDigestAlg) (content: ReadOnlyView<int>) : Result<int array, CmsError> =
         let mutable hasCt = false
@@ -1524,33 +1557,14 @@ module Cms : gradeZero =
                 | Error ae -> Error (CmsAsn1Error ae)
                 | Ok _ ->
                     // Re-tag [0] IMPLICIT body with EXPLICIT SET OF tag 0x31 per RFC 5652 §5.4!
-                    let lenBytes =
-                        if saBodyLen < 0x80 then 1
-                        elif saBodyLen <= 0xFF then 2
-                        elif saBodyLen <= 0xFFFF then 3
-                        else 4
-                    let outArr : int array = Array.zeroCreate (1 + lenBytes + saBodyLen)
-                    outArr.[0] <- 0x31
-                    if lenBytes = 1 then
-                        outArr.[1] <- saBodyLen
-                    elif lenBytes = 2 then
-                        outArr.[1] <- 0x81
-                        outArr.[2] <- saBodyLen
-                    elif lenBytes = 3 then
-                        outArr.[1] <- 0x82
-                        outArr.[2] <- (saBodyLen >>> 8) &&& 255
-                        outArr.[3] <- saBodyLen &&& 255
-                    else
-                        outArr.[1] <- 0x83
-                        outArr.[2] <- (saBodyLen >>> 16) &&& 255
-                        outArr.[3] <- (saBodyLen >>> 8) &&& 255
-                        outArr.[4] <- saBodyLen &&& 255
-                    copyRawIntoArrUnit (View.asReadOnly (View.ofArray rawBody)) outArr (1 + lenBytes)
-                    match DerCodec.validateCanonicalTlv (View.asReadOnly (View.ofArray outArr)) with
-                    | Ok () -> Ok outArr
-                    | Error ae ->
-                        Octets.zeroize (View.ofArray outArr)
-                        Error (CmsAsn1Error ae)
+                    match retagSetOfDer rawBody saBodyLen with
+                    | Error ce -> Error ce
+                    | Ok outArr ->
+                        match DerCodec.validateCanonicalTlv (View.asReadOnly (View.ofArray outArr)) with
+                        | Ok () -> Ok outArr
+                        | Error ae ->
+                            Octets.zeroize (View.ofArray outArr)
+                            Error (CmsAsn1Error ae)
             Octets.zeroize (View.ofArray rawBody)
             r
 
@@ -1615,20 +1629,15 @@ module Cms : gradeZero =
                 match Asn1.copyBoundRangeInto rootDec aStart aLen (View.ofArray rawBody) with
                 | Error ae -> Error (CmsAsn1Error ae)
                 | Ok _ ->
-                    let lb = if aLen < 0x80 then 1 elif aLen <= 0xFF then 2 elif aLen <= 0xFFFF then 3 else 4
-                    let retagged : int array = Array.zeroCreate (1 + lb + aLen)
-                    retagged.[0] <- 0x31
-                    if lb = 1 then retagged.[1] <- aLen
-                    elif lb = 2 then retagged.[1] <- 0x81; retagged.[2] <- aLen
-                    elif lb = 3 then retagged.[1] <- 0x82; retagged.[2] <- (aLen >>> 8) &&& 255; retagged.[3] <- aLen &&& 255
-                    else retagged.[1] <- 0x83; retagged.[2] <- (aLen >>> 16) &&& 255; retagged.[3] <- (aLen >>> 8) &&& 255; retagged.[4] <- aLen &&& 255
-                    copyRawIntoArrUnit (View.asReadOnly (View.ofArray rawBody)) retagged (1 + lb)
-                    let vr : Result<unit, CmsError> =
-                        match DerCodec.validateCanonicalTlv (View.asReadOnly (View.ofArray retagged)) with
-                        | Error ae -> Error (CmsAsn1Error ae)
-                        | Ok () -> validateAuthAttributesSchema (View.asReadOnly (View.ofArray retagged))
-                    Octets.zeroize (View.ofArray retagged)
-                    vr
+                    match retagSetOfDer rawBody aLen with
+                    | Error ce -> Error ce
+                    | Ok retagged ->
+                        let vr : Result<unit, CmsError> =
+                            match DerCodec.validateCanonicalTlv (View.asReadOnly (View.ofArray retagged)) with
+                            | Error ae -> Error (CmsAsn1Error ae)
+                            | Ok () -> validateAuthAttributesSchema (View.asReadOnly (View.ofArray retagged))
+                        Octets.zeroize (View.ofArray retagged)
+                        vr
             Octets.zeroize (View.ofArray rawBody)
             r
 

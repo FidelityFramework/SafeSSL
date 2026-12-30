@@ -118,6 +118,84 @@ ALL_PROJS=(
     src/Cli/SafrSSL.Cli.fidproj
 )
 STRICT_PROJS="SafrSSL.Policy SafrSSL.Asn1 SafrSSL.CAbi"
+extract_mod_fns() {
+    awk '
+        /^[[:space:]]*module[[:space:]]+[A-Za-z0-9_.]+/ {
+            m = $0
+            sub(/^[[:space:]]*module[[:space:]]+/, "", m)
+            sub(/[[:space:]]*[:=].*/, "", m)
+            sub(/[[:space:]]+$/, "", m)
+            sub(/.*\./, "", m)
+            cur = m
+            next
+        }
+        cur != "" && /^[[:space:]]*(let|and)[[:space:]]+((private|inline|rec)[[:space:]]+)*[A-Za-z_][A-Za-z0-9_\047]*/ {
+            f = $0
+            sub(/^[[:space:]]*(let|and)[[:space:]]+/, "", f)
+            while (f ~ /^(private|inline|rec)[[:space:]]+/) {
+                sub(/^(private|inline|rec)[[:space:]]+/, "", f)
+            }
+            sub(/[^A-Za-z0-9_\047].*/, "", f)
+            if (f != "" && f != "literal" && f != "mutable") print cur "\t" f
+        }
+    ' "$@" | sort -u
+}
+mapfile -t SAFR_SRC_FILES < <(find src -type f -name '*.clef' -not -path '*/.clef/*' | sort)
+mapfile -t UP_SRC_FILES < <(find /home/hhh/repos/Fidelity.Cryptography/src /home/hhh/repos/Fidelity.Platform -type f -name '*.clef' -not -path '*/.clef/*' -not -path '*/build/*' -not -path '*/tests/*' | sort)
+test "${#SAFR_SRC_FILES[@]}" -gt 0
+test "${#UP_SRC_FILES[@]}" -gt 0
+extract_mod_fns "${SAFR_SRC_FILES[@]}" > "$WORK/safr_mod_fns.tsv"
+extract_mod_fns "${UP_SRC_FILES[@]}" > "$WORK/up_mod_fns.tsv"
+test -s "$WORK/safr_mod_fns.tsv"
+test -s "$WORK/up_mod_fns.tsv"
+
+audit_pbo_json() {
+    local label="$1" dj_file="$2" expected_pbo_sum="$3"
+    local pbo_tsv="$WORK/dossiers/${label}.pbo.tsv"
+    local pbo_rows safr_items=0 safr_obligs=0 up_items=0 up_obligs=0 unacc_items=0 unacc_obligs=0
+    local pmod pfn pvis pob key
+    jq -e '(.pendingByOwner | type == "array") and all(.pendingByOwner[]; (.module | type == "string" and length > 0 and (contains("\t") | not) and (contains("\n") | not)) and (.function | type == "string" and length > 0 and (contains("\t") | not) and (contains("\n") | not)) and (.visibility == "public" or .visibility == "private") and (.pendingTotal | type == "number" and floor == . and . >= 0))' "$dj_file" > /dev/null || return 1
+    jq -r '.pendingByOwner[] | [.module, .function, .visibility, (.pendingTotal | tostring)] | join("\t")' "$dj_file" > "$pbo_tsv" || return 1
+    pbo_rows="$(jq -r '.pendingByOwner | length' "$dj_file")" || return 1
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        IFS=$'\t' read -r pmod pfn pvis pob <<< "$line"
+        key="$(printf '%s\t%s' "$pmod" "$pfn")"
+        if grep -Fxq "$key" "$WORK/safr_mod_fns.tsv"; then
+            echo "FAIL: SafrSSL-owned pendingByOwner item $label :: ${pmod}.${pfn} (vis=$pvis, pending=$pob)" >&2
+            safr_items=$((safr_items + 1))
+            safr_obligs=$((safr_obligs + pob))
+        elif grep -Fxq "$key" "$WORK/up_mod_fns.tsv"; then
+            up_items=$((up_items + 1))
+            up_obligs=$((up_obligs + pob))
+        else
+            echo "FAIL: unaccounted pendingByOwner item $label :: ${pmod}.${pfn} (vis=$pvis, pending=$pob)" >&2
+            unacc_items=$((unacc_items + 1))
+            unacc_obligs=$((unacc_obligs + pob))
+        fi
+    done < "$pbo_tsv"
+    test "$((safr_items + up_items + unacc_items))" -eq "$pbo_rows" || return 1
+    test "$((safr_obligs + up_obligs + unacc_obligs))" -eq "$expected_pbo_sum" || return 1
+    echo "DOSSIER_PBO_AUDIT $label safrssl_owned_items=$safr_items safrssl_owned_obligs=$safr_obligs upstream_items=$up_items upstream_obligs=$up_obligs unaccounted_items=$unacc_items unaccounted_obligs=$unacc_obligs rows=$pbo_rows"
+    test "$safr_items" -eq 0 || return 1
+    test "$unacc_items" -eq 0 || return 1
+}
+
+# Self-test PBO ownership gate with 3 synthetic negative controls (public owned, private owned, unknown owner).
+printf '{"pendingByOwner":[{"module":"Policy","function":"profileCode","visibility":"public","pendingTotal":1}]}\n' > "$WORK/dossiers/_selftest_pub.json"
+if audit_pbo_json _selftest_pub "$WORK/dossiers/_selftest_pub.json" 1 > /dev/null 2>&1; then
+    echo "FAIL: PBO gate missed SafrSSL public owner Policy.profileCode" >&2; exit 1
+fi
+printf '{"pendingByOwner":[{"module":"SslCore","function":"appendTxWire","visibility":"private","pendingTotal":1}]}\n' > "$WORK/dossiers/_selftest_priv.json"
+if audit_pbo_json _selftest_priv "$WORK/dossiers/_selftest_priv.json" 1 > /dev/null 2>&1; then
+    echo "FAIL: PBO gate missed SafrSSL private owner SslCore.appendTxWire" >&2; exit 1
+fi
+printf '{"pendingByOwner":[{"module":"Sha256","function":"noSuchOwner","visibility":"private","pendingTotal":1}]}\n' > "$WORK/dossiers/_selftest_unk.json"
+if audit_pbo_json _selftest_unk "$WORK/dossiers/_selftest_unk.json" 1 > /dev/null 2>&1; then
+    echo "FAIL: PBO gate missed unknown owner Sha256.noSuchOwner" >&2; exit 1
+fi
+echo "PBO_GATE_SELFTEST_3_NEGATIVES_OK=1"
+
 for p in "${ALL_PROJS[@]}"; do
     b="$(basename "$p" .fidproj)"
     dj="$WORK/dossiers/${b}.json"
@@ -158,6 +236,7 @@ for p in "${ALL_PROJS[@]}"; do
     test "$bad_unsat" -eq 0
     test "$bad_taut" -eq 0
     test "$((pbo_sum + unattr))" -eq "$pend"
+    audit_pbo_json "$b" "$dj" "$pbo_sum"
     if [[ "$b" == "SafrSSL.CAbi" ]]; then
         jq -e '[.checks[] | select(.function == "packHandle" and .kind == "ensure" and .status == "discharged" and .satH == "SAT" and .unsatHAndNotC == "UNSAT" and .conjunctCount == 2 and .conjunctsNonTautological == 2)] | length == 1' "$dj" > /dev/null
         echo "DOSSIER_PACKHANDLE_52BIT_RECEIPT=OK"
@@ -174,6 +253,7 @@ for p in "${ALL_PROJS[@]}"; do
         "$CLI_BIN" dossier verify "$dj" > "$WORK/dossiers/${b}.verify"
     fi
 done
+echo "SAFRSSL_OWNED_PBO_ZERO_ALL_8_OK=1"
 echo "DOSSIER_ALL_8_OK=1"
 
 echo "=== 2. FAIL-CLOSED CLEF DOC --SHOW-PENDING RECONCILIATION AUDIT (ALL 8 PACKAGES) ==="
