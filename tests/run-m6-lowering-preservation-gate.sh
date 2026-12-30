@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SafrSSL#19 Tranche 1 (M6): Linux x86_64 ELF LLVM lowering preservation gate,
+# SafrSSL#19 Tranche 2 (M6): Linux x86_64 ELF LLVM lowering preservation gate,
 # offline dossier bundle/portal integrity verifier, live PQ-signed dossier verify,
 # 6 gate negative controls, and 10 discriminating controlled fault-injection mutants.
 # - Scratch directory lives strictly under repo-local build/.tmp-m6-lowering.XXXXXX.
@@ -127,7 +127,7 @@ check_ghash_loop_only() {
     echo "AES_GHASH_BRANCHLESS_OK $elf $sym insns=$INSN_CNT jcc=$gh_jcc xorq=$gh_xorq orq=$gh_orq"
 }
 
-echo "=== SAFRSSL#19 TRANCHE 1 (M6) LINUX ELF LOWERING PRESERVATION GATE ==="
+echo "=== SAFRSSL#19 TRANCHE 2 (M6) LINUX ELF LOWERING PRESERVATION GATE ==="
 echo "REPO_HEAD=$(git rev-parse HEAD)"
 echo "TARGET=x86_64-unknown-linux-gnu"
 echo "=== PRE-RUN ARTIFACT SHA-256 ==="
@@ -353,9 +353,10 @@ APPENDIX="proofs/dossier/vulnerability-class-appendix.md"
 PORTAL="proofs/dossier/index.html"
 
 jq empty "$MANIFEST"
+jq -e '.compilerEmittedRocqTheoremCount == 18 and .compilerEmittedRocqAxiomCount == 0 and .safrsslOwnedPendingItems == 0 and (.compilerEmittedRocqPackages | length == 5) and (.conformanceGates | length >= 6)' "$MANIFEST" > /dev/null
 echo "MANIFEST_JSON_VALID=OK"
 
-for p in $(jq -r '.tier12Packages[], .smtFamilies[], .rocqModules[], .gates[], .elfTargets[]' "$MANIFEST"); do
+for p in $(jq -r '.tier12Packages[], .smtFamilies[], .rocqModules[], .gates[], .conformanceGates[], .elfTargets[]' "$MANIFEST"); do
     [[ -e "$p" ]] || { echo "FAIL: manifest path missing: $p" >&2; exit 1; }
 done
 echo "MANIFEST_PATHS_EXIST=OK"
@@ -383,13 +384,13 @@ for neg in $(jq -r '.vulnerabilityClasses[].negativeControls[]?, .dossierIntegri
 done
 echo "MANIFEST_NEG_CONTROLS_VERIFIED=OK"
 
-# Dossier cross-file consistency check for #77 mutants, whole-binary taint audit, and #81 deferral
-for tok in M_LWR_RECORD_EXTENT M_LWR_WOLF01_CLIENT_CA_PROMOTE M_LWR_WOLF02_SERVER_CHAIN_AS_CLIENT_ANCHOR M_LWR_WOLF03_BYPASS_TRUST_DIGEST M_LWR_SECRET_INDEXED_LOAD whole_binary_elf_taint_audit SafrSSL#81; do
+# Dossier cross-file consistency check for #77 mutants, whole-binary taint audit, #17 Tranches 2-5, closed #79/#82, and #81 deferral
+for tok in M_LWR_RECORD_EXTENT M_LWR_WOLF01_CLIENT_CA_PROMOTE M_LWR_WOLF02_SERVER_CHAIN_AS_CLIENT_ANCHOR M_LWR_WOLF03_BYPASS_TRUST_DIGEST M_LWR_SECRET_INDEXED_LOAD whole_binary_elf_taint_audit M_M6_CABI_PACK_52BIT SAFRSSL_OWNED_PBO_ZERO_ALL_8_OK PBO_GATE_SELFTEST_3_NEGATIVES_OK CLEF_ROCQ_EMIT_ALL_5_OK SafrSSL#79 SafrSSL#82 SafrSSL#81; do
     grep -qF "$tok" "$MANIFEST" || { echo "FAIL: missing $tok in $MANIFEST" >&2; exit 1; }
     grep -qF "$tok" "$APPENDIX" || { echo "FAIL: missing $tok in $APPENDIX" >&2; exit 1; }
     grep -qF "$tok" "$PORTAL" || { echo "FAIL: missing $tok in $PORTAL" >&2; exit 1; }
 done
-for stale in "Dedicated record-extent" "Dedicated TLS 1.3 record-extent" "Dedicated WOLF-01/02/03" "Dedicated server-side mutation controls" "Whole-binary taint-tracked secret-indexed" "crypto_indexed_load_audit_9syms" "M_LWR_WOLF01_NO_RETIRE_ERR" "M_LWR_WOLF02_SKIP_EMPTY_CERT_REQ" "SafrSSL#15"; do
+for stale in "Dedicated record-extent" "Dedicated TLS 1.3 record-extent" "Dedicated WOLF-01/02/03" "Dedicated server-side mutation controls" "Whole-binary taint-tracked secret-indexed" "crypto_indexed_load_audit_9syms" "M_LWR_WOLF01_NO_RETIRE_ERR" "M_LWR_WOLF02_SKIP_EMPTY_CERT_REQ" "SafrSSL#15" "newly surfaced Cli/Pkcs/Platform pending items" "Upstream clef#257 and clef#263 reclamation follow-ups" "depends on FidelityFramework/clef#264" "depends on clef#264" "External BoGo and TLS-Anvil combinatorial runs" "External BoGo/TLS-Anvil combinatorial runs" "M6 Tranche 1"; do
     if grep -qF "$stale" "$MANIFEST" "$APPENDIX" "$PORTAL"; then
         echo "FAIL: stale dossier text '$stale' still present" >&2
         exit 1
@@ -509,7 +510,7 @@ echo "NEG_LWR_TAINT_LEA_BASE=OK"
 # Whole-binary static dataflow taint audit (SAFRSSL-ADL-09 / SafrSSL#77 Item 4)
 # Scans 100% of ALL functions (--mode=all) in BOTH build/libcrypto.so.3 and build/libssl.so.3 (no substring filter).
 # Fails closed on objdump errors, analyzer errors (rc=2), incomplete function coverage (< min_funcs), or missing KeySchedule.
-# Enforces 0 tainted loads in ALL 76/76 KeySchedule (m72), bitsliceSboxInPlace, bitsliceInvSboxInPlace, and every
+# Enforces 0 tainted loads in ALL 80/80 KeySchedule (m72), bitsliceSboxInPlace, bitsliceInvSboxInPlace, and every
 # symmetric/AEAD/MAC/KDF/CT/signing routine; permits only the audited public-index, constant-table, memory-hard,
 # parser, TLS padding-scan, and C-ABI table symbol sets.
 echo "=== 3b. WHOLE-BINARY ELF DATAFLOW TAINT AUDIT (libcrypto.so.3 + libssl.so.3, --mode=all) ==="
@@ -578,8 +579,8 @@ verify_taint_elf() {
     if [[ "$label" == "libssl.so.3" ]]; then
         local m72_cnt
         m72_cnt="$(awk '/^[0-9a-f]+ <clef_m72_.*>:$/ {n++} END {print n+0}' "$disasm")"
-        test "$m72_cnt" -eq 76 || { echo "FAIL: expected 76 KeySchedule m72 symbols in libssl disasm, got $m72_cnt" >&2; exit 1; }
-        echo "KEYSCHEDULE_M72_COVERAGE=${m72_cnt}/76 tainted_loads=0"
+        test "$m72_cnt" -eq 80 || { echo "FAIL: expected 80 KeySchedule m72 symbols in libssl disasm, got $m72_cnt" >&2; exit 1; }
+        echo "KEYSCHEDULE_M72_COVERAGE=${m72_cnt}/80 tainted_loads=0"
     fi
 }
 
@@ -639,7 +640,7 @@ cp "$WORK/bak/SafrSSL.Tls13HandshakeTests" "$ELF_HS"
 # Mutant 2: M_LWR_KEYUPDATE_DROP_WIPE
 echo "----------------------------------------------------------------"
 echo "MUTANT: M_LWR_KEYUPDATE_DROP_WIPE  FILE: $SRC_KS"
-awk 'NR==1328 { sub(/zeroizeScratch ks/, "// zeroizeScratch ks") } { print }' "$WORK/bak/KeySchedule.clef" > "$SRC_KS"
+perl -0777 -i -pe 's/(let ratchetAppSecretWithLabel.*?ks\.WipeBuf prevArr\n\s+)zeroizeScratch ks/${1}\/\/ zeroizeScratch ks/s || die "no match"' "$SRC_KS"
 diff -u "$WORK/bak/KeySchedule.clef" "$SRC_KS" || true
 rm -f "$ELF_KS"
 clef build --no-cache tests/Tls13KeyScheduleTests.fidproj > "$WORK/mut2_build.log" 2>&1
@@ -664,7 +665,7 @@ cp "$WORK/bak/SafrSSL.Tls13KeyScheduleTests" "$ELF_KS"
 # Mutant 3: M_LWR_RETIRE_DROP_WIPE
 echo "----------------------------------------------------------------"
 echo "MUTANT: M_LWR_RETIRE_DROP_WIPE  FILE: $SRC_REC"
-awk 'NR==508 { sub(/zeroizeScratch st/, "// zeroizeScratch st") } { print }' "$WORK/bak/RecordLayer.clef" > "$SRC_REC"
+perl -0777 -i -pe 's/(let zeroizeAllState.*?st\.WipeBuf st\.IvBuf\n\s+)zeroizeScratch st/${1}\/\/ zeroizeScratch st/s || die "no match"' "$SRC_REC"
 diff -u "$WORK/bak/RecordLayer.clef" "$SRC_REC" || true
 rm -f "$ELF_REC"
 clef build --no-cache tests/Tls13RecordTests.fidproj > "$WORK/mut3_build.log" 2>&1
