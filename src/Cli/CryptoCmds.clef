@@ -407,688 +407,931 @@ module CryptoCmds : gradeZero =
                                 | Ok () -> CliCommon.cliExitOk
 
     // ======================== mac ========================
-    let splitColonOpt (s: string) : Result<string * string, string> =
+    type OptPair = {
+        Key: string
+        Value: string
+    }
+
+    type CryptoErrDetail = {
+        Subject: string
+        Detail: string
+    }
+
+    type CryptoPolicyDetail = {
+        Ctx: string
+        Err: PolicyError
+    }
+
+    type CryptoStageErr =
+        | StageUsage of string
+        | StageMsg of string
+        | StageTierRed of CryptoErrDetail
+        | StagePolicy of CryptoPolicyDetail
+        | StagePolicyRefused
+
+    type SymStageOk = {
+        BytesWritten: int
+        Warning: WarningCode
+    }
+
+    let emitCryptoStageErr (e: CryptoStageErr) : int =
+        match e with
+        | StageUsage msg ->
+            Console.ewriteln msg
+            CliCommon.cliExitError
+        | StageMsg msg ->
+            Console.ewriteln msg
+            CliCommon.cliExitError
+        | StageTierRed d ->
+            CliCommon.emitTierRedRefusal d.Subject d.Detail
+        | StagePolicy p ->
+            CliCommon.emitPolicyError p.Ctx p.Err
+        | StagePolicyRefused ->
+            CliCommon.cliExitPolicyRefused
+
+    let splitColonOpt (s: string) : Result<OptPair, string> =
         let idx = CliCommon.strFindByte s 58 0
         if idx <= 0 then Error $"Invalid option '{s}' (expected key:value)"
-        else Ok (CliCommon.toLowerAscii (CliCommon.strSliceRange s 0 idx), CliCommon.strSliceFrom s (idx + 1))
+        else Ok { Key = CliCommon.toLowerAscii (CliCommon.strSliceRange s 0 idx); Value = CliCommon.strSliceFrom s (idx + 1) }
 
-    let cmdMac (args: string array) : int =
-        let mutable opts = Policy.defaultOptions
-        let mutable algName = ""
-        let mutable keyStr = ""
-        let mutable keyIsHex = false
-        let mutable hasKey = false
-        let mutable digestOpt = "sha256"
-        let mutable cipherOpt = "aes-256-cbc"
-        let mutable customStr = ""
-        let mutable sizeOpt = 0
-        let mutable inPath = ""
-        let mutable outPath = ""
-        let mutable binaryOut = false
+    type MacConfig = {
+        Opts: PolicyOptions
+        AlgName: string
+        KeyStr: string
+        KeyIsHex: bool
+        HasKey: bool
+        DigestOpt: string
+        CipherOpt: string
+        CustomStr: string
+        SizeOpt: int
+        InPath: string
+        OutPath: string
+        BinaryOut: bool
+    }
+
+    let defaultMacConfig : MacConfig = {
+        Opts = Policy.defaultOptions
+        AlgName = ""
+        KeyStr = ""
+        KeyIsHex = false
+        HasKey = false
+        DigestOpt = "sha256"
+        CipherOpt = "aes-256-cbc"
+        CustomStr = ""
+        SizeOpt = 0
+        InPath = ""
+        OutPath = ""
+        BinaryOut = false
+    }
+
+    let applyMacOpt (cfg: MacConfig) (k: string) (v: string) : Result<MacConfig, CryptoStageErr> =
+        if k = "key" then Ok { cfg with KeyStr = v; KeyIsHex = false; HasKey = true }
+        elif k = "hexkey" then Ok { cfg with KeyStr = v; KeyIsHex = true; HasKey = true }
+        elif k = "digest" then Ok { cfg with DigestOpt = CliCommon.toLowerAscii v }
+        elif k = "cipher" then Ok { cfg with CipherOpt = CliCommon.toLowerAscii v }
+        elif k = "custom" then Ok { cfg with CustomStr = v }
+        elif k = "size" then
+            match CliCommon.parseDecimalInt v with
+            | Error e -> Error (StageMsg $"safrssl mac: {e}")
+            | Ok n -> Ok { cfg with SizeOpt = n }
+        else
+            Error (StageMsg $"safrssl mac: unknown -macopt '{k}'")
+
+    let parseMacArgs (args: string array) : Result<MacConfig, CryptoStageErr> =
+        let mutable cfg = defaultMacConfig
         let mutable i = 1
-        let mutable errCode = 0
-        while i >= 0 && i < args.Length && errCode = 0 do
+        let mutable errOpt : option<CryptoStageErr> = None
+        while i >= 0 && i < args.Length && errOpt = None do
             let a = args.[i]
             let low = CliCommon.toLowerAscii a
             let nxt = if i + 1 >= 0 && i + 1 < args.Length then args.[i + 1] else ""
             match CliCommon.checkTierRedFlag a nxt with
-            | Some reason -> errCode <- CliCommon.emitTierRedRefusal "mac" reason
+            | Some reason -> errOpt <- Some (StageTierRed { Subject = "mac"; Detail = reason })
             | None ->
-                match CliCommon.tryConsumePolicyFlag opts args i with
-                | Error e -> Console.ewriteln $"safrssl mac: {e}"; errCode <- CliCommon.cliExitError
+                match CliCommon.tryConsumePolicyFlag cfg.Opts args i with
+                | Error e -> errOpt <- Some (StageMsg $"safrssl mac: {e}")
                 | Ok (ni, nopts) ->
                     if ni <> i then
-                        opts <- nopts; i <- ni
+                        cfg <- { cfg with Opts = nopts }
+                        i <- ni
                     elif low = "-macopt" && i + 1 >= 0 && i + 1 < args.Length then
                         match splitColonOpt args.[i + 1] with
-                        | Error e -> Console.ewriteln $"safrssl mac: {e}"; errCode <- CliCommon.cliExitError
-                        | Ok (k, v) ->
-                            if k = "key" then keyStr <- v; keyIsHex <- false; hasKey <- true
-                            elif k = "hexkey" then keyStr <- v; keyIsHex <- true; hasKey <- true
-                            elif k = "digest" then digestOpt <- CliCommon.toLowerAscii v
-                            elif k = "cipher" then cipherOpt <- CliCommon.toLowerAscii v
-                            elif k = "custom" then customStr <- v
-                            elif k = "size" then
-                                match CliCommon.parseDecimalInt v with
-                                | Error e -> Console.ewriteln $"safrssl mac: {e}"; errCode <- CliCommon.cliExitError
-                                | Ok n -> sizeOpt <- n
-                            else
-                                Console.ewriteln $"safrssl mac: unknown -macopt '{k}'"
-                                errCode <- CliCommon.cliExitError
+                        | Error e -> errOpt <- Some (StageMsg $"safrssl mac: {e}")
+                        | Ok pair ->
+                            match applyMacOpt cfg pair.Key pair.Value with
+                            | Error se -> errOpt <- Some se
+                            | Ok ncfg -> cfg <- ncfg
                         i <- i + 2
-                    elif low = "-in" && i + 1 >= 0 && i + 1 < args.Length then inPath <- args.[i + 1]; i <- i + 2
-                    elif low = "-out" && i + 1 >= 0 && i + 1 < args.Length then outPath <- args.[i + 1]; i <- i + 2
-                    elif low = "-binary" then binaryOut <- true; i <- i + 1
-                    elif not (CliCommon.strStartsWith a "-") && algName.Length = 0 then algName <- CliCommon.toLowerAscii a; i <- i + 1
+                    elif low = "-in" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with InPath = args.[i + 1] }; i <- i + 2
+                    elif low = "-out" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with OutPath = args.[i + 1] }; i <- i + 2
+                    elif low = "-binary" then cfg <- { cfg with BinaryOut = true }; i <- i + 1
+                    elif not (CliCommon.strStartsWith a "-") && cfg.AlgName.Length = 0 then cfg <- { cfg with AlgName = CliCommon.toLowerAscii a }; i <- i + 1
                     else
-                        Console.ewriteln $"safrssl mac: unknown option '{a}'"
-                        errCode <- CliCommon.cliExitError
-        if errCode <> 0 then errCode
-        elif algName.Length = 0 || not hasKey then
-            Console.ewriteln "Usage: safrssl mac -macopt key:...|hexkey:... [-macopt digest:...|cipher:...|custom:...|size:...] [-in <file>] [-out <file>] [-binary] <HMAC|KMAC128|KMAC256|BLAKE3|CMAC|BLAKE2B|BLAKE2S>"
-            CliCommon.cliExitError
-        else
-            // Pre-check policy admission BEFORE blocking on stdin/file I/O
-            let prePolicyRc =
-                if algName = "hmac" then
-                    if digestOpt = "md5" || digestOpt = "sha1" then
-                        CliCommon.emitTierRedRefusal $"mac HMAC-{digestOpt}" "MD5/SHA-1 HMAC is disallowed in SafrSSL (use SHA256, SHA384, or SHA512)"
-                    elif digestOpt = "sha256" || digestOpt = "sha2-256" then
-                        match Policy.admit opts PrimHmacSha256 RoleMacOrKdf with | Ok _ -> 0 | Error pe -> CliCommon.emitPolicyError "mac HMAC-SHA256" pe
-                    elif digestOpt = "sha384" || digestOpt = "sha2-384" then
-                        match Policy.admit opts PrimHmacSha384 RoleMacOrKdf with | Ok _ -> 0 | Error pe -> CliCommon.emitPolicyError "mac HMAC-SHA384" pe
-                    elif digestOpt = "sha512" || digestOpt = "sha2-512" then
-                        match Policy.admit opts PrimHmacSha512 RoleMacOrKdf with | Ok _ -> 0 | Error pe -> CliCommon.emitPolicyError "mac HMAC-SHA512" pe
-                    else 0
-                elif algName = "kmac128" || algName = "kmac-128" then
-                    match Policy.admit opts PrimKmac128 RoleMacOrKdf with | Ok _ -> 0 | Error pe -> CliCommon.emitPolicyError "mac KMAC128" pe
-                elif algName = "kmac256" || algName = "kmac-256" then
-                    match Policy.admit opts PrimKmac256 RoleMacOrKdf with | Ok _ -> 0 | Error pe -> CliCommon.emitPolicyError "mac KMAC256" pe
-                elif algName = "blake3" || algName = "blake3-mac" then
-                    match Policy.admit opts PrimBlake3 RoleMacOrKdf with | Ok _ -> 0 | Error pe -> CliCommon.emitPolicyError "mac BLAKE3" pe
-                elif algName = "cmac" || algName = "aes-256-cmac" then
-                    if cipherOpt <> "aes-256-cbc" && cipherOpt <> "aes-256-cmac" && cipherOpt <> "aes256" then
-                        CliCommon.emitTierRedRefusal $"mac CMAC ({cipherOpt})" "SafrSSL CMAC admits AES-256-CMAC only (use -macopt cipher:AES-256-CBC)"
-                    else
-                        match Policy.admit opts PrimAes256Cmac RoleMacOrKdf with | Ok _ -> 0 | Error pe -> CliCommon.emitPolicyError "mac AES-256-CMAC" pe
-                elif algName = "blake2b" || algName = "blake2bmac" then
-                    match Policy.admit opts PrimBlake2b RoleMacOrKdf with | Ok _ -> 0 | Error pe -> CliCommon.emitPolicyError "mac BLAKE2b" pe
-                elif algName = "blake2s" || algName = "blake2smac" then
-                    match Policy.admit opts PrimBlake2s RoleMacOrKdf with | Ok _ -> 0 | Error pe -> CliCommon.emitPolicyError "mac BLAKE2s" pe
-                else 0
-            if prePolicyRc <> 0 then prePolicyRc
+                        errOpt <- Some (StageMsg $"safrssl mac: unknown option '{a}'")
+        match errOpt with
+        | Some se -> Error se
+        | None ->
+            if cfg.AlgName.Length = 0 || not cfg.HasKey then
+                Error (StageUsage "Usage: safrssl mac -macopt key:...|hexkey:... [-macopt digest:...|cipher:...|custom:...|size:...] [-in <file>] [-out <file>] [-binary] <HMAC|KMAC128|KMAC256|BLAKE3|CMAC|BLAKE2B|BLAKE2S>")
+            else Ok cfg
+
+    // Pre-check policy admission BEFORE blocking on stdin/file I/O
+    let precheckMacPolicy (cfg: MacConfig) : Result<unit, CryptoStageErr> =
+        let alg = cfg.AlgName
+        let dig = cfg.DigestOpt
+        let ciph = cfg.CipherOpt
+        let opts = cfg.Opts
+        if alg = "hmac" then
+            if dig = "md5" || dig = "sha1" then
+                Error (StageTierRed { Subject = $"mac HMAC-{dig}"; Detail = "MD5/SHA-1 HMAC is disallowed in SafrSSL (use SHA256, SHA384, or SHA512)" })
+            elif dig = "sha256" || dig = "sha2-256" then
+                match Policy.admit opts PrimHmacSha256 RoleMacOrKdf with | Ok _ -> Ok () | Error pe -> Error (StagePolicy { Ctx = "mac HMAC-SHA256"; Err = pe })
+            elif dig = "sha384" || dig = "sha2-384" then
+                match Policy.admit opts PrimHmacSha384 RoleMacOrKdf with | Ok _ -> Ok () | Error pe -> Error (StagePolicy { Ctx = "mac HMAC-SHA384"; Err = pe })
+            elif dig = "sha512" || dig = "sha2-512" then
+                match Policy.admit opts PrimHmacSha512 RoleMacOrKdf with | Ok _ -> Ok () | Error pe -> Error (StagePolicy { Ctx = "mac HMAC-SHA512"; Err = pe })
+            else Ok ()
+        elif alg = "kmac128" || alg = "kmac-128" then
+            match Policy.admit opts PrimKmac128 RoleMacOrKdf with | Ok _ -> Ok () | Error pe -> Error (StagePolicy { Ctx = "mac KMAC128"; Err = pe })
+        elif alg = "kmac256" || alg = "kmac-256" then
+            match Policy.admit opts PrimKmac256 RoleMacOrKdf with | Ok _ -> Ok () | Error pe -> Error (StagePolicy { Ctx = "mac KMAC256"; Err = pe })
+        elif alg = "blake3" || alg = "blake3-mac" then
+            match Policy.admit opts PrimBlake3 RoleMacOrKdf with | Ok _ -> Ok () | Error pe -> Error (StagePolicy { Ctx = "mac BLAKE3"; Err = pe })
+        elif alg = "cmac" || alg = "aes-256-cmac" then
+            if ciph <> "aes-256-cbc" && ciph <> "aes-256-cmac" && ciph <> "aes256" then
+                Error (StageTierRed { Subject = $"mac CMAC ({ciph})"; Detail = "SafrSSL CMAC admits AES-256-CMAC only (use -macopt cipher:AES-256-CBC)" })
             else
-            let keyRes =
-                if keyIsHex then CliCommon.hexDecode keyStr
-                else Ok (CliCommon.strToBytes keyStr)
-            match keyRes with
-            | Error e -> Console.ewriteln $"safrssl mac: {e}"; CliCommon.cliExitError
-            | Ok keyBytes ->
-                match CliCommon.readInputBytes inPath CliCommon.maxCliFileBytes with
-                | Error e ->
-                    CliCommon.zeroizeBytes keyBytes
-                    Console.ewriteln $"safrssl mac: {e}"
-                    CliCommon.cliExitError
-                | Ok msgBytes ->
-                    let kv = View.asReadOnly (View.ofArray keyBytes)
-                    let mv = View.asReadOnly (View.ofArray msgBytes)
-                    let mutable rc = CliCommon.cliExitOk
-                    let mutable outMac : int array = Array.zeroCreate 0
-                    if algName = "hmac" then
-                        if digestOpt = "md5" || digestOpt = "sha1" then
-                            rc <- CliCommon.emitTierRedRefusal $"mac HMAC-{digestOpt}" "MD5/SHA-1 HMAC is disallowed in SafrSSL (use SHA256, SHA384, or SHA512)"
-                        elif digestOpt = "sha256" || digestOpt = "sha2-256" then
-                            match Policy.admit opts PrimHmacSha256 RoleMacOrKdf with
-                            | Error pe -> rc <- CliCommon.emitPolicyError "mac HMAC-SHA256" pe
-                            | Ok _ ->
-                                let buf : int array = Array.zeroCreate 32
-                                match HmacSha256.computeInto kv mv (View.ofArray buf) with
-                                | Ok () -> outMac <- buf
-                                | Error _ -> Console.ewriteln "safrssl mac: HMAC-SHA256 failed"; rc <- CliCommon.cliExitError
-                        elif digestOpt = "sha384" || digestOpt = "sha2-384" then
-                            match Policy.admit opts PrimHmacSha384 RoleMacOrKdf with
-                            | Error pe -> rc <- CliCommon.emitPolicyError "mac HMAC-SHA384" pe
-                            | Ok _ ->
-                                let buf : int array = Array.zeroCreate 48
-                                match HmacSha384.computeInto kv mv (View.ofArray buf) with
-                                | Ok () -> outMac <- buf
-                                | Error _ -> Console.ewriteln "safrssl mac: HMAC-SHA384 failed"; rc <- CliCommon.cliExitError
-                        elif digestOpt = "sha512" || digestOpt = "sha2-512" then
-                            match Policy.admit opts PrimHmacSha512 RoleMacOrKdf with
-                            | Error pe -> rc <- CliCommon.emitPolicyError "mac HMAC-SHA512" pe
-                            | Ok _ ->
-                                let buf : int array = Array.zeroCreate 64
-                                match HmacSha512.computeInto kv mv (View.ofArray buf) with
-                                | Ok () -> outMac <- buf
-                                | Error _ -> Console.ewriteln "safrssl mac: HMAC-SHA512 failed"; rc <- CliCommon.cliExitError
-                        else
-                            Console.ewriteln $"safrssl mac: unsupported HMAC digest '{digestOpt}'"
-                            rc <- CliCommon.cliExitError
-                    elif algName = "kmac128" || algName = "kmac-128" then
-                        match Policy.admit opts PrimKmac128 RoleMacOrKdf with
-                        | Error pe -> rc <- CliCommon.emitPolicyError "mac KMAC128" pe
-                        | Ok _ ->
-                            let outLen = if sizeOpt > 0 then sizeOpt else 32
-                            if outLen <= 0 || outLen > MAX_KDF_BYTES then
-                                Console.ewriteln "safrssl mac: invalid KMAC128 size"; rc <- CliCommon.cliExitError
-                            else
-                                let custB = CliCommon.strToBytes customStr
-                                let buf : int array = Array.zeroCreate outLen
-                                match Kmac.mac128Into kv (View.asReadOnly (View.ofArray custB)) mv (View.ofArray buf) with
-                                | Ok () -> outMac <- buf
-                                | Error _ -> Console.ewriteln "safrssl mac: KMAC128 failed"; rc <- CliCommon.cliExitError
-                    elif algName = "kmac256" || algName = "kmac-256" then
-                        match Policy.admit opts PrimKmac256 RoleMacOrKdf with
-                        | Error pe -> rc <- CliCommon.emitPolicyError "mac KMAC256" pe
-                        | Ok _ ->
-                            let outLen = if sizeOpt > 0 then sizeOpt else 64
-                            if outLen <= 0 || outLen > MAX_KDF_BYTES then
-                                Console.ewriteln "safrssl mac: invalid KMAC256 size"; rc <- CliCommon.cliExitError
-                            else
-                                let custB = CliCommon.strToBytes customStr
-                                let buf : int array = Array.zeroCreate outLen
-                                match Kmac.mac256Into kv (View.asReadOnly (View.ofArray custB)) mv (View.ofArray buf) with
-                                | Ok () -> outMac <- buf
-                                | Error _ -> Console.ewriteln "safrssl mac: KMAC256 failed"; rc <- CliCommon.cliExitError
-                    elif algName = "blake3" || algName = "blake3-mac" then
-                        match Policy.admit opts PrimBlake3 RoleMacOrKdf with
-                        | Error pe -> rc <- CliCommon.emitPolicyError "mac BLAKE3" pe
-                        | Ok _ ->
-                            let outLen = if sizeOpt > 0 then sizeOpt else 32
-                            if outLen <= 0 || outLen > MAX_KDF_BYTES then
-                                Console.ewriteln "safrssl mac: invalid BLAKE3 MAC size"; rc <- CliCommon.cliExitError
-                            else
-                                let buf : int array = Array.zeroCreate outLen
-                                match Blake3.keyedHashInto kv mv (View.ofArray buf) with
-                                | Ok () -> outMac <- buf
-                                | Error _ -> Console.ewriteln "safrssl mac: BLAKE3 keyed MAC failed (requires exact 32-byte key)"; rc <- CliCommon.cliExitError
-                    elif algName = "cmac" || algName = "aes-256-cmac" then
-                        if cipherOpt <> "aes-256-cbc" && cipherOpt <> "aes-256-cmac" && cipherOpt <> "aes256" then
-                            rc <- CliCommon.emitTierRedRefusal $"mac CMAC ({cipherOpt})" "SafrSSL CMAC admits AES-256-CMAC only (use -macopt cipher:AES-256-CBC)"
-                        else
-                            let buf : int array = Array.zeroCreate 16
-                            match Symmetric.macAes256CmacInto opts kv mv (View.ofArray buf) with
-                            | Error (PolicyRejected pe) -> rc <- CliCommon.emitPolicyError "mac AES-256-CMAC" pe
-                            | Error (CryptoFailed _) -> Console.ewriteln "safrssl mac: AES-256-CMAC failed (requires 32-byte key)"; rc <- CliCommon.cliExitError
-                            | Ok _ -> outMac <- buf
-                    elif algName = "blake2b" || algName = "blake2bmac" then
-                        match Policy.admit opts PrimBlake2b RoleMacOrKdf with
-                        | Error pe -> rc <- CliCommon.emitPolicyError "mac BLAKE2b" pe
-                        | Ok _ ->
-                            let outLen = if sizeOpt > 0 then sizeOpt else 64
-                            if outLen <= 0 || outLen > 64 then
-                                Console.ewriteln "safrssl mac: BLAKE2b MAC size must be 1..64"; rc <- CliCommon.cliExitError
-                            else
-                                let buf : int array = Array.zeroCreate outLen
-                                match Blake2b.keyedHashInto kv mv (View.ofArray buf) with
-                                | Ok () -> outMac <- buf
-                                | Error _ -> Console.ewriteln "safrssl mac: BLAKE2b keyed MAC failed"; rc <- CliCommon.cliExitError
-                    elif algName = "blake2s" || algName = "blake2smac" then
-                        match Policy.admit opts PrimBlake2s RoleMacOrKdf with
-                        | Error pe -> rc <- CliCommon.emitPolicyError "mac BLAKE2s" pe
-                        | Ok _ ->
-                            let outLen = if sizeOpt > 0 then sizeOpt else 32
-                            if outLen <= 0 || outLen > 32 then
-                                Console.ewriteln "safrssl mac: BLAKE2s MAC size must be 1..32"; rc <- CliCommon.cliExitError
-                            else
-                                let buf : int array = Array.zeroCreate outLen
-                                match Blake2s.keyedHashInto kv mv (View.ofArray buf) with
-                                | Ok () -> outMac <- buf
-                                | Error _ -> Console.ewriteln "safrssl mac: BLAKE2s keyed MAC failed"; rc <- CliCommon.cliExitError
-                    else
-                        Console.ewriteln $"safrssl mac: unsupported MAC algorithm '{algName}'"
-                        rc <- CliCommon.cliExitError
-                    CliCommon.zeroizeBytes keyBytes
-                    if rc <> CliCommon.cliExitOk then rc
-                    else
-                        let ov = View.asReadOnly (View.ofArray outMac)
-                        let wr =
-                            if binaryOut then CliCommon.writeOutputBytes outPath ov false
-                            else CliCommon.writeOutputString outPath ((CliCommon.hexEncodeUpper ov) + "\n") false
-                        match wr with
-                        | Error e -> Console.ewriteln $"safrssl mac: {e}"; CliCommon.cliExitError
-                        | Ok () -> CliCommon.cliExitOk
+                match Policy.admit opts PrimAes256Cmac RoleMacOrKdf with | Ok _ -> Ok () | Error pe -> Error (StagePolicy { Ctx = "mac AES-256-CMAC"; Err = pe })
+        elif alg = "blake2b" || alg = "blake2bmac" then
+            match Policy.admit opts PrimBlake2b RoleMacOrKdf with | Ok _ -> Ok () | Error pe -> Error (StagePolicy { Ctx = "mac BLAKE2b"; Err = pe })
+        elif alg = "blake2s" || alg = "blake2smac" then
+            match Policy.admit opts PrimBlake2s RoleMacOrKdf with | Ok _ -> Ok () | Error pe -> Error (StagePolicy { Ctx = "mac BLAKE2s"; Err = pe })
+        else Ok ()
+
+    let computeMac (cfg: MacConfig) (kv: ReadOnlyView<int>) (mv: ReadOnlyView<int>) : Result<int array, CryptoStageErr> =
+        let alg = cfg.AlgName
+        let dig = cfg.DigestOpt
+        let ciph = cfg.CipherOpt
+        let opts = cfg.Opts
+        if alg = "hmac" then
+            if dig = "md5" || dig = "sha1" then
+                Error (StageTierRed { Subject = $"mac HMAC-{dig}"; Detail = "MD5/SHA-1 HMAC is disallowed in SafrSSL (use SHA256, SHA384, or SHA512)" })
+            elif dig = "sha256" || dig = "sha2-256" then
+                match Policy.admit opts PrimHmacSha256 RoleMacOrKdf with
+                | Error pe -> Error (StagePolicy { Ctx = "mac HMAC-SHA256"; Err = pe })
+                | Ok _ ->
+                    let buf : int array = Array.zeroCreate 32
+                    match HmacSha256.computeInto kv mv (View.ofArray buf) with
+                    | Ok () -> Ok buf
+                    | Error _ -> Error (StageMsg "safrssl mac: HMAC-SHA256 failed")
+            elif dig = "sha384" || dig = "sha2-384" then
+                match Policy.admit opts PrimHmacSha384 RoleMacOrKdf with
+                | Error pe -> Error (StagePolicy { Ctx = "mac HMAC-SHA384"; Err = pe })
+                | Ok _ ->
+                    let buf : int array = Array.zeroCreate 48
+                    match HmacSha384.computeInto kv mv (View.ofArray buf) with
+                    | Ok () -> Ok buf
+                    | Error _ -> Error (StageMsg "safrssl mac: HMAC-SHA384 failed")
+            elif dig = "sha512" || dig = "sha2-512" then
+                match Policy.admit opts PrimHmacSha512 RoleMacOrKdf with
+                | Error pe -> Error (StagePolicy { Ctx = "mac HMAC-SHA512"; Err = pe })
+                | Ok _ ->
+                    let buf : int array = Array.zeroCreate 64
+                    match HmacSha512.computeInto kv mv (View.ofArray buf) with
+                    | Ok () -> Ok buf
+                    | Error _ -> Error (StageMsg "safrssl mac: HMAC-SHA512 failed")
+            else
+                Error (StageMsg $"safrssl mac: unsupported HMAC digest '{dig}'")
+        elif alg = "kmac128" || alg = "kmac-128" then
+            match Policy.admit opts PrimKmac128 RoleMacOrKdf with
+            | Error pe -> Error (StagePolicy { Ctx = "mac KMAC128"; Err = pe })
+            | Ok _ ->
+                let outLen = if cfg.SizeOpt > 0 then cfg.SizeOpt else 32
+                if outLen <= 0 || outLen > MAX_KDF_BYTES then
+                    Error (StageMsg "safrssl mac: invalid KMAC128 size")
+                else
+                    let custB = CliCommon.strToBytes cfg.CustomStr
+                    let buf : int array = Array.zeroCreate outLen
+                    match Kmac.mac128Into kv (View.asReadOnly (View.ofArray custB)) mv (View.ofArray buf) with
+                    | Ok () -> Ok buf
+                    | Error _ -> Error (StageMsg "safrssl mac: KMAC128 failed")
+        elif alg = "kmac256" || alg = "kmac-256" then
+            match Policy.admit opts PrimKmac256 RoleMacOrKdf with
+            | Error pe -> Error (StagePolicy { Ctx = "mac KMAC256"; Err = pe })
+            | Ok _ ->
+                let outLen = if cfg.SizeOpt > 0 then cfg.SizeOpt else 64
+                if outLen <= 0 || outLen > MAX_KDF_BYTES then
+                    Error (StageMsg "safrssl mac: invalid KMAC256 size")
+                else
+                    let custB = CliCommon.strToBytes cfg.CustomStr
+                    let buf : int array = Array.zeroCreate outLen
+                    match Kmac.mac256Into kv (View.asReadOnly (View.ofArray custB)) mv (View.ofArray buf) with
+                    | Ok () -> Ok buf
+                    | Error _ -> Error (StageMsg "safrssl mac: KMAC256 failed")
+        elif alg = "blake3" || alg = "blake3-mac" then
+            match Policy.admit opts PrimBlake3 RoleMacOrKdf with
+            | Error pe -> Error (StagePolicy { Ctx = "mac BLAKE3"; Err = pe })
+            | Ok _ ->
+                let outLen = if cfg.SizeOpt > 0 then cfg.SizeOpt else 32
+                if outLen <= 0 || outLen > MAX_KDF_BYTES then
+                    Error (StageMsg "safrssl mac: invalid BLAKE3 MAC size")
+                else
+                    let buf : int array = Array.zeroCreate outLen
+                    match Blake3.keyedHashInto kv mv (View.ofArray buf) with
+                    | Ok () -> Ok buf
+                    | Error _ -> Error (StageMsg "safrssl mac: BLAKE3 keyed MAC failed (requires exact 32-byte key)")
+        elif alg = "cmac" || alg = "aes-256-cmac" then
+            if ciph <> "aes-256-cbc" && ciph <> "aes-256-cmac" && ciph <> "aes256" then
+                Error (StageTierRed { Subject = $"mac CMAC ({ciph})"; Detail = "SafrSSL CMAC admits AES-256-CMAC only (use -macopt cipher:AES-256-CBC)" })
+            else
+                let buf : int array = Array.zeroCreate 16
+                match Symmetric.macAes256CmacInto opts kv mv (View.ofArray buf) with
+                | Error (PolicyRejected pe) -> Error (StagePolicy { Ctx = "mac AES-256-CMAC"; Err = pe })
+                | Error (CryptoFailed _) -> Error (StageMsg "safrssl mac: AES-256-CMAC failed (requires 32-byte key)")
+                | Ok _ -> Ok buf
+        elif alg = "blake2b" || alg = "blake2bmac" then
+            match Policy.admit opts PrimBlake2b RoleMacOrKdf with
+            | Error pe -> Error (StagePolicy { Ctx = "mac BLAKE2b"; Err = pe })
+            | Ok _ ->
+                let outLen = if cfg.SizeOpt > 0 then cfg.SizeOpt else 64
+                if outLen <= 0 || outLen > 64 then
+                    Error (StageMsg "safrssl mac: BLAKE2b MAC size must be 1..64")
+                else
+                    let buf : int array = Array.zeroCreate outLen
+                    match Blake2b.keyedHashInto kv mv (View.ofArray buf) with
+                    | Ok () -> Ok buf
+                    | Error _ -> Error (StageMsg "safrssl mac: BLAKE2b keyed MAC failed")
+        elif alg = "blake2s" || alg = "blake2smac" then
+            match Policy.admit opts PrimBlake2s RoleMacOrKdf with
+            | Error pe -> Error (StagePolicy { Ctx = "mac BLAKE2s"; Err = pe })
+            | Ok _ ->
+                let outLen = if cfg.SizeOpt > 0 then cfg.SizeOpt else 32
+                if outLen <= 0 || outLen > 32 then
+                    Error (StageMsg "safrssl mac: BLAKE2s MAC size must be 1..32")
+                else
+                    let buf : int array = Array.zeroCreate outLen
+                    match Blake2s.keyedHashInto kv mv (View.ofArray buf) with
+                    | Ok () -> Ok buf
+                    | Error _ -> Error (StageMsg "safrssl mac: BLAKE2s keyed MAC failed")
+        else
+            Error (StageMsg $"safrssl mac: unsupported MAC algorithm '{alg}'")
+
+    let executeMac (cfg: MacConfig) : int =
+        let keyRes =
+            if cfg.KeyIsHex then CliCommon.hexDecode cfg.KeyStr
+            else Ok (CliCommon.strToBytes cfg.KeyStr)
+        match keyRes with
+        | Error e -> Console.ewriteln $"safrssl mac: {e}"; CliCommon.cliExitError
+        | Ok keyBytes ->
+            match CliCommon.readInputBytes cfg.InPath CliCommon.maxCliFileBytes with
+            | Error e ->
+                CliCommon.zeroizeBytes keyBytes
+                Console.ewriteln $"safrssl mac: {e}"
+                CliCommon.cliExitError
+            | Ok msgBytes ->
+                let macRes = computeMac cfg (View.asReadOnly (View.ofArray keyBytes)) (View.asReadOnly (View.ofArray msgBytes))
+                CliCommon.zeroizeBytes keyBytes
+                match macRes with
+                | Error se -> emitCryptoStageErr se
+                | Ok outMac ->
+                    let ov = View.asReadOnly (View.ofArray outMac)
+                    let wr =
+                        if cfg.BinaryOut then CliCommon.writeOutputBytes cfg.OutPath ov false
+                        else CliCommon.writeOutputString cfg.OutPath ((CliCommon.hexEncodeUpper ov) + "\n") false
+                    match wr with
+                    | Error e -> Console.ewriteln $"safrssl mac: {e}"; CliCommon.cliExitError
+                    | Ok () -> CliCommon.cliExitOk
+
+    let cmdMac (args: string array) : int =
+        match parseMacArgs args with
+        | Error se -> emitCryptoStageErr se
+        | Ok cfg ->
+            match precheckMacPolicy cfg with
+            | Error se -> emitCryptoStageErr se
+            | Ok () -> executeMac cfg
 
     // ======================== kdf ========================
-    let cmdKdf (args: string array) : int =
-        let mutable opts = Policy.defaultOptions
-        let mutable algName = ""
-        let mutable keyLen = 32
-        let mutable passStr = ""
-        let mutable passIsHex = false
-        let mutable saltStr = ""
-        let mutable saltIsHex = false
-        let mutable infoStr = ""
-        let mutable infoIsHex = false
-        let mutable contextStr = ""
-        let mutable digestOpt = "sha256"
-        let mutable modeOpt = "extract_and_expand"
-        let mutable iterOpt = 600000
-        let mutable hasIterOpt = false
-        let mutable memCostOpt = 65536
-        let mutable lanesOpt = 1
-        let mutable scryptN = 16384
-        let mutable scryptR = 8
-        let mutable scryptP = 1
-        let mutable outPath = ""
-        let mutable binaryOut = false
-        let mutable plainHexOut = false
+    type KdfConfig = {
+        Opts: PolicyOptions
+        AlgName: string
+        KeyLen: int
+        PassStr: string
+        PassIsHex: bool
+        SaltStr: string
+        SaltIsHex: bool
+        InfoStr: string
+        InfoIsHex: bool
+        ContextStr: string
+        DigestOpt: string
+        ModeOpt: string
+        IterOpt: int
+        HasIterOpt: bool
+        MemCostOpt: int
+        LanesOpt: int
+        ScryptN: int
+        ScryptR: int
+        ScryptP: int
+        OutPath: string
+        BinaryOut: bool
+        PlainHexOut: bool
+    }
+
+    let defaultKdfConfig : KdfConfig = {
+        Opts = Policy.defaultOptions
+        AlgName = ""
+        KeyLen = 32
+        PassStr = ""
+        PassIsHex = false
+        SaltStr = ""
+        SaltIsHex = false
+        InfoStr = ""
+        InfoIsHex = false
+        ContextStr = ""
+        DigestOpt = "sha256"
+        ModeOpt = "extract_and_expand"
+        IterOpt = 600000
+        HasIterOpt = false
+        MemCostOpt = 65536
+        LanesOpt = 1
+        ScryptN = 16384
+        ScryptR = 8
+        ScryptP = 1
+        OutPath = ""
+        BinaryOut = false
+        PlainHexOut = false
+    }
+
+    let applyKdfOpt (cfg: KdfConfig) (k: string) (v: string) : Result<KdfConfig, CryptoStageErr> =
+        if k = "pass" || k = "key" then Ok { cfg with PassStr = v; PassIsHex = false }
+        elif k = "hexpass" || k = "hexkey" then Ok { cfg with PassStr = v; PassIsHex = true }
+        elif k = "salt" then Ok { cfg with SaltStr = v; SaltIsHex = false }
+        elif k = "hexsalt" then Ok { cfg with SaltStr = v; SaltIsHex = true }
+        elif k = "info" then Ok { cfg with InfoStr = v; InfoIsHex = false }
+        elif k = "hexinfo" then Ok { cfg with InfoStr = v; InfoIsHex = true }
+        elif k = "context" then Ok { cfg with ContextStr = v }
+        elif k = "digest" then Ok { cfg with DigestOpt = CliCommon.toLowerAscii v }
+        elif k = "mode" then Ok { cfg with ModeOpt = CliCommon.toLowerAscii v }
+        elif k = "iter" then
+            match CliCommon.parseDecimalInt v with
+            | Error e -> Error (StageMsg $"safrssl kdf: {e}")
+            | Ok n -> Ok { cfg with IterOpt = n; HasIterOpt = true }
+        elif k = "memcost" then
+            match CliCommon.parseDecimalInt v with
+            | Error e -> Error (StageMsg $"safrssl kdf: {e}")
+            | Ok n -> Ok { cfg with MemCostOpt = n }
+        elif k = "lanes" || k = "threads" then
+            match CliCommon.parseDecimalInt v with
+            | Error e -> Error (StageMsg $"safrssl kdf: {e}")
+            | Ok n -> Ok { cfg with LanesOpt = n }
+        elif k = "n" then
+            match CliCommon.parseDecimalInt v with
+            | Error e -> Error (StageMsg $"safrssl kdf: {e}")
+            | Ok n -> Ok { cfg with ScryptN = n }
+        elif k = "r" then
+            match CliCommon.parseDecimalInt v with
+            | Error e -> Error (StageMsg $"safrssl kdf: {e}")
+            | Ok n -> Ok { cfg with ScryptR = n }
+        elif k = "p" then
+            match CliCommon.parseDecimalInt v with
+            | Error e -> Error (StageMsg $"safrssl kdf: {e}")
+            | Ok n -> Ok { cfg with ScryptP = n }
+        else
+            Error (StageMsg $"safrssl kdf: unknown -kdfopt '{k}'")
+
+    let kdfUsageText : string =
+        "Usage: safrssl kdf -keylen <n> [-kdfopt ...] [-out <file>] [-binary|-hex] <HKDF|BLAKE3|ARGON2ID|SCRYPT|PBKDF2>"
+
+    let parseKdfArgs (args: string array) : Result<KdfConfig, CryptoStageErr> =
+        let mutable cfg = defaultKdfConfig
         let mutable i = 1
-        let mutable errCode = 0
-        while i >= 0 && i < args.Length && errCode = 0 do
+        let mutable errOpt : option<CryptoStageErr> = None
+        while i >= 0 && i < args.Length && errOpt = None do
             let a = args.[i]
             let low = CliCommon.toLowerAscii a
             let nxt = if i + 1 >= 0 && i + 1 < args.Length then args.[i + 1] else ""
             match CliCommon.checkTierRedFlag a nxt with
-            | Some reason -> errCode <- CliCommon.emitTierRedRefusal "kdf" reason
+            | Some reason -> errOpt <- Some (StageTierRed { Subject = "kdf"; Detail = reason })
             | None ->
-                match CliCommon.tryConsumePolicyFlag opts args i with
-                | Error e -> Console.ewriteln $"safrssl kdf: {e}"; errCode <- CliCommon.cliExitError
+                match CliCommon.tryConsumePolicyFlag cfg.Opts args i with
+                | Error e -> errOpt <- Some (StageMsg $"safrssl kdf: {e}")
                 | Ok (ni, nopts) ->
                     if ni <> i then
-                        opts <- nopts; i <- ni
+                        cfg <- { cfg with Opts = nopts }
+                        i <- ni
                     elif low = "-keylen" && i + 1 >= 0 && i + 1 < args.Length then
                         match CliCommon.parseDecimalInt args.[i + 1] with
-                        | Error e -> Console.ewriteln $"safrssl kdf: {e}"; errCode <- CliCommon.cliExitError
-                        | Ok n -> keyLen <- n; i <- i + 2
+                        | Error e -> errOpt <- Some (StageMsg $"safrssl kdf: {e}")
+                        | Ok n -> cfg <- { cfg with KeyLen = n }; i <- i + 2
                     elif low = "-kdfopt" && i + 1 >= 0 && i + 1 < args.Length then
                         match splitColonOpt args.[i + 1] with
-                        | Error e -> Console.ewriteln $"safrssl kdf: {e}"; errCode <- CliCommon.cliExitError
-                        | Ok (k, v) ->
-                            if k = "pass" || k = "key" then passStr <- v; passIsHex <- false
-                            elif k = "hexpass" || k = "hexkey" then passStr <- v; passIsHex <- true
-                            elif k = "salt" then saltStr <- v; saltIsHex <- false
-                            elif k = "hexsalt" then saltStr <- v; saltIsHex <- true
-                            elif k = "info" then infoStr <- v; infoIsHex <- false
-                            elif k = "hexinfo" then infoStr <- v; infoIsHex <- true
-                            elif k = "context" then contextStr <- v
-                            elif k = "digest" then digestOpt <- CliCommon.toLowerAscii v
-                            elif k = "mode" then modeOpt <- CliCommon.toLowerAscii v
-                            elif k = "iter" then
-                                match CliCommon.parseDecimalInt v with
-                                | Error e -> Console.ewriteln $"safrssl kdf: {e}"; errCode <- CliCommon.cliExitError
-                                | Ok n -> iterOpt <- n; hasIterOpt <- true
-                            elif k = "memcost" then
-                                match CliCommon.parseDecimalInt v with
-                                | Error e -> Console.ewriteln $"safrssl kdf: {e}"; errCode <- CliCommon.cliExitError
-                                | Ok n -> memCostOpt <- n
-                            elif k = "lanes" || k = "threads" then
-                                match CliCommon.parseDecimalInt v with
-                                | Error e -> Console.ewriteln $"safrssl kdf: {e}"; errCode <- CliCommon.cliExitError
-                                | Ok n -> lanesOpt <- n
-                            elif k = "n" then
-                                match CliCommon.parseDecimalInt v with
-                                | Error e -> Console.ewriteln $"safrssl kdf: {e}"; errCode <- CliCommon.cliExitError
-                                | Ok n -> scryptN <- n
-                            elif k = "r" then
-                                match CliCommon.parseDecimalInt v with
-                                | Error e -> Console.ewriteln $"safrssl kdf: {e}"; errCode <- CliCommon.cliExitError
-                                | Ok n -> scryptR <- n
-                            elif k = "p" then
-                                match CliCommon.parseDecimalInt v with
-                                | Error e -> Console.ewriteln $"safrssl kdf: {e}"; errCode <- CliCommon.cliExitError
-                                | Ok n -> scryptP <- n
-                            else
-                                Console.ewriteln $"safrssl kdf: unknown -kdfopt '{k}'"
-                                errCode <- CliCommon.cliExitError
+                        | Error e -> errOpt <- Some (StageMsg $"safrssl kdf: {e}")
+                        | Ok pair ->
+                            match applyKdfOpt cfg pair.Key pair.Value with
+                            | Error se -> errOpt <- Some se
+                            | Ok ncfg -> cfg <- ncfg
                         i <- i + 2
-                    elif low = "-out" && i + 1 >= 0 && i + 1 < args.Length then outPath <- args.[i + 1]; i <- i + 2
-                    elif low = "-binary" then binaryOut <- true; i <- i + 1
-                    elif low = "-hex" then plainHexOut <- true; i <- i + 1
-                    elif not (CliCommon.strStartsWith a "-") && algName.Length = 0 then algName <- CliCommon.toLowerAscii a; i <- i + 1
+                    elif low = "-out" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with OutPath = args.[i + 1] }; i <- i + 2
+                    elif low = "-binary" then cfg <- { cfg with BinaryOut = true }; i <- i + 1
+                    elif low = "-hex" then cfg <- { cfg with PlainHexOut = true }; i <- i + 1
+                    elif not (CliCommon.strStartsWith a "-") && cfg.AlgName.Length = 0 then cfg <- { cfg with AlgName = CliCommon.toLowerAscii a }; i <- i + 1
                     else
-                        Console.ewriteln $"safrssl kdf: unknown option '{a}'"
-                        errCode <- CliCommon.cliExitError
-        if errCode <> 0 then errCode
-        elif algName.Length = 0 || keyLen <= 0 || keyLen > MAX_KDF_BYTES then
-            Console.ewriteln "Usage: safrssl kdf -keylen <n> [-kdfopt ...] [-out <file>] [-binary|-hex] <HKDF|BLAKE3|ARGON2ID|SCRYPT|PBKDF2>"
-            CliCommon.cliExitError
+                        errOpt <- Some (StageMsg $"safrssl kdf: unknown option '{a}'")
+        match errOpt with
+        | Some se -> Error se
+        | None ->
+            if cfg.AlgName.Length = 0 then Error (StageUsage kdfUsageText)
+            else Ok cfg
+
+    let deriveKdfInto (cfg: KdfConfig) (pv: ReadOnlyView<int>) (sv: ReadOnlyView<int>) (iv: ReadOnlyView<int>) (ov: View<int>) : Result<unit, CryptoStageErr> =
+        let alg = cfg.AlgName
+        let dig = cfg.DigestOpt
+        let mode = cfg.ModeOpt
+        let opts = cfg.Opts
+        if alg = "hkdf" then
+            if dig = "md5" || dig = "sha1" then
+                Error (StageTierRed { Subject = $"kdf HKDF-{dig}"; Detail = "MD5/SHA-1 HKDF is disallowed in SafrSSL (use SHA256, SHA384, or SHA512)" })
+            elif dig = "sha256" || dig = "sha2-256" then
+                match Policy.admit opts PrimHkdfSha256 RoleMacOrKdf with
+                | Error pe -> Error (StagePolicy { Ctx = "kdf HKDF-SHA256"; Err = pe })
+                | Ok _ ->
+                    let r =
+                        if mode = "extract_only" then HkdfSha256.extractInto sv pv ov
+                        elif mode = "expand_only" then HkdfSha256.expandInto pv iv ov
+                        else HkdfSha256.deriveInto sv pv iv ov
+                    match r with
+                    | Ok () -> Ok ()
+                    | Error _ -> Error (StageMsg "safrssl kdf: HKDF-SHA256 failed")
+            elif dig = "sha384" || dig = "sha2-384" then
+                match Policy.admit opts PrimHkdfSha384 RoleMacOrKdf with
+                | Error pe -> Error (StagePolicy { Ctx = "kdf HKDF-SHA384"; Err = pe })
+                | Ok _ ->
+                    let r =
+                        if mode = "extract_only" then HkdfSha384.extractInto sv pv ov
+                        elif mode = "expand_only" then HkdfSha384.expandInto pv iv ov
+                        else HkdfSha384.deriveInto sv pv iv ov
+                    match r with
+                    | Ok () -> Ok ()
+                    | Error _ -> Error (StageMsg "safrssl kdf: HKDF-SHA384 failed")
+            elif dig = "sha512" || dig = "sha2-512" then
+                match Policy.admit opts PrimHkdfSha512 RoleMacOrKdf with
+                | Error pe -> Error (StagePolicy { Ctx = "kdf HKDF-SHA512"; Err = pe })
+                | Ok _ ->
+                    let r =
+                        if mode = "extract_only" then HkdfSha512.extractInto sv pv ov
+                        elif mode = "expand_only" then HkdfSha512.expandInto pv iv ov
+                        else HkdfSha512.deriveInto sv pv iv ov
+                    match r with
+                    | Ok () -> Ok ()
+                    | Error _ -> Error (StageMsg "safrssl kdf: HKDF-SHA512 failed")
+            else
+                Error (StageMsg $"safrssl kdf: unsupported HKDF digest '{dig}'")
+        elif alg = "blake3" || alg = "blake3-kdf" then
+            match Policy.admit opts PrimBlake3 RoleMacOrKdf with
+            | Error pe -> Error (StagePolicy { Ctx = "kdf BLAKE3"; Err = pe })
+            | Ok _ ->
+                let ctxB = CliCommon.strToBytes cfg.ContextStr
+                match Blake3.deriveKeyInto (View.asReadOnly (View.ofArray ctxB)) pv ov with
+                | Ok () -> Ok ()
+                | Error _ -> Error (StageMsg "safrssl kdf: BLAKE3-KDF failed")
+        elif alg = "pbkdf2" then
+            if dig = "md5" || dig = "sha1" then
+                match Kdf.rejectRetiredPasswordKdf ov with
+                | Error (KdfPolicyRejected pe) -> Error (StagePolicy { Ctx = $"kdf PBKDF2-{dig}"; Err = pe })
+                | _ -> Error StagePolicyRefused
+            elif dig = "sha256" || dig = "sha2-256" then
+                match Kdf.derivePbkdf2Sha256Into opts pv sv cfg.IterOpt ov with
+                | Ok _ -> Ok ()
+                | Error (KdfPolicyRejected pe) -> Error (StagePolicy { Ctx = "kdf PBKDF2-SHA256"; Err = pe })
+                | Error (KdfCryptoFailed _) -> Error (StageMsg "safrssl kdf: PBKDF2-SHA256 failed (requires salt>=16B, keylen>=16B, iter>=100000)")
+            elif dig = "sha384" || dig = "sha2-384" then
+                match Kdf.derivePbkdf2Sha384Into opts pv sv cfg.IterOpt ov with
+                | Ok _ -> Ok ()
+                | Error (KdfPolicyRejected pe) -> Error (StagePolicy { Ctx = "kdf PBKDF2-SHA384"; Err = pe })
+                | Error (KdfCryptoFailed _) -> Error (StageMsg "safrssl kdf: PBKDF2-SHA384 failed (requires salt>=16B, keylen>=16B, iter>=100000)")
+            elif dig = "sha512" || dig = "sha2-512" then
+                match Kdf.derivePbkdf2Sha512Into opts pv sv cfg.IterOpt ov with
+                | Ok _ -> Ok ()
+                | Error (KdfPolicyRejected pe) -> Error (StagePolicy { Ctx = "kdf PBKDF2-SHA512"; Err = pe })
+                | Error (KdfCryptoFailed _) -> Error (StageMsg "safrssl kdf: PBKDF2-SHA512 failed (requires salt>=16B, keylen>=16B, iter>=100000)")
+            else
+                Error (StageMsg $"safrssl kdf: unsupported PBKDF2 digest '{dig}'")
+        elif alg = "scrypt" then
+            match Kdf.deriveScryptInto opts pv sv cfg.ScryptN cfg.ScryptR cfg.ScryptP ov with
+            | Ok _ -> Ok ()
+            | Error (KdfPolicyRejected pe) -> Error (StagePolicy { Ctx = "kdf scrypt"; Err = pe })
+            | Error (KdfCryptoFailed InvalidPublicInput) -> Error (StageMsg "safrssl kdf: scrypt rejected (InvalidPublicInput: requires power-of-2 N>=1024, r>=1, p>=1, N*r*p>=16384 per SAFRSSL-ADL-14)")
+            | Error (KdfCryptoFailed _) -> Error (StageMsg "safrssl kdf: scrypt failed (check salt>=16B, keylen>=16B, memory budget)")
+        elif alg = "argon2id" then
+            let effIter = if cfg.HasIterOpt then cfg.IterOpt else 3
+            match Kdf.deriveArgon2idInto opts pv sv cfg.MemCostOpt effIter cfg.LanesOpt ov with
+            | Ok _ -> Ok ()
+            | Error (KdfPolicyRejected pe) -> Error (StagePolicy { Ctx = "kdf Argon2id"; Err = pe })
+            | Error (KdfCryptoFailed _) -> Error (StageMsg "safrssl kdf: Argon2id failed (check salt>=16B, keylen>=16B, memcost/iter/lanes)")
+        elif alg = "pbkdf1" || alg = "evp_bytestokey" then
+            match Kdf.rejectRetiredPasswordKdf ov with
+            | Error (KdfPolicyRejected pe) -> Error (StagePolicy { Ctx = $"kdf {alg}"; Err = pe })
+            | _ -> Error StagePolicyRefused
         else
-            let passRes = if passIsHex then CliCommon.hexDecode passStr else Ok (CliCommon.strToBytes passStr)
-            let saltRes = if saltIsHex then CliCommon.hexDecode saltStr else Ok (CliCommon.strToBytes saltStr)
-            let infoRes = if infoIsHex then CliCommon.hexDecode infoStr else Ok (CliCommon.strToBytes infoStr)
-            match passRes with
-            | Error e -> Console.ewriteln $"safrssl kdf: {e}"; CliCommon.cliExitError
-            | Ok passBytes ->
-                match saltRes with
-                | Error e -> CliCommon.zeroizeBytes passBytes; Console.ewriteln $"safrssl kdf: {e}"; CliCommon.cliExitError
-                | Ok saltBytes ->
-                    match infoRes with
-                    | Error e ->
-                        CliCommon.zeroizeBytes passBytes; CliCommon.zeroizeBytes saltBytes
-                        Console.ewriteln $"safrssl kdf: {e}"; CliCommon.cliExitError
-                    | Ok infoBytes ->
-                        let outDk : int array = Array.zeroCreate keyLen
-                        let pv = View.asReadOnly (View.ofArray passBytes)
-                        let sv = View.asReadOnly (View.ofArray saltBytes)
-                        let iv = View.asReadOnly (View.ofArray infoBytes)
-                        let ov = View.ofArray outDk
-                        let mutable rc = CliCommon.cliExitOk
-                        if algName = "hkdf" then
-                            if digestOpt = "md5" || digestOpt = "sha1" then
-                                rc <- CliCommon.emitTierRedRefusal $"kdf HKDF-{digestOpt}" "MD5/SHA-1 HKDF is disallowed in SafrSSL (use SHA256, SHA384, or SHA512)"
-                            elif digestOpt = "sha256" || digestOpt = "sha2-256" then
-                                match Policy.admit opts PrimHkdfSha256 RoleMacOrKdf with
-                                | Error pe -> rc <- CliCommon.emitPolicyError "kdf HKDF-SHA256" pe
-                                | Ok _ ->
-                                    let r =
-                                        if modeOpt = "extract_only" then HkdfSha256.extractInto sv pv ov
-                                        elif modeOpt = "expand_only" then HkdfSha256.expandInto pv iv ov
-                                        else HkdfSha256.deriveInto sv pv iv ov
-                                    match r with
-                                    | Ok () -> ()
-                                    | Error _ -> Console.ewriteln "safrssl kdf: HKDF-SHA256 failed"; rc <- CliCommon.cliExitError
-                            elif digestOpt = "sha384" || digestOpt = "sha2-384" then
-                                match Policy.admit opts PrimHkdfSha384 RoleMacOrKdf with
-                                | Error pe -> rc <- CliCommon.emitPolicyError "kdf HKDF-SHA384" pe
-                                | Ok _ ->
-                                    let r =
-                                        if modeOpt = "extract_only" then HkdfSha384.extractInto sv pv ov
-                                        elif modeOpt = "expand_only" then HkdfSha384.expandInto pv iv ov
-                                        else HkdfSha384.deriveInto sv pv iv ov
-                                    match r with
-                                    | Ok () -> ()
-                                    | Error _ -> Console.ewriteln "safrssl kdf: HKDF-SHA384 failed"; rc <- CliCommon.cliExitError
-                            elif digestOpt = "sha512" || digestOpt = "sha2-512" then
-                                match Policy.admit opts PrimHkdfSha512 RoleMacOrKdf with
-                                | Error pe -> rc <- CliCommon.emitPolicyError "kdf HKDF-SHA512" pe
-                                | Ok _ ->
-                                    let r =
-                                        if modeOpt = "extract_only" then HkdfSha512.extractInto sv pv ov
-                                        elif modeOpt = "expand_only" then HkdfSha512.expandInto pv iv ov
-                                        else HkdfSha512.deriveInto sv pv iv ov
-                                    match r with
-                                    | Ok () -> ()
-                                    | Error _ -> Console.ewriteln "safrssl kdf: HKDF-SHA512 failed"; rc <- CliCommon.cliExitError
+            Error (StageMsg $"safrssl kdf: unsupported KDF '{alg}'")
+
+    let hexNibbleAscii (n: int) (upper: bool) : int =
+        let d = n &&& 15
+        if d < 10 then 48 + d
+        elif upper then 55 + d
+        else 87 + d
+
+    let writeKdfTextOutput (outPath: string) (outDk: int array) (plainLowerHex: bool) : Result<unit, string> =
+        let n = outDk.Length
+        if plainLowerHex then
+            let buf : int array = Array.zeroCreate (n * 2 + 1)
+            let mutable k = 0
+            while k >= 0 && k < n && k * 2 + 1 < buf.Length do
+                let b = outDk.[k] &&& 255
+                buf.[k * 2] <- hexNibbleAscii (b >>> 4) false
+                buf.[k * 2 + 1] <- hexNibbleAscii b false
+                k <- k + 1
+            if n * 2 < buf.Length then buf.[n * 2] <- 10
+            let wr = CliCommon.writeOutputBytes outPath (View.asReadOnly (View.ofArray buf)) true
+            CliCommon.zeroizeBytes buf
+            wr
+        elif n <= 0 then
+            let nl : int array = Array.zeroCreate 1
+            nl.[0] <- 10
+            CliCommon.writeOutputBytes outPath (View.asReadOnly (View.ofArray nl)) true
+        else
+            let buf : int array = Array.zeroCreate (n * 3)
+            let mutable k = 0
+            while k >= 0 && k < n && k * 3 + 2 < buf.Length do
+                let b = outDk.[k] &&& 255
+                buf.[k * 3] <- hexNibbleAscii (b >>> 4) true
+                buf.[k * 3 + 1] <- hexNibbleAscii b true
+                if k + 1 < n then buf.[k * 3 + 2] <- 58
+                else buf.[k * 3 + 2] <- 10
+                k <- k + 1
+            let wr = CliCommon.writeOutputBytes outPath (View.asReadOnly (View.ofArray buf)) true
+            CliCommon.zeroizeBytes buf
+            wr
+
+    let executeKdf (cfg: KdfConfig) : int =
+        let keyLen = cfg.KeyLen
+        if keyLen <= 0 || keyLen > MAX_KDF_BYTES then
+            emitCryptoStageErr (StageUsage kdfUsageText)
+        else
+        let passRes = if cfg.PassIsHex then CliCommon.hexDecode cfg.PassStr else Ok (CliCommon.strToBytes cfg.PassStr)
+        let saltRes = if cfg.SaltIsHex then CliCommon.hexDecode cfg.SaltStr else Ok (CliCommon.strToBytes cfg.SaltStr)
+        let infoRes = if cfg.InfoIsHex then CliCommon.hexDecode cfg.InfoStr else Ok (CliCommon.strToBytes cfg.InfoStr)
+        match passRes with
+        | Error e -> Console.ewriteln $"safrssl kdf: {e}"; CliCommon.cliExitError
+        | Ok passBytes ->
+            match saltRes with
+            | Error e -> CliCommon.zeroizeBytes passBytes; Console.ewriteln $"safrssl kdf: {e}"; CliCommon.cliExitError
+            | Ok saltBytes ->
+                match infoRes with
+                | Error e ->
+                    CliCommon.zeroizeBytes passBytes; CliCommon.zeroizeBytes saltBytes
+                    Console.ewriteln $"safrssl kdf: {e}"; CliCommon.cliExitError
+                | Ok infoBytes ->
+                    let outDk : int array = Array.zeroCreate keyLen
+                    let derivRes =
+                        deriveKdfInto
+                            cfg
+                            (View.asReadOnly (View.ofArray passBytes))
+                            (View.asReadOnly (View.ofArray saltBytes))
+                            (View.asReadOnly (View.ofArray infoBytes))
+                            (View.ofArray outDk)
+                    CliCommon.zeroizeBytes passBytes
+                    CliCommon.zeroizeBytes saltBytes
+                    CliCommon.zeroizeBytes infoBytes
+                    match derivRes with
+                    | Error se ->
+                        CliCommon.zeroizeBytes outDk
+                        emitCryptoStageErr se
+                    | Ok () ->
+                        let wr =
+                            if cfg.BinaryOut then
+                                CliCommon.writeOutputBytes cfg.OutPath (View.asReadOnly (View.ofArray outDk)) true
                             else
-                                Console.ewriteln $"safrssl kdf: unsupported HKDF digest '{digestOpt}'"
-                                rc <- CliCommon.cliExitError
-                        elif algName = "blake3" || algName = "blake3-kdf" then
-                            match Policy.admit opts PrimBlake3 RoleMacOrKdf with
-                            | Error pe -> rc <- CliCommon.emitPolicyError "kdf BLAKE3" pe
-                            | Ok _ ->
-                                let ctxB = CliCommon.strToBytes contextStr
-                                match Blake3.deriveKeyInto (View.asReadOnly (View.ofArray ctxB)) pv ov with
-                                | Ok () -> ()
-                                | Error _ -> Console.ewriteln "safrssl kdf: BLAKE3-KDF failed"; rc <- CliCommon.cliExitError
-                        elif algName = "pbkdf2" then
-                            if digestOpt = "md5" || digestOpt = "sha1" then
-                                match Kdf.rejectRetiredPasswordKdf ov with
-                                | Error (KdfPolicyRejected pe) -> rc <- CliCommon.emitPolicyError $"kdf PBKDF2-{digestOpt}" pe
-                                | _ -> rc <- CliCommon.cliExitPolicyRefused
-                            elif digestOpt = "sha256" || digestOpt = "sha2-256" then
-                                match Kdf.derivePbkdf2Sha256Into opts pv sv iterOpt ov with
-                                | Ok _ -> ()
-                                | Error (KdfPolicyRejected pe) -> rc <- CliCommon.emitPolicyError "kdf PBKDF2-SHA256" pe
-                                | Error (KdfCryptoFailed _) -> Console.ewriteln "safrssl kdf: PBKDF2-SHA256 failed (requires salt>=16B, keylen>=16B, iter>=100000)"; rc <- CliCommon.cliExitError
-                            elif digestOpt = "sha384" || digestOpt = "sha2-384" then
-                                match Kdf.derivePbkdf2Sha384Into opts pv sv iterOpt ov with
-                                | Ok _ -> ()
-                                | Error (KdfPolicyRejected pe) -> rc <- CliCommon.emitPolicyError "kdf PBKDF2-SHA384" pe
-                                | Error (KdfCryptoFailed _) -> Console.ewriteln "safrssl kdf: PBKDF2-SHA384 failed (requires salt>=16B, keylen>=16B, iter>=100000)"; rc <- CliCommon.cliExitError
-                            elif digestOpt = "sha512" || digestOpt = "sha2-512" then
-                                match Kdf.derivePbkdf2Sha512Into opts pv sv iterOpt ov with
-                                | Ok _ -> ()
-                                | Error (KdfPolicyRejected pe) -> rc <- CliCommon.emitPolicyError "kdf PBKDF2-SHA512" pe
-                                | Error (KdfCryptoFailed _) -> Console.ewriteln "safrssl kdf: PBKDF2-SHA512 failed (requires salt>=16B, keylen>=16B, iter>=100000)"; rc <- CliCommon.cliExitError
-                            else
-                                Console.ewriteln $"safrssl kdf: unsupported PBKDF2 digest '{digestOpt}'"
-                                rc <- CliCommon.cliExitError
-                        elif algName = "scrypt" then
-                            match Kdf.deriveScryptInto opts pv sv scryptN scryptR scryptP ov with
-                            | Ok _ -> ()
-                            | Error (KdfPolicyRejected pe) -> rc <- CliCommon.emitPolicyError "kdf scrypt" pe
-                            | Error (KdfCryptoFailed InvalidPublicInput) -> Console.ewriteln "safrssl kdf: scrypt rejected (InvalidPublicInput: requires power-of-2 N>=1024, r>=1, p>=1, N*r*p>=16384 per SAFRSSL-ADL-14)"; rc <- CliCommon.cliExitError
-                            | Error (KdfCryptoFailed _) -> Console.ewriteln "safrssl kdf: scrypt failed (check salt>=16B, keylen>=16B, memory budget)"; rc <- CliCommon.cliExitError
-                        elif algName = "argon2id" then
-                            let effIter = if hasIterOpt then iterOpt else 3
-                            match Kdf.deriveArgon2idInto opts pv sv memCostOpt effIter lanesOpt ov with
-                            | Ok _ -> ()
-                            | Error (KdfPolicyRejected pe) -> rc <- CliCommon.emitPolicyError "kdf Argon2id" pe
-                            | Error (KdfCryptoFailed _) -> Console.ewriteln "safrssl kdf: Argon2id failed (check salt>=16B, keylen>=16B, memcost/iter/lanes)"; rc <- CliCommon.cliExitError
-                        elif algName = "pbkdf1" || algName = "evp_bytestokey" then
-                            match Kdf.rejectRetiredPasswordKdf ov with
-                            | Error (KdfPolicyRejected pe) -> rc <- CliCommon.emitPolicyError $"kdf {algName}" pe
-                            | _ -> rc <- CliCommon.cliExitPolicyRefused
-                        else
-                            Console.ewriteln $"safrssl kdf: unsupported KDF '{algName}'"
-                            rc <- CliCommon.cliExitError
-                        CliCommon.zeroizeBytes passBytes
-                        CliCommon.zeroizeBytes saltBytes
-                        CliCommon.zeroizeBytes infoBytes
-                        if rc <> CliCommon.cliExitOk then
-                            CliCommon.zeroizeBytes outDk
-                            rc
-                        else
-                            let dv = View.asReadOnly (View.ofArray outDk)
-                            let wr =
-                                if binaryOut then CliCommon.writeOutputBytes outPath dv true
-                                elif plainHexOut then CliCommon.writeOutputString outPath ((CliCommon.hexEncodeLower dv) + "\n") true
-                                else CliCommon.writeOutputString outPath ((CliCommon.hexEncodeColonUpper dv) + "\n") true
-                            CliCommon.zeroizeBytes outDk
-                            match wr with
-                            | Error e -> Console.ewriteln $"safrssl kdf: {e}"; CliCommon.cliExitError
-                            | Ok () -> CliCommon.cliExitOk
+                                writeKdfTextOutput cfg.OutPath outDk cfg.PlainHexOut
+                        CliCommon.zeroizeBytes outDk
+                        match wr with
+                        | Error e -> Console.ewriteln $"safrssl kdf: {e}"; CliCommon.cliExitError
+                        | Ok () -> CliCommon.cliExitOk
+
+    let cmdKdf (args: string array) : int =
+        match parseKdfArgs args with
+        | Error se -> emitCryptoStageErr se
+        | Ok cfg -> executeKdf cfg
 
     // ======================== enc ========================
-    let isAeadCipher (cid: int) : bool =
-        cid = 1 || cid = 2 || cid = 3 || cid = 4 || cid = 5 || cid = 6 || cid = 9
+    type EncCipher =
+        | EncAes256Gcm
+        | EncAes192Gcm
+        | EncAes256GcmSiv
+        | EncAes256Ccm
+        | EncChaCha20Poly1305
+        | EncXChaCha20Poly1305
+        | EncAes256Kw
+        | EncAes256Kwp
+        | EncAes128Gcm
+        | EncAes256Ctr
+        | EncAes256Xts
+        | EncAes256Cbc
 
-    let handleSymOutcome (ctx: string) (r: Result<SymmetricResult, SymmetricError>) : Result<int, int> =
+    type EncConfig = {
+        Opts: PolicyOptions
+        Cipher: EncCipher
+        DecryptMode: bool
+        KeyHex: string
+        IvHex: string
+        AadHex: string
+        TagHex: string
+        OutTagPath: string
+        InPath: string
+        OutPath: string
+    }
+
+    type EncCtTag = {
+        Ct: int array
+        Tag: int array
+    }
+
+    type EncOutput = {
+        Data: int array
+        Tag: int array
+        Warning: WarningCode
+    }
+
+    let defaultEncConfig : EncConfig = {
+        Opts = Policy.defaultOptions
+        Cipher = EncAes256Gcm
+        DecryptMode = false
+        KeyHex = ""
+        IvHex = ""
+        AadHex = ""
+        TagHex = ""
+        OutTagPath = ""
+        InPath = ""
+        OutPath = ""
+    }
+
+    let isAeadCipher (c: EncCipher) : bool =
+        match c with
+        | EncAes256Gcm -> true
+        | EncAes192Gcm -> true
+        | EncAes256GcmSiv -> true
+        | EncAes256Ccm -> true
+        | EncChaCha20Poly1305 -> true
+        | EncXChaCha20Poly1305 -> true
+        | EncAes128Gcm -> true
+        | EncAes256Kw -> false
+        | EncAes256Kwp -> false
+        | EncAes256Ctr -> false
+        | EncAes256Xts -> false
+        | EncAes256Cbc -> false
+
+    let handleSymOutcome (ctx: string) (r: Result<SymmetricResult, SymmetricError>) : Result<SymStageOk, CryptoStageErr> =
         match r with
-        | Error (PolicyRejected pe) -> Error (CliCommon.emitPolicyError ctx pe)
+        | Error (PolicyRejected pe) -> Error (StagePolicy { Ctx = ctx; Err = pe })
         | Error (CryptoFailed _) ->
-            Console.ewriteln $"safrssl enc ({ctx}): cryptographic operation or authentication failed"
-            Error CliCommon.cliExitError
+            Error (StageMsg $"safrssl enc ({ctx}): cryptographic operation or authentication failed")
         | Ok sr ->
-            CliCommon.emitAmberWarning sr.Admission.Warning
-            Ok sr.BytesWritten
+            Ok { BytesWritten = sr.BytesWritten; Warning = sr.Admission.Warning }
 
-    let cmdEnc (args: string array) : int =
-        let mutable opts = Policy.defaultOptions
-        // 1=aes-256-gcm (default), 2=aes-192-gcm, 3=aes-256-gcm-siv, 4=aes-256-ccm,
-        // 5=chacha20-poly1305, 6=xchacha20-poly1305, 7=aes-256-kw, 8=aes-256-kwp,
-        // 9=aes-128-gcm (Amber), 10=aes-256-ctr (Amber), 11=aes-256-xts (Amber), 12=aes-256-cbc (Amber decrypt-only)
-        let mutable cid = 1
-        let mutable decryptMode = false
-        let mutable keyHex = ""
-        let mutable ivHex = ""
-        let mutable aadHex = ""
-        let mutable tagHex = ""
-        let mutable outTagPath = ""
-        let mutable inPath = ""
-        let mutable outPath = ""
+    let parseEncArgs (args: string array) : Result<EncConfig, CryptoStageErr> =
+        let mutable cfg = defaultEncConfig
         let mutable i = 1
-        let mutable errCode = 0
-        while i >= 0 && i < args.Length && errCode = 0 do
+        let mutable errOpt : option<CryptoStageErr> = None
+        while i >= 0 && i < args.Length && errOpt = None do
             let a = args.[i]
             let low = CliCommon.toLowerAscii a
             let nxt = if i + 1 >= 0 && i + 1 < args.Length then args.[i + 1] else ""
             match CliCommon.checkTierRedFlag a nxt with
-            | Some reason -> errCode <- CliCommon.emitTierRedRefusal "enc" reason
+            | Some reason -> errOpt <- Some (StageTierRed { Subject = "enc"; Detail = reason })
             | None ->
-                match CliCommon.tryConsumePolicyFlag opts args i with
-                | Error e -> Console.ewriteln $"safrssl enc: {e}"; errCode <- CliCommon.cliExitError
+                match CliCommon.tryConsumePolicyFlag cfg.Opts args i with
+                | Error e -> errOpt <- Some (StageMsg $"safrssl enc: {e}")
                 | Ok (ni, nopts) ->
                     if ni <> i then
-                        opts <- nopts; i <- ni
-                    elif low = "-aes-256-gcm" then cid <- 1; i <- i + 1
-                    elif low = "-aes-192-gcm" then cid <- 2; i <- i + 1
-                    elif low = "-aes-256-gcm-siv" then cid <- 3; i <- i + 1
-                    elif low = "-aes-256-ccm" then cid <- 4; i <- i + 1
-                    elif low = "-chacha20-poly1305" then cid <- 5; i <- i + 1
-                    elif low = "-xchacha20-poly1305" then cid <- 6; i <- i + 1
-                    elif low = "-aes-256-kw" || low = "-id-aes256-wrap" then cid <- 7; i <- i + 1
-                    elif low = "-aes-256-kwp" || low = "-id-aes256-wrap-pad" then cid <- 8; i <- i + 1
-                    elif low = "-aes-128-gcm" then cid <- 9; i <- i + 1
-                    elif low = "-aes-256-ctr" then cid <- 10; i <- i + 1
-                    elif low = "-aes-256-xts" then cid <- 11; i <- i + 1
-                    elif low = "-aes-256-cbc" then cid <- 12; i <- i + 1
-                    elif low = "-e" then decryptMode <- false; i <- i + 1
-                    elif low = "-d" then decryptMode <- true; i <- i + 1
-                    elif a = "-K" && i + 1 >= 0 && i + 1 < args.Length then keyHex <- args.[i + 1]; i <- i + 2
-                    elif low = "-iv" && i + 1 >= 0 && i + 1 < args.Length then ivHex <- args.[i + 1]; i <- i + 2
-                    elif low = "-aad" && i + 1 >= 0 && i + 1 < args.Length then aadHex <- args.[i + 1]; i <- i + 2
-                    elif low = "-tag" && i + 1 >= 0 && i + 1 < args.Length then tagHex <- args.[i + 1]; i <- i + 2
-                    elif low = "-outtag" && i + 1 >= 0 && i + 1 < args.Length then outTagPath <- args.[i + 1]; i <- i + 2
-                    elif low = "-in" && i + 1 >= 0 && i + 1 < args.Length then inPath <- args.[i + 1]; i <- i + 2
-                    elif low = "-out" && i + 1 >= 0 && i + 1 < args.Length then outPath <- args.[i + 1]; i <- i + 2
+                        cfg <- { cfg with Opts = nopts }
+                        i <- ni
+                    elif low = "-aes-256-gcm" then cfg <- { cfg with Cipher = EncAes256Gcm }; i <- i + 1
+                    elif low = "-aes-192-gcm" then cfg <- { cfg with Cipher = EncAes192Gcm }; i <- i + 1
+                    elif low = "-aes-256-gcm-siv" then cfg <- { cfg with Cipher = EncAes256GcmSiv }; i <- i + 1
+                    elif low = "-aes-256-ccm" then cfg <- { cfg with Cipher = EncAes256Ccm }; i <- i + 1
+                    elif low = "-chacha20-poly1305" then cfg <- { cfg with Cipher = EncChaCha20Poly1305 }; i <- i + 1
+                    elif low = "-xchacha20-poly1305" then cfg <- { cfg with Cipher = EncXChaCha20Poly1305 }; i <- i + 1
+                    elif low = "-aes-256-kw" || low = "-id-aes256-wrap" then cfg <- { cfg with Cipher = EncAes256Kw }; i <- i + 1
+                    elif low = "-aes-256-kwp" || low = "-id-aes256-wrap-pad" then cfg <- { cfg with Cipher = EncAes256Kwp }; i <- i + 1
+                    elif low = "-aes-128-gcm" then cfg <- { cfg with Cipher = EncAes128Gcm }; i <- i + 1
+                    elif low = "-aes-256-ctr" then cfg <- { cfg with Cipher = EncAes256Ctr }; i <- i + 1
+                    elif low = "-aes-256-xts" then cfg <- { cfg with Cipher = EncAes256Xts }; i <- i + 1
+                    elif low = "-aes-256-cbc" then cfg <- { cfg with Cipher = EncAes256Cbc }; i <- i + 1
+                    elif low = "-e" then cfg <- { cfg with DecryptMode = false }; i <- i + 1
+                    elif low = "-d" then cfg <- { cfg with DecryptMode = true }; i <- i + 1
+                    elif a = "-K" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with KeyHex = args.[i + 1] }; i <- i + 2
+                    elif low = "-iv" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with IvHex = args.[i + 1] }; i <- i + 2
+                    elif low = "-aad" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with AadHex = args.[i + 1] }; i <- i + 2
+                    elif low = "-tag" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with TagHex = args.[i + 1] }; i <- i + 2
+                    elif low = "-outtag" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with OutTagPath = args.[i + 1] }; i <- i + 2
+                    elif low = "-in" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with InPath = args.[i + 1] }; i <- i + 2
+                    elif low = "-out" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with OutPath = args.[i + 1] }; i <- i + 2
                     else
-                        Console.ewriteln $"safrssl enc: unknown option '{a}'"
-                        errCode <- CliCommon.cliExitError
-        if errCode <> 0 then errCode
-        elif cid = 12 && not decryptMode then
-            CliCommon.emitTierRedRefusal "enc -aes-256-cbc -e" "SafrSSL prohibits CBC encryption (SAFRSSL-ADL-12); AES-256-CBC is Tier Amber decrypt-only with --allow-legacy-cbc-decrypt"
-        elif keyHex.Length = 0 then
-            Console.ewriteln "Usage: safrssl enc [-aes-256-gcm|...] [-e|-d] -K <hex> [-iv <hex>] [-aad <hex>] [-tag <hex>] [-outtag <file>] [-in <file>] [-out <file>]"
-            CliCommon.cliExitError
+                        errOpt <- Some (StageMsg $"safrssl enc: unknown option '{a}'")
+        match errOpt with
+        | Some se -> Error se
+        | None ->
+            if cfg.Cipher = EncAes256Cbc && not cfg.DecryptMode then
+                Error (StageTierRed { Subject = "enc -aes-256-cbc -e"; Detail = "SafrSSL prohibits CBC encryption (SAFRSSL-ADL-12); AES-256-CBC is Tier Amber decrypt-only with --allow-legacy-cbc-decrypt" })
+            elif cfg.KeyHex.Length = 0 then
+                Error (StageUsage "Usage: safrssl enc [-aes-256-gcm|...] [-e|-d] -K <hex> [-iv <hex>] [-aad <hex>] [-tag <hex>] [-outtag <file>] [-in <file>] [-out <file>]")
+            else Ok cfg
+
+    let splitAeadCtAndTag (tagHex: string) (inBytes: int array) : Result<EncCtTag, string> =
+        if tagHex.Length > 0 then
+            match CliCommon.hexDecode tagHex with
+            | Error e -> Error $"invalid -tag: {e}"
+            | Ok tb -> Ok { Ct = inBytes; Tag = tb }
+        elif inBytes.Length < 16 then
+            Error "AEAD ciphertext shorter than 16-byte authentication tag (supply -tag or appended tag)"
         else
-            match CliCommon.hexDecode keyHex with
-            | Error e -> Console.ewriteln $"safrssl enc: invalid -K: {e}"; CliCommon.cliExitError
-            | Ok keyBytes ->
-                let ivRes = if ivHex.Length > 0 then CliCommon.hexDecode ivHex else Ok (Array.zeroCreate 0)
-                let aadRes = if aadHex.Length > 0 then CliCommon.hexDecode aadHex else Ok (Array.zeroCreate 0)
-                match ivRes with
-                | Error e -> CliCommon.zeroizeBytes keyBytes; Console.ewriteln $"safrssl enc: invalid -iv: {e}"; CliCommon.cliExitError
-                | Ok ivBytes ->
-                    match aadRes with
+            let ctLen = inBytes.Length - 16
+            let ctPart : int array = Array.zeroCreate ctLen
+            let tagPart : int array = Array.zeroCreate 16
+            let mutable k = 0
+            while k < ctLen && k < inBytes.Length && k < ctPart.Length do ctPart.[k] <- inBytes.[k]; k <- k + 1
+            k <- 0
+            while k < 16 && ctLen + k >= 0 && ctLen + k < inBytes.Length do tagPart.[k] <- inBytes.[ctLen + k]; k <- k + 1
+            Ok { Ct = ctPart; Tag = tagPart }
+
+    let copyExactPrefix (src: int array) (n: int) (errLabel: string) : Result<int array, CryptoStageErr> =
+        if n < 0 || n > src.Length then
+            Error (StageMsg $"safrssl enc: {errLabel}")
+        else
+            let exact : int array = Array.zeroCreate n
+            let mutable k = 0
+            while k >= 0 && k < n && k < exact.Length && k < src.Length do exact.[k] <- src.[k]; k <- k + 1
+            Ok exact
+
+    let runAeadEnc (cfg: EncConfig) (kv: ReadOnlyView<int>) (ivv: ReadOnlyView<int>) (aadv: ReadOnlyView<int>) (inBytes: int array) : Result<EncOutput, CryptoStageErr> =
+        let opts = cfg.Opts
+        if not cfg.DecryptMode then
+            let ct : int array = Array.zeroCreate inBytes.Length
+            let tag16 : int array = Array.zeroCreate 16
+            let inv = View.asReadOnly (View.ofArray inBytes)
+            let ctv = View.ofArray ct
+            let tagv = View.ofArray tag16
+            let res =
+                match cfg.Cipher with
+                | EncAes256Gcm -> handleSymOutcome "AES-256-GCM" (Symmetric.sealAes256GcmInto opts RoleGeneralAead kv ivv aadv inv ctv tagv)
+                | EncAes192Gcm -> handleSymOutcome "AES-192-GCM" (Symmetric.sealAes192GcmInto opts kv ivv aadv inv ctv tagv)
+                | EncAes256GcmSiv -> handleSymOutcome "AES-256-GCM-SIV" (Symmetric.sealAes256GcmSivInto opts kv ivv aadv inv ctv tagv)
+                | EncAes256Ccm -> handleSymOutcome "AES-256-CCM" (Symmetric.sealAes256CcmInto opts kv ivv aadv inv ctv tagv)
+                | EncChaCha20Poly1305 -> handleSymOutcome "ChaCha20-Poly1305" (Symmetric.sealChaCha20Poly1305Into opts RoleGeneralAead kv ivv aadv inv ctv tagv)
+                | EncXChaCha20Poly1305 -> handleSymOutcome "XChaCha20-Poly1305" (Symmetric.sealXChaCha20Poly1305Into opts kv ivv aadv inv ctv tagv)
+                | _ -> handleSymOutcome "AES-128-GCM" (Symmetric.sealAes128GcmInto opts RoleGeneralAead kv ivv aadv inv ctv tagv)
+            match res with
+            | Error se -> Error se
+            | Ok ok ->
+                if cfg.OutTagPath.Length > 0 then
+                    Ok { Data = ct; Tag = tag16; Warning = ok.Warning }
+                else
+                    // Append 16-byte authentication tag so single-file enc -e / enc -d round-trips cleanly
+                    let combined : int array = Array.zeroCreate (ct.Length + 16)
+                    let mutable k = 0
+                    while k < ct.Length do combined.[k] <- ct.[k]; k <- k + 1
+                    k <- 0
+                    while k < 16 do combined.[ct.Length + k] <- tag16.[k]; k <- k + 1
+                    Ok { Data = combined; Tag = Array.zeroCreate 0; Warning = ok.Warning }
+        else
+            match splitAeadCtAndTag cfg.TagHex inBytes with
+            | Error e -> Error (StageMsg $"safrssl enc: {e}")
+            | Ok ctTag ->
+                let pt : int array = Array.zeroCreate ctTag.Ct.Length
+                let ctv = View.asReadOnly (View.ofArray ctTag.Ct)
+                let tv = View.asReadOnly (View.ofArray ctTag.Tag)
+                let ptv = View.ofArray pt
+                let res =
+                    match cfg.Cipher with
+                    | EncAes256Gcm -> handleSymOutcome "AES-256-GCM" (Symmetric.openAes256GcmInto opts RoleGeneralAead kv ivv aadv ctv tv ptv)
+                    | EncAes192Gcm -> handleSymOutcome "AES-192-GCM" (Symmetric.openAes192GcmInto opts kv ivv aadv ctv tv ptv)
+                    | EncAes256GcmSiv -> handleSymOutcome "AES-256-GCM-SIV" (Symmetric.openAes256GcmSivInto opts kv ivv aadv ctv tv ptv)
+                    | EncAes256Ccm -> handleSymOutcome "AES-256-CCM" (Symmetric.openAes256CcmInto opts kv ivv aadv ctv tv ptv)
+                    | EncChaCha20Poly1305 -> handleSymOutcome "ChaCha20-Poly1305" (Symmetric.openChaCha20Poly1305Into opts RoleGeneralAead kv ivv aadv ctv tv ptv)
+                    | EncXChaCha20Poly1305 -> handleSymOutcome "XChaCha20-Poly1305" (Symmetric.openXChaCha20Poly1305Into opts kv ivv aadv ctv tv ptv)
+                    | _ -> handleSymOutcome "AES-128-GCM" (Symmetric.openAes128GcmInto opts RoleGeneralAead kv ivv aadv ctv tv ptv)
+                match res with
+                | Error se -> CliCommon.zeroizeBytes pt; Error se
+                | Ok ok -> Ok { Data = pt; Tag = Array.zeroCreate 0; Warning = ok.Warning }
+
+    let runKwEnc (cfg: EncConfig) (kv: ReadOnlyView<int>) (inBytes: int array) : Result<EncOutput, CryptoStageErr> =
+        let opts = cfg.Opts
+        let inv = View.asReadOnly (View.ofArray inBytes)
+        let cap =
+            if not cfg.DecryptMode then
+                if cfg.Cipher = EncAes256Kw then inBytes.Length + 8
+                else
+                    let padded = ((inBytes.Length + 7) / 8) * 8
+                    (if padded = 0 then 8 else padded) + 8
+            else
+                if inBytes.Length >= 8 then inBytes.Length - 8 else 0
+        if cap < 0 then
+            Error (StageMsg "safrssl enc: invalid output length")
+        else
+            let outBuf : int array = Array.zeroCreate cap
+            let res =
+                if cfg.Cipher = EncAes256Kw && not cfg.DecryptMode then handleSymOutcome "AES-256-KW" (Symmetric.wrapAes256KwInto opts kv inv (View.ofArray outBuf))
+                elif cfg.Cipher = EncAes256Kw then handleSymOutcome "AES-256-KW" (Symmetric.unwrapAes256KwInto opts kv inv (View.ofArray outBuf))
+                elif not cfg.DecryptMode then handleSymOutcome "AES-256-KWP" (Symmetric.wrapAes256KwpInto opts kv inv (View.ofArray outBuf))
+                else handleSymOutcome "AES-256-KWP" (Symmetric.unwrapAes256KwpInto opts kv inv (View.ofArray outBuf))
+            match res with
+            | Error se -> CliCommon.zeroizeBytes outBuf; Error se
+            | Ok ok ->
+                let exactRes = copyExactPrefix outBuf ok.BytesWritten "invalid wrapped key length"
+                CliCommon.zeroizeBytes outBuf
+                match exactRes with
+                | Error se -> Error se
+                | Ok exact -> Ok { Data = exact; Tag = Array.zeroCreate 0; Warning = ok.Warning }
+
+    let runEncOperation (cfg: EncConfig) (kv: ReadOnlyView<int>) (ivv: ReadOnlyView<int>) (aadv: ReadOnlyView<int>) (inBytes: int array) : Result<EncOutput, CryptoStageErr> =
+        let opts = cfg.Opts
+        if isAeadCipher cfg.Cipher then
+            runAeadEnc cfg kv ivv aadv inBytes
+        else
+            match cfg.Cipher with
+            | EncAes256Kw -> runKwEnc cfg kv inBytes
+            | EncAes256Kwp -> runKwEnc cfg kv inBytes
+            | EncAes256Ctr ->
+                let outBuf : int array = Array.zeroCreate inBytes.Length
+                match handleSymOutcome "AES-256-CTR" (Symmetric.xorAes256CtrInto opts RoleUnauthenticatedStream kv ivv (View.asReadOnly (View.ofArray inBytes)) (View.ofArray outBuf)) with
+                | Error se -> CliCommon.zeroizeBytes outBuf; Error se
+                | Ok ok -> Ok { Data = outBuf; Tag = Array.zeroCreate 0; Warning = ok.Warning }
+            | EncAes256Xts ->
+                let outBuf : int array = Array.zeroCreate inBytes.Length
+                let inv = View.asReadOnly (View.ofArray inBytes)
+                let res =
+                    if not cfg.DecryptMode then handleSymOutcome "AES-256-XTS" (Symmetric.encryptAes256XtsInto opts kv ivv inv (View.ofArray outBuf))
+                    else handleSymOutcome "AES-256-XTS" (Symmetric.decryptAes256XtsInto opts kv ivv inv (View.ofArray outBuf))
+                match res with
+                | Error se -> CliCommon.zeroizeBytes outBuf; Error se
+                | Ok ok -> Ok { Data = outBuf; Tag = Array.zeroCreate 0; Warning = ok.Warning }
+            | _ ->
+                // EncAes256Cbc (Tier Amber decrypt-only AES-256-CBC PKCS#7)
+                let outBuf : int array = Array.zeroCreate inBytes.Length
+                match handleSymOutcome "AES-256-CBC-decrypt" (Symmetric.decryptAes256CbcPkcs7Into opts kv ivv (View.asReadOnly (View.ofArray inBytes)) (View.ofArray outBuf)) with
+                | Error se -> CliCommon.zeroizeBytes outBuf; Error se
+                | Ok ok ->
+                    let exactRes = copyExactPrefix outBuf ok.BytesWritten "invalid decrypted length"
+                    CliCommon.zeroizeBytes outBuf
+                    match exactRes with
+                    | Error se -> Error se
+                    | Ok exact -> Ok { Data = exact; Tag = Array.zeroCreate 0; Warning = ok.Warning }
+
+    let executeEnc (cfg: EncConfig) : int =
+        match CliCommon.hexDecode cfg.KeyHex with
+        | Error e -> Console.ewriteln $"safrssl enc: invalid -K: {e}"; CliCommon.cliExitError
+        | Ok keyBytes ->
+            let ivRes = if cfg.IvHex.Length > 0 then CliCommon.hexDecode cfg.IvHex else Ok (Array.zeroCreate 0)
+            let aadRes = if cfg.AadHex.Length > 0 then CliCommon.hexDecode cfg.AadHex else Ok (Array.zeroCreate 0)
+            match ivRes with
+            | Error e -> CliCommon.zeroizeBytes keyBytes; Console.ewriteln $"safrssl enc: invalid -iv: {e}"; CliCommon.cliExitError
+            | Ok ivBytes ->
+                match aadRes with
+                | Error e ->
+                    CliCommon.zeroizeBytes keyBytes; CliCommon.zeroizeBytes ivBytes
+                    Console.ewriteln $"safrssl enc: invalid -aad: {e}"; CliCommon.cliExitError
+                | Ok aadBytes ->
+                    match CliCommon.readInputBytes cfg.InPath CliCommon.maxCliFileBytes with
                     | Error e ->
-                        CliCommon.zeroizeBytes keyBytes; CliCommon.zeroizeBytes ivBytes
-                        Console.ewriteln $"safrssl enc: invalid -aad: {e}"; CliCommon.cliExitError
-                    | Ok aadBytes ->
-                        match CliCommon.readInputBytes inPath CliCommon.maxCliFileBytes with
-                        | Error e ->
-                            CliCommon.zeroizeBytes keyBytes; CliCommon.zeroizeBytes ivBytes; CliCommon.zeroizeBytes aadBytes
-                            Console.ewriteln $"safrssl enc: {e}"; CliCommon.cliExitError
-                        | Ok inBytes ->
-                            let kv = View.asReadOnly (View.ofArray keyBytes)
-                            let ivv = View.asReadOnly (View.ofArray ivBytes)
-                            let aadv = View.asReadOnly (View.ofArray aadBytes)
-                            let mutable rc = CliCommon.cliExitOk
-                            let mutable finalOut : int array = Array.zeroCreate 0
-                            let mutable tagOut : int array = Array.zeroCreate 0
-                            if isAeadCipher cid then
-                                if not decryptMode then
-                                    let ct : int array = Array.zeroCreate inBytes.Length
-                                    let tag16 : int array = Array.zeroCreate 16
-                                    let inv = View.asReadOnly (View.ofArray inBytes)
-                                    let ctv = View.ofArray ct
-                                    let tagv = View.ofArray tag16
-                                    let res =
-                                        if cid = 1 then handleSymOutcome "AES-256-GCM" (Symmetric.sealAes256GcmInto opts RoleGeneralAead kv ivv aadv inv ctv tagv)
-                                        elif cid = 2 then handleSymOutcome "AES-192-GCM" (Symmetric.sealAes192GcmInto opts kv ivv aadv inv ctv tagv)
-                                        elif cid = 3 then handleSymOutcome "AES-256-GCM-SIV" (Symmetric.sealAes256GcmSivInto opts kv ivv aadv inv ctv tagv)
-                                        elif cid = 4 then handleSymOutcome "AES-256-CCM" (Symmetric.sealAes256CcmInto opts kv ivv aadv inv ctv tagv)
-                                        elif cid = 5 then handleSymOutcome "ChaCha20-Poly1305" (Symmetric.sealChaCha20Poly1305Into opts RoleGeneralAead kv ivv aadv inv ctv tagv)
-                                        elif cid = 6 then handleSymOutcome "XChaCha20-Poly1305" (Symmetric.sealXChaCha20Poly1305Into opts kv ivv aadv inv ctv tagv)
-                                        else handleSymOutcome "AES-128-GCM" (Symmetric.sealAes128GcmInto opts RoleGeneralAead kv ivv aadv inv ctv tagv)
-                                    match res with
-                                    | Error ec -> rc <- ec
-                                    | Ok _ ->
-                                        if outTagPath.Length > 0 then
-                                            finalOut <- ct
-                                            tagOut <- tag16
-                                        else
-                                            // Append 16-byte authentication tag so single-file enc -e / enc -d round-trips cleanly
-                                            let combined : int array = Array.zeroCreate (ct.Length + 16)
-                                            let mutable k = 0
-                                            while k < ct.Length do combined.[k] <- ct.[k]; k <- k + 1
-                                            k <- 0
-                                            while k < 16 do combined.[ct.Length + k] <- tag16.[k]; k <- k + 1
-                                            finalOut <- combined
-                                else
-                                    let ctAndTagRes : Result<int array * int array, string> =
-                                        if tagHex.Length > 0 then
-                                            match CliCommon.hexDecode tagHex with
-                                            | Error e -> Error $"invalid -tag: {e}"
-                                            | Ok tb -> Ok (inBytes, tb)
-                                        elif inBytes.Length < 16 then
-                                            Error "AEAD ciphertext shorter than 16-byte authentication tag (supply -tag or appended tag)"
-                                        else
-                                            let ctLen = inBytes.Length - 16
-                                            let ctPart : int array = Array.zeroCreate ctLen
-                                            let tagPart : int array = Array.zeroCreate 16
-                                            let mutable k = 0
-                                            while k < ctLen && k < inBytes.Length && k < ctPart.Length do ctPart.[k] <- inBytes.[k]; k <- k + 1
-                                            k <- 0
-                                            while k < 16 && ctLen + k >= 0 && ctLen + k < inBytes.Length do tagPart.[k] <- inBytes.[ctLen + k]; k <- k + 1
-                                            Ok (ctPart, tagPart)
-                                    match ctAndTagRes with
-                                    | Error e -> Console.ewriteln $"safrssl enc: {e}"; rc <- CliCommon.cliExitError
-                                    | Ok (ctPart, tagPart) ->
-                                        let pt : int array = Array.zeroCreate ctPart.Length
-                                        let ctv = View.asReadOnly (View.ofArray ctPart)
-                                        let tv = View.asReadOnly (View.ofArray tagPart)
-                                        let ptv = View.ofArray pt
-                                        let res =
-                                            if cid = 1 then handleSymOutcome "AES-256-GCM" (Symmetric.openAes256GcmInto opts RoleGeneralAead kv ivv aadv ctv tv ptv)
-                                            elif cid = 2 then handleSymOutcome "AES-192-GCM" (Symmetric.openAes192GcmInto opts kv ivv aadv ctv tv ptv)
-                                            elif cid = 3 then handleSymOutcome "AES-256-GCM-SIV" (Symmetric.openAes256GcmSivInto opts kv ivv aadv ctv tv ptv)
-                                            elif cid = 4 then handleSymOutcome "AES-256-CCM" (Symmetric.openAes256CcmInto opts kv ivv aadv ctv tv ptv)
-                                            elif cid = 5 then handleSymOutcome "ChaCha20-Poly1305" (Symmetric.openChaCha20Poly1305Into opts RoleGeneralAead kv ivv aadv ctv tv ptv)
-                                            elif cid = 6 then handleSymOutcome "XChaCha20-Poly1305" (Symmetric.openXChaCha20Poly1305Into opts kv ivv aadv ctv tv ptv)
-                                            else handleSymOutcome "AES-128-GCM" (Symmetric.openAes128GcmInto opts RoleGeneralAead kv ivv aadv ctv tv ptv)
-                                        match res with
-                                        | Error ec -> CliCommon.zeroizeBytes pt; rc <- ec
-                                        | Ok _ -> finalOut <- pt
-                            elif cid = 7 || cid = 8 then
-                                let inv = View.asReadOnly (View.ofArray inBytes)
-                                let cap =
-                                    if not decryptMode then
-                                        if cid = 7 then inBytes.Length + 8
-                                        else
-                                            let padded = ((inBytes.Length + 7) / 8) * 8
-                                            (if padded = 0 then 8 else padded) + 8
-                                    else
-                                        if inBytes.Length >= 8 then inBytes.Length - 8 else 0
-                                if cap < 0 then
-                                    Console.ewriteln "safrssl enc: invalid output length"
-                                    rc <- CliCommon.cliExitError
-                                else
-                                let outBuf : int array = Array.zeroCreate cap
-                                let res =
-                                    if cid = 7 && not decryptMode then handleSymOutcome "AES-256-KW" (Symmetric.wrapAes256KwInto opts kv inv (View.ofArray outBuf))
-                                    elif cid = 7 then handleSymOutcome "AES-256-KW" (Symmetric.unwrapAes256KwInto opts kv inv (View.ofArray outBuf))
-                                    elif not decryptMode then handleSymOutcome "AES-256-KWP" (Symmetric.wrapAes256KwpInto opts kv inv (View.ofArray outBuf))
-                                    else handleSymOutcome "AES-256-KWP" (Symmetric.unwrapAes256KwpInto opts kv inv (View.ofArray outBuf))
-                                match res with
-                                | Error ec -> CliCommon.zeroizeBytes outBuf; rc <- ec
-                                | Ok n ->
-                                    if n < 0 then
-                                        CliCommon.zeroizeBytes outBuf
-                                        Console.ewriteln "safrssl enc: invalid wrapped key length"
-                                        rc <- CliCommon.cliExitError
-                                    else
-                                    let exact : int array = Array.zeroCreate n
-                                    let mutable k = 0
-                                    while k >= 0 && k < n && k < exact.Length && k < outBuf.Length do exact.[k] <- outBuf.[k]; k <- k + 1
-                                    CliCommon.zeroizeBytes outBuf
-                                    finalOut <- exact
-                            elif cid = 10 then
-                                let outBuf : int array = Array.zeroCreate inBytes.Length
-                                match handleSymOutcome "AES-256-CTR" (Symmetric.xorAes256CtrInto opts RoleUnauthenticatedStream kv ivv (View.asReadOnly (View.ofArray inBytes)) (View.ofArray outBuf)) with
-                                | Error ec -> CliCommon.zeroizeBytes outBuf; rc <- ec
-                                | Ok _ -> finalOut <- outBuf
-                            elif cid = 11 then
-                                let outBuf : int array = Array.zeroCreate inBytes.Length
-                                let inv = View.asReadOnly (View.ofArray inBytes)
-                                let res =
-                                    if not decryptMode then handleSymOutcome "AES-256-XTS" (Symmetric.encryptAes256XtsInto opts kv ivv inv (View.ofArray outBuf))
-                                    else handleSymOutcome "AES-256-XTS" (Symmetric.decryptAes256XtsInto opts kv ivv inv (View.ofArray outBuf))
-                                match res with
-                                | Error ec -> CliCommon.zeroizeBytes outBuf; rc <- ec
-                                | Ok _ -> finalOut <- outBuf
-                            else
-                                // cid = 12 (Tier Amber decrypt-only AES-256-CBC PKCS#7)
-                                let outBuf : int array = Array.zeroCreate inBytes.Length
-                                match handleSymOutcome "AES-256-CBC-decrypt" (Symmetric.decryptAes256CbcPkcs7Into opts kv ivv (View.asReadOnly (View.ofArray inBytes)) (View.ofArray outBuf)) with
-                                | Error ec -> CliCommon.zeroizeBytes outBuf; rc <- ec
-                                | Ok n ->
-                                    if n < 0 then
-                                        CliCommon.zeroizeBytes outBuf
-                                        Console.ewriteln "safrssl enc: invalid decrypted length"
-                                        rc <- CliCommon.cliExitError
-                                    else
-                                    let exact : int array = Array.zeroCreate n
-                                    let mutable k = 0
-                                    while k >= 0 && k < n && k < exact.Length && k < outBuf.Length do exact.[k] <- outBuf.[k]; k <- k + 1
-                                    CliCommon.zeroizeBytes outBuf
-                                    finalOut <- exact
-                            CliCommon.zeroizeBytes keyBytes
-                            CliCommon.zeroizeBytes ivBytes
-                            CliCommon.zeroizeBytes aadBytes
-                            CliCommon.zeroizeBytes inBytes
-                            if rc <> CliCommon.cliExitOk then
-                                CliCommon.zeroizeBytes finalOut
-                                rc
-                            else
-                                let wr = CliCommon.writeOutputBytes outPath (View.asReadOnly (View.ofArray finalOut)) decryptMode
-                                CliCommon.zeroizeBytes finalOut
-                                match wr with
-                                | Error e -> Console.ewriteln $"safrssl enc: {e}"; CliCommon.cliExitError
-                                | Ok () ->
-                                    if outTagPath.Length > 0 && tagOut.Length > 0 then
-                                        match CliCommon.writeOutputString outTagPath ((CliCommon.hexEncodeLower (View.asReadOnly (View.ofArray tagOut))) + "\n") false with
-                                        | Error e -> Console.ewriteln $"safrssl enc: {e}"; CliCommon.cliExitError
-                                        | Ok () -> CliCommon.cliExitOk
-                                    else CliCommon.cliExitOk
+                        CliCommon.zeroizeBytes keyBytes; CliCommon.zeroizeBytes ivBytes; CliCommon.zeroizeBytes aadBytes
+                        Console.ewriteln $"safrssl enc: {e}"; CliCommon.cliExitError
+                    | Ok inBytes ->
+                        let opRes =
+                            runEncOperation
+                                cfg
+                                (View.asReadOnly (View.ofArray keyBytes))
+                                (View.asReadOnly (View.ofArray ivBytes))
+                                (View.asReadOnly (View.ofArray aadBytes))
+                                inBytes
+                        CliCommon.zeroizeBytes keyBytes
+                        CliCommon.zeroizeBytes ivBytes
+                        CliCommon.zeroizeBytes aadBytes
+                        CliCommon.zeroizeBytes inBytes
+                        match opRes with
+                        | Error se -> emitCryptoStageErr se
+                        | Ok out ->
+                            CliCommon.emitAmberWarning out.Warning
+                            let wr = CliCommon.writeOutputBytes cfg.OutPath (View.asReadOnly (View.ofArray out.Data)) cfg.DecryptMode
+                            CliCommon.zeroizeBytes out.Data
+                            match wr with
+                            | Error e -> Console.ewriteln $"safrssl enc: {e}"; CliCommon.cliExitError
+                            | Ok () ->
+                                if cfg.OutTagPath.Length > 0 && out.Tag.Length > 0 then
+                                    match CliCommon.writeOutputString cfg.OutTagPath ((CliCommon.hexEncodeLower (View.asReadOnly (View.ofArray out.Tag))) + "\n") false with
+                                    | Error e -> Console.ewriteln $"safrssl enc: {e}"; CliCommon.cliExitError
+                                    | Ok () -> CliCommon.cliExitOk
+                                else CliCommon.cliExitOk
+
+    let cmdEnc (args: string array) : int =
+        match parseEncArgs args with
+        | Error se -> emitCryptoStageErr se
+        | Ok cfg -> executeEnc cfg
