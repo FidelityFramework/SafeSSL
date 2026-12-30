@@ -758,7 +758,7 @@ jq -n \
         ],
         deferredCoverage: [
             "TLS-Anvil combinatorial RFC 8446 re-qualification tracked in Braidpoint/SafrSSL#82",
-            "Braidpoint/SafrSSL#79 tracks 1 remaining [M5-FOLLOWUP] entry (TLS13-EmptyRecords-TLS)"
+            "Braidpoint/SafrSSL#79 closed with 0 remaining [M5-FOLLOWUP] entries (all non-applicable cases classified with runner/RFC citations)"
         ]
     }' > build/m5-bogo-report.json
 

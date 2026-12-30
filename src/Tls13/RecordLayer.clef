@@ -207,6 +207,7 @@ module RecordLayer : gradeZero =
     let literal ivLength = 12
     let literal legacyVersionTls10 = 0x0301
     let literal legacyVersionTls12 = 0x0303
+    let emptyOctetArr : int array = Array.zeroCreate 0
     let literal maxSeqWord = 4294967295
     let literal MAX_INNER_SCRATCH = 16624
 
@@ -856,13 +857,15 @@ module RecordLayer : gradeZero =
         (ctPayload: ReadOnlyView<int>)
         (tag16: ReadOnlyView<int>)
         (innerLen: int) : Result<int, SymmetricError> =
-        if st.KeyLen <= 0 || st.KeyLen > st.KeyBuf.Length || innerLen <= 0 || innerLen > st.InnerBuf.Length then
+        if st.KeyLen <= 0 || st.KeyLen > st.KeyBuf.Length || innerLen < 0 || innerLen > st.InnerBuf.Length then
             Error (CryptoFailed InvalidPublicInput)
         else
             let keyRo = View.slice 0 (st.KeyLen - 1) (View.asReadOnly (View.ofArray st.KeyBuf))
             let nonceRo = View.asReadOnly (View.ofArray st.NonceBuf)
             let aadRo = View.asReadOnly (View.ofArray st.AadBuf)
-            let outInner = View.slice 0 (innerLen - 1) (View.ofArray st.InnerBuf)
+            let outInner =
+                if innerLen = 0 then View.ofArray emptyOctetArr
+                else View.slice 0 (innerLen - 1) (View.ofArray st.InnerBuf)
             Symmetric.openTlsDisjointInto opts (suiteWireCode st.Suite) keyRo nonceRo aadRo ctPayload tag16 outInner
 
     let encryptRecordBytesInto
@@ -1058,7 +1061,7 @@ module RecordLayer : gradeZero =
                         retireWithTerminalError st RecDecodeError
                         Octets.zeroize outPlaintext
                         Error RecDecodeError
-                    elif recLen < aeadTagLength + 1 then
+                    elif recLen < aeadTagLength then
                         retireWithTerminalError st RecDecodeError
                         Octets.zeroize outPlaintext
                         Error RecDecodeError
@@ -1079,7 +1082,9 @@ module RecordLayer : gradeZero =
                         let usedHi = st.SeqHi
                         let usedLo = st.SeqLo
                         buildRecordNonceInto st.IvBuf usedHi usedLo st.NonceBuf
-                        let ctRo = View.slice recordHeaderLength (recordHeaderLength + innerLen - 1) wireRecord
+                        let ctRo =
+                            if innerLen = 0 then View.asReadOnly (View.ofArray emptyOctetArr)
+                            else View.slice recordHeaderLength (recordHeaderLength + innerLen - 1) wireRecord
                         let tagRo = View.slice (recordHeaderLength + innerLen) (wireLen - 1) wireRecord
                         match openWithSuiteDisjoint st opts ctRo tagRo innerLen with
                         | Error (PolicyRejected pe) ->
@@ -1091,7 +1096,12 @@ module RecordLayer : gradeZero =
                             Octets.zeroize outPlaintext
                             Error RecBadRecordMac
                         | Ok warnCode ->
-                            if innerLen < 1 || innerLen > maxInnerPlaintextLength || innerLen > st.InnerBuf.Length then
+                            if innerLen = 0 then
+                                // RFC 8446 §5.4: decrypted TLSInnerPlaintext with no non-zero octet (0-byte inner plaintext).
+                                retireWithTerminalError st RecUnexpectedMessage
+                                Octets.zeroize outPlaintext
+                                Error RecUnexpectedMessage
+                            elif innerLen > maxInnerPlaintextLength || innerLen > st.InnerBuf.Length then
                                 retireWithTerminalError st RecRecordOverflow
                                 Octets.zeroize outPlaintext
                                 Error RecRecordOverflow
@@ -1233,7 +1243,7 @@ module RecordLayer : gradeZero =
             if outerType = 23 then
                 if ver <> legacyVersionTls12 then Some RecInvalidRecordVersion
                 elif payloadLen > maxCiphertextLength then Some RecRecordOverflow
-                elif payloadLen < aeadTagLength + 1 then Some RecDecodeError
+                elif payloadLen < aeadTagLength then Some RecDecodeError
                 else None
             elif outerType = 20 then
                 // RFC 8446 §5 middlebox-compatibility plaintext CCS (14 03 03 00 01 01).
