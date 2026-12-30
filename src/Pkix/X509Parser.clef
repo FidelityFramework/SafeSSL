@@ -173,35 +173,35 @@ module X509Parser : gradeZero =
     let mapAsn1Err (e: Asn1Error) : PkixError =
         PkixAsn1Error e
 
+    let rec isRangeAllZeroAt (arr: int array) (idx: int) (endOff: int) : bool =
+        if idx >= endOff then true
+        elif idx < 0 || idx >= arr.Length then false
+        elif arr.[idx] <> 0 then false
+        else isRangeAllZeroAt arr (idx + 1) endOff
+
     let isRangeAllZero (arr: int array) (startOff: int) (len: int) : bool =
         if startOff < 0 || len < 0 || startOff + len > arr.Length then false
-        else
-            let mutable allZ = true
-            let mutable i = 0
-            while i < len && allZ do
-                if arr.[startOff + i] <> 0 then allZ <- false
-                i <- i + 1
-            allZ
+        else isRangeAllZeroAt arr startOff (startOff + len)
+
+    let rec rangesEqualAt (arr: int array) (aIdx: int) (bIdx: int) (rem: int) : bool =
+        if rem <= 0 then true
+        elif aIdx < 0 || bIdx < 0 || aIdx >= arr.Length || bIdx >= arr.Length then false
+        elif arr.[aIdx] <> arr.[bIdx] then false
+        else rangesEqualAt arr (aIdx + 1) (bIdx + 1) (rem - 1)
 
     let rangesEqual (arr: int array) (aStart: int) (aLen: int) (bStart: int) (bLen: int) : bool =
         if aLen <> bLen || aLen < 0 || aStart < 0 || bStart < 0 || aStart + aLen > arr.Length || bStart + bLen > arr.Length then false
-        else
-            let mutable eq = true
-            let mutable i = 0
-            while i < aLen && eq do
-                if arr.[aStart + i] <> arr.[bStart + i] then eq <- false
-                i <- i + 1
-            eq
+        else rangesEqualAt arr aStart bStart aLen
+
+    let rec hasZeroByteAt (arr: int array) (idx: int) (endOff: int) : bool =
+        if idx >= endOff then false
+        elif idx < 0 || idx >= arr.Length then false
+        elif arr.[idx] = 0 then true
+        else hasZeroByteAt arr (idx + 1) endOff
 
     let hasZeroByte (arr: int array) (startOff: int) (len: int) : bool =
         if startOff < 0 || len < 0 || startOff + len > arr.Length then false
-        else
-            let mutable found = false
-            let mutable i = 0
-            while i < len && not found do
-                if arr.[startOff + i] = 0 then found <- true
-                i <- i + 1
-            found
+        else hasZeroByteAt arr startOff (startOff + len)
 
     let isAsciiAlpha (b: int) : bool =
         (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
@@ -212,55 +212,74 @@ module X509Parser : gradeZero =
     let isDnsLabelChar (b: int) : bool =
         isAsciiAlpha b || isAsciiDigit b || b = 45
 
+    let rec findBytePos (arr: int array) (startOff: int) (pos: int) (len: int) (target: int) : int =
+        if pos >= len || startOff + pos < 0 || startOff + pos >= arr.Length then len
+        elif arr.[startOff + pos] = target then pos
+        else findBytePos arr startOff (pos + 1) len target
+
+    let rec rangeHasByte (arr: int array) (startOff: int) (pos: int) (endPos: int) (target: int) : bool =
+        if pos >= endPos || startOff + pos < 0 || startOff + pos >= arr.Length then false
+        elif arr.[startOff + pos] = target then true
+        else rangeHasByte arr startOff (pos + 1) endPos target
+
+    let rec utf8CodePointCountAt (arr: int array) (idx: int) (endOff: int) (cnt: int) : int =
+        if idx >= endOff || idx < 0 || idx >= arr.Length then cnt
+        elif (arr.[idx] &&& 0xC0) <> 0x80 then utf8CodePointCountAt arr (idx + 1) endOff (cnt + 1)
+        else utf8CodePointCountAt arr (idx + 1) endOff cnt
+
     let utf8CodePointCount (arr: int array) (startOff: int) (len: int) : int =
         if startOff < 0 || len < 0 || startOff + len > arr.Length then 0
         else
             // Input is already validated as canonical UTF-8 by DerCodec.readUtf8String:
             // count non-continuation bytes ((b &&& 0xC0) <> 0x80).
-            let mutable cnt = 0
-            let mutable i = 0
-            while i < len do
-                if (arr.[startOff + i] &&& 0xC0) <> 0x80 then
-                    cnt <- cnt + 1
-                i <- i + 1
-            cnt
+            utf8CodePointCountAt arr startOff (startOff + len) 0
+
+    let rec checkDnsLabelChars (arr: int array) (startOff: int) (pos: int) (endPos: int) : bool =
+        if pos >= endPos then true
+        else
+            let idx = startOff + pos
+            if idx < 0 || idx >= arr.Length || not (isDnsLabelChar arr.[idx]) then false
+            else checkDnsLabelChars arr startOff (pos + 1) endPos
+
+    let rec checkDnsLabels (arr: int array) (startOff: int) (pos: int) (len: int) (isNameConstraint: bool) (allowWildcard: bool) (labelIdx: int) : bool =
+        if pos >= len then true
+        else
+            let dotPos = findBytePos arr startOff pos len 46
+            let labelLen = dotPos - pos
+            if labelLen < 1 || labelLen > 63 then false
+            else
+                let labelOk =
+                    if allowWildcard && not isNameConstraint && labelIdx = 0 && labelLen = 1
+                       && startOff + pos >= 0 && startOff + pos < arr.Length && arr.[startOff + pos] = 42 then
+                        // Leftmost wildcard label "*" allowed ONLY for SAN dNSName when followed by "." and at least one more label
+                        dotPos < len
+                    else
+                        let firstIdx = startOff + pos
+                        let lastIdx = startOff + dotPos - 1
+                        firstIdx >= 0 && firstIdx < arr.Length && lastIdx >= 0 && lastIdx < arr.Length
+                        && arr.[firstIdx] <> 45 && arr.[lastIdx] <> 45
+                        && checkDnsLabelChars arr startOff pos dotPos
+                if not labelOk then false
+                elif dotPos >= len then true
+                elif dotPos = len - 1 then false
+                else checkDnsLabels arr startOff (dotPos + 1) len isNameConstraint allowWildcard (labelIdx + 1)
 
     let isValidDnsName (arr: int array) (startOff: int) (len: int) (isNameConstraint: bool) (allowWildcard: bool) : bool =
         if startOff < 0 || len < 1 || len > 253 || startOff + len > arr.Length then false
         else
-            let mutable pos = 0
-            if isNameConstraint && arr.[startOff] = 46 then
-                pos <- 1
-            if pos >= len then false
-            else
-                let mutable ok = true
-                let mutable labelIdx = 0
-                while pos < len && ok do
-                    let labelStart = pos
-                    while pos < len && arr.[startOff + pos] <> 46 do
-                        pos <- pos + 1
-                    let labelLen = pos - labelStart
-                    if labelLen < 1 || labelLen > 63 then
-                        ok <- false
-                    elif allowWildcard && not isNameConstraint && labelIdx = 0 && labelLen = 1 && startOff + labelStart >= 0 && startOff + labelStart < arr.Length && arr.[startOff + labelStart] = 42 then
-                        // Leftmost wildcard label "*" allowed ONLY for SAN dNSName when followed by "." and at least one more label
-                        if pos >= len then ok <- false
-                    else
-                        if startOff + labelStart < 0 || startOff + labelStart + labelLen - 1 >= arr.Length || arr.[startOff + labelStart] = 45 || arr.[startOff + labelStart + labelLen - 1] = 45 then
-                            ok <- false
-                        let mutable k = 0
-                        while k < labelLen && ok do
-                            let idx = startOff + labelStart + k
-                            if idx < 0 || idx >= arr.Length || not (isDnsLabelChar arr.[idx]) then ok <- false
-                            k <- k + 1
-                    if ok && pos < len then
-                        if pos = len - 1 then ok <- false
-                        pos <- pos + 1
-                    labelIdx <- labelIdx + 1
-                ok
+            let pos0 = if isNameConstraint && arr.[startOff] = 46 then 1 else 0
+            if pos0 >= len then false
+            else checkDnsLabels arr startOff pos0 len isNameConstraint allowWildcard 0
 
     let isHexDigit (b: int) : bool =
         (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+
+    let rec checkHexDigitsAt (arr: int array) (startOff: int) (pos: int) (endPos: int) : bool =
+        if pos >= endPos then true
+        else
+            let idx = startOff + pos
+            if idx < 0 || idx >= arr.Length || not (isHexDigit arr.[idx]) then false
+            else checkHexDigitsAt arr startOff (pos + 1) endPos
 
     let isAtextChar (b: int) : bool =
         isAsciiAlpha b || isAsciiDigit b
@@ -268,43 +287,41 @@ module X509Parser : gradeZero =
         || b = 45 || b = 47 || b = 61 || b = 63 || b = 94 || b = 95 || b = 96
         || b = 123 || b = 124 || b = 125 || b = 126
 
+    let rec checkDotAtomAt (arr: int array) (startOff: int) (pos: int) (len: int) (prevDot: bool) : bool =
+        if pos >= len then true
+        else
+            let idx = startOff + pos
+            if idx < 0 || idx >= arr.Length then false
+            else
+                let b = arr.[idx]
+                if b = 46 then
+                    if prevDot then false
+                    else checkDotAtomAt arr startOff (pos + 1) len true
+                elif isAtextChar b then
+                    checkDotAtomAt arr startOff (pos + 1) len false
+                else false
+
     let isValidDotAtomLocal (arr: int array) (startOff: int) (len: int) : bool =
         if startOff < 0 || len < 1 || len > 64 || startOff + len > arr.Length then false
         elif arr.[startOff] = 46 || arr.[startOff + len - 1] = 46 then false
+        else checkDotAtomAt arr startOff 0 len false
+
+    let rec findSingleRfc822AtPos (arr: int array) (startOff: int) (pos: int) (len: int) (atPos: int) : int =
+        if pos >= len then atPos
+        elif startOff + pos < 0 || startOff + pos >= arr.Length then -2
         else
-            let mutable ok = true
-            let mutable prevDot = false
-            let mutable i = 0
-            while i < len && ok do
-                let idx = startOff + i
-                if idx < 0 || idx >= arr.Length then ok <- false
-                else
-                    let b = arr.[idx]
-                    if b = 46 then
-                        if prevDot then ok <- false
-                        else prevDot <- true
-                    elif isAtextChar b then
-                        prevDot <- false
-                    else
-                        ok <- false
-                i <- i + 1
-            ok
+            let b = arr.[startOff + pos]
+            if b <= 32 || b >= 127 then -2
+            elif b = 64 then
+                if atPos >= 0 then -2
+                else findSingleRfc822AtPos arr startOff (pos + 1) len pos
+            else findSingleRfc822AtPos arr startOff (pos + 1) len atPos
 
     let isValidRfc822Name (arr: int array) (startOff: int) (len: int) (isNameConstraint: bool) : bool =
         if startOff < 0 || len < 1 || len > 254 || startOff + len > arr.Length then false
         else
-            let mutable ok = true
-            let mutable atPos = -1
-            let mutable i = 0
-            while i < len && ok do
-                let b = arr.[startOff + i]
-                if b <= 32 || b >= 127 then
-                    ok <- false
-                elif b = 64 then
-                    if atPos >= 0 then ok <- false
-                    else atPos <- i
-                i <- i + 1
-            if not ok then false
+            let atPos = findSingleRfc822AtPos arr startOff 0 len (-1)
+            if atPos = -2 then false
             elif atPos >= 0 then
                 // Strict RFC 5322 dot-atom local part + strictly non-wildcard LDH domain after '@'
                 isValidDotAtomLocal arr startOff atPos
@@ -318,51 +335,81 @@ module X509Parser : gradeZero =
 
     // RFC 3986 §3.2.3 numeric port (*DIGIT with leading zeros allowed, e.g. :000443),
     // with SafrSSL strictness: >= 1 ASCII digit, numeric value in 0..65535, and in-loop overflow guard.
+    let rec checkPortDigitsAt (arr: int array) (startOff: int) (pos: int) (len: int) (acc: int) : bool =
+        if pos >= len then true
+        elif startOff + pos < 0 || startOff + pos >= arr.Length then false
+        else
+            let b = arr.[startOff + pos]
+            if not (isAsciiDigit b) then false
+            else
+                let nextV = acc * 10 + (b - 48)
+                if nextV > 65535 then false
+                else checkPortDigitsAt arr startOff (pos + 1) len nextV
+
     let isValidPortDigits (arr: int array) (startOff: int) (len: int) : bool =
         if startOff < 0 || len < 1 || startOff + len > arr.Length then false
+        else checkPortDigitsAt arr startOff 0 len 0
+
+    let rec parseIpv4OctetVal (arr: int array) (startOff: int) (pos: int) (endPos: int) (acc: int) : int =
+        if pos >= endPos then acc
         else
-            let mutable ok = true
-            let mutable v = 0
-            let mutable i = 0
-            while i < len && ok do
-                let b = arr.[startOff + i]
-                if not (isAsciiDigit b) then ok <- false
+            let idx = startOff + pos
+            if idx < 0 || idx >= arr.Length then -1
+            else
+                let b = arr.[idx]
+                if not (isAsciiDigit b) then -1
                 else
-                    v <- v * 10 + (b - 48)
-                    if v > 65535 then ok <- false
-                i <- i + 1
-            ok
+                    let nextV = acc * 10 + (b - 48)
+                    if nextV > 255 then -1
+                    else parseIpv4OctetVal arr startOff (pos + 1) endPos nextV
+
+    let rec checkIpv4Octets (arr: int array) (startOff: int) (pos: int) (len: int) (octets: int) : bool =
+        if pos >= len then octets = 4
+        elif octets >= 4 then false
+        elif startOff + pos < 0 || startOff + pos >= arr.Length then false
+        else
+            let dotPos = findBytePos arr startOff pos len 46
+            let segLen = dotPos - pos
+            if segLen < 1 || segLen > 3 then false
+            elif segLen > 1 && arr.[startOff + pos] = 48 then false
+            elif parseIpv4OctetVal arr startOff pos dotPos 0 < 0 then false
+            elif dotPos >= len then (octets + 1) = 4
+            elif dotPos = len - 1 then false
+            else checkIpv4Octets arr startOff (dotPos + 1) len (octets + 1)
 
     let isValidIpv4Quad (arr: int array) (startOff: int) (len: int) : bool =
         if startOff < 0 || len < 7 || len > 15 || startOff + len > arr.Length then false
+        else checkIpv4Octets arr startOff 0 len 0
+
+    let rec checkIpv6Groups (arr: int array) (startOff: int) (pos: int) (len: int) (hasDoubleColon: bool) (groups: int) : bool =
+        if pos < 0 then false
+        elif pos >= len then
+            if hasDoubleColon then groups <= 7 else groups = 8
         else
-            let mutable ok = true
-            let mutable pos = 0
-            let mutable octets = 0
-            while pos < len && ok && octets < 5 do
-                let segStart = pos
-                while pos < len && arr.[startOff + pos] <> 46 do
-                    pos <- pos + 1
-                let segLen = pos - segStart
-                if segLen < 1 || segLen > 3 then ok <- false
-                elif segLen > 1 && arr.[startOff + segStart] = 48 then ok <- false
-                else
-                    let mutable v = 0
-                    let mutable k = 0
-                    while k < segLen && ok do
-                        let idx = startOff + segStart + k
-                        if idx < 0 || idx >= arr.Length then ok <- false
-                        else
-                            let b = arr.[idx]
-                            if not (isAsciiDigit b) then ok <- false
-                            else v <- v * 10 + (b - 48)
-                        k <- k + 1
-                    if v > 255 then ok <- false
-                octets <- octets + 1
-                if ok && pos < len then
-                    if pos = len - 1 then ok <- false
-                    pos <- pos + 1
-            ok && octets = 4
+            let colonPos = findBytePos arr startOff pos len 58
+            let segLen = colonPos - pos
+            if segLen = 0 then false
+            else
+                let hasDot = rangeHasByte arr startOff pos colonPos 46
+                let nextGroups =
+                    if hasDot then
+                        // Embedded IPv4 MUST be the final component of the IPv6 address and counts as 2 16-bit groups
+                        if colonPos < len || not (isValidIpv4Quad arr (startOff + pos) segLen) then -1
+                        else groups + 2
+                    elif segLen > 4 || not (checkHexDigitsAt arr startOff pos colonPos) then -1
+                    else groups + 1
+                if nextGroups < 0 then false
+                elif colonPos >= len then
+                    if hasDoubleColon then nextGroups <= 7 else nextGroups = 8
+                elif colonPos + 1 < len && startOff + colonPos + 1 >= 0 && startOff + colonPos + 1 < arr.Length && arr.[startOff + colonPos + 1] = 58 then
+                    if hasDoubleColon then false
+                    else
+                        let afterDc = colonPos + 2
+                        // Reject triple colon ":::"
+                        if afterDc < len && startOff + afterDc >= 0 && startOff + afterDc < arr.Length && arr.[startOff + afterDc] = 58 then false
+                        else checkIpv6Groups arr startOff afterDc len true nextGroups
+                elif colonPos + 1 >= len then false
+                else checkIpv6Groups arr startOff (colonPos + 1) len hasDoubleColon nextGroups
 
     let isValidIpv6Literal (arr: int array) (startOff: int) (len: int) : bool =
         // Strict RFC 3986 §3.2.2 IPv6address grammar:
@@ -372,53 +419,10 @@ module X509Parser : gradeZero =
         if startOff < 0 || len < 2 || len > 45 || startOff + len > arr.Length then false
         elif arr.[startOff] = 58 && (len < 2 || arr.[startOff + 1] <> 58) then false
         elif arr.[startOff + len - 1] = 58 && (len < 2 || arr.[startOff + len - 2] <> 58) then false
+        elif arr.[startOff] = 58 && arr.[startOff + 1] = 58 then
+            checkIpv6Groups arr startOff 2 len true 0
         else
-            let mutable ok = true
-            let mutable hasDoubleColon = false
-            let mutable groups = 0
-            let mutable pos = 0
-            if arr.[startOff] = 58 && arr.[startOff + 1] = 58 then
-                hasDoubleColon <- true
-                pos <- 2
-            while pos >= 0 && pos < len && ok do
-                let segStart = pos
-                let mutable hasDot = false
-                while pos >= 0 && pos < len && arr.[startOff + pos] <> 58 do
-                    if arr.[startOff + pos] = 46 then hasDot <- true
-                    pos <- pos + 1
-                let segLen = pos - segStart
-                if segLen = 0 then
-                    ok <- false
-                elif hasDot then
-                    // Embedded IPv4 MUST be the final component of the IPv6 address and counts as 2 16-bit groups
-                    if pos < len || not (isValidIpv4Quad arr (startOff + segStart) segLen) then
-                        ok <- false
-                    else
-                        groups <- groups + 2
-                else
-                    if segLen > 4 then ok <- false
-                    else
-                        let mutable k = 0
-                        while k < segLen && ok do
-                            let idx = startOff + segStart + k
-                            if idx < 0 || idx >= arr.Length || not (isHexDigit arr.[idx]) then ok <- false
-                            k <- k + 1
-                        if ok then groups <- groups + 1
-                if ok && pos < len then
-                    // We are at ':'
-                    if pos + 1 < len && arr.[startOff + pos + 1] = 58 then
-                        if hasDoubleColon then ok <- false
-                        else
-                            hasDoubleColon <- true
-                            pos <- pos + 2
-                            // Reject triple colon ":::"
-                            if pos < len && arr.[startOff + pos] = 58 then ok <- false
-                    else
-                        pos <- pos + 1
-                        if pos >= len then ok <- false
-            if not ok then false
-            elif hasDoubleColon then groups <= 7
-            else groups = 8
+            checkIpv6Groups arr startOff 0 len false 0
 
     let isValidUserinfoChar (b: int) : bool =
         // RFC 3986 §3.2.1 userinfo = *( unreserved / pct-encoded / sub-delims / ":" )
@@ -428,61 +432,60 @@ module X509Parser : gradeZero =
         || b = 33 || b = 36 || b = 38 || b = 39 || b = 40 || b = 41 || b = 42 || b = 43 || b = 44 || b = 59 || b = 61
         || b = 58 || b = 37
 
+    let rec findSingleUriAtPos (arr: int array) (startOff: int) (pos: int) (len: int) (atPos: int) : int =
+        if pos >= len then atPos
+        elif startOff + pos < 0 || startOff + pos >= arr.Length then -2
+        elif arr.[startOff + pos] = 64 then
+            if atPos >= 0 then -2
+            else findSingleUriAtPos arr startOff (pos + 1) len pos
+        else findSingleUriAtPos arr startOff (pos + 1) len atPos
+
+    let rec checkUserinfoAt (arr: int array) (startOff: int) (pos: int) (endPos: int) : bool =
+        if pos >= endPos then true
+        elif startOff + pos < 0 || startOff + pos >= arr.Length then false
+        elif not (isValidUserinfoChar arr.[startOff + pos]) then false
+        else checkUserinfoAt arr startOff (pos + 1) endPos
+
+    let rec findRegNameColonPos (arr: int array) (startOff: int) (pos: int) (len: int) (colonPos: int) : int =
+        if pos >= len || startOff + pos < 0 || startOff + pos >= arr.Length then colonPos
+        else
+            let b = arr.[startOff + pos]
+            if b = 91 || b = 93 then -2
+            elif b = 58 then
+                if colonPos >= 0 then -2
+                else findRegNameColonPos arr startOff (pos + 1) len pos
+            else findRegNameColonPos arr startOff (pos + 1) len colonPos
+
     let isValidUriAuthority (arr: int array) (startOff: int) (len: int) : bool =
         if startOff < 0 || len <= 0 || startOff + len > arr.Length then false
         else
-            let mutable atPos = -1
-            let mutable ok = true
-            let mutable i = 0
-            while i < len && ok do
-                if arr.[startOff + i] = 64 then
-                    if atPos >= 0 then ok <- false
-                    else atPos <- i
-                i <- i + 1
-            if not ok then false
+            let atPos = findSingleUriAtPos arr startOff 0 len (-1)
+            if atPos = -2 then false
+            elif atPos >= 0 && not (checkUserinfoAt arr startOff 0 atPos) then false
             else
-                if atPos >= 0 then
-                    let mutable ui = 0
-                    while ui < atPos && ui < len && ok do
-                        if not (isValidUserinfoChar arr.[startOff + ui]) then ok <- false
-                        ui <- ui + 1
-                if not ok then false
+                let hostStart = if atPos >= 0 then atPos + 1 else 0
+                let remLen = len - hostStart
+                if hostStart < 0 || remLen <= 0 || hostStart >= len then false
+                elif arr.[startOff + hostStart] = 91 then
+                    // IP-literal: '[' IPv6address ']' [':' port]
+                    let closePos = findBytePos arr startOff (hostStart + 1) len 93
+                    if closePos >= len then false
+                    elif not (isValidIpv6Literal arr (startOff + hostStart + 1) (closePos - hostStart - 1)) then false
+                    elif closePos = len - 1 then true
+                    elif closePos >= 0 && closePos + 1 < len && startOff + closePos + 1 >= 0 && startOff + closePos + 1 < arr.Length && arr.[startOff + closePos + 1] = 58 then
+                        isValidPortDigits arr (startOff + closePos + 2) (len - closePos - 2)
+                    else false
                 else
-                    let hostStart = if atPos >= 0 then atPos + 1 else 0
-                    let remLen = len - hostStart
-                    if hostStart < 0 || remLen <= 0 || hostStart >= len then false
-                    elif arr.[startOff + hostStart] = 91 then
-                        // IP-literal: '[' IPv6address ']' [':' port]
-                        let mutable closePos = -1
-                        let mutable j = hostStart + 1
-                        while j >= 0 && j < len && startOff + j < arr.Length && closePos < 0 do
-                            if arr.[startOff + j] = 93 then closePos <- j
-                            j <- j + 1
-                        if closePos < 0 || closePos >= len then false
-                        elif not (isValidIpv6Literal arr (startOff + hostStart + 1) (closePos - hostStart - 1)) then false
-                        elif closePos = len - 1 then true
-                        elif closePos >= 0 && closePos + 1 < len && startOff + closePos + 1 < arr.Length && arr.[startOff + closePos + 1] = 58 then
-                            isValidPortDigits arr (startOff + closePos + 2) (len - closePos - 2)
-                        else false
+                    // reg-name (strict non-wildcard LDH host) [':' port], no '[' or ']'
+                    let colonPos = findRegNameColonPos arr startOff hostStart len (-1)
+                    if colonPos = -2 then false
+                    elif colonPos < 0 then
+                        isValidDnsName arr (startOff + hostStart) remLen false false
                     else
-                        // reg-name (strict non-wildcard LDH host) [':' port], no '[' or ']'
-                        let mutable colonPos = -1
-                        let mutable j = hostStart
-                        while j >= 0 && j < len && startOff + j < arr.Length && ok do
-                            let b = arr.[startOff + j]
-                            if b = 91 || b = 93 then ok <- false
-                            elif b = 58 then
-                                if colonPos >= 0 then ok <- false
-                                else colonPos <- j
-                            j <- j + 1
-                        if not ok then false
-                        elif colonPos < 0 then
-                            isValidDnsName arr (startOff + hostStart) remLen false false
-                        else
-                            let hostLen = colonPos - hostStart
-                            hostLen > 0
-                            && isValidDnsName arr (startOff + hostStart) hostLen false false
-                            && isValidPortDigits arr (startOff + colonPos + 1) (len - colonPos - 1)
+                        let hostLen = colonPos - hostStart
+                        hostLen > 0
+                        && isValidDnsName arr (startOff + hostStart) hostLen false false
+                        && isValidPortDigits arr (startOff + colonPos + 1) (len - colonPos - 1)
 
     let isUriAllowedChar (b: int) : bool =
         isAsciiAlpha b || isAsciiDigit b
@@ -491,68 +494,66 @@ module X509Parser : gradeZero =
         || b = 33 || b = 36 || b = 38 || b = 39 || b = 40 || b = 41 || b = 42 || b = 43 || b = 44 || b = 59 || b = 61 // sub-delims
         || b = 37 // %
 
+    let rec checkUriCharsAt (arr: int array) (startOff: int) (pos: int) (len: int) (hashCount: int) : bool =
+        if pos >= len then true
+        elif startOff + pos < 0 || startOff + pos >= arr.Length then false
+        else
+            let b = arr.[startOff + pos]
+            if not (isUriAllowedChar b) then false
+            elif b = 35 then
+                if hashCount >= 1 then false
+                else checkUriCharsAt arr startOff (pos + 1) len (hashCount + 1)
+            elif b = 37 then
+                // Percent-encoding MUST be followed by exactly 2 ASCII hex digits
+                if pos + 2 >= len || startOff + pos + 1 < 0 || startOff + pos + 2 >= arr.Length || not (isHexDigit arr.[startOff + pos + 1]) || not (isHexDigit arr.[startOff + pos + 2]) then false
+                else checkUriCharsAt arr startOff (pos + 1) len hashCount
+            else checkUriCharsAt arr startOff (pos + 1) len hashCount
+
+    let rec findUriSchemeColon (arr: int array) (startOff: int) (pos: int) (len: int) : int =
+        if pos >= len || startOff + pos < 0 || startOff + pos >= arr.Length then -1
+        else
+            let c = arr.[startOff + pos]
+            if c = 58 then pos
+            elif not (isAsciiAlpha c || isAsciiDigit c || c = 43 || c = 45 || c = 46) then -1
+            else findUriSchemeColon arr startOff (pos + 1) len
+
+    let rec findUriAuthEnd (arr: int array) (startOff: int) (pos: int) (len: int) : int =
+        if pos >= len || startOff + pos < 0 || startOff + pos >= arr.Length then pos
+        else
+            let b = arr.[startOff + pos]
+            if b = 47 || b = 63 || b = 35 then pos
+            else findUriAuthEnd arr startOff (pos + 1) len
+
+    let rec hasBracketInRange (arr: int array) (startOff: int) (pos: int) (len: int) : bool =
+        if pos >= len || startOff + pos < 0 || startOff + pos >= arr.Length then false
+        else
+            let b = arr.[startOff + pos]
+            if b = 91 || b = 93 then true
+            else hasBracketInRange arr startOff (pos + 1) len
+
     let isValidUri (arr: int array) (startOff: int) (len: int) (isNameConstraint: bool) : bool =
         if startOff < 0 || len < 1 || len > 1024 || startOff + len > arr.Length then false
+        elif not (checkUriCharsAt arr startOff 0 len 0) then false
+        elif isNameConstraint then
+            // RFC 5280 §4.2.1.10: uniformResourceIdentifier NameConstraint is host or ".domain" (no scheme, no wildcard)
+            isValidDnsName arr startOff len true false
+        elif not (isAsciiAlpha arr.[startOff]) then false
         else
-            let mutable ok = true
-            let mutable hashCount = 0
-            let mutable i = 0
-            while i < len && ok do
-                let b = arr.[startOff + i]
-                if not (isUriAllowedChar b) then
-                    ok <- false
-                elif b = 35 then
-                    hashCount <- hashCount + 1
-                    if hashCount > 1 then ok <- false
-                elif b = 37 then
-                    // Percent-encoding MUST be followed by exactly 2 ASCII hex digits
-                    if i + 2 >= len || not (isHexDigit arr.[startOff + i + 1]) || not (isHexDigit arr.[startOff + i + 2]) then
-                        ok <- false
-                i <- i + 1
-            if not ok then false
-            elif isNameConstraint then
-                // RFC 5280 §4.2.1.10: uniformResourceIdentifier NameConstraint is host or ".domain" (no scheme, no wildcard)
-                isValidDnsName arr startOff len true false
+            // RFC 3986 scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"
+            let colonPos = findUriSchemeColon arr startOff 1 len
+            if colonPos <= 0 || colonPos >= len - 1 then false
             else
-                // RFC 3986 scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"
-                if not (isAsciiAlpha arr.[startOff]) then false
+                let afterScheme = colonPos + 1
+                if afterScheme + 1 < len && arr.[startOff + afterScheme] = 47 && arr.[startOff + afterScheme + 1] = 47 then
+                    // Authority starts at afterScheme + 2, ends at '/', '?', '#', or len
+                    let authStart = afterScheme + 2
+                    let authEnd = findUriAuthEnd arr startOff authStart len
+                    // Forbid stray '[' or ']' in path/query/fragment after authority
+                    not (hasBracketInRange arr startOff authEnd len)
+                    && isValidUriAuthority arr (startOff + authStart) (authEnd - authStart)
                 else
-                    let mutable colonPos = -1
-                    let mutable j = 1
-                    while j < len && colonPos < 0 && ok do
-                        let c = arr.[startOff + j]
-                        if c = 58 then
-                            colonPos <- j
-                        elif not (isAsciiAlpha c || isAsciiDigit c || c = 43 || c = 45 || c = 46) then
-                            ok <- false
-                        j <- j + 1
-                    if not ok || colonPos <= 0 || colonPos >= len - 1 then false
-                    else
-                        let afterScheme = colonPos + 1
-                        if afterScheme + 1 < len && arr.[startOff + afterScheme] = 47 && arr.[startOff + afterScheme + 1] = 47 then
-                            // Authority starts at afterScheme + 2, ends at '/', '?', '#', or len
-                            let authStart = afterScheme + 2
-                            let mutable authEnd = authStart
-                            while authEnd >= 0 && authEnd < len && startOff + authEnd < arr.Length
-                                  && arr.[startOff + authEnd] <> 47
-                                  && arr.[startOff + authEnd] <> 63
-                                  && arr.[startOff + authEnd] <> 35 do
-                                authEnd <- authEnd + 1
-                            // Forbid stray '[' or ']' in path/query/fragment after authority
-                            let mutable k = authEnd
-                            while k >= 0 && k < len && startOff + k < arr.Length && ok do
-                                let b = arr.[startOff + k]
-                                if b = 91 || b = 93 then ok <- false
-                                k <- k + 1
-                            ok && isValidUriAuthority arr (startOff + authStart) (authEnd - authStart)
-                        else
-                            // Non-authority URI (e.g., urn:...): forbid stray '[' or ']'
-                            let mutable k = afterScheme
-                            while k >= 0 && k < len && ok do
-                                let b = arr.[startOff + k]
-                                if b = 91 || b = 93 then ok <- false
-                                k <- k + 1
-                            ok
+                    // Non-authority URI (e.g., urn:...): forbid stray '[' or ']'
+                    not (hasBracketInRange arr startOff afterScheme len)
 
     let expectEndOk (dec: FlatDecoder) : bool =
         match Asn1.expectEnd dec with
