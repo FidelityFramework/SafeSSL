@@ -295,6 +295,77 @@ verify_pass_a2() {
     return 0
 }
 
+verify_case_attacker_log() {
+    local tr_file="$1"
+    local atk_log_file="$2"
+    local req_pat="$3"
+    local cases_tsv
+    cases_tsv="$(mktemp "$WORK/cases.XXXXXX")"
+    jq -r '.TestCases[] | "\(.SrcPort) -> \(.DstPort)\t\(.StartTimestamp[0:19])\t\(.EndTimestamp[0:19])"' "$tr_file" > "$cases_tsv"
+    if [[ ! -s "$cases_tsv" ]]; then
+        rm -f "$cases_tsv"
+        echo "FAIL: no TestCases in $tr_file" >&2
+        return 1
+    fi
+    local res
+    res="$(awk -F'\t' -v pat="$req_pat" '
+        function norm_ts(t,    parts, d, tm) {
+            if (split(t, parts, "_") != 2) return ""
+            if (split(parts[1], d, "-") != 3) return ""
+            return d[3] "-" d[1] "-" d[2] "T" parts[2]
+        }
+        function flush_block(    i) {
+            if (b_port == "" || b_ts == "") return
+            for (i = 1; i <= n_cases; i++) {
+                if (c_port[i] == b_port && b_ts >= c_start[i] && b_ts <= c_end[i]) {
+                    c_seen[i]++
+                    if (index(b_buf, pat) > 0) c_hit[i]++
+                }
+            }
+        }
+        NR == FNR {
+            n_cases++
+            c_port[n_cases] = $1
+            c_start[n_cases] = $2
+            c_end[n_cases] = $3
+            c_seen[n_cases] = 0
+            c_hit[n_cases] = 0
+            next
+        }
+        /Connection established from ports / {
+            flush_block()
+            b_ts = norm_ts(substr($0, 1, 19))
+            if (match($0, /Connection established from ports [0-9]+ -> [0-9]+/)) {
+                b_port = substr($0, RSTART, RLENGTH)
+                sub(/^Connection established from ports /, "", b_port)
+            } else {
+                b_port = ""
+            }
+            b_buf = $0 "\n"
+            next
+        }
+        b_port != "" { b_buf = b_buf $0 "\n" }
+        END {
+            flush_block()
+            bad = 0
+            for (i = 1; i <= n_cases; i++) {
+                if (c_seen[i] != 1 || c_hit[i] < 1) {
+                    bad++
+                    printf "MISS case=%d port=%s window=[%s,%s] seen=%d hit=%d\n", i, c_port[i], c_start[i], c_end[i], c_seen[i], c_hit[i]
+                }
+            }
+            printf "BAD=%d TOTAL=%d\n", bad, n_cases
+        }
+    ' "$cases_tsv" "$atk_log_file")"
+    rm -f "$cases_tsv"
+    if ! printf '%s\n' "$res" | grep -q '^BAD=0 TOTAL='; then
+        echo "FAIL: per-case tlsattacker log correlation failed for '$req_pat' in $tr_file" >&2
+        printf '%s\n' "$res" | head -n 10 >&2
+        return 1
+    fi
+    return 0
+}
+
 verify_anvil_suite() {
     local out_dir="$1"
     local cat_key="$2"
@@ -474,6 +545,17 @@ verify_anvil_suite() {
                 return 1
             fi
         done < <(jq -r '(.attackerLogContains // [])[]' <<< "$ev_json")
+        while IFS= read -r atk_pat; do
+            [[ -n "$atk_pat" ]] || continue
+            if [[ -z "$atk_log_file" || ! -f "$atk_log_file" ]]; then
+                echo "FAIL: $cat_key excluded $excl_key missing tlsattacker log for per-case check" >&2
+                return 1
+            fi
+            if ! verify_case_attacker_log "$tr_file" "$atk_log_file" "$atk_pat"; then
+                echo "FAIL: $cat_key excluded $excl_key per-case tlsattacker log check failed for '$atk_pat'" >&2
+                return 1
+            fi
+        done < <(jq -r '(.caseAttackerLogContains // [])[]' <<< "$ev_json")
         scan_abs="$(jq -r '.scannerAbsent // empty' <<< "$ev_json")"
         if [[ -n "$scan_abs" ]]; then
             if [[ -z "$a1_scanner" || ! -f "$a1_scanner" ]]; then
@@ -889,6 +971,7 @@ echo "  [PASS] TlsAnvilConfig.java PQ overlay compiled inside pinned container"
 cp -a "$WORK/out_a1/cache" "$WORK/out_srv/cache"
 cp -a "$WORK/out_a1/cache" "$WORK/out_both/cache"
 
+PRE_B1_LINES="$(wc -l < "$WORK/s_server_main.log")"
 set +e
 timeout 600 podman run --rm --network host --userns=keep-id \
     --entrypoint java \
@@ -905,60 +988,23 @@ RC_B1=$?
 set -e
 check_eq "Pass B1 (server.tls13) exit code" "$RC_B1" "0"
 
-# Isolated per-test B4 confirmations (reuse cache so logs bind 1:1 to each upstream exclusion)
-mkdir -p "$WORK/out_ag" "$WORK/out_ecdh"
-cp -a "$WORK/out_a1/cache" "$WORK/out_ag/cache"
-cp -a "$WORK/out_a1/cache" "$WORK/out_ecdh/cache"
-PRE_AG_LINES="$(wc -l < "$WORK/s_server_main.log")"
-set +e
-timeout 120 podman run --rm --network host --userns=keep-id \
-    --entrypoint java \
-    -v "$WORK/patch-classes:/work/patch-classes:ro" \
-    -v "$WORK/out_ag:/output" \
-    "$IMAGE" \
-    -cp "/work/patch-classes:/apps/TLS-Anvil.jar:/apps/lib/*" \
-    de.rub.nds.tlstest.suite.Main \
-    -disableTcpDump -strength 1 -parallelHandshakes 1 -parallelTests 1 \
-    -connectionTimeout 800 -outputFolder /output \
-    -testPackage de.rub.nds.tlstest.suite.tests.server.tls13.rfc8446 \
-    -tags serverOnlyOffersOneKeyshareAllGroupsAtOnce \
-    server -connect "127.0.0.1:$SRV_PORT" -server_name 127.0.0.1 > "$WORK/anvil_ag.log" 2>&1
-RC_AG=$?
-set -e
-check_eq "Isolated B4 serverOnlyOffersOneKeyshareAllGroupsAtOnce exit code" "$RC_AG" "0"
-tail -n +$((PRE_AG_LINES + 1)) "$WORK/s_server_main.log" > "$EVIDENCE_DIR/serverOnlyOffersOneKeyshareAllGroupsAtOnce.s_server.log"
-
-set +e
-timeout 120 podman run --rm --network host --userns=keep-id \
-    --entrypoint java \
-    -v "$WORK/patch-classes:/work/patch-classes:ro" \
-    -v "$WORK/out_ecdh:/output" \
-    "$IMAGE" \
-    -cp "/work/patch-classes:/apps/TLS-Anvil.jar:/apps/lib/*" \
-    de.rub.nds.tlstest.suite.Main \
-    -disableTcpDump -strength 1 -parallelHandshakes 1 -parallelTests 1 \
-    -connectionTimeout 800 -outputFolder /output \
-    -testPackage de.rub.nds.tlstest.suite.tests.server.tls13.statemachine \
-    -tags sendLegacyFlowECDHClientKeyExchange \
-    server -connect "127.0.0.1:$SRV_PORT" -server_name 127.0.0.1 > "$WORK/anvil_ecdh.log" 2>&1
-RC_ECDH=$?
-set -e
-check_eq "Isolated B4 sendLegacyFlowECDHClientKeyExchange exit code" "$RC_ECDH" "0"
-ECDH_ATK_LOG="$(ls -1 "$WORK"/out_ecdh/logs/*_tlsattacker.log 2>/dev/null | head -n 1 || true)"
-if [[ -z "$ECDH_ATK_LOG" || ! -f "$ECDH_ATK_LOG" ]]; then
-    echo "FAIL: isolated sendLegacyFlowECDHClientKeyExchange did not emit tlsattacker.log" >&2
+# Bind Pass B1 s_server and tlsattacker logs (TLS-Anvil v1.7.1 -tags matches JUnit @Tag, not method names)
+tail -n +$((PRE_B1_LINES + 1)) "$WORK/s_server_main.log" > "$EVIDENCE_DIR/serverTls13.s_server.log"
+B1_ATK_LOG="$(ls -1 "$WORK"/out_srv/logs/*_tlsattacker.log 2>/dev/null | head -n 1 || true)"
+if [[ -z "$B1_ATK_LOG" || ! -f "$B1_ATK_LOG" ]]; then
+    echo "FAIL: Pass B1 (server.tls13) did not emit tlsattacker.log" >&2
     exit 1
 fi
-cp "$ECDH_ATK_LOG" "$EVIDENCE_DIR/sendLegacyFlowECDHClientKeyExchange.tlsattacker.log"
-DED_SRV_LOG="$EVIDENCE_DIR/serverOnlyOffersOneKeyshareAllGroupsAtOnce.s_server.log"
-DED_ATK_LOG="$EVIDENCE_DIR/sendLegacyFlowECDHClientKeyExchange.tlsattacker.log"
+cp "$B1_ATK_LOG" "$EVIDENCE_DIR/serverTls13.tlsattacker.log"
+DED_SRV_LOG="$EVIDENCE_DIR/serverTls13.s_server.log"
+DED_ATK_LOG="$EVIDENCE_DIR/serverTls13.tlsattacker.log"
 
 verify_anvil_suite "$WORK/out_srv" "serverTls13" "$DED_SRV_LOG" "$WORK/a1_scanner_stripped.txt" "$EVIDENCE_DIR" "$DED_ATK_LOG"
 cp "$WORK/out_srv/report.json" "$EVIDENCE_DIR/out_srv.report.json"
 for f in "$WORK"/out_srv/results/*/_testRun.json; do
     jq -r '"\(.TestClass).\(.TestMethod)\t\(.Result)\t\(.CaseCount)"' "$f"
 done | LC_ALL=C sort > "$EVIDENCE_DIR/out_srv.test_index.tsv"
-echo "  [PASS] Pass B1 (server.tls13): 56 STRICTLY_SUCCEEDED, 35 DISABLED, 5 catalogued exclusions (causes verified)"
+echo "  [PASS] Pass B1 (server.tls13): 57 STRICTLY_SUCCEEDED, 35 DISABLED, 4 catalogued exclusions (causes verified)"
 
 set +e
 timeout 600 podman run --rm --network host --userns=keep-id \
@@ -984,7 +1030,7 @@ echo "  [PASS] Pass B2 (both.tls13): 26 STRICTLY_SUCCEEDED, 2 policy exclusions 
 
 stop_pid SPID
 
-echo "=== 7. Discriminating Fault-Injection Mutants (7 pre-sign + 1 post-sign) ==="
+echo "=== 7. Discriminating Fault-Injection Mutants (8 pre-sign + 1 post-sign) ==="
 MUT_PASS=0
 
 # M1: unexpected failure in both.tls13
@@ -1083,6 +1129,27 @@ cp "$WORK/s_client_a2.log" "$WORK/s_client_a2_m8.log"
 sed -i 's/\[code=102\]/[code=104]/g' "$WORK/s_client_a2_m8.log"
 expect_mut_fail "M8_PASSA2_WRONG_PKIX_CODE" verify_pass_a2 "$WORK/out_a2" "$WORK/s_client_a2_m8.log"
 
+# M9: single correlated KeyShare case alert tampered (DECODE_ERROR -> HANDSHAKE_FAILURE) while keeping all other cases and unrelated logs intact
+M9_TR="$(grep -rl '"TestMethod"[[:space:]]*:[[:space:]]*"serverOnlyOffersOneKeyshareAllGroupsAtOnce"' "$WORK/out_srv/results" | head -n 1)"
+M9_PORT="$(jq -r '.TestCases[0] | "\(.SrcPort) -> \(.DstPort)"' "$M9_TR")"
+M9_START="$(jq -r '.TestCases[0].StartTimestamp[0:19]' "$M9_TR")"
+M9_END="$(jq -r '.TestCases[0].EndTimestamp[0:19]' "$M9_TR")"
+awk -v port="$M9_PORT" -v ts_start="$M9_START" -v ts_end="$M9_END" '
+    function norm_ts(t,    parts, d) {
+        if (split(t, parts, "_") != 2) return ""
+        if (split(parts[1], d, "-") != 3) return ""
+        return d[3] "-" d[1] "-" d[2] "T" parts[2]
+    }
+    /Connection established from ports / {
+        b_ts = norm_ts(substr($0, 1, 19))
+        in_tgt = (b_ts >= ts_start && b_ts <= ts_end && index($0, "Connection established from ports " port) > 0)
+    }
+    in_tgt && !done && sub(/Alert\(FATAL,DECODE_ERROR\)/, "Alert(FATAL,HANDSHAKE_FAILURE)") { done = 1 }
+    { print }
+    END { if (!done) exit 2 }
+' "$DED_ATK_LOG" > "$WORK/atk_m9.log"
+expect_mut_fail "M9_B1_PER_CASE_WRONG_ALERT" verify_anvil_suite "$WORK/out_srv" "serverTls13" "$DED_SRV_LOG" "$WORK/a1_scanner_stripped.txt" "" "$WORK/atk_m9.log"
+
 # Unconditionally restore TlsCmds.clef and rebuild byte-identical SafrSSL.Cli; clear RESTORE_NEEDED only after both match
 cp "$TLS_CMDS_BAK" "$TLS_CMDS_FILE"
 TLS_CMDS_AFTER="$(sha256sum "$TLS_CMDS_FILE" | awk '{print $1}')"
@@ -1146,15 +1213,14 @@ jq -n \
         },
         passB1_serverTls13: $srv,
         passB2_bothTls13: $both,
-        mutantsBeforeSign: { passed: $mut_pass, expected: 7 },
+        mutantsBeforeSign: { passed: $mut_pass, expected: 8 },
         deferredCoverage: [
-            "Optional/Tier Amber TLS-Anvil profiles (--allow-aes128 with SAFRSSL_WARN_GROVER_128_MARGIN, -num_tickets 1, -Verify 1) and upstream TLS-Anvil PQ client/key-share follow-ups tracked in Braidpoint/SafrSSL#80 (milestone 172)",
-            "RecordLayer.ignoresInitialRecordVersion (0x0300/0x0302/0x0304/0x0305) tracked in Braidpoint/SafrSSL#79 (LooseInitialRecordVersion-TLS13)",
-            "Upstream TLS-Anvil v1.7.1 PQ gaps: KeyShare.serverOnlyOffersOneKeyshare, KeyShare.serverOnlyOffersOneKeyshareAllGroupsAtOnce, StateMachine.sendLegacyFlowECDHClientKeyExchange, and client-mode classical-only X509CertificateChainProvider (Pass A2 verifies ClientScanner PQ-only advertised sets and refusals)"
+            "Optional/Tier Amber profiles qualified separately in tests/run-m5-tls-anvil-profiles-gate.sh (build/m5-tls-anvil-profiles-report.json, Braidpoint/SafrSSL#80)",
+            "Upstream TLS-Anvil v1.7.1 (https://github.com/tls-attacker/TLS-Anvil/releases/tag/v1.7.1, PQC tracking https://github.com/tls-attacker/TLS-Attacker/issues/245): KeyShare.serverOnlyOffersOneKeyshare (NamedGroupDerivation), KeyShare.serverOnlyOffersOneKeyshareAllGroupsAtOnce (FeatureExtractionResult.getTls13Groups), StateMachine.sendLegacyFlowECDHClientKeyExchange (ECDHClientKeyExchangePreparator), and client-mode classical-only X509CertificateChainProvider (Pass A2 verifies ClientScanner PQ-only advertised sets and refusals)"
         ]
     }' > "$REPORT_JSON"
 
-jq -e '.passB1_serverTls13.strictlySucceeded == 56 and .passB1_serverTls13.disabled == 35 and .passB2_bothTls13.strictlySucceeded == 26 and .passB2_bothTls13.score.Crypto == 100.0 and .passB2_bothTls13.score.Alert == 100.0 and .passB2_bothTls13.score.RecordLayer == 100.0 and .passB2_bothTls13.score.Security == 100.0 and .mutantsBeforeSign.passed == 7' "$REPORT_JSON" >/dev/null
+jq -e '.passB1_serverTls13.strictlySucceeded == 57 and .passB1_serverTls13.disabled == 35 and .passB1_serverTls13.partiallyFailed == 0 and .passB2_bothTls13.strictlySucceeded == 26 and .passB2_bothTls13.score.Crypto == 100.0 and .passB2_bothTls13.score.Alert == 100.0 and .passB2_bothTls13.score.RecordLayer == 100.0 and .passB2_bothTls13.score.Security == 100.0 and .mutantsBeforeSign.passed == 8' "$REPORT_JSON" >/dev/null
 
 openssl genpkey -algorithm ML-DSA-87 -out "$WORK/rep_mldsa87.key" >/dev/null 2>&1
 openssl pkey -in "$WORK/rep_mldsa87.key" -pubout -out "$REPORT_PUB" >/dev/null 2>&1
@@ -1177,4 +1243,4 @@ fi
 MUT_PASS=$((MUT_PASS + 1))
 echo "  [PASS] mutant M6_REPORT_SIG_TAMPER killed (exit=1): $(grep -m1 -E 'Verification [Ff]ailure' "$WORK/m6.out")" | tee -a "$MUTANTS_LOG"
 
-echo "=== M5 TLS-Anvil v1.7.1 Gate PASS (server=56/96 disabled=35 excl=5, both=26/28 excl=2, mutants=$MUT_PASS/8) ==="
+echo "=== M5 TLS-Anvil v1.7.1 Gate PASS (server=57/96 disabled=35 excl=4, both=26/28 excl=2, mutants=$MUT_PASS/9) ==="
