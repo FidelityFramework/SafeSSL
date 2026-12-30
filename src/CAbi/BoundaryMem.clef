@@ -70,6 +70,9 @@ val c_realloc_for_c ([<Abi(Uint64)>] ptr: int) ([<Abi(Uint64)>] size: int) : int
 [<FidelityExtern("c", "free")>]
 val c_free_raw ([<Abi(Uint64)>] ptr: int) : unit
 
+[<FidelityExtern("c", "abort")>]
+val c_abort () : unit
+
 [<FidelityExtern("c", "read", Ret = Sint64)>]
 val c_bio_posix_read ([<Abi(Sint32)>] fd: int) ([<Abi(Uint8)>] dst: outref<int array>) ([<Abi(Uint64)>] n: int) : int
 
@@ -219,11 +222,17 @@ let literal MAX_C_STR_BYTES = 4096
 // =========================================================================
 
 let spinAcquire (lockArr: int array) : unit =
-    while Atomic.AcquireRelease.exchangeAt lockArr 0 1 <> 0 do
-        ()
+    if lockArr.Length <= 0 then
+        c_abort ()
+    else
+        while Atomic.AcquireRelease.exchangeAt lockArr 0 1 <> 0 do
+            ()
 
 let spinRelease (lockArr: int array) : unit =
-    Atomic.Release.storeAt lockArr 0 0
+    if lockArr.Length <= 0 then
+        c_abort ()
+    else
+        Atomic.Release.storeAt lockArr 0 0
 
 // =========================================================================
 // Active-Marshaling C-Memory Snapshot & Write Helpers
@@ -718,17 +727,18 @@ let cstrInternCnt  : int array = Array.zeroCreate 1
 
 let fsMarshalStaticCStrPtr (s: string) : int =
     if s.Length = 0 then 0
+    elif cstrInternCnt.Length <= 0 then 0
     else
         spinAcquire cstrInternLock
         let n = cstrInternCnt.[0]
         let mutable found = 0
         let mutable i = 0
-        while i < n && found = 0 do
+        while i < n && i < cstrInternKeys.Length && i < cstrInternPtrs.Length && found = 0 do
             if cstrInternKeys.[i] = s then found <- cstrInternPtrs.[i]
             i <- i + 1
         let res =
             if found <> 0 then found
-            elif n >= CSTR_INTERN_CAP then 0
+            elif n < 0 || n >= CSTR_INTERN_CAP || n >= cstrInternKeys.Length || n >= cstrInternPtrs.Length then 0
             else
                 let raw = String.toBytes s
                 let len = raw.Length
@@ -738,7 +748,7 @@ let fsMarshalStaticCStrPtr (s: string) : int =
                     if len > 0 && len <= 2147483647 then
                         let tmp : int array = Array.zeroCreate len
                         let mutable k = 0
-                        while k < len do tmp.[k] <- raw.[k] &&& 255; k <- k + 1
+                        while k < len && k < tmp.Length && k < raw.Length do tmp.[k] <- raw.[k] &&& 255; k <- k + 1
                         let _ = c_memcpy_to_c addr tmp len
                         ()
                     cstrInternKeys.[n] <- s
@@ -761,7 +771,7 @@ let strContainsAscii (hay: string) (needle: string) : bool =
         let mutable found = false
         while i <= lim && not found do
             let mutable k = 0
-            while k < nn && (hb.[i + k] &&& 255) = (nb.[k] &&& 255) do
+            while k < nn && i + k >= 0 && i + k < hb.Length && k < nb.Length && (hb.[i + k] &&& 255) = (nb.[k] &&& 255) do
                 k <- k + 1
             if k = nn then found <- true
             i <- i + 1
@@ -786,7 +796,7 @@ let errTlsKey  : int array = Array.zeroCreate 1
 // strictly if the slot is still owned by the exiting thread (prevents clearing a reassigned slot).
 let errThreadExitDtor (slotPlus1: int) : int =
     let slot = slotPlus1 - 1
-    if slot >= 0 && slot < ERR_MAX_THREADS then
+    if slot >= 0 && slot < ERR_MAX_THREADS && slot < errTids.Length && slot < errHead.Length && slot < errCnt.Length && slot < errTail.Length then
         let tid =
             let t = c_gettid ()
             if t > 0 then t else 1
@@ -794,7 +804,7 @@ let errThreadExitDtor (slotPlus1: int) : int =
         if errTids.[slot] = tid then
             let baseIdx = slot * ERR_PER_THREAD_CAP
             let mutable i = 0
-            while i < ERR_PER_THREAD_CAP do
+            while i < ERR_PER_THREAD_CAP && baseIdx + i >= 0 && baseIdx + i < errRings.Length do
                 errRings.[baseIdx + i] <- 0
                 i <- i + 1
             errHead.[slot] <- 0
@@ -805,7 +815,8 @@ let errThreadExitDtor (slotPlus1: int) : int =
     0
 
 let ensureErrTlsKey () : bool =
-    if Atomic.Acquire.loadAt errTlsInit 0 = 2 then true
+    if errTlsInit.Length <= 0 then false
+    elif Atomic.Acquire.loadAt errTlsInit 0 = 2 then true
     else
         if Atomic.SeqCst.compareExchangeAt errTlsInit 0 0 1 = 0 then
             let rc = if errTlsKey.Length >= 1 then c_pthread_key_create errTlsKey (FnPtr.ofFunction errThreadExitDtor) else -1
@@ -823,7 +834,7 @@ let errFindSlotLocked (tid: int) (allocIfMissing: bool) : int =
     let mutable found = -1
     let mutable empty = -1
     let mutable i = 0
-    while i < ERR_MAX_THREADS && found < 0 do
+    while i < ERR_MAX_THREADS && i < errTids.Length && found < 0 do
         let st = errTids.[i]
         if st = tid then found <- i
         elif st = 0 && empty < 0 then empty <- i
@@ -837,16 +848,17 @@ let errFindSlotLocked (tid: int) (allocIfMissing: bool) : int =
                 // Reclaim first drained thread slot if table reached capacity
                 let mutable recSlot = -1
                 let mutable j = 0
-                while j < ERR_MAX_THREADS && recSlot < 0 do
+                while j < ERR_MAX_THREADS && j < errCnt.Length && recSlot < 0 do
                     if errCnt.[j] = 0 then recSlot <- j
                     j <- j + 1
                 recSlot
-        if slot >= 0 then
+        if slot >= 0 && slot < errTids.Length && slot < errHead.Length && slot < errCnt.Length && slot < errTail.Length then
             errTids.[slot] <- tid
             errHead.[slot] <- 0
             errCnt.[slot] <- 0
             errTail.[slot] <- 0
-        slot
+            slot
+        else -1
 
 let packErrCode (lib: int) (reason: int) : int =
     ((lib &&& 255) <<< 23) ||| (reason &&& 8388607)
@@ -865,16 +877,17 @@ let pushError (lib: int) (reason: int) : unit =
     let hasTls = ensureErrTlsKey ()
     spinAcquire errLock
     let slot = errFindSlotLocked tid true
-    if slot >= 0 then
+    if slot >= 0 && slot < ERR_MAX_THREADS && slot < errCnt.Length && slot < errTail.Length && slot < errHead.Length then
         let baseIdx = slot * ERR_PER_THREAD_CAP
         let cnt = errCnt.[slot]
         let tail = errTail.[slot]
-        errRings.[baseIdx + tail] <- code
-        errTail.[slot] <- (tail + 1) &&& (ERR_PER_THREAD_CAP - 1)
-        if cnt < ERR_PER_THREAD_CAP then
-            errCnt.[slot] <- cnt + 1
-        else
-            errHead.[slot] <- (errHead.[slot] + 1) &&& (ERR_PER_THREAD_CAP - 1)
+        if tail >= 0 && tail < ERR_PER_THREAD_CAP && baseIdx + tail >= 0 && baseIdx + tail < errRings.Length then
+            errRings.[baseIdx + tail] <- code
+            errTail.[slot] <- (tail + 1) &&& (ERR_PER_THREAD_CAP - 1)
+            if cnt < ERR_PER_THREAD_CAP then
+                errCnt.[slot] <- cnt + 1
+            else
+                errHead.[slot] <- (errHead.[slot] + 1) &&& (ERR_PER_THREAD_CAP - 1)
     spinRelease errLock
     if slot >= 0 && slot < ERR_MAX_THREADS && hasTls && errTlsKey.Length >= 1 then
         let k = errTlsKey.[0]
@@ -904,7 +917,7 @@ let literal CABI_DOMAIN_MASK     = 1148417904979476480 // 0xFF <<< 52
 let handleTablesByTag : option<HandleTable> array = Array.create 20 None
 
 let registerHandleTable (tag: int) (tbl: HandleTable) : unit =
-    if tag >= 1 && tag < 20 then
+    if tag >= 1 && tag < 20 && tag < handleTablesByTag.Length then
         handleTablesByTag.[tag] <- Some tbl
         Atomic.fenceRelease ()
 
@@ -949,6 +962,8 @@ let fsMarshalCheckHandle (tok: int) (handleType: string) : int =
             if rawTag <> expectedTag then SAFRSSL_ERR_R_HANDLE_TYPE_MISMATCH
             else
                 Atomic.fenceAcquire ()
+                if expectedTag < 0 || expectedTag >= handleTablesByTag.Length then SAFRSSL_ERR_R_HANDLE_INVALID
+                else
                 match handleTablesByTag.[expectedTag] with
                 | None -> SAFRSSL_ERR_R_HANDLE_INVALID
                 | Some tbl ->
@@ -993,11 +1008,14 @@ let warnCodeToInt (w: WarningCode) : int =
 let sslErrStringsLoaded : int array = Array.zeroCreate 1
 
 let errLoadSslStrings () : int =
-    Atomic.Release.storeAt sslErrStringsLoaded 0 1
-    1
+    if sslErrStringsLoaded.Length <= 0 then 0
+    else
+        Atomic.Release.storeAt sslErrStringsLoaded 0 1
+        1
 
 let isSslErrStringsLoaded () : bool =
-    Atomic.Acquire.loadAt sslErrStringsLoaded 0 <> 0
+    if sslErrStringsLoaded.Length <= 0 then false
+    else Atomic.Acquire.loadAt sslErrStringsLoaded 0 <> 0
 
 let errLibOptStr (lib: int) : string =
     if lib = ERR_LIB_NONE then "unknown library"
@@ -1048,10 +1066,11 @@ let hexUpper8 (v: int) : string =
     let db = String.toBytes digits
     let out : int array = Array.zeroCreate 8
     let mutable i = 0
-    while i < 8 do
+    while i < 8 && i < out.Length do
         let shift = (7 - i) * 4
         let nib = (v >>> shift) &&& 15
-        out.[i] <- db.[nib]
+        if nib >= 0 && nib < db.Length then
+            out.[i] <- db.[nib]
         i <- i + 1
     String.fromBytes out
 
@@ -1060,15 +1079,18 @@ let errGetError () : int =
     spinAcquire errLock
     let slot = errFindSlotLocked tid false
     let res =
-        if slot < 0 || errCnt.[slot] <= 0 then 0
+        if slot < 0 || slot >= ERR_MAX_THREADS || slot >= errCnt.Length || slot >= errHead.Length || slot >= errTids.Length || errCnt.[slot] <= 0 then 0
         else
             let h = errHead.[slot]
-            let v = errRings.[slot * ERR_PER_THREAD_CAP + h]
-            errHead.[slot] <- (h + 1) &&& (ERR_PER_THREAD_CAP - 1)
-            let rem = errCnt.[slot] - 1
-            errCnt.[slot] <- rem
-            if rem = 0 then errTids.[slot] <- 0
-            v
+            let rIdx = slot * ERR_PER_THREAD_CAP + h
+            if h < 0 || h >= ERR_PER_THREAD_CAP || rIdx < 0 || rIdx >= errRings.Length then 0
+            else
+                let v = errRings.[rIdx]
+                errHead.[slot] <- (h + 1) &&& (ERR_PER_THREAD_CAP - 1)
+                let rem = errCnt.[slot] - 1
+                errCnt.[slot] <- rem
+                if rem = 0 then errTids.[slot] <- 0
+                v
     spinRelease errLock
     res
 
@@ -1077,8 +1099,12 @@ let errPeekError () : int =
     spinAcquire errLock
     let slot = errFindSlotLocked tid false
     let res =
-        if slot < 0 || errCnt.[slot] <= 0 then 0
-        else errRings.[slot * ERR_PER_THREAD_CAP + errHead.[slot]]
+        if slot < 0 || slot >= ERR_MAX_THREADS || slot >= errCnt.Length || slot >= errHead.Length || errCnt.[slot] <= 0 then 0
+        else
+            let h = errHead.[slot]
+            let rIdx = slot * ERR_PER_THREAD_CAP + h
+            if h < 0 || h >= ERR_PER_THREAD_CAP || rIdx < 0 || rIdx >= errRings.Length then 0
+            else errRings.[rIdx]
     spinRelease errLock
     res
 
@@ -1087,10 +1113,12 @@ let errPeekLastError () : int =
     spinAcquire errLock
     let slot = errFindSlotLocked tid false
     let res =
-        if slot < 0 || errCnt.[slot] <= 0 then 0
+        if slot < 0 || slot >= ERR_MAX_THREADS || slot >= errCnt.Length || slot >= errTail.Length || errCnt.[slot] <= 0 then 0
         else
             let lastIdx = (errTail.[slot] + ERR_PER_THREAD_CAP - 1) &&& (ERR_PER_THREAD_CAP - 1)
-            errRings.[slot * ERR_PER_THREAD_CAP + lastIdx]
+            let rIdx = slot * ERR_PER_THREAD_CAP + lastIdx
+            if lastIdx < 0 || lastIdx >= ERR_PER_THREAD_CAP || rIdx < 0 || rIdx >= errRings.Length then 0
+            else errRings.[rIdx]
     spinRelease errLock
     res
 
@@ -1098,7 +1126,7 @@ let errClearError () : unit =
     let tid = currentThreadKey ()
     spinAcquire errLock
     let slot = errFindSlotLocked tid false
-    if slot >= 0 then
+    if slot >= 0 && slot < ERR_MAX_THREADS && slot < errHead.Length && slot < errCnt.Length && slot < errTail.Length && slot < errTids.Length then
         errHead.[slot] <- 0
         errCnt.[slot] <- 0
         errTail.[slot] <- 0
@@ -1265,7 +1293,8 @@ let libCtxAmberMask : int array = Array.zeroCreate (LIB_CTX_CAP + 1)
 let libCtxLastWarn : int array = Array.zeroCreate (LIB_CTX_CAP + 1)
 
 let ensureLibCtxTable () : option<HandleTable> =
-    if Atomic.Acquire.loadAt libCtxInit 0 = 2 then
+    if libCtxInit.Length <= 0 || libCtxTbl.Length <= 0 then None
+    elif Atomic.Acquire.loadAt libCtxInit 0 = 2 then
         libCtxTbl.[0]
     else
         if Atomic.SeqCst.compareExchangeAt libCtxInit 0 0 1 = 0 then
@@ -1291,6 +1320,9 @@ let libCtxPolicyOptions (ctxHandle: int) : Result<PolicyOptions, int> =
     match resolveLibCtxSlot ctxHandle with
     | Error r -> Error r
     | Ok slot ->
+        if slot < 0 || slot >= libCtxProfile.Length || slot >= libCtxAmberMask.Length then
+            Error ERR_R_INTERNAL_ERROR
+        else
         let p = Atomic.Acquire.loadAt libCtxProfile slot
         let m = Atomic.Acquire.loadAt libCtxAmberMask slot
         let prof =
@@ -1310,8 +1342,8 @@ let libCtxPolicyOptions (ctxHandle: int) : Result<PolicyOptions, int> =
 let recordLibCtxWarning (ctxHandle: int) (w: WarningCode) : unit =
     let wi = warnCodeToInt w
     match resolveLibCtxSlot ctxHandle with
-    | Ok slot -> Atomic.Release.storeAt libCtxLastWarn slot wi
-    | Error _ -> ()
+    | Ok slot when slot >= 0 && slot < libCtxLastWarn.Length -> Atomic.Release.storeAt libCtxLastWarn slot wi
+    | _ -> ()
 
 let libCtxNew () : int =
     match ensureLibCtxTable () with
@@ -1322,10 +1354,15 @@ let libCtxNew () : int =
         | Ok h ->
             match cabiValidateHandle tbl h TAG_LIB_CTX with
             | Ok slot ->
-                Atomic.Release.storeAt libCtxProfile slot 0
-                Atomic.Release.storeAt libCtxAmberMask slot 0
-                Atomic.Release.storeAt libCtxLastWarn slot 0
-                h
+                if slot < 0 || slot >= libCtxProfile.Length || slot >= libCtxAmberMask.Length || slot >= libCtxLastWarn.Length then
+                    let _ = cabiFreeHandle tbl h TAG_LIB_CTX
+                    pushError ERR_LIB_CRYPTO ERR_R_INTERNAL_ERROR
+                    0
+                else
+                    Atomic.Release.storeAt libCtxProfile slot 0
+                    Atomic.Release.storeAt libCtxAmberMask slot 0
+                    Atomic.Release.storeAt libCtxLastWarn slot 0
+                    h
             | Error he -> pushError ERR_LIB_CRYPTO (mapHandleErrToReason he); 0
 
 let libCtxCheck (ctxHandle: int) : int =
@@ -1344,6 +1381,9 @@ let libCtxCheck (ctxHandle: int) : int =
 
 let bioCheck (bioHandle: int) : int =
     if bioHandle = 0 then 1
+    elif TAG_BIO < 0 || TAG_BIO >= handleTablesByTag.Length then
+        pushError ERR_LIB_CRYPTO SAFRSSL_ERR_R_HANDLE_INVALID
+        0
     else
         Atomic.fenceAcquire ()
         match handleTablesByTag.[TAG_BIO] with
@@ -1359,6 +1399,9 @@ let bioCheck (bioHandle: int) : int =
 
 let x509Check (x509Handle: int) : int =
     if x509Handle = 0 then 1
+    elif TAG_X509 < 0 || TAG_X509 >= handleTablesByTag.Length then
+        pushError ERR_LIB_CRYPTO SAFRSSL_ERR_R_HANDLE_INVALID
+        0
     else
         Atomic.fenceAcquire ()
         match handleTablesByTag.[TAG_X509] with
@@ -1374,6 +1417,9 @@ let x509Check (x509Handle: int) : int =
 
 let evpPkeyCheck (pkeyHandle: int) : int =
     if pkeyHandle = 0 then 1
+    elif TAG_EVP_PKEY < 0 || TAG_EVP_PKEY >= handleTablesByTag.Length then
+        pushError ERR_LIB_CRYPTO SAFRSSL_ERR_R_HANDLE_INVALID
+        0
     else
         Atomic.fenceAcquire ()
         match handleTablesByTag.[TAG_EVP_PKEY] with
@@ -1394,9 +1440,10 @@ let libCtxFree (ctxHandle: int) : unit =
         | Some tbl ->
             match cabiValidateHandle tbl ctxHandle TAG_LIB_CTX with
             | Ok slot ->
-                Atomic.Release.storeAt libCtxProfile slot 0
-                Atomic.Release.storeAt libCtxAmberMask slot 0
-                Atomic.Release.storeAt libCtxLastWarn slot 0
+                if slot >= 0 && slot < libCtxProfile.Length && slot < libCtxAmberMask.Length && slot < libCtxLastWarn.Length then
+                    Atomic.Release.storeAt libCtxProfile slot 0
+                    Atomic.Release.storeAt libCtxAmberMask slot 0
+                    Atomic.Release.storeAt libCtxLastWarn slot 0
                 let _ = cabiFreeHandle tbl ctxHandle TAG_LIB_CTX
                 ()
             | Error he ->
@@ -1410,8 +1457,11 @@ let libCtxSetProfile (ctxHandle: int) (profile: int) : int =
         match resolveLibCtxSlot ctxHandle with
         | Error r -> pushError ERR_LIB_CRYPTO r; 0
         | Ok slot ->
-            Atomic.Release.storeAt libCtxProfile slot profile
-            1
+            if slot < 0 || slot >= libCtxProfile.Length then
+                pushError ERR_LIB_CRYPTO ERR_R_INTERNAL_ERROR; 0
+            else
+                Atomic.Release.storeAt libCtxProfile slot profile
+                1
 
 let libCtxSetAmberOptIn (ctxHandle: int) (mask: int) : int =
     if (mask &&& (~~~15)) <> 0 then
@@ -1421,18 +1471,27 @@ let libCtxSetAmberOptIn (ctxHandle: int) (mask: int) : int =
         match resolveLibCtxSlot ctxHandle with
         | Error r -> pushError ERR_LIB_CRYPTO r; 0
         | Ok slot ->
-            Atomic.Release.storeAt libCtxAmberMask slot mask
-            1
+            if slot < 0 || slot >= libCtxAmberMask.Length then
+                pushError ERR_LIB_CRYPTO ERR_R_INTERNAL_ERROR; 0
+            else
+                Atomic.Release.storeAt libCtxAmberMask slot mask
+                1
 
 let libCtxGetLastWarning (ctxHandle: int) : int =
     match resolveLibCtxSlot ctxHandle with
     | Error r -> pushError ERR_LIB_CRYPTO r; 0
-    | Ok slot -> Atomic.Acquire.loadAt libCtxLastWarn slot
+    | Ok slot ->
+        if slot < 0 || slot >= libCtxLastWarn.Length then
+            pushError ERR_LIB_CRYPTO ERR_R_INTERNAL_ERROR; 0
+        else Atomic.Acquire.loadAt libCtxLastWarn slot
 
 let libCtxClearWarnings (ctxHandle: int) : unit =
     match resolveLibCtxSlot ctxHandle with
     | Error r -> pushError ERR_LIB_CRYPTO r
-    | Ok slot -> Atomic.Release.storeAt libCtxLastWarn slot 0
+    | Ok slot ->
+        if slot < 0 || slot >= libCtxLastWarn.Length then
+            pushError ERR_LIB_CRYPTO ERR_R_INTERNAL_ERROR
+        else Atomic.Release.storeAt libCtxLastWarn slot 0
 
 // =========================================================================
 // OpenSSL Version & Constant-Time CRYPTO_memcmp
@@ -1497,7 +1556,7 @@ let secFindFreeOffset (needSz: int) (totalSz: int) : int =
         while cand + needSz <= totalSz && found < 0 do
             let mutable conflict = -1
             let mutable i = 0
-            while i < SECMEM_MAX_BLOCKS && conflict < 0 do
+            while i < SECMEM_MAX_BLOCKS && i < secBlkUsed.Length && i < secBlkOff.Length && i < secBlkSz.Length && conflict < 0 do
                 if secBlkUsed.[i] <> 0 then
                     let bo = secBlkOff.[i]
                     let be = bo + secBlkSz.[i]
@@ -1513,7 +1572,7 @@ let secFindFreeOffset (needSz: int) (totalSz: int) : int =
         found
 
 let secmemInit (sz: int) (minsize: int) : int =
-    if sz < 64 || sz > 16777216 || not (isPow2 sz) then
+    if sz < 64 || sz > 16777216 || not (isPow2 sz) || secState.Length < 7 then
         pushError ERR_LIB_CRYPTO ERR_R_PASSED_INVALID_ARGUMENT
         0
     else
@@ -1581,7 +1640,7 @@ let secmemInit (sz: int) (minsize: int) : int =
                                     secState.[5] <- mapBase
                                     secState.[6] <- totalMapSz
                                     let mutable i = 0
-                                    while i < SECMEM_MAX_BLOCKS do
+                                    while i < SECMEM_MAX_BLOCKS && i < secBlkUsed.Length && i < secBlkOff.Length && i < secBlkSz.Length do
                                         secBlkUsed.[i] <- 0
                                         secBlkOff.[i] <- 0
                                         secBlkSz.[i] <- 0
@@ -1593,6 +1652,8 @@ let secmemInit (sz: int) (minsize: int) : int =
             res
 
 let secmemDone () : int =
+    if secState.Length < 7 then 0
+    else
     spinAcquire secLock
     let res =
         if secState.[0] = 0 then
@@ -1631,10 +1692,12 @@ let secmemDone () : int =
     res
 
 let secmemInitialized () : int =
-    spinAcquire secLock
-    let r = secState.[0]
-    spinRelease secLock
-    r
+    if secState.Length < 1 then 0
+    else
+        spinAcquire secLock
+        let r = secState.[0]
+        spinRelease secLock
+        r
 
 let cryptoMalloc (num: int) : int =
     if num <= 0 || num > MAX_C_SNAPSHOT_BYTES then 0
@@ -1650,7 +1713,7 @@ let cryptoClearFree (ptr: int) (num: int) : unit =
         c_free_for_c ptr
 
 let secmemAlloc (num: int) (zeroFill: bool) : int =
-    if num <= 0 || num > MAX_C_SNAPSHOT_BYTES then 0
+    if num <= 0 || num > MAX_C_SNAPSHOT_BYTES || secState.Length < 5 then 0
     else
         spinAcquire secLock
         let inited = secState.[0]
@@ -1664,10 +1727,10 @@ let secmemAlloc (num: int) (zeroFill: bool) : int =
                 else
                     let mutable slot = -1
                     let mutable i = 0
-                    while i < SECMEM_MAX_BLOCKS && slot < 0 do
+                    while i < SECMEM_MAX_BLOCKS && i < secBlkUsed.Length && slot < 0 do
                         if secBlkUsed.[i] = 0 then slot <- i
                         i <- i + 1
-                    if slot < 0 then 0
+                    if slot < 0 || slot >= secBlkUsed.Length || slot >= secBlkOff.Length || slot >= secBlkSz.Length then 0
                     else
                         let off = secFindFreeOffset needSz totalSz
                         if off < 0 then 0
@@ -1686,7 +1749,7 @@ let secmemAlloc (num: int) (zeroFill: bool) : int =
         else res
 
 let secmemFindSlotLocked (ptr: int) : int =
-    if secState.[0] = 0 || ptr = 0 then -1
+    if secState.Length < 3 || secState.[0] = 0 || ptr = 0 then -1
     else
         let baseA = secState.[1]
         let totalSz = secState.[2]
@@ -1695,17 +1758,18 @@ let secmemFindSlotLocked (ptr: int) : int =
             let rel = ptr - baseA
             let mutable found = -1
             let mutable i = 0
-            while i < SECMEM_MAX_BLOCKS && found < 0 do
+            while i < SECMEM_MAX_BLOCKS && i < secBlkUsed.Length && i < secBlkOff.Length && found < 0 do
                 if secBlkUsed.[i] <> 0 && secBlkOff.[i] = rel then found <- i
                 i <- i + 1
             found
 
 let secmemFree (ptr: int) : unit =
-    if ptr > 0 && ptr <= 9223372036854775807 then
+    if ptr > 0 && ptr <= 9223372036854775807 && secState.Length >= 5 then
         spinAcquire secLock
         let slot = secmemFindSlotLocked ptr
-        let wasSecure = slot >= 0
-        if wasSecure then
+        let mutable wasSecure = false
+        if slot >= 0 && slot < secBlkSz.Length && slot < secBlkUsed.Length && slot < secBlkOff.Length then
+            wasSecure <- true
             let sz = secBlkSz.[slot]
             if sz > 0 && sz <= 9223372036854775807 then c_explicit_bzero_addr ptr sz
             secBlkUsed.[slot] <- 0
@@ -1717,11 +1781,12 @@ let secmemFree (ptr: int) : unit =
             c_free_for_c ptr
 
 let secmemClearFree (ptr: int) (num: int) : unit =
-    if ptr > 0 && ptr <= 9223372036854775807 then
+    if ptr > 0 && ptr <= 9223372036854775807 && secState.Length >= 5 then
         spinAcquire secLock
         let slot = secmemFindSlotLocked ptr
-        let wasSecure = slot >= 0
-        if wasSecure then
+        let mutable wasSecure = false
+        if slot >= 0 && slot < secBlkSz.Length && slot < secBlkUsed.Length && slot < secBlkOff.Length then
+            wasSecure <- true
             let sz = secBlkSz.[slot]
             if sz > 0 && sz <= 9223372036854775807 then c_explicit_bzero_addr ptr sz
             secBlkUsed.[slot] <- 0
@@ -1741,15 +1806,17 @@ let secmemAllocated (ptr: int) : int =
     if slot >= 0 then 1 else 0
 
 let secmemUsed () : int =
-    spinAcquire secLock
-    let u = secState.[4]
-    spinRelease secLock
-    u
+    if secState.Length < 5 then 0
+    else
+        spinAcquire secLock
+        let u = secState.[4]
+        spinRelease secLock
+        u
 
 let secmemActualSize (ptr: int) : int =
     spinAcquire secLock
     let slot = secmemFindSlotLocked ptr
-    let sz = if slot >= 0 then secBlkSz.[slot] else 0
+    let sz = if slot >= 0 && slot < secBlkSz.Length then secBlkSz.[slot] else 0
     spinRelease secLock
     sz
 
@@ -1887,7 +1954,7 @@ let fsMarshalCheckHandleToken (tok: int) : int =
     elif (tok &&& CABI_DOMAIN_MASK) <> CABI_DOMAIN_SENTINEL then SAFRSSL_ERR_R_HANDLE_INVALID
     else
         let rawTag = tok &&& 255
-        if rawTag <= 0 || rawTag >= 20 then SAFRSSL_ERR_R_HANDLE_INVALID
+        if rawTag <= 0 || rawTag >= 20 || rawTag >= handleTablesByTag.Length then SAFRSSL_ERR_R_HANDLE_INVALID
         else
             Atomic.fenceAcquire ()
             match handleTablesByTag.[rawTag] with
