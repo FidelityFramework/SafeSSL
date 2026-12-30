@@ -5028,6 +5028,182 @@ let testStagedPskFallbackWipesPeerCert79
     r
 
 
+let mutable earlyWipeCount79T4 = 0
+
+let countingWipe79T4 (buf: int array) : unit =
+    earlyWipeCount79T4 <- earlyWipeCount79T4 + 1
+    Octets.zeroize (View.ofArray buf)
+
+let testEarlyServerAppKeyPreRetirementScratchWiped79 () : bool =
+    let defOpts = Policy.defaultOptions
+    let earlyKey : int array = Array.zeroCreate 32
+    let earlyIv : int array = Array.zeroCreate 12
+    let stdKey : int array = Array.zeroCreate 32
+    let stdIv : int array = Array.zeroCreate 12
+    let hsSecBuf : int array = Array.zeroCreate 48
+    let sfHash = makePattern 853 48
+    let posOk =
+        match KeySchedule.createKeySchedule defOpts SuiteAes256GcmSha384 with
+        | Error _ -> false
+        | Ok ks ->
+            let ok =
+                match KeySchedule.advanceToEarlySecret ks (toRo emptyArr),
+                      KeySchedule.advanceToHandshakeSecret ks (toRo (makePattern 851 32)),
+                      KeySchedule.deriveHandshakeTrafficSecrets ks (toRo (makePattern 852 48)) with
+                | Ok (), Ok (), Ok () ->
+                    earlyWipeCount79T4 <- 0
+                    match KeySchedule.deriveEarlyServerAppKeyIvIntoWithWipe countingWipe79T4 ks (toRo sfHash) (View.ofArray earlyKey) (View.ofArray earlyIv) with
+                    | Ok () ->
+                        let epochStayedHs = match KeySchedule.ksEpoch ks with | EpochHandshake -> true | _ -> false
+                        let scratchZeroedLive = KeySchedule.ksScratchZeroed ks
+                        let wipeCntOk = earlyWipeCount79T4 = 3
+                        let hsExportOk =
+                            match KeySchedule.copyHandshakeTrafficSecretInto ks RoleServer (View.ofArray hsSecBuf) with
+                            | Ok 48 -> true
+                            | _ -> false
+                        let eqStdOk =
+                            match KeySchedule.advanceToMasterSecret ks,
+                                  KeySchedule.deriveApplicationTrafficSecrets ks (toRo sfHash),
+                                  KeySchedule.deriveApplicationTrafficKeyIvInto ks RoleServer (View.ofArray stdKey) (View.ofArray stdIv) with
+                            | Ok (), Ok (), Ok () ->
+                                Octets.constantTimeEqual (toRo earlyKey) (toRo stdKey)
+                                && Octets.constantTimeEqual (toRo earlyIv) (toRo stdIv)
+                            | _ -> false
+                        epochStayedHs && scratchZeroedLive && wipeCntOk && hsExportOk && eqStdOk
+                    | Error _ -> false
+                | _ -> false
+            KeySchedule.retireKeySchedule ks
+            let zeroedAfter = KeySchedule.ksAllSecretsZeroed ks
+            Octets.zeroize (View.ofArray earlyKey)
+            Octets.zeroize (View.ofArray earlyIv)
+            Octets.zeroize (View.ofArray stdKey)
+            Octets.zeroize (View.ofArray stdIv)
+            Octets.zeroize (View.ofArray hsSecBuf)
+            ok && zeroedAfter
+    let shortKey16 : int array = Array.zeroCreate 16
+    let errIv : int array = Array.zeroCreate 12
+    let zeroIv12 : int array = Array.zeroCreate 12
+    let mutable fi = 0
+    while fi < errIv.Length do
+        errIv.[fi] <- 0x5A
+        fi <- fi + 1
+    let errOk =
+        match KeySchedule.createKeySchedule defOpts SuiteAes256GcmSha384 with
+        | Error _ -> false
+        | Ok ks2 ->
+            let ok =
+                match KeySchedule.advanceToEarlySecret ks2 (toRo emptyArr),
+                      KeySchedule.advanceToHandshakeSecret ks2 (toRo (makePattern 855 32)),
+                      KeySchedule.deriveHandshakeTrafficSecrets ks2 (toRo (makePattern 856 48)) with
+                | Ok (), Ok (), Ok () ->
+                    earlyWipeCount79T4 <- 0
+                    match KeySchedule.deriveEarlyServerAppKeyIvIntoWithWipe countingWipe79T4 ks2 (toRo (makePattern 854 48)) (View.ofArray shortKey16) (View.ofArray errIv) with
+                    | Error KsBufferTooSmall ->
+                        earlyWipeCount79T4 = 3
+                        && Octets.constantTimeEqual (toRo errIv) (toRo zeroIv12)
+                        && KeySchedule.ksIsRetired ks2
+                        && KeySchedule.ksAllSecretsZeroed ks2
+                    | _ -> false
+                | _ -> false
+            KeySchedule.retireKeySchedule ks2
+            let mutable ri = 0
+            while ri < errIv.Length do
+                errIv.[ri] <- 0x5A
+                ri <- ri + 1
+            earlyWipeCount79T4 <- 0
+            let retiredErrOk =
+                match KeySchedule.deriveEarlyServerAppKeyIvIntoWithWipe countingWipe79T4 ks2 (toRo (makePattern 854 48)) (View.ofArray earlyKey) (View.ofArray errIv) with
+                | Error KsScheduleRetired ->
+                    earlyWipeCount79T4 = 3
+                    && Octets.constantTimeEqual (toRo errIv) (toRo zeroIv12)
+                    && KeySchedule.ksAllSecretsZeroed ks2
+                | _ -> false
+            ok && retiredErrOk
+    posOk && errOk
+
+let testPostSfAppWriteKeyAndInitialCh030179
+    (anchorsA: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (sniPq: int array) : bool =
+    let defOpts = Policy.defaultOptions
+    let hrrGroups : int array = [ Tls13.groupMlKem1024 ]
+    let cliHrrGroups : int array = [ Tls13.groupX25519MlKem768; Tls13.groupMlKem1024 ]
+    let alertBuf : int array = Array.zeroCreate 256
+    let appOut : int array = Array.zeroCreate 256
+    // Part 1: Initial CH1 uses legacy_record_version=0x0301; post-HRR CH2 uses 0x0303
+    let chVerOk =
+        match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo cliHrrGroups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity None,
+              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) None with
+        | Ok c, Ok s ->
+            Handshake.setConnectionNowMs c 1000
+            Handshake.setConnectionNowMs s 1000
+            let _ = Handshake.setServerAllowedConfig s (toRo s61Suites) (toRo hrrGroups)
+            fillPatternInto 841 s61RndC 32
+            fillPatternInto 842 s61EntC 96
+            fillPatternInto 843 s61RndS 32
+            fillPatternInto 844 s61EntS 64
+            let ok =
+                match Handshake.clientStartHandshakeInto c (toRo s61RndC) (toRo emptyArr) (View.ofArray s61EntC) (View.ofArray s61Flight1) with
+                | Ok l1 when l1 > 5 ->
+                    let ch1Is0301 = (s61Flight1.[0] &&& 255) = 22 && (s61Flight1.[1] &&& 255) = 3 && (s61Flight1.[2] &&& 255) = 1
+                    match feedAllRecords s s61Flight1 l1 s61RndS s61EntS s61Flight2 s61App with
+                    | Ok (l2, _, _, _, _) when l2 > 5 ->
+                        fillPatternInto 849 s61EntC 64
+                        match feedAllRecords c s61Flight2 l2 s61RndS s61EntC s61Flight3 s61App with
+                        | Ok (l3, _, _, _, _) when l3 > 5 ->
+                            let ch2Is0303 = (s61Flight3.[0] &&& 255) = 22 && (s61Flight3.[1] &&& 255) = 3 && (s61Flight3.[2] &&& 255) = 3
+                            ch1Is0301 && ch2Is0303
+                        | _ -> false
+                    | _ -> false
+                | _ -> false
+            Handshake.retireConnection c
+            Handshake.retireConnection s
+            ok
+        | _ -> false
+    // Part 2: Server alert emitted in PhaseWaitClientFinished MUST be encrypted under server_application_traffic_secret_0
+    let postSfAlertOk =
+        match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity None,
+              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) None with
+        | Ok c, Ok s ->
+            Handshake.setConnectionNowMs c 1000
+            Handshake.setConnectionNowMs s 1000
+            Handshake.setConnectionVolatileWipe s countingWipe79T4
+            fillPatternInto 845 s61RndC 32
+            fillPatternInto 846 s61EntC 96
+            fillPatternInto 847 s61RndS 32
+            fillPatternInto 848 s61EntS 64
+            let ok =
+                match Handshake.clientStartHandshakeInto c (toRo s61RndC) (toRo emptyArr) (View.ofArray s61EntC) (View.ofArray s61Flight1) with
+                | Ok l1 when l1 > 5 ->
+                    earlyWipeCount79T4 <- 0
+                    match feedAllRecords s s61Flight1 l1 s61RndS s61EntS s61Flight2 s61App with
+                    | Ok (l2, _, _, _, _) when l2 > 5 && earlyWipeCount79T4 >= 5 ->
+                        match feedAllRecords c s61Flight2 l2 s61RndS emptyMutArr s61Flight3 s61App with
+                        | Ok _ ->
+                            // Client is now PhaseConnected (write=cli_app, read=srv_app). Server is still PhaseWaitClientFinished (read=cli_hs, write=srv_app!).
+                            match Handshake.sendApplicationDataInto c (toRo (makePattern 849 4)) (View.ofArray appOut) with
+                            | Ok appRecLen when appRecLen > 0 ->
+                                match Handshake.processIncomingRecordInto s (sliceRoLen appOut appRecLen) (toRo s61RndS) (emptyMutView ()) (View.ofArray s61Flight1) (View.ofArray s61App) with
+                                | Error (HsRecordErr RecBadRecordMac) when Handshake.connIsRetired s && Handshake.connSecretsZeroed s ->
+                                    match Handshake.popPendingAlertRecordInto s (View.ofArray alertBuf) with
+                                    | Ok alLen when alLen > 0 ->
+                                        // Client MUST decrypt alert 20 using srv_app read key (NOT fail with bad_record_mac!)
+                                        match Handshake.processIncomingRecordInto c (sliceRoLen alertBuf alLen) (toRo s61RndS) (emptyMutView ()) (View.ofArray s61Flight1) (View.ofArray s61App) with
+                                        | Error (HsPeerFatalAlert 20) ->
+                                            Handshake.connIsRetired c && Handshake.connSecretsZeroed c
+                                        | _ -> false
+                                    | _ -> false
+                                | _ -> false
+                            | _ -> false
+                        | _ -> false
+                    | _ -> false
+                | _ -> false
+            Handshake.retireConnection c
+            Handshake.retireConnection s
+            ok
+        | _ -> false
+    chVerOk && postSfAlertOk
+
 let runWolfIsolationControls77
     (tc: TestCounts)
     (anchorsA: ParsedCertificate array)
@@ -5082,6 +5258,10 @@ let runWolfIsolationControls77
         (testResumedClientRestoresPeerLeafDer79 anchorsA srv65Id sniPq)
     expect tc "bogo79T3.stagedPskFallbackWipesPeerCert"
         (testStagedPskFallbackWipesPeerCert79 anchorsA srv65Id sniPq)
+    expect tc "bogo79T4.postSfAppWriteKeyAndInitialCh0301"
+        (testPostSfAppWriteKeyAndInitialCh030179 anchorsA srv65Id sniPq)
+    expect tc "bogo79T4.earlyServerAppKeyPreRetirementScratchWiped"
+        (testEarlyServerAppKeyPreRetirementScratchWiped79 ())
 
 let zeroizeIntArrR2 (a: int array) : unit =
     let mutable i = 0
@@ -7479,7 +7659,7 @@ let main (args: string array) : int =
         let tc = { Passed = 0; Failed = 0 }
         runLoopbackSuite tc
         expect tc "capacity.fragKeyUpdateRequestedPreDecryptRetryOk" (runSslRecordsEncryptedFaultMode "test15_cap" = 0 && runSslRecordsEncryptedFaultMode "test15_short_nst" = 0 && runSslRecordsEncryptedFaultMode "test15_short_nst_hc" = 0 && runSslRecordsEncryptedFaultMode "test15_short_nst_flat" = 0)
-        let expected = 100
+        let expected = 102
         let p = tc.Passed
         let f = tc.Failed
         Console.writeln $"Tls13HandshakeTests: {p} passed, {f} failed, expected={expected}"

@@ -596,6 +596,7 @@ module Handshake : gradeZero =
         // Snapshotted transcript hash CH..ServerFinished (needed by server after verifying ClientFinished!)
         SfHashBuf: int array
         mutable SfHashLen: int
+        mutable EarlySrvAppWriteInstalled: bool
         // RFC 9001 §8.2 QUIC transport parameters (0x0039)
         LocalQuicTpBuf: int array
         mutable LocalQuicTpLen: int
@@ -1525,6 +1526,7 @@ module Handshake : gradeZero =
         conn.StagedPskPeerCert <- false
         conn.HasClientTrustCtx <- false
         conn.SfHashLen <- 0
+        conn.EarlySrvAppWriteInstalled <- false
         conn.Ch1Len <- 0
         conn.DroppedTicketLen <- 0
         conn.LastIssuedTicketSlot <- -1
@@ -1597,6 +1599,7 @@ module Handshake : gradeZero =
         conn.StagedPskPeerCert <- false
         conn.HasClientTrustCtx <- false
         conn.SfHashLen <- 0
+        conn.EarlySrvAppWriteInstalled <- false
         conn.Ch1Len <- 0
         conn.DroppedTicketLen <- 0
         conn.LastIssuedTicketSlot <- -1
@@ -1953,6 +1956,7 @@ module Handshake : gradeZero =
             StagedPskPeerCert = false
             SfHashBuf = ws.SfHashBuf
             SfHashLen = 0
+            EarlySrvAppWriteInstalled = false
             LocalQuicTpBuf = ws.LocalQuicTpBuf
             LocalQuicTpLen = 0
             PeerQuicTpBuf = ws.PeerQuicTpBuf
@@ -2200,6 +2204,7 @@ module Handshake : gradeZero =
     // =========================================================================
 
     let rec emitPlaintextChunksCode
+        (recordVer: int)
         (msgRo: ReadOnlyView<int>)
         (msgLen: int)
         (pos: int)
@@ -2214,12 +2219,12 @@ module Handshake : gradeZero =
             else
                 let chunkRo = View.slice pos (pos + chunkLen - 1) msgRo
                 let dst = View.slice curOut (View.length outBuf - 1) outBuf
-                match RecordLayer.encodePlaintextRecordInto ContentHandshake RecordLayer.legacyVersionTls12 chunkRo dst with
+                match RecordLayer.encodePlaintextRecordInto ContentHandshake recordVer chunkRo dst with
                 | Error RecRecordOverflow -> -2
                 | Error RecBufferTooSmall -> -3
                 | Error RecInvalidRecordVersion -> -4
                 | Error _ -> -5
-                | Ok n -> emitPlaintextChunksCode msgRo msgLen (pos + chunkLen) outBuf (curOut + n)
+                | Ok n -> emitPlaintextChunksCode recordVer msgRo msgLen (pos + chunkLen) outBuf (curOut + n)
 
     let emitHandshakeMessageToOut
         (conn: TlsConnection)
@@ -2238,7 +2243,11 @@ module Handshake : gradeZero =
                     i <- i + 1
                 Ok (outOff + msgLen)
         elif not encrypted then
-            let rc = emitPlaintextChunksCode msgRo msgLen 0 outBuf outOff
+            let recVer =
+                match conn.Role, conn.Phase with
+                | TlsClient, PhaseStart -> RecordLayer.legacyVersionTls10
+                | _ -> RecordLayer.legacyVersionTls12
+            let rc = emitPlaintextChunksCode recVer msgRo msgLen 0 outBuf outOff
             if rc >= 0 then Ok rc
             elif rc = -1 then Error HsOutputBufferTooSmall
             elif rc = -2 then Error (HsRecordErr RecRecordOverflow)
@@ -2345,6 +2354,81 @@ module Handshake : gradeZero =
             conn.WipeBuf conn.KeyScratch
             conn.WipeBuf conn.IvScratch
             wInstall
+
+    let installSingleDirectionAppKey (conn: TlsConnection) (ks: KeyScheduleState) (isWrite: bool) : Result<unit, HandshakeError> =
+        let keyLen = KeySchedule.keyLengthForSuite conn.SelectedSuite
+        if keyLen <= 0 || keyLen > conn.KeyScratch.Length || conn.IvScratch.Length < 12 then
+            Error HsInvalidConfig
+        else
+            let keyView = View.slice 0 (keyLen - 1) (View.ofArray conn.KeyScratch)
+            let ivView = View.slice 0 11 (View.ofArray conn.IvScratch)
+            let keyRo = View.slice 0 (keyLen - 1) (View.asReadOnly (View.ofArray conn.KeyScratch))
+            let ivRo = View.slice 0 11 (View.asReadOnly (View.ofArray conn.IvScratch))
+            let role =
+                match conn.Role, isWrite with
+                | TlsClient, true -> RoleClient
+                | TlsClient, false -> RoleServer
+                | TlsServer, true -> RoleServer
+                | TlsServer, false -> RoleClient
+            let res : Result<unit, HandshakeError> =
+                match KeySchedule.deriveApplicationTrafficKeyIvInto ks role keyView ivView with
+                | Error ke -> Error (HsKeyScheduleErr ke)
+                | Ok () ->
+                    if isWrite then
+                        match conn.WriteRecOpt with
+                        | None ->
+                            match createWriteRecWithWipe conn keyRo ivRo with
+                            | Error re -> Error (HsRecordErr re)
+                            | Ok wr ->
+                                conn.WriteRecOpt <- Some wr
+                                Ok ()
+                        | Some wr ->
+                            match RecordLayer.rekeyRecordState wr conn.Opts keyRo ivRo with
+                            | Error re -> Error (HsRecordErr re)
+                            | Ok _ -> Ok ()
+                    else
+                        match conn.ReadRecOpt with
+                        | None ->
+                            match createReadRecWithWipe conn keyRo ivRo with
+                            | Error re -> Error (HsRecordErr re)
+                            | Ok rr ->
+                                conn.ReadRecOpt <- Some rr
+                                Ok ()
+                        | Some rr ->
+                            match RecordLayer.rekeyRecordState rr conn.Opts keyRo ivRo with
+                            | Error re -> Error (HsRecordErr re)
+                            | Ok _ -> Ok ()
+            conn.WipeBuf conn.KeyScratch
+            conn.WipeBuf conn.IvScratch
+            res
+
+    let installEarlyServerWriteAppKey (conn: TlsConnection) (ks: KeyScheduleState) (sfRo: ReadOnlyView<int>) : Result<unit, HandshakeError> =
+        let keyLen = KeySchedule.keyLengthForSuite conn.SelectedSuite
+        if keyLen <= 0 || keyLen > conn.KeyScratch.Length || conn.IvScratch.Length < 12 then
+            Error HsInvalidConfig
+        else
+            let keyView = View.slice 0 (keyLen - 1) (View.ofArray conn.KeyScratch)
+            let ivView = View.slice 0 11 (View.ofArray conn.IvScratch)
+            let keyRo = View.slice 0 (keyLen - 1) (View.asReadOnly (View.ofArray conn.KeyScratch))
+            let ivRo = View.slice 0 11 (View.asReadOnly (View.ofArray conn.IvScratch))
+            let res : Result<unit, HandshakeError> =
+                match KeySchedule.deriveEarlyServerAppKeyIvIntoWithWipe conn.WipeBuf ks sfRo keyView ivView with
+                | Error ke -> Error (HsKeyScheduleErr ke)
+                | Ok () ->
+                    match conn.WriteRecOpt with
+                    | None ->
+                        match createWriteRecWithWipe conn keyRo ivRo with
+                        | Error re -> Error (HsRecordErr re)
+                        | Ok wr ->
+                            conn.WriteRecOpt <- Some wr
+                            Ok ()
+                    | Some wr ->
+                        match RecordLayer.rekeyRecordState wr conn.Opts keyRo ivRo with
+                        | Error re -> Error (HsRecordErr re)
+                        | Ok _ -> Ok ()
+            conn.WipeBuf conn.KeyScratch
+            conn.WipeBuf conn.IvScratch
+            res
 
     let ratchetOneDirectionRecordKey (conn: TlsConnection) (ks: KeyScheduleState) (isWrite: bool) : Result<unit, HandshakeError> =
         let role =
@@ -4097,7 +4181,19 @@ module Handshake : gradeZero =
                                                                                 | Error ke -> Error (HsKeyScheduleErr ke)
                                                                                 | Ok _ ->
                                                                                     conn.SfHashLen <- hlen
-                                                                                    Ok finOutEnd
+                                                                                    if conn.IsQuic then
+                                                                                        Ok finOutEnd
+                                                                                    else
+                                                                                        // RFC 8446 §4.4.4: server switches write key to server_application_traffic_secret_0 immediately after ServerFinished
+                                                                                        // while keeping ks at EpochHandshake so SSLKEYLOGFILE can export handshake traffic secrets before ClientFinished.
+                                                                                        if hlen <= 0 || hlen > conn.SfHashBuf.Length then Error HsOutputBufferTooSmall
+                                                                                        else
+                                                                                        let sfRo = View.slice 0 (hlen - 1) (View.asReadOnly (View.ofArray conn.SfHashBuf))
+                                                                                        match installEarlyServerWriteAppKey conn ks sfRo with
+                                                                                        | Error e -> Error e
+                                                                                        | Ok () ->
+                                                                                            conn.EarlySrvAppWriteInstalled <- true
+                                                                                            Ok finOutEnd
                                                             Octets.zeroize (View.ofArray preSfTh)
                                                             Octets.zeroize (View.ofArray sfVd)
                                                             match finRes with
@@ -4223,15 +4319,21 @@ module Handshake : gradeZero =
                                             match KeySchedule.deriveResumptionMasterSecret ks (View.asReadOnly (View.ofArray cfTh)) with
                                             | Error ke -> Error (HsKeyScheduleErr ke)
                                             | Ok () ->
-                                                match installTrafficKeys conn ks false with
+                                                let instRes =
+                                                    if conn.EarlySrvAppWriteInstalled then
+                                                        installSingleDirectionAppKey conn ks false
+                                                    else
+                                                        installTrafficKeys conn ks false
+                                                match instRes with
                                                 | Error e -> Error e
                                                 | Ok () ->
-                                                    Octets.zeroize (View.ofArray conn.SfHashBuf)
+                                                    conn.EarlySrvAppWriteInstalled <- false
+                                                    conn.WipeBuf conn.SfHashBuf
                                                     conn.SfHashLen <- 0
                                                     conn.Phase <- PhaseConnected
                                                     Ok ()
-                Octets.zeroize (View.ofArray preCfTh)
-                Octets.zeroize (View.ofArray cfTh)
+                conn.WipeBuf preCfTh
+                conn.WipeBuf cfTh
                 res
 
     // =========================================================================

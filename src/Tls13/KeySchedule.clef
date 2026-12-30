@@ -171,6 +171,7 @@ signature
 
     val deriveHandshakeTrafficKeyIvInto (ks: KeyScheduleState) (role: TrafficRole) (outKey: View<int>) (outIv12: View<int>) : Result<unit, KeyScheduleError>
     val deriveApplicationTrafficKeyIvInto (ks: KeyScheduleState) (role: TrafficRole) (outKey: View<int>) (outIv12: View<int>) : Result<unit, KeyScheduleError>
+    val deriveEarlyServerAppKeyIvIntoWithWipe (wipe: int array -> unit) (ks: KeyScheduleState) (chToSfHash: ReadOnlyView<int>) (outKey: View<int>) (outIv12: View<int>) : Result<unit, KeyScheduleError>
     val deriveHandshakeFinishedKeyInto (ks: KeyScheduleState) (role: TrafficRole) (outKey: View<int>) : Result<int, KeyScheduleError>
     val computeHandshakeFinishedInto (ks: KeyScheduleState) (role: TrafficRole) (transcriptHash: ReadOnlyView<int>) (outVerifyData: View<int>) : Result<int, KeyScheduleError>
     val verifyHandshakeFinished (ks: KeyScheduleState) (role: TrafficRole) (transcriptHash: ReadOnlyView<int>) (peerVerifyData: ReadOnlyView<int>) : Result<unit, KeyScheduleError>
@@ -1604,7 +1605,59 @@ module KeySchedule : gradeZero =
                     retireWithError ks e
                     Error e
 
+    // RFC 8446 §4.4.4: derive server_application_traffic_secret_0 key/IV while keeping ks at EpochHandshake
+    // so handshake traffic secrets remain exportable for SSLKEYLOGFILE until ClientFinished is processed.
+    // All intermediate secrets live solely in ks.ScratchA/B/C and are wiped unconditionally via the mandatory wipe callback on every exit path.
+    let deriveEarlyServerAppKeyIvIntoWithWipe
+        (wipe: int array -> unit)
+        (ks: KeyScheduleState)
+        (chToSfHash: ReadOnlyView<int>)
+        (outKey: View<int>)
+        (outIv12: View<int>) : Result<unit, KeyScheduleError> =
+        let res : Result<unit, KeyScheduleError> =
+            if ksIsRetired ks then
+                Error KsScheduleRetired
+            elif (match ks.Epoch with | EpochHandshake -> false | _ -> true) || not ks.HsTrafficDerived then
+                Error KsInvalidStateTransition
+            elif View.length chToSfHash <> ks.HashLen then
+                Error KsInvalidHashLength
+            elif not (Octets.allOctetsValid chToSfHash) then
+                Error KsInvalidOctet
+            elif ks.HashLen <= 0 || ks.HashLen > ks.HandshakeSecret.Length || ks.HashLen > ks.ZeroHashBuf.Length || ks.HashLen > ks.ScratchA.Length || ks.HashLen > ks.ScratchB.Length || ks.HashLen > ks.ScratchC.Length then
+                Error KsInvalidSecretLength
+            else
+                let hlen = ks.HashLen
+                match deriveEmptyDerivedSecret ks ks.HandshakeSecret with
+                | Error e -> Error e
+                | Ok () ->
+                    let derivedRo = View.slice 0 (hlen - 1) (View.asReadOnly (View.ofArray ks.ScratchA))
+                    let zeroIkm = View.slice 0 (hlen - 1) (View.asReadOnly (View.ofArray ks.ZeroHashBuf))
+                    let masterView = View.slice 0 (hlen - 1) (View.ofArray ks.ScratchB)
+                    match hkdfExtractInternal ks.Suite derivedRo zeroIkm masterView with
+                    | Error e -> Error e
+                    | Ok _ ->
+                        let masterRo = View.slice 0 (hlen - 1) (View.asReadOnly (View.ofArray ks.ScratchB))
+                        let srvApView = View.slice 0 (hlen - 1) (View.ofArray ks.ScratchC)
+                        match deriveSecretWithHashInternal ks.Suite masterRo (View.asReadOnly (View.ofArray lblServerApTraffic)) chToSfHash srvApView with
+                        | Error e -> Error e
+                        | Ok _ ->
+                            let srvApRo = View.slice 0 (hlen - 1) (View.asReadOnly (View.ofArray ks.ScratchC))
+                            deriveTrafficKeyIvInternal ks.Suite srvApRo outKey outIv12
+        // Single common exit path: always invoke mandatory wipe callback on ScratchA/B/C (including KsScheduleRetired).
+        wipe ks.ScratchA
+        wipe ks.ScratchB
+        wipe ks.ScratchC
+        match res with
+        | Ok () -> Ok ()
+        | Error e ->
+            Octets.zeroize outKey
+            Octets.zeroize outIv12
+            if (match e with | KsScheduleRetired -> false | _ -> true) then
+                retireWithError ks e
+            Error e
+
     // Stateful peer Finished verification: permanently retires and zeroizes key schedule on mismatch (SAFRSSL-ADL-07).
+
     let verifyHandshakeFinished
         (ks: KeyScheduleState)
         (role: TrafficRole)
