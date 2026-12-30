@@ -695,6 +695,7 @@ EXACT_DISABLED_TOTAL="$(jq '[.DisabledTests | keys[] | select(contains("*") | no
 DISABLED_TIER_RED_PROTO="$(jq '[.DisabledTests | to_entries[] | select((.key | contains("*") | not) and (.value | startswith("[TIER-RED-PROTO]")))] | length' tests/bogo_shim_config.json)"
 DISABLED_TIER_RED_CRYPTO="$(jq '[.DisabledTests | to_entries[] | select((.key | contains("*") | not) and (.value | startswith("[TIER-RED-CRYPTO]")))] | length' tests/bogo_shim_config.json)"
 DISABLED_OOS_SHIM="$(jq '[.DisabledTests | to_entries[] | select((.key | contains("*") | not) and (.value | startswith("[OUT-OF-SCOPE-SHIM]")))] | length' tests/bogo_shim_config.json)"
+DISABLED_TIER_AMBER_OPTIN="$(jq '[.DisabledTests | to_entries[] | select((.key | contains("*") | not) and (.value | startswith("[TIER-AMBER-OPTIN]")))] | length' tests/bogo_shim_config.json)"
 DISABLED_M5_FOLLOWUP="$(jq '[.DisabledTests | to_entries[] | select((.key | contains("*") | not) and (.value | startswith("[M5-FOLLOWUP]")))] | length' tests/bogo_shim_config.json)"
 
 jq -n \
@@ -715,6 +716,7 @@ jq -n \
     --argjson d_proto "$DISABLED_TIER_RED_PROTO" \
     --argjson d_crypto "$DISABLED_TIER_RED_CRYPTO" \
     --argjson d_oos "$DISABLED_OOS_SHIM" \
+    --argjson d_amber "$DISABLED_TIER_AMBER_OPTIN" \
     --argjson d_m5 "$DISABLED_M5_FOLLOWUP" \
     '{
         schema: $schema,
@@ -730,19 +732,20 @@ jq -n \
             upstreamRunnerSha256: $runner_sha,
             opensslOracle: $ossl_ver
         },
-        ccsWireSelftest: { o2: "8/8", asanUbsanLsan: "8/8" },
+        ccsWireSelftest: { o2: "9/9", asanUbsanLsan: "9/9" },
         tierAmberControl: { optInPositive: "PASS", warningVerified: "SAFRSSL_WARN_GROVER_128_MARGIN", missingOptInNegative: "reason=4097" },
         asanUbsanLsan: "clean_0_leaks_0_ub_0_logpath_files",
         passes: {
             passA_unmodifiedUpstream: { handshakerSupported: "No", defaultRsaCredentialRefused: "reason=4099" },
             passB_fullStrictTcpCatalog: { total: $pb_total, pass: $pb_pass, fail: $pb_fail, skip: $pb_skip, nonTcpEntries: 0, unexpected: 0, exactPassSetLocked: true },
-            passC_asanUbsanLsan: { pass: $pc_pass, fail: 0, skip: 0, ccsSelftest: "8/8" }
+            passC_asanUbsanLsan: { pass: $pc_pass, fail: 0, skip: 0, ccsSelftest: "9/9" }
         },
         wildcardRules: $wc_rules,
         exactDisabledTotal: $d_total,
         exactDisabledByCategory: {
             tierRedProto: $d_proto,
             tierRedCrypto: $d_crypto,
+            tierAmberOptIn: $d_amber,
             outOfScopeShim: $d_oos,
             m5Followup: $d_m5
         },
@@ -754,14 +757,14 @@ jq -n \
             "common.go supportedSignatureAlgorithms: prepend signatureMLDSA65, signatureMLDSA87, signatureMLDSA44 so generic TLS 1.3 and CurveTest cases negotiate ML-DSA-65"
         ],
         deferredCoverage: [
-            "TLS-Anvil combinatorial RFC 8446 fuzzing (deferred to SafrSSL#15 Tranche 3; issue remains OPEN)",
-            "All deferred BoGo TLS 1.3, resumption, alert-code, sigalg-negotiation, and framing follow-ups tracked in Braidpoint/SafrSSL#79 (milestone 172)"
+            "TLS-Anvil combinatorial RFC 8446 re-qualification tracked in Braidpoint/SafrSSL#82",
+            "Braidpoint/SafrSSL#79 tracks 1 remaining [M5-FOLLOWUP] entry (TLS13-EmptyRecords-TLS)"
         ]
     }' > build/m5-bogo-report.json
 
 jq -e \
     --argjson pb "$PB_PASS" --argjson pc "$PC_PASS" --argjson mp "$MUT_PASS" \
-    '.looseErrorsEnabled == false and .passes.passB_fullStrictTcpCatalog.pass == $pb and .passes.passB_fullStrictTcpCatalog.fail == 0 and .passes.passB_fullStrictTcpCatalog.nonTcpEntries == 0 and .passes.passC_asanUbsanLsan.pass == $pc and .mutantsBeforeSign.passed == $mp and $mp == 14 and (.exactDisabledByCategory.tierRedProto + .exactDisabledByCategory.tierRedCrypto + .exactDisabledByCategory.outOfScopeShim + .exactDisabledByCategory.m5Followup) == .exactDisabledTotal' \
+    '.looseErrorsEnabled == false and .passes.passB_fullStrictTcpCatalog.pass == $pb and .passes.passB_fullStrictTcpCatalog.fail == 0 and .passes.passB_fullStrictTcpCatalog.nonTcpEntries == 0 and .passes.passC_asanUbsanLsan.pass == $pc and .mutantsBeforeSign.passed == $mp and $mp == 14 and (.exactDisabledByCategory.tierRedProto + .exactDisabledByCategory.tierRedCrypto + .exactDisabledByCategory.tierAmberOptIn + .exactDisabledByCategory.outOfScopeShim + .exactDisabledByCategory.m5Followup) == .exactDisabledTotal' \
     build/m5-bogo-report.json >/dev/null
 
 "$OSSL_BIN" genpkey -algorithm ML-DSA-87 -out "$WORK/rep_mldsa87.key" >/dev/null 2>&1
