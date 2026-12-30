@@ -13,8 +13,8 @@ fi
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BOGO_PIN="f24cd3cd5e22fcfda0080cfe2da127db5b26e8d3"
 OSSL_BIN="${OSSL_BIN:-$(command -v openssl)}"
-EXPECTED_PASS_B=212
-EXPECTED_CATALOG_TOTAL=2981
+EXPECTED_PASS_B=221
+EXPECTED_CATALOG_TOTAL=2990
 
 mkdir -p "$ROOT_DIR/build" "$ROOT_DIR/tests/build"
 WORK="$(mktemp -d "$ROOT_DIR/build/.tmp-m5-bogo.XXXXXX")"
@@ -281,6 +281,8 @@ DuplicateKeyShares-TLS13
 EmptyEncryptedExtensions-TLS13
 EmptySessionID-TLS13
 ExportKeyingMaterial-Small-TLS-TLS13
+ExtensionTrailingData-CertificateAuthorities-Client-TLS-TLS13
+ExtensionTrailingData-CertificateAuthorities-Server-TLS-TLS13
 ExtensionTrailingData-ServerName-Client-TLS-TLS13
 ExtensionTrailingData-ServerName-Server-TLS-TLS13
 ExtensionTrailingData-SignatureAlgorithms-Client-TLS-TLS13
@@ -336,6 +338,8 @@ PartialEncryptedExtensionsWithServerHello-NoCCS
 PartialSecondClientHelloAfterFirst
 PostQuantumEnabledByDefaultForAServer
 PostQuantumEnabledByDefaultInClients
+RejectEmptyCertificateAuthorities-Client-TLS-TLS13
+RejectEmptyCertificateAuthorities-Server-TLS-TLS13
 Resume-Client-TLS13-TLS13-TLS
 Resume-Server-ExtraIdentityNoBinder
 Resume-Server-ExtraIdentityNoBinder-SecondBinder
@@ -352,7 +356,10 @@ SecondClientHelloWrongCurve-TLS13
 SendEmptyRecords-Pass
 SendInvalidRecordType
 SendPostHandshakeChangeCipherSpec-TLS13
+SendUnknownExtensionOnCertificate-TLS13
+SendUserCanceledAlerts-TLS13
 SendUserCanceledAlerts-TooMany-TLS13
+SendWarningAlerts-TLS13
 Server-FullSessionID-TLS13
 Server-InvalidSignature-ML-DSA-44-TLS13
 Server-InvalidSignature-ML-DSA-65-TLS13
@@ -395,10 +402,12 @@ TLS13-Client-UnknownTicketFlags-2
 TLS13-Client-UnknownTicketFlags-3
 TLS13-Client-UnknownTicketFlags-4
 TLS13-RecordPadding-TLS
+TLS13-SendNoKEMModesWithPSK-Server
 TLS13-Server-NoResumptionAcrossNames
 TLS13-TestBadTicketAge-Client
 TooManyChangeCipherSpec-Client-TLS13
 TooManyChangeCipherSpec-Server-TLS13
+TooManyKeyUpdates
 TrailingDataWithFinished-Client-TLS13
 TrailingDataWithFinished-Resume-Client-TLS13
 TrailingDataWithFinished-Server-TLS13

@@ -432,6 +432,7 @@ module HandshakeCodec : gradeZero =
     let literal EXT_SUPPORTED_VERSIONS = 0x002B
     let literal EXT_COOKIE = 0x002C
     let literal EXT_PSK_KEY_EXCHANGE_MODES = 0x002D
+    let literal EXT_CERTIFICATE_AUTHORITIES = 0x002F
     let literal EXT_KEY_SHARE = 0x0033
     let literal EXT_QUIC_TRANSPORT_PARAMETERS = 0x0039
 
@@ -2094,6 +2095,30 @@ module HandshakeCodec : gradeZero =
                         else
                             Ok (firstIdOff, firstIdLen, firstAge, firstBOff, firstBLen, bindersLenOff)
 
+    // Helper: validate RFC 8446 §4.2.4 certificate_authorities extension (non-empty list, non-empty DNs, no trailing bytes)
+    let validateCertAuthoritiesExt (msg: ReadOnlyView<int>) (off: int) (len: int) : Result<unit, HandshakeCodecError> =
+        if off < 0 || len < 5 || off + len > View.length msg then
+            Error HsDecodeError
+        else
+            let endOff = off + len
+            let listLen = readU16BE msg off
+            if listLen < 3 || off + 2 + listLen <> endOff then
+                Error HsDecodeError
+            else
+                let mutable pos = off + 2
+                let mutable bad = false
+                while pos < endOff && not bad do
+                    if pos + 2 > endOff then
+                        bad <- true
+                    else
+                        let dnLen = readU16BE msg pos
+                        if dnLen < 1 || pos + 2 + dnLen > endOff then
+                            bad <- true
+                        else
+                            pos <- pos + 2 + dnLen
+                if bad || pos <> endOff then Error HsDecodeError
+                else Ok ()
+
     let parseClientHelloWithFilter
         (opts: PolicyOptions)
         (allowedSuites: ReadOnlyView<int>)
@@ -2160,6 +2185,7 @@ module HandshakeCodec : gradeZero =
                                     let mutable hasQuicTp = false
                                     let mutable quicTpOff = 0
                                     let mutable quicTpLen = 0
+                                    let mutable hasPskModesExt = false
                                     let mutable hasPskDheKe = false
                                     let mutable pskOff = -1
                                     let mutable pskLen = 0
@@ -2224,6 +2250,7 @@ module HandshakeCodec : gradeZero =
                                                     quicTpOff <- dataOff
                                                     quicTpLen <- el
                                                 elif et = EXT_PSK_KEY_EXCHANGE_MODES then
+                                                    hasPskModesExt <- true
                                                     if el < 2 || dataOff < 0 || dataOff + el > View.length msg then err <- Some HsDecodeError
                                                     else
                                                         let ml = msg.[dataOff] &&& 255
@@ -2233,6 +2260,10 @@ module HandshakeCodec : gradeZero =
                                                             while mp >= 0 && mp < dataOff + el && mp < View.length msg do
                                                                 if (msg.[mp] &&& 255) = 1 then hasPskDheKe <- true
                                                                 mp <- mp + 1
+                                                elif et = EXT_CERTIFICATE_AUTHORITIES then
+                                                    match validateCertAuthoritiesExt msg dataOff el with
+                                                    | Ok () -> ()
+                                                    | Error e -> err <- Some e
                                                 elif et = EXT_PRE_SHARED_KEY then
                                                     pskOff <- dataOff
                                                     pskLen <- el
@@ -2243,6 +2274,8 @@ module HandshakeCodec : gradeZero =
                                         if not hasSvExt || not hasSv13 then
                                             Error HsProtocolVersionRejected
                                         elif grpOff < 0 || sigOff < 0 || ksOff < 0 then
+                                            Error HsMissingExtension
+                                        elif pskOff >= 0 && not hasPskModesExt then
                                             Error HsMissingExtension
                                         elif pskOff >= 0 && not hasPskDheKe then
                                             Error HsIllegalParameter
@@ -2914,13 +2947,17 @@ module HandshakeCodec : gradeZero =
                                 let dataOff = p + 4
                                 if dataOff + el > endMsg then err <- Some HsDecodeError
                                 elif seenContains seenExts seenCount et then err <- Some HsDuplicateExtension
-                                elif seenCount >= 16 then err <- Some HsIllegalParameter
+                                elif seenCount < 0 || seenCount >= 16 || seenCount >= seenExts.Length then err <- Some HsIllegalParameter
                                 else
                                     seenExts.[seenCount] <- et
                                     seenCount <- seenCount + 1
                                     if et = EXT_SIGNATURE_ALGORITHMS then
                                         sigOff <- dataOff
                                         sigLen <- el
+                                    elif et = EXT_CERTIFICATE_AUTHORITIES then
+                                        match validateCertAuthoritiesExt msg dataOff el with
+                                        | Ok () -> ()
+                                        | Error e -> err <- Some e
                                     elif et = EXT_SUPPORTED_VERSIONS || et = EXT_KEY_SHARE || et = EXT_PRE_SHARED_KEY
                                          || et = EXT_COOKIE || et = EXT_SERVER_NAME || et = EXT_ALPN
                                          || et = EXT_SUPPORTED_GROUPS || et = EXT_PSK_KEY_EXCHANGE_MODES then
@@ -3061,6 +3098,9 @@ module HandshakeCodec : gradeZero =
                                                      || et = EXT_PSK_KEY_EXCHANGE_MODES || et = 0x002F || et = 0x0030 || et = 0x0032 then
                                                     // RFC 8446 §4.2: recognized extension prohibited in Certificate entry
                                                     err <- Some HsIllegalParameter
+                                                elif et <> 0x0005 && et <> 0x0012 then
+                                                    // RFC 8446 §4.4.2: reject unknown/unsolicited extension on Certificate entry (alert 110)
+                                                    err <- Some HsUnsupportedExtension
                                                 else
                                                     seenEntryExts.[seenEntryCount] <- et
                                                     seenEntryCount <- seenEntryCount + 1

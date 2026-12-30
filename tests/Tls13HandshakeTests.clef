@@ -5204,6 +5204,181 @@ let testPostSfAppWriteKeyAndInitialCh030179
         | _ -> false
     chVerOk && postSfAlertOk
 
+let testAlertWarningUserCanceledAndKeyUpdateCap79
+    (anchorsA: ParsedCertificate array)
+    (srv65Id: LocalIdentity)
+    (sniPq: int array) : bool =
+    let defOpts = Policy.defaultOptions
+    let alertBuf : int array = Array.zeroCreate 256
+    let appOut : int array = Array.zeroCreate 256
+    let kuOut : int array = Array.zeroCreate 256
+    let userCancelBytes : int array = [ 1; 90 ]
+    let badWarnBytes : int array = [ 1; 40 ]
+    let dummyApp : int array = [ 0x41; 0x42; 0x43; 0x44 ]
+    // Part 1 & 2: Derive exact client app write key/IV for injecting encrypted alerts on seq 0..
+    let ucAndWarnOk =
+        let ucPart =
+            match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity None,
+                  Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) None with
+            | Ok c, Ok s ->
+                Handshake.setConnectionNowMs c 1000
+                Handshake.setConnectionNowMs s 1000
+                fillPatternInto 915 s61RndC 32
+                fillPatternInto 916 s61EntC 96
+                fillPatternInto 917 s61RndS 32
+                fillPatternInto 918 s61EntS 64
+                let ok =
+                    if not (completeHandshakePair61 c s 915) then false
+                    else
+                        let cliKey : int array = Array.zeroCreate 32
+                        let cliIv : int array = Array.zeroCreate 12
+                        match Handshake.exportTrafficSecretInto c true RoleClient (View.ofArray s61Fp1) with
+                        | Error _ -> false
+                        | Ok _ ->
+                            match KeySchedule.deriveTrafficKeyIvForSuiteInto defOpts SuiteAes256GcmSha384 (toRo s61Fp1) (View.ofArray cliKey) (View.ofArray cliIv) with
+                            | Error _ -> false
+                            | Ok _ ->
+                                match RecordLayer.createRecordState defOpts SuiteAes256GcmSha384 (toRo cliKey) (toRo cliIv) with
+                                | Error _ -> false
+                                | Ok inj ->
+                                    let mutable stepOk = true
+                                    let mutable k = 0
+                                    while k < 4 && stepOk do
+                                        match RecordLayer.encryptRecordInto inj defOpts ContentAlert (toRo userCancelBytes) 0 (View.ofArray alertBuf) with
+                                        | Error _ -> stepOk <- false
+                                        | Ok er ->
+                                            match Handshake.processIncomingRecordInto s (sliceRoLen alertBuf er.BytesWritten) (toRo s61RndS) (emptyMutView ()) (View.ofArray s61Flight1) (View.ofArray s61App) with
+                                            | Ok st -> stepOk <- (st.OutAppDataLength = 0 && not (Handshake.connIsRetired s))
+                                            | Error _ -> stepOk <- false
+                                        k <- k + 1
+                                    // Intervening app data resets counter!
+                                    if stepOk then
+                                        match RecordLayer.encryptRecordInto inj defOpts ContentApplicationData (toRo dummyApp) 0 (View.ofArray appOut) with
+                                        | Error _ -> stepOk <- false
+                                        | Ok erA ->
+                                            match Handshake.processIncomingRecordInto s (sliceRoLen appOut erA.BytesWritten) (toRo s61RndS) (emptyMutView ()) (View.ofArray s61Flight1) (View.ofArray s61App) with
+                                            | Ok stA -> stepOk <- (stA.OutAppDataLength = 4)
+                                            | Error _ -> stepOk <- false
+                                    // Now 4 more user_canceled succeed, 5th fails with HsUnexpectedMessage (alert 10)
+                                    let mutable k2 = 0
+                                    while k2 < 4 && stepOk do
+                                        match RecordLayer.encryptRecordInto inj defOpts ContentAlert (toRo userCancelBytes) 0 (View.ofArray alertBuf) with
+                                        | Error _ -> stepOk <- false
+                                        | Ok er ->
+                                            match Handshake.processIncomingRecordInto s (sliceRoLen alertBuf er.BytesWritten) (toRo s61RndS) (emptyMutView ()) (View.ofArray s61Flight1) (View.ofArray s61App) with
+                                            | Ok st -> stepOk <- (st.OutAppDataLength = 0 && not (Handshake.connIsRetired s))
+                                            | Error _ -> stepOk <- false
+                                        k2 <- k2 + 1
+                                    if stepOk then
+                                        match RecordLayer.encryptRecordInto inj defOpts ContentAlert (toRo userCancelBytes) 0 (View.ofArray alertBuf) with
+                                        | Error _ -> stepOk <- false
+                                        | Ok er5 ->
+                                            match Handshake.processIncomingRecordInto s (sliceRoLen alertBuf er5.BytesWritten) (toRo s61RndS) (emptyMutView ()) (View.ofArray s61Flight1) (View.ofArray s61App) with
+                                            | Error HsUnexpectedMessage ->
+                                                stepOk <- (Handshake.connIsRetired s && Handshake.connTerminalAlertCode s = 10)
+                                            | _ -> stepOk <- false
+                                    RecordLayer.retireRecordState inj
+                                    stepOk
+                Handshake.retireConnection c
+                Handshake.retireConnection s
+                ok
+            | _ -> false
+        let warnPart =
+            match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity None,
+                  Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) None with
+            | Ok c, Ok s ->
+                Handshake.setConnectionNowMs c 1000
+                Handshake.setConnectionNowMs s 1000
+                fillPatternInto 919 s61RndC 32
+                fillPatternInto 920 s61EntC 96
+                fillPatternInto 921 s61RndS 32
+                fillPatternInto 922 s61EntS 64
+                let ok =
+                    if not (completeHandshakePair61 c s 915) then false
+                    else
+                        let cliKey : int array = Array.zeroCreate 32
+                        let cliIv : int array = Array.zeroCreate 12
+                        match Handshake.exportTrafficSecretInto c true RoleClient (View.ofArray s61Fp1) with
+                        | Error _ -> false
+                        | Ok _ ->
+                            match KeySchedule.deriveTrafficKeyIvForSuiteInto defOpts SuiteAes256GcmSha384 (toRo s61Fp1) (View.ofArray cliKey) (View.ofArray cliIv) with
+                            | Error _ -> false
+                            | Ok _ ->
+                                match RecordLayer.createRecordState defOpts SuiteAes256GcmSha384 (toRo cliKey) (toRo cliIv) with
+                                | Error _ -> false
+                                | Ok inj ->
+                                    let res =
+                                        match RecordLayer.encryptRecordInto inj defOpts ContentAlert (toRo badWarnBytes) 0 (View.ofArray alertBuf) with
+                                        | Error _ -> false
+                                        | Ok erW ->
+                                            match Handshake.processIncomingRecordInto s (sliceRoLen alertBuf erW.BytesWritten) (toRo s61RndS) (emptyMutView ()) (View.ofArray s61Flight1) (View.ofArray s61App) with
+                                            | Error (HsCodecErr HsDecodeError) ->
+                                                Handshake.connIsRetired s && Handshake.connTerminalAlertCode s = 50
+                                            | _ -> false
+                                    RecordLayer.retireRecordState inj
+                                    res
+                Handshake.retireConnection c
+                Handshake.retireConnection s
+                ok
+            | _ -> false
+        ucPart && warnPart
+    // Part 3: 32 consecutive KeyUpdate(not_requested) accepted; app data resets counter; 33rd consecutive fails alert 10
+    let kuMeta4 : int array = Array.zeroCreate 4
+    let kuCapOk =
+        match Handshake.createClientConnection defOpts false (toRo s61Suites) (toRo s61Groups) (toRo s61Sigs) Tls13.groupX25519MlKem768 (toRo sniPq) (toRo emptyArr) (AuthX509 (anchorsA, tNow, toRo sniPq)) NoIdentity None,
+              Handshake.createServerConnection defOpts false (toRo emptyArr) false srv65Id ClientAuthNone (toRo emptyArr) (toRo emptyArr) None (toRo emptyArr) None with
+        | Ok c, Ok s ->
+            Handshake.setConnectionNowMs c 1000
+            Handshake.setConnectionNowMs s 1000
+            fillPatternInto 923 s61RndC 32
+            fillPatternInto 924 s61EntC 96
+            fillPatternInto 925 s61RndS 32
+            fillPatternInto 926 s61EntS 64
+            let ok =
+                if not (completeHandshakePair61 c s 915) then false
+                else
+                    let mutable stepOk = true
+                    let mutable i = 0
+                    while i < 32 && stepOk do
+                        match Handshake.sendKeyUpdateInto c KeyUpdateNotRequested (View.ofArray kuOut) with
+                        | Error _ -> stepOk <- false
+                        | Ok kuLen ->
+                            match Handshake.processIncomingRecordHalfCloseFlatInto s (sliceRoLen kuOut kuLen) (toRo s61RndS) (emptyMutView ()) (View.ofArray s61Flight1) (View.ofArray s61App) kuMeta4 with
+                            | Ok _ -> ()
+                            | Error _ -> stepOk <- false
+                        i <- i + 1
+                    // One app-data record on the live flat SSL_read path resets ConsecutiveKeyUpdateCount
+                    if stepOk then
+                        match Handshake.sendApplicationDataInto c (toRo dummyApp) (View.ofArray appOut) with
+                        | Error _ -> stepOk <- false
+                        | Ok aLen ->
+                            match Handshake.processIncomingRecordHalfCloseFlatInto s (sliceRoLen appOut aLen) (toRo s61RndS) (emptyMutView ()) (View.ofArray s61Flight1) (View.ofArray s61App) kuMeta4 with
+                            | Ok _ -> stepOk <- (kuMeta4.[1] = 4)
+                            | Error _ -> stepOk <- false
+                    let mutable j = 0
+                    while j < 32 && stepOk do
+                        match Handshake.sendKeyUpdateInto c KeyUpdateNotRequested (View.ofArray kuOut) with
+                        | Error _ -> stepOk <- false
+                        | Ok kuLen ->
+                            match Handshake.processIncomingRecordHalfCloseFlatInto s (sliceRoLen kuOut kuLen) (toRo s61RndS) (emptyMutView ()) (View.ofArray s61Flight1) (View.ofArray s61App) kuMeta4 with
+                            | Ok _ -> ()
+                            | Error _ -> stepOk <- false
+                        j <- j + 1
+                    if stepOk then
+                        match Handshake.sendKeyUpdateInto c KeyUpdateNotRequested (View.ofArray kuOut) with
+                        | Error _ -> stepOk <- false
+                        | Ok kuLen33 ->
+                            match Handshake.processIncomingRecordHalfCloseFlatInto s (sliceRoLen kuOut kuLen33) (toRo s61RndS) (emptyMutView ()) (View.ofArray s61Flight1) (View.ofArray s61App) kuMeta4 with
+                            | Error HsUnexpectedMessage ->
+                                stepOk <- (Handshake.connIsRetired s && Handshake.connTerminalAlertCode s = 10)
+                            | _ -> stepOk <- false
+                    stepOk
+            Handshake.retireConnection c
+            Handshake.retireConnection s
+            ok
+        | _ -> false
+    ucAndWarnOk && kuCapOk
+
 let runWolfIsolationControls77
     (tc: TestCounts)
     (anchorsA: ParsedCertificate array)
@@ -5262,6 +5437,8 @@ let runWolfIsolationControls77
         (testPostSfAppWriteKeyAndInitialCh030179 anchorsA srv65Id sniPq)
     expect tc "bogo79T4.earlyServerAppKeyPreRetirementScratchWiped"
         (testEarlyServerAppKeyPreRetirementScratchWiped79 ())
+    expect tc "bogo79T5.alertWarningUserCanceledAndKeyUpdateCap"
+        (testAlertWarningUserCanceledAndKeyUpdateCap79 anchorsA srv65Id sniPq)
 
 let zeroizeIntArrR2 (a: int array) : unit =
     let mutable i = 0
@@ -7659,7 +7836,7 @@ let main (args: string array) : int =
         let tc = { Passed = 0; Failed = 0 }
         runLoopbackSuite tc
         expect tc "capacity.fragKeyUpdateRequestedPreDecryptRetryOk" (runSslRecordsEncryptedFaultMode "test15_cap" = 0 && runSslRecordsEncryptedFaultMode "test15_short_nst" = 0 && runSslRecordsEncryptedFaultMode "test15_short_nst_hc" = 0 && runSslRecordsEncryptedFaultMode "test15_short_nst_flat" = 0)
-        let expected = 102
+        let expected = 103
         let p = tc.Passed
         let f = tc.Failed
         Console.writeln $"Tls13HandshakeTests: {p} passed, {f} failed, expected={expected}"

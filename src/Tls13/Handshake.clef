@@ -396,6 +396,8 @@ module Handshake : gradeZero =
     let literal MAX_QUIC_TP_LEN = 1024
     let literal MAX_PEER_CERT_DER = 65536
     let literal MAX_CONSECUTIVE_MIDDLEBOX_CCS = 32
+    let literal MAX_CONSECUTIVE_USER_CANCELED = 4
+    let literal MAX_CONSECUTIVE_KEY_UPDATES = 32
 
     let emptyOctetBuf : int array = Array.zeroCreate 0
     let emptyOctets () : ReadOnlyView<int> = View.asReadOnly (View.ofArray emptyOctetBuf)
@@ -528,6 +530,8 @@ module Handshake : gradeZero =
         mutable DeferKeyUpdateReply: bool
         mutable KeyUpdateReplyCount: int
         mutable MiddleboxCcsCount: int
+        mutable ConsecutiveUserCanceledCount: int
+        mutable ConsecutiveKeyUpdateCount: int
         mutable CurrentTimeMs: int
         PeerSigAlgs: int array
         mutable PeerSigAlgsLen: int
@@ -1506,6 +1510,8 @@ module Handshake : gradeZero =
         conn.KeyUpdateReplyPending <- false
         conn.DeferKeyUpdateReply <- false
         conn.MiddleboxCcsCount <- 0
+        conn.ConsecutiveUserCanceledCount <- 0
+        conn.ConsecutiveKeyUpdateCount <- 0
         conn.HsReasmFilled <- 0
         conn.SniLen <- 0
         conn.AlpnLen <- 0
@@ -1579,6 +1585,8 @@ module Handshake : gradeZero =
         conn.KeyUpdateReplyPending <- false
         conn.DeferKeyUpdateReply <- false
         conn.MiddleboxCcsCount <- 0
+        conn.ConsecutiveUserCanceledCount <- 0
+        conn.ConsecutiveKeyUpdateCount <- 0
         conn.HsReasmFilled <- 0
         conn.SniLen <- 0
         conn.AlpnLen <- 0
@@ -1893,6 +1901,8 @@ module Handshake : gradeZero =
             DeferKeyUpdateReply = false
             KeyUpdateReplyCount = 0
             MiddleboxCcsCount = 0
+            ConsecutiveUserCanceledCount = 0
+            ConsecutiveKeyUpdateCount = 0
             CurrentTimeMs = -1
             PeerSigAlgs = ws.PeerSigAlgs
             PeerSigAlgsLen = 0
@@ -4357,7 +4367,10 @@ module Handshake : gradeZero =
                     let needsReply = match kuMode with | KeyUpdateRequested -> true | KeyUpdateNotRequested -> false
                     if needsReply && not conn.DeferKeyUpdateReply && View.length outFlight - outOff < 27 then
                         Error HsOutputBufferTooSmall
+                    elif conn.ConsecutiveKeyUpdateCount >= MAX_CONSECUTIVE_KEY_UPDATES then
+                        Error HsUnexpectedMessage
                     else
+                        conn.ConsecutiveKeyUpdateCount <- conn.ConsecutiveKeyUpdateCount + 1
                         match ratchetOneDirectionRecordKey conn ks false with
                         | Error e -> Error e
                         | Ok () ->
@@ -4625,9 +4638,24 @@ module Handshake : gradeZero =
                                 let level = conn.DecBuf.[0] &&& 255
                                 let desc = conn.DecBuf.[1] &&& 255
                                 if level = 1 && desc = 0 then Error HsPeerCloseNotify
+                                elif level = 1 && desc = 90 then
+                                    if conn.ConsecutiveUserCanceledCount >= MAX_CONSECUTIVE_USER_CANCELED then
+                                        Error HsUnexpectedMessage
+                                    else
+                                        conn.ConsecutiveUserCanceledCount <- conn.ConsecutiveUserCanceledCount + 1
+                                        Ok {
+                                            OutFlightLength = 0
+                                            OutAppDataLength = 0
+                                            Phase = conn.Phase
+                                            HandshakeJustCompleted = false
+                                            KeyUpdateCompleted = false
+                                            TicketReceived = false
+                                        }
+                                elif level = 1 then Error (HsCodecErr HsDecodeError)
                                 else Error (HsPeerFatalAlert desc)
                         | ContentHandshake ->
                             conn.MiddleboxCcsCount <- 0
+                            conn.ConsecutiveUserCanceledCount <- 0
                             if pr.BytesWritten = 0 then
                                 Octets.zeroize (View.ofArray conn.DecBuf)
                                 Error HsUnexpectedMessage
@@ -4689,6 +4717,8 @@ module Handshake : gradeZero =
                                     Octets.zeroize (View.ofArray conn.DecBuf)
                                     Error HsOutputBufferTooSmall
                                 else
+                                    conn.ConsecutiveUserCanceledCount <- 0
+                                    if dr.BytesWritten > 0 then conn.ConsecutiveKeyUpdateCount <- 0
                                     copyArrRangeToView conn.DecBuf 0 outAppData 0 dr.BytesWritten
                                     Octets.zeroize (View.ofArray conn.DecBuf)
                                     Ok {
@@ -4705,8 +4735,23 @@ module Handshake : gradeZero =
                                 Octets.zeroize (View.ofArray conn.DecBuf)
                                 if dr.BytesWritten <> 2 || conn.HsReasmFilled > 0 then Error HsUnexpectedMessage
                                 elif level = 1 && desc = 0 then Error HsPeerCloseNotify
+                                elif level = 1 && desc = 90 then
+                                    if conn.ConsecutiveUserCanceledCount >= MAX_CONSECUTIVE_USER_CANCELED then
+                                        Error HsUnexpectedMessage
+                                    else
+                                        conn.ConsecutiveUserCanceledCount <- conn.ConsecutiveUserCanceledCount + 1
+                                        Ok {
+                                            OutFlightLength = 0
+                                            OutAppDataLength = 0
+                                            Phase = conn.Phase
+                                            HandshakeJustCompleted = false
+                                            KeyUpdateCompleted = false
+                                            TicketReceived = false
+                                        }
+                                elif level = 1 then Error (HsCodecErr HsDecodeError)
                                 else Error (HsPeerFatalAlert desc)
                             | ContentHandshake ->
+                                conn.ConsecutiveUserCanceledCount <- 0
                                 if dr.BytesWritten = 0 then
                                     Octets.zeroize (View.ofArray conn.DecBuf)
                                     Error HsUnexpectedMessage
@@ -5138,6 +5183,8 @@ module Handshake : gradeZero =
                                         Octets.zeroize (View.ofArray conn.DecBuf)
                                         Error HsOutputBufferTooSmall
                                     else
+                                        conn.ConsecutiveUserCanceledCount <- 0
+                                        if contentLen > 0 then conn.ConsecutiveKeyUpdateCount <- 0
                                         copyArrRangeToView conn.DecBuf 0 outAppData 0 contentLen
                                         Octets.zeroize (View.ofArray conn.DecBuf)
                                         outMeta4.[1] <- contentLen
@@ -5148,8 +5195,16 @@ module Handshake : gradeZero =
                                     Octets.zeroize (View.ofArray conn.DecBuf)
                                     if contentLen <> 2 || conn.HsReasmFilled > 0 then Error HsUnexpectedMessage
                                     elif level = 1 && desc = 0 then Error HsPeerCloseNotify
+                                    elif level = 1 && desc = 90 then
+                                        if conn.ConsecutiveUserCanceledCount >= MAX_CONSECUTIVE_USER_CANCELED then
+                                            Error HsUnexpectedMessage
+                                        else
+                                            conn.ConsecutiveUserCanceledCount <- conn.ConsecutiveUserCanceledCount + 1
+                                            Ok 0
+                                    elif level = 1 then Error (HsCodecErr HsDecodeError)
                                     else Error (HsPeerFatalAlert desc)
                                 elif innerType = 22 then
+                                    conn.ConsecutiveUserCanceledCount <- 0
                                     if contentLen <= 0 || contentLen > conn.DecBuf.Length then
                                         Octets.zeroize (View.ofArray conn.DecBuf)
                                         Error HsUnexpectedMessage
@@ -5226,7 +5281,9 @@ module Handshake : gradeZero =
                 failWithAlert conn HsUnexpectedMessage
             | Some wr ->
                 match RecordLayer.encryptRecordBytesInto wr conn.Opts ContentApplicationData plaintext 0 outRecord with
-                | Ok wireLen -> Ok wireLen
+                | Ok wireLen ->
+                    conn.ConsecutiveKeyUpdateCount <- 0
+                    Ok wireLen
                 | Error re ->
                     Octets.zeroize outRecord
                     failWithAlert conn (HsRecordErr re)

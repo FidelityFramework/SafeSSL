@@ -1535,7 +1535,7 @@ static void test_tcp_fd_loopback_and_truncation(const char *ca_pem, const char *
         close(nb2[0]);
         close(nb2[1]);
 
-        /* Codex B2: 65 consecutive post-handshake KeyUpdate records exceed 64-step SSL_read budget -> returns -1/SSL_ERROR_WANT_READ (NEVER false 0 EOF), then resumes cleanly */
+        /* SafrSSL#79 T5: 32 consecutive post-handshake KeyUpdates succeed and app data resets counter; 33rd fails closed (TooManyKeyUpdates DoS cap) */
         SSL *kcli = SSL_new(cctx);
         SSL *ksrv = SSL_new(b_sctx);
         SSL_set_tlsext_host_name(kcli, "server.safrssl.test");
@@ -1544,14 +1544,14 @@ static void test_tcp_fd_loopback_and_truncation(const char *ca_pem, const char *
         SSL_set_bio(kcli, kcr, kcw);
         SSL_set_bio(ksrv, ksr, ksw);
         check(pump_bio_handshake(kcli, ksrv, kcw, ksr, ksw, kcr, NULL, NULL) == 1,
-              "handshake completes before 65-record loop-budget boundary test");
+              "handshake completes before KeyUpdate DoS-cap boundary test");
         int ku_all_ok = 1;
-        for (int ki = 0; ki < 65; ki++) {
+        for (int ki = 0; ki < 32; ki++) {
             if (SSL_key_update(ksrv, SSL_KEY_UPDATE_NOT_REQUESTED) != 1) { ku_all_ok = 0; break; }
         }
-        const char *after_msg = "AFTER_65_BUDGET";
-        check(ku_all_ok == 1 && SSL_write(ksrv, after_msg, 15) == 15,
-              "server queues 65 KeyUpdate records followed by application payload");
+        const char *after_msg1 = "AFTER_32_BATCH1";
+        check(ku_all_ok == 1 && SSL_write(ksrv, after_msg1, 15) == 15,
+              "server queues 32 legal KeyUpdate records followed by application payload");
         /* Transfer all queued server wire records into client's read BIO */
         unsigned char ku_wire[16384];
         for (;;) {
@@ -1560,13 +1560,45 @@ static void test_tcp_fd_loopback_and_truncation(const char *ca_pem, const char *
             BIO_write(kcr, ku_wire, n);
         }
         unsigned char ku_out[64] = { 0 };
-        int r_budget = SSL_read(kcli, ku_out, (int)sizeof(ku_out));
-        check(r_budget == -1 && SSL_get_error(kcli, r_budget) == SSL_ERROR_WANT_READ &&
+        int r_ok1 = SSL_read(kcli, ku_out, (int)sizeof(ku_out));
+        /* Queue a SECOND batch of 32 legal KeyUpdates + payload to prove AppData reset ConsecutiveKeyUpdateCount on flat SSL_read path */
+        int ku_batch2_ok = 1;
+        for (int ki = 0; ki < 32; ki++) {
+            if (SSL_key_update(ksrv, SSL_KEY_UPDATE_NOT_REQUESTED) != 1) { ku_batch2_ok = 0; break; }
+        }
+        const char *after_msg2 = "AFTER_32_BATCH2";
+        if (ku_batch2_ok) {
+            if (SSL_write(ksrv, after_msg2, 15) != 15) ku_batch2_ok = 0;
+        }
+        for (;;) {
+            int n = BIO_read(ksw, ku_wire, (int)sizeof(ku_wire));
+            if (n <= 0) break;
+            BIO_write(kcr, ku_wire, n);
+        }
+        unsigned char ku_out2[64] = { 0 };
+        int r_ok2 = SSL_read(kcli, ku_out2, (int)sizeof(ku_out2));
+        check(r_ok1 == 15 && memcmp(ku_out, after_msg1, 15) == 0 &&
+              ku_batch2_ok == 1 && r_ok2 == 15 && memcmp(ku_out2, after_msg2, 15) == 0 &&
               SSL_get_shutdown(kcli) == 0,
-              "SSL_read hitting 64-record budget returns -1/SSL_ERROR_WANT_READ (never false 0 EOF)");
-        int r_resume = SSL_read(kcli, ku_out, (int)sizeof(ku_out));
-        check(r_resume == 15 && memcmp(ku_out, after_msg, 15) == 0,
-              "SSL_read resumes cleanly after 64-record budget and delivers exact payload");
+              "SSL_read drains two 32-KeyUpdate batches separated by app data (flat-path counter reset)");
+        int ku33_ok = 1;
+        for (int ki = 0; ki < 33; ki++) {
+            if (SSL_key_update(ksrv, SSL_KEY_UPDATE_NOT_REQUESTED) != 1) { ku33_ok = 0; break; }
+        }
+        for (;;) {
+            int n = BIO_read(ksw, ku_wire, (int)sizeof(ku_wire));
+            if (n <= 0) break;
+            BIO_write(kcr, ku_wire, n);
+        }
+        drain_errors();
+        int r_cap = SSL_read(kcli, ku_out, (int)sizeof(ku_out));
+        int cap_ssl_err = SSL_get_error(kcli, r_cap);
+        drain_errors();
+        int r_after_retire = SSL_read(kcli, ku_out, (int)sizeof(ku_out));
+        check(ku33_ok == 1 && r_cap == -1 && cap_ssl_err == SSL_ERROR_SSL &&
+              SSL_get_shutdown(kcli) == 0 && r_after_retire == -1 &&
+              ERR_GET_REASON(ERR_get_error()) == SAFRSSL_ERR_R_HANDLE_RETIRED,
+              "33rd consecutive KeyUpdate fails closed with SSL_ERROR_SSL and permanently retires handle");
         SSL_free(kcli);
         SSL_free(ksrv);
     }
