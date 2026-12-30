@@ -277,65 +277,116 @@ module PkiCmds : gradeZero =
     let formatDerTime (t: DerTime) : string =
         $"{t.Year}-{pad2Digits t.Month}-{pad2Digits t.Day} {pad2Digits t.Hour}:{pad2Digits t.Minute}:{pad2Digits t.Second} UTC"
 
+    type PkiErrDetail = {
+        Subject: string
+        Detail: string
+    }
+
+    type PkiPolicyDetail = {
+        Ctx: string
+        Err: PolicyError
+    }
+
+    type PkiStageErr =
+        | PkiUsage of string
+        | PkiMsg of string
+        | PkiTierRed of PkiErrDetail
+        | PkiPolicy of PkiPolicyDetail
+
+    let emitPkiStageErr (e: PkiStageErr) : int =
+        match e with
+        | PkiUsage msg ->
+            Console.ewriteln msg
+            CliCommon.cliExitError
+        | PkiMsg msg ->
+            Console.ewriteln msg
+            CliCommon.cliExitError
+        | PkiTierRed d ->
+            CliCommon.emitTierRedRefusal d.Subject d.Detail
+        | PkiPolicy p ->
+            CliCommon.emitPolicyError p.Ctx p.Err
+
     // ======================== genpkey ========================
-    let cmdGenpkey (args: string array) : int =
-        let mutable opts = Policy.defaultOptions
-        let mutable algName = ""
-        let mutable outPath = ""
-        let mutable outPubPath = ""
-        let mutable outForm = "pem"
-        let mutable encryptAes256Gcm = false
-        let mutable hasPassArg = false
-        let mutable passSpec = ""
+    type GenpkeyConfig = {
+        Opts: PolicyOptions
+        AlgName: string
+        OutPath: string
+        OutPubPath: string
+        OutForm: string
+        EncryptAes256Gcm: bool
+        HasPassArg: bool
+        PassSpec: string
+    }
+
+    let defaultGenpkeyConfig : GenpkeyConfig = {
+        Opts = Policy.defaultOptions
+        AlgName = ""
+        OutPath = ""
+        OutPubPath = ""
+        OutForm = "pem"
+        EncryptAes256Gcm = false
+        HasPassArg = false
+        PassSpec = ""
+    }
+
+    let parseGenpkeyArgs (args: string array) : Result<GenpkeyConfig, PkiStageErr> =
+        let mutable cfg = defaultGenpkeyConfig
         let mutable i = 1
-        let mutable errCode = 0
-        while i >= 0 && i < args.Length && errCode = 0 do
+        let mutable errOpt : option<PkiStageErr> = None
+        while i >= 0 && i < args.Length && errOpt = None do
             let a = args.[i]
             let low = CliCommon.toLowerAscii a
             let nxt = if i + 1 >= 0 && i + 1 < args.Length then args.[i + 1] else ""
             match CliCommon.checkTierRedFlag a nxt with
-            | Some reason -> errCode <- CliCommon.emitTierRedRefusal "genpkey" reason
+            | Some reason -> errOpt <- Some (PkiTierRed { Subject = "genpkey"; Detail = reason })
             | None ->
-                match CliCommon.tryConsumePolicyFlag opts args i with
-                | Error e -> Console.ewriteln $"safrssl genpkey: {e}"; errCode <- CliCommon.cliExitError
+                match CliCommon.tryConsumePolicyFlag cfg.Opts args i with
+                | Error e -> errOpt <- Some (PkiMsg $"safrssl genpkey: {e}")
                 | Ok (ni, nopts) ->
                     if ni <> i then
-                        opts <- nopts; i <- ni
-                    elif low = "-algorithm" && i + 1 >= 0 && i + 1 < args.Length then algName <- args.[i + 1]; i <- i + 2
-                    elif low = "-out" && i + 1 >= 0 && i + 1 < args.Length then outPath <- args.[i + 1]; i <- i + 2
-                    elif low = "-outpubkey" && i + 1 >= 0 && i + 1 < args.Length then outPubPath <- args.[i + 1]; i <- i + 2
-                    elif low = "-outform" && i + 1 >= 0 && i + 1 < args.Length then outForm <- CliCommon.toLowerAscii args.[i + 1]; i <- i + 2
-                    elif low = "-aes-256-gcm" || low = "-aes256-gcm" then encryptAes256Gcm <- true; i <- i + 1
+                        cfg <- { cfg with Opts = nopts }; i <- ni
+                    elif low = "-algorithm" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with AlgName = args.[i + 1] }; i <- i + 2
+                    elif low = "-out" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with OutPath = args.[i + 1] }; i <- i + 2
+                    elif low = "-outpubkey" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with OutPubPath = args.[i + 1] }; i <- i + 2
+                    elif low = "-outform" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with OutForm = CliCommon.toLowerAscii args.[i + 1] }; i <- i + 2
+                    elif low = "-aes-256-gcm" || low = "-aes256-gcm" then cfg <- { cfg with EncryptAes256Gcm = true }; i <- i + 1
                     elif low = "-pass" || low = "-passout" then
                         if i + 1 < 0 || i + 1 >= args.Length then
-                            Console.ewriteln $"safrssl genpkey: {a} requires pass:<secret> or file:<path>"
-                            errCode <- CliCommon.cliExitError
+                            errOpt <- Some (PkiMsg $"safrssl genpkey: {a} requires pass:<secret> or file:<path>")
                         else
-                            hasPassArg <- true
-                            passSpec <- args.[i + 1]
+                            cfg <- { cfg with HasPassArg = true; PassSpec = args.[i + 1] }
                             i <- i + 2
                     elif low = "-aes-256-cbc" || low = "-aes256" || low = "-aes-192-cbc" || low = "-aes192" || low = "-aes-128-cbc" || low = "-aes128"
                          || (CliCommon.strStartsWith low "-" && (CliCommon.strEndsWith low "-cbc" || CliCommon.strEndsWith low "-ecb")) then
-                        errCode <- CliCommon.emitPolicyError $"genpkey {a}" ErrProhibitedForUsageRole
+                        errOpt <- Some (PkiPolicy { Ctx = $"genpkey {a}"; Err = ErrProhibitedForUsageRole })
                     else
-                        Console.ewriteln $"safrssl genpkey: unknown option '{a}'"
-                        errCode <- CliCommon.cliExitError
-        if errCode <> 0 then errCode
-        elif algName.Length = 0 then
-            Console.ewriteln "Usage: safrssl genpkey -algorithm <ML-KEM-768|ML-KEM-1024|ML-DSA-44|ML-DSA-65|ML-DSA-87|SLH-DSA-*> [-out <file>] [-outform PEM|DER] [-outpubkey <file>] [-aes-256-gcm -pass pass:<secret>|file:<path>]"
-            CliCommon.cliExitError
-        elif CliCommon.isTierRedAlgName algName then
-            CliCommon.emitTierRedRefusal $"genpkey -algorithm {algName}" $"Algorithm '{algName}' is Tier Red (permanently retired by SAFRSSL-ADL-00 / SAFRSSL-ADL-01)"
-        elif outForm <> "pem" && outForm <> "der" then
-            Console.ewriteln $"safrssl genpkey: unsupported -outform '{outForm}' (expected PEM or DER)"
-            CliCommon.cliExitError
-        elif encryptAes256Gcm && (not hasPassArg || passSpec.Length = 0) then
-            Console.ewriteln "safrssl genpkey: -aes-256-gcm requires -pass pass:<secret> or -pass file:<path>"
-            CliCommon.cliExitError
-        elif (not encryptAes256Gcm) && hasPassArg then
-            Console.ewriteln "safrssl genpkey: -pass requires -aes-256-gcm (refusing silent plaintext key output)"
-            CliCommon.cliExitError
-        else
+                        errOpt <- Some (PkiMsg $"safrssl genpkey: unknown option '{a}'")
+        match errOpt with
+        | Some se -> Error se
+        | None ->
+            if cfg.AlgName.Length = 0 then
+                Error (PkiUsage "Usage: safrssl genpkey -algorithm <ML-KEM-768|ML-KEM-1024|ML-DSA-44|ML-DSA-65|ML-DSA-87|SLH-DSA-*> [-out <file>] [-outform PEM|DER] [-outpubkey <file>] [-aes-256-gcm -pass pass:<secret>|file:<path>]")
+            elif CliCommon.isTierRedAlgName cfg.AlgName then
+                Error (PkiTierRed { Subject = $"genpkey -algorithm {cfg.AlgName}"; Detail = $"Algorithm '{cfg.AlgName}' is Tier Red (permanently retired by SAFRSSL-ADL-00 / SAFRSSL-ADL-01)" })
+            elif cfg.OutForm <> "pem" && cfg.OutForm <> "der" then
+                Error (PkiMsg $"safrssl genpkey: unsupported -outform '{cfg.OutForm}' (expected PEM or DER)")
+            elif cfg.EncryptAes256Gcm && (not cfg.HasPassArg || cfg.PassSpec.Length = 0) then
+                Error (PkiMsg "safrssl genpkey: -aes-256-gcm requires -pass pass:<secret> or -pass file:<path>")
+            elif (not cfg.EncryptAes256Gcm) && cfg.HasPassArg then
+                Error (PkiMsg "safrssl genpkey: -pass requires -aes-256-gcm (refusing silent plaintext key output)")
+            else Ok cfg
+
+    let cmdGenpkey (args: string array) : int =
+        match parseGenpkeyArgs args with
+        | Error se -> emitPkiStageErr se
+        | Ok cfg ->
+            let opts = cfg.Opts
+            let algName = cfg.AlgName
+            let outPath = cfg.OutPath
+            let outPubPath = cfg.OutPubPath
+            let outForm = cfg.OutForm
+            let encryptAes256Gcm = cfg.EncryptAes256Gcm
+            let passSpec = cfg.PassSpec
             match CliCommon.parsePkcsAlgName algName with
             | Error e -> Console.ewriteln $"safrssl genpkey: {e}"; CliCommon.cliExitError
             | Ok alg ->
@@ -543,71 +594,107 @@ module PkiCmds : gradeZero =
                 | Error pe -> Error (emitPkcsErr "pkeyutl" pe)
                 | Ok _ -> Ok { Alg = alg; PublicKey = pkArr }
 
-    let cmdPkeyutl (args: string array) : int =
-        let mutable opts = Policy.defaultOptions
-        // mode: 1=sign, 2=verify, 3=encap, 4=decap
-        let mutable mode = 0
-        let mutable inKeyPath = ""
-        let mutable passInSpec = ""
-        let mutable pubIn = false
-        let mutable certIn = false
-        let mutable inPath = ""
-        let mutable outPath = ""
-        let mutable sigPath = ""
-        let mutable secretPath = ""
-        let mutable ctxStr = ""
+    // ======================== pkeyutl ========================
+    type PkeyutlMode =
+        | PkuModeNone
+        | PkuModeSign
+        | PkuModeVerify
+        | PkuModeEncap
+        | PkuModeDecap
+
+    type PkeyutlConfig = {
+        Opts: PolicyOptions
+        Mode: PkeyutlMode
+        InKeyPath: string
+        PassInSpec: string
+        PubIn: bool
+        CertIn: bool
+        InPath: string
+        OutPath: string
+        SigPath: string
+        SecretPath: string
+        CtxStr: string
+    }
+
+    let defaultPkeyutlConfig : PkeyutlConfig = {
+        Opts = Policy.defaultOptions
+        Mode = PkuModeNone
+        InKeyPath = ""
+        PassInSpec = ""
+        PubIn = false
+        CertIn = false
+        InPath = ""
+        OutPath = ""
+        SigPath = ""
+        SecretPath = ""
+        CtxStr = ""
+    }
+
+    let parsePkeyutlArgs (args: string array) : Result<PkeyutlConfig, PkiStageErr> =
+        let mutable cfg = defaultPkeyutlConfig
         let mutable i = 1
-        let mutable errCode = 0
-        while i >= 0 && i < args.Length && errCode = 0 do
+        let mutable errOpt : option<PkiStageErr> = None
+        while i >= 0 && i < args.Length && errOpt = None do
             let a = args.[i]
             let low = CliCommon.toLowerAscii a
             let nxt = if i + 1 >= 0 && i + 1 < args.Length then args.[i + 1] else ""
             match CliCommon.checkTierRedFlag a nxt with
-            | Some reason -> errCode <- CliCommon.emitTierRedRefusal "pkeyutl" reason
+            | Some reason -> errOpt <- Some (PkiTierRed { Subject = "pkeyutl"; Detail = reason })
             | None ->
-                match CliCommon.tryConsumePolicyFlag opts args i with
-                | Error e -> Console.ewriteln $"safrssl pkeyutl: {e}"; errCode <- CliCommon.cliExitError
+                match CliCommon.tryConsumePolicyFlag cfg.Opts args i with
+                | Error e -> errOpt <- Some (PkiMsg $"safrssl pkeyutl: {e}")
                 | Ok (ni, nopts) ->
                     if ni <> i then
-                        opts <- nopts; i <- ni
-                    elif low = "-sign" then mode <- 1; i <- i + 1
-                    elif low = "-verify" then mode <- 2; i <- i + 1
-                    elif low = "-encap" then mode <- 3; i <- i + 1
-                    elif low = "-decap" then mode <- 4; i <- i + 1
-                    elif low = "-pubin" then pubIn <- true; i <- i + 1
-                    elif low = "-certin" then certIn <- true; i <- i + 1
+                        cfg <- { cfg with Opts = nopts }; i <- ni
+                    elif low = "-sign" then cfg <- { cfg with Mode = PkuModeSign }; i <- i + 1
+                    elif low = "-verify" then cfg <- { cfg with Mode = PkuModeVerify }; i <- i + 1
+                    elif low = "-encap" then cfg <- { cfg with Mode = PkuModeEncap }; i <- i + 1
+                    elif low = "-decap" then cfg <- { cfg with Mode = PkuModeDecap }; i <- i + 1
+                    elif low = "-pubin" then cfg <- { cfg with PubIn = true }; i <- i + 1
+                    elif low = "-certin" then cfg <- { cfg with CertIn = true }; i <- i + 1
                     elif low = "-rawin" then i <- i + 1
-                    elif low = "-inkey" && i + 1 >= 0 && i + 1 < args.Length then inKeyPath <- args.[i + 1]; i <- i + 2
+                    elif low = "-inkey" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with InKeyPath = args.[i + 1] }; i <- i + 2
                     elif low = "-passin" then
                         if i + 1 < 0 || i + 1 >= args.Length || args.[i + 1].Length = 0 then
-                            Console.ewriteln "safrssl pkeyutl: -passin requires a non-empty pass:<secret> or file:<path>"
-                            errCode <- CliCommon.cliExitError
+                            errOpt <- Some (PkiMsg "safrssl pkeyutl: -passin requires a non-empty pass:<secret> or file:<path>")
                         else
-                            passInSpec <- args.[i + 1]
+                            cfg <- { cfg with PassInSpec = args.[i + 1] }
                             i <- i + 2
-                    elif low = "-in" && i + 1 >= 0 && i + 1 < args.Length then inPath <- args.[i + 1]; i <- i + 2
-                    elif low = "-out" && i + 1 >= 0 && i + 1 < args.Length then outPath <- args.[i + 1]; i <- i + 2
-                    elif low = "-sigfile" && i + 1 >= 0 && i + 1 < args.Length then sigPath <- args.[i + 1]; i <- i + 2
-                    elif low = "-secret" && i + 1 >= 0 && i + 1 < args.Length then secretPath <- args.[i + 1]; i <- i + 2
+                    elif low = "-in" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with InPath = args.[i + 1] }; i <- i + 2
+                    elif low = "-out" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with OutPath = args.[i + 1] }; i <- i + 2
+                    elif low = "-sigfile" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with SigPath = args.[i + 1] }; i <- i + 2
+                    elif low = "-secret" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with SecretPath = args.[i + 1] }; i <- i + 2
                     elif (low = "-context-string" || low = "-pkeyopt") && i + 1 >= 0 && i + 1 < args.Length then
                         let v = args.[i + 1]
                         if CliCommon.strStartsWith v "context-string:" then
-                            ctxStr <- CliCommon.strSliceFrom v 15
+                            cfg <- { cfg with CtxStr = CliCommon.strSliceFrom v 15 }
                             i <- i + 2
                         elif low = "-context-string" then
-                            ctxStr <- v
+                            cfg <- { cfg with CtxStr = v }
                             i <- i + 2
                         else
-                            Console.ewriteln $"safrssl pkeyutl: unknown -pkeyopt '{v}'"
-                            errCode <- CliCommon.cliExitError
+                            errOpt <- Some (PkiMsg $"safrssl pkeyutl: unknown -pkeyopt '{v}'")
                     else
-                        Console.ewriteln $"safrssl pkeyutl: unknown option '{a}'"
-                        errCode <- CliCommon.cliExitError
-        if errCode <> 0 then errCode
-        elif mode = 0 || inKeyPath.Length = 0 then
-            Console.ewriteln "Usage: safrssl pkeyutl (-sign|-verify|-encap|-decap) -inkey <file> [-passin pass:<secret>|file:<path>] [-pubin|-certin] [-in <file>] [-out <file>] [-sigfile <file>] [-secret <file>] [-rawin]"
-            CliCommon.cliExitError
-        elif mode = 1 then
+                        errOpt <- Some (PkiMsg $"safrssl pkeyutl: unknown option '{a}'")
+        match errOpt with
+        | Some se -> Error se
+        | None ->
+            if cfg.Mode = PkuModeNone || cfg.InKeyPath.Length = 0 then
+                Error (PkiUsage "Usage: safrssl pkeyutl (-sign|-verify|-encap|-decap) -inkey <file> [-passin pass:<secret>|file:<path>] [-pubin|-certin] [-in <file>] [-out <file>] [-sigfile <file>] [-secret <file>] [-rawin]")
+            else Ok cfg
+
+    let executePkeyutl (cfg: PkeyutlConfig) : int =
+        let opts = cfg.Opts
+        let inKeyPath = cfg.InKeyPath
+        let passInSpec = cfg.PassInSpec
+        let pubIn = cfg.PubIn
+        let certIn = cfg.CertIn
+        let inPath = cfg.InPath
+        let outPath = cfg.OutPath
+        let sigPath = cfg.SigPath
+        let secretPath = cfg.SecretPath
+        let ctxStr = cfg.CtxStr
+        if cfg.Mode = PkuModeSign then
             // Sign
             match loadPrivateKeyFile opts inKeyPath passInSpec with
             | Error ec -> ec
@@ -675,7 +762,7 @@ module PkiCmds : gradeZero =
                         match CliCommon.writeOutputBytes outPath (View.asReadOnly (View.ofArray sigOut)) false with
                         | Error e -> Console.ewriteln $"safrssl pkeyutl: {e}"; CliCommon.cliExitError
                         | Ok () -> CliCommon.cliExitOk
-        elif mode = 2 then
+        elif cfg.Mode = PkuModeVerify then
             // Verify
             if sigPath.Length = 0 then
                 Console.ewriteln "safrssl pkeyutl -verify: missing -sigfile <file>"
@@ -718,7 +805,7 @@ module PkiCmds : gradeZero =
                                     else
                                         Console.ewriteln "Signature Verification Failure"
                                         CliCommon.cliExitError
-        elif mode = 3 then
+        elif cfg.Mode = PkuModeEncap then
             // Encapsulate (ML-KEM)
             if secretPath.Length = 0 then
                 Console.ewriteln "safrssl pkeyutl -encap: missing -secret <file>"
@@ -798,65 +885,120 @@ module PkiCmds : gradeZero =
                     CliCommon.zeroizeBytes dkBuf
                     rc
 
+    let cmdPkeyutl (args: string array) : int =
+        match parsePkeyutlArgs args with
+        | Error se -> emitPkiStageErr se
+        | Ok cfg -> executePkeyutl cfg
+
     // ======================== x509 ========================
-    let cmdX509 (args: string array) : int =
-        let mutable opts = Policy.defaultOptions
-        let mutable inPath = ""
-        let mutable inform = "auto"
-        let mutable outPath = ""
-        let mutable outForm = "pem"
-        let mutable noOut = false
-        let mutable showText = false
-        let mutable showSubject = false
-        let mutable showIssuer = false
-        let mutable showDates = false
-        let mutable showSerial = false
-        let mutable showPubkey = false
-        let mutable showFp = false
-        let mutable fpAlg = 4 // 4=sha256, 5=sha384, 6=sha512, 1=blake3
-        let mutable hasCheckEnd = false
-        let mutable checkEndSec = 0
+    type X509FpAlg =
+        | X509FpBlake3
+        | X509FpSha256
+        | X509FpSha384
+        | X509FpSha512
+
+    type X509Config = {
+        Opts: PolicyOptions
+        InPath: string
+        Inform: string
+        OutPath: string
+        OutForm: string
+        NoOut: bool
+        ShowText: bool
+        ShowSubject: bool
+        ShowIssuer: bool
+        ShowDates: bool
+        ShowSerial: bool
+        ShowPubkey: bool
+        ShowFp: bool
+        FpAlg: X509FpAlg
+        HasCheckEnd: bool
+        CheckEndSec: int
+    }
+
+    let defaultX509Config : X509Config = {
+        Opts = Policy.defaultOptions
+        InPath = ""
+        Inform = "auto"
+        OutPath = ""
+        OutForm = "pem"
+        NoOut = false
+        ShowText = false
+        ShowSubject = false
+        ShowIssuer = false
+        ShowDates = false
+        ShowSerial = false
+        ShowPubkey = false
+        ShowFp = false
+        FpAlg = X509FpSha256
+        HasCheckEnd = false
+        CheckEndSec = 0
+    }
+
+    let parseX509Args (args: string array) : Result<X509Config, PkiStageErr> =
+        let mutable cfg = defaultX509Config
         let mutable i = 1
-        let mutable errCode = 0
-        while i >= 0 && i < args.Length && errCode = 0 do
+        let mutable errOpt : option<PkiStageErr> = None
+        while i >= 0 && i < args.Length && errOpt = None do
             let a = args.[i]
             let low = CliCommon.toLowerAscii a
             let nxt = if i + 1 >= 0 && i + 1 < args.Length then args.[i + 1] else ""
             match CliCommon.checkTierRedFlag a nxt with
-            | Some reason -> errCode <- CliCommon.emitTierRedRefusal "x509" reason
+            | Some reason -> errOpt <- Some (PkiTierRed { Subject = "x509"; Detail = reason })
             | None ->
-                match CliCommon.tryConsumePolicyFlag opts args i with
-                | Error e -> Console.ewriteln $"safrssl x509: {e}"; errCode <- CliCommon.cliExitError
+                match CliCommon.tryConsumePolicyFlag cfg.Opts args i with
+                | Error e -> errOpt <- Some (PkiMsg $"safrssl x509: {e}")
                 | Ok (ni, nopts) ->
                     if ni <> i then
-                        opts <- nopts; i <- ni
-                    elif low = "-in" && i + 1 >= 0 && i + 1 < args.Length then inPath <- args.[i + 1]; i <- i + 2
-                    elif low = "-inform" && i + 1 >= 0 && i + 1 < args.Length then inform <- CliCommon.toLowerAscii args.[i + 1]; i <- i + 2
-                    elif low = "-out" && i + 1 >= 0 && i + 1 < args.Length then outPath <- args.[i + 1]; i <- i + 2
-                    elif low = "-outform" && i + 1 >= 0 && i + 1 < args.Length then outForm <- CliCommon.toLowerAscii args.[i + 1]; i <- i + 2
+                        cfg <- { cfg with Opts = nopts }; i <- ni
+                    elif low = "-in" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with InPath = args.[i + 1] }; i <- i + 2
+                    elif low = "-inform" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with Inform = CliCommon.toLowerAscii args.[i + 1] }; i <- i + 2
+                    elif low = "-out" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with OutPath = args.[i + 1] }; i <- i + 2
+                    elif low = "-outform" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with OutForm = CliCommon.toLowerAscii args.[i + 1] }; i <- i + 2
                     elif low = "-sha1" || low = "-md5" then
-                        errCode <- CliCommon.emitTierRedRefusal $"x509 {a}" "MD5/SHA-1 are permanently barred from X.509 certificate operations (SAFRSSL-ADL-10)"
-                    elif low = "-noout" then noOut <- true; i <- i + 1
-                    elif low = "-text" then showText <- true; i <- i + 1
-                    elif low = "-subject" then showSubject <- true; i <- i + 1
-                    elif low = "-issuer" then showIssuer <- true; i <- i + 1
-                    elif low = "-dates" then showDates <- true; i <- i + 1
-                    elif low = "-serial" then showSerial <- true; i <- i + 1
-                    elif low = "-pubkey" then showPubkey <- true; i <- i + 1
-                    elif low = "-fingerprint" then showFp <- true; i <- i + 1
-                    elif low = "-sha256" then fpAlg <- 4; i <- i + 1
-                    elif low = "-sha384" then fpAlg <- 5; i <- i + 1
-                    elif low = "-sha512" then fpAlg <- 6; i <- i + 1
-                    elif low = "-blake3" then fpAlg <- 1; i <- i + 1
+                        errOpt <- Some (PkiTierRed { Subject = $"x509 {a}"; Detail = "MD5/SHA-1 are permanently barred from X.509 certificate operations (SAFRSSL-ADL-10)" })
+                    elif low = "-noout" then cfg <- { cfg with NoOut = true }; i <- i + 1
+                    elif low = "-text" then cfg <- { cfg with ShowText = true }; i <- i + 1
+                    elif low = "-subject" then cfg <- { cfg with ShowSubject = true }; i <- i + 1
+                    elif low = "-issuer" then cfg <- { cfg with ShowIssuer = true }; i <- i + 1
+                    elif low = "-dates" then cfg <- { cfg with ShowDates = true }; i <- i + 1
+                    elif low = "-serial" then cfg <- { cfg with ShowSerial = true }; i <- i + 1
+                    elif low = "-pubkey" then cfg <- { cfg with ShowPubkey = true }; i <- i + 1
+                    elif low = "-fingerprint" then cfg <- { cfg with ShowFp = true }; i <- i + 1
+                    elif low = "-sha256" then cfg <- { cfg with FpAlg = X509FpSha256 }; i <- i + 1
+                    elif low = "-sha384" then cfg <- { cfg with FpAlg = X509FpSha384 }; i <- i + 1
+                    elif low = "-sha512" then cfg <- { cfg with FpAlg = X509FpSha512 }; i <- i + 1
+                    elif low = "-blake3" then cfg <- { cfg with FpAlg = X509FpBlake3 }; i <- i + 1
                     elif low = "-checkend" && i + 1 >= 0 && i + 1 < args.Length then
                         match CliCommon.parseDecimalInt args.[i + 1] with
-                        | Error e -> Console.ewriteln $"safrssl x509: {e}"; errCode <- CliCommon.cliExitError
-                        | Ok s -> hasCheckEnd <- true; checkEndSec <- s; i <- i + 2
+                        | Error e -> errOpt <- Some (PkiMsg $"safrssl x509: {e}")
+                        | Ok s -> cfg <- { cfg with HasCheckEnd = true; CheckEndSec = s }; i <- i + 2
                     else
-                        Console.ewriteln $"safrssl x509: unknown option '{a}'"
-                        errCode <- CliCommon.cliExitError
-        if errCode <> 0 then errCode
-        else
+                        errOpt <- Some (PkiMsg $"safrssl x509: unknown option '{a}'")
+        match errOpt with
+        | Some se -> Error se
+        | None -> Ok cfg
+
+    let cmdX509 (args: string array) : int =
+        match parseX509Args args with
+        | Error se -> emitPkiStageErr se
+        | Ok cfg ->
+            let opts = cfg.Opts
+            let inPath = cfg.InPath
+            let inform = cfg.Inform
+            let outPath = cfg.OutPath
+            let outForm = cfg.OutForm
+            let noOut = cfg.NoOut
+            let showText = cfg.ShowText
+            let showSubject = cfg.ShowSubject
+            let showIssuer = cfg.ShowIssuer
+            let showDates = cfg.ShowDates
+            let showSerial = cfg.ShowSerial
+            let showPubkey = cfg.ShowPubkey
+            let showFp = cfg.ShowFp
+            let fpAlg = cfg.FpAlg
+            let hasCheckEnd = cfg.HasCheckEnd
+            let checkEndSec = cfg.CheckEndSec
             match loadCertDerFromFile inPath inform with
             | Error e -> Console.ewriteln $"safrssl x509: {e}"; CliCommon.cliExitError
             | Ok certDer ->
@@ -909,22 +1051,32 @@ module PkiCmds : gradeZero =
                                 Console.writeln $"notAfter={formatDerTime na}"
                             let mutable rc = CliCommon.cliExitOk
                             if showFp then
-                                let fpLen = if fpAlg = 5 then 48 elif fpAlg = 6 then 64 else 32
+                                let fpLen =
+                                    match fpAlg with
+                                    | X509FpSha384 -> 48
+                                    | X509FpSha512 -> 64
+                                    | _ -> 32
                                 let fpBuf : int array = Array.zeroCreate fpLen
                                 let fpOk =
-                                    if fpAlg = 1 then
+                                    match fpAlg with
+                                    | X509FpBlake3 ->
                                         match Blake3.hashXofInto derV (View.ofArray fpBuf) with | Ok () -> true | Error _ -> false
-                                    elif fpAlg = 5 then
+                                    | X509FpSha384 ->
                                         match Sha384.sha384Into derV (View.ofArray fpBuf) with | Ok () -> true | Error _ -> false
-                                    elif fpAlg = 6 then
+                                    | X509FpSha512 ->
                                         match Sha512.sha512Into derV (View.ofArray fpBuf) with | Ok () -> true | Error _ -> false
-                                    else
+                                    | X509FpSha256 ->
                                         match Sha256.hashViewInto derV (View.ofArray fpBuf) with | Ok () -> true | Error _ -> false
                                 if not fpOk then
                                     Console.ewriteln "safrssl x509: fingerprint digest computation failed"
                                     rc <- CliCommon.cliExitError
                                 else
-                                    let fpLbl = if fpAlg = 1 then "BLAKE3" elif fpAlg = 5 then "SHA384" elif fpAlg = 6 then "SHA512" else "SHA256"
+                                    let fpLbl =
+                                        match fpAlg with
+                                        | X509FpBlake3 -> "BLAKE3"
+                                        | X509FpSha384 -> "SHA384"
+                                        | X509FpSha512 -> "SHA512"
+                                        | X509FpSha256 -> "SHA256"
                                     Console.writeln $"{fpLbl} Fingerprint={CliCommon.hexEncodeColonUpper (View.asReadOnly (View.ofArray fpBuf))}"
                             if showPubkey then
                                 let pkLen = X509Parser.publicKeyLength cert
@@ -947,18 +1099,23 @@ module PkiCmds : gradeZero =
                                     rc <- CliCommon.cliExitError
                                 | Ok wt ->
                                     let targetSec = wt.UnixSeconds + checkEndSec
-                                    match Platform.unixSecondsToDerTime wt.UnixSeconds, Platform.unixSecondsToDerTime targetSec with
-                                    | Ok nowDt, Ok probeDt ->
-                                        let isValidNow = X509Parser.isValidAt cert nowDt
-                                        let willExpire = (not isValidNow) || (X509Parser.compareDerTime probeDt na > 0)
-                                        if willExpire then
-                                            Console.writeln "Certificate will expire"
-                                            rc <- CliCommon.cliExitError
-                                        else
-                                            Console.writeln "Certificate will not expire"
-                                    | _ ->
+                                    match Platform.unixSecondsToDerTime wt.UnixSeconds with
+                                    | Error _ ->
                                         Console.writeln "Certificate will expire"
                                         rc <- CliCommon.cliExitError
+                                    | Ok nowDt ->
+                                        match Platform.unixSecondsToDerTime targetSec with
+                                        | Error _ ->
+                                            Console.writeln "Certificate will expire"
+                                            rc <- CliCommon.cliExitError
+                                        | Ok probeDt ->
+                                            let isValidNow = X509Parser.isValidAt cert nowDt
+                                            let willExpire = (not isValidNow) || (X509Parser.compareDerTime probeDt na > 0)
+                                            if willExpire then
+                                                Console.writeln "Certificate will expire"
+                                                rc <- CliCommon.cliExitError
+                                            else
+                                                Console.writeln "Certificate will not expire"
                             if rc = CliCommon.cliExitOk && not noOut then
                                 let wr : Result<unit, string> =
                                     if outForm = "der" then CliCommon.writeOutputBytes outPath derV false
@@ -976,61 +1133,98 @@ module PkiCmds : gradeZero =
                             else rc
 
     // ======================== req ========================
-    let cmdReq (args: string array) : int =
-        let mutable opts = Policy.defaultOptions
-        let mutable isNew = false
-        let mutable doVerify = false
-        let mutable keyPath = ""
-        let mutable passInSpec = ""
-        let mutable subjStr = "/CN=safrssl.local"
-        let mutable inPath = ""
-        let mutable inform = "auto"
-        let mutable outPath = ""
-        let mutable outForm = "pem"
-        let mutable noOut = false
-        let mutable showText = false
-        let mutable showSubject = false
-        let mutable showPubkey = false
+    type ReqConfig = {
+        Opts: PolicyOptions
+        IsNew: bool
+        DoVerify: bool
+        KeyPath: string
+        PassInSpec: string
+        SubjStr: string
+        InPath: string
+        Inform: string
+        OutPath: string
+        OutForm: string
+        NoOut: bool
+        ShowText: bool
+        ShowSubject: bool
+        ShowPubkey: bool
+    }
+
+    let defaultReqConfig : ReqConfig = {
+        Opts = Policy.defaultOptions
+        IsNew = false
+        DoVerify = false
+        KeyPath = ""
+        PassInSpec = ""
+        SubjStr = "/CN=safrssl.local"
+        InPath = ""
+        Inform = "auto"
+        OutPath = ""
+        OutForm = "pem"
+        NoOut = false
+        ShowText = false
+        ShowSubject = false
+        ShowPubkey = false
+    }
+
+    let parseReqArgs (args: string array) : Result<ReqConfig, PkiStageErr> =
+        let mutable cfg = defaultReqConfig
         let mutable i = 1
-        let mutable errCode = 0
-        while i >= 0 && i < args.Length && errCode = 0 do
+        let mutable errOpt : option<PkiStageErr> = None
+        while i >= 0 && i < args.Length && errOpt = None do
             let a = args.[i]
             let low = CliCommon.toLowerAscii a
             let nxt = if i + 1 >= 0 && i + 1 < args.Length then args.[i + 1] else ""
             match CliCommon.checkTierRedFlag a nxt with
-            | Some reason -> errCode <- CliCommon.emitTierRedRefusal "req" reason
+            | Some reason -> errOpt <- Some (PkiTierRed { Subject = "req"; Detail = reason })
             | None ->
-                match CliCommon.tryConsumePolicyFlag opts args i with
-                | Error e -> Console.ewriteln $"safrssl req: {e}"; errCode <- CliCommon.cliExitError
+                match CliCommon.tryConsumePolicyFlag cfg.Opts args i with
+                | Error e -> errOpt <- Some (PkiMsg $"safrssl req: {e}")
                 | Ok (ni, nopts) ->
                     if ni <> i then
-                        opts <- nopts; i <- ni
-                    elif low = "-new" then isNew <- true; i <- i + 1
-                    elif low = "-verify" then doVerify <- true; i <- i + 1
-                    elif low = "-noout" then noOut <- true; i <- i + 1
-                    elif low = "-text" then showText <- true; i <- i + 1
-                    elif low = "-subject" then showSubject <- true; i <- i + 1
-                    elif low = "-pubkey" then showPubkey <- true; i <- i + 1
-                    elif low = "-key" && i + 1 >= 0 && i + 1 < args.Length then keyPath <- args.[i + 1]; i <- i + 2
+                        cfg <- { cfg with Opts = nopts }; i <- ni
+                    elif low = "-new" then cfg <- { cfg with IsNew = true }; i <- i + 1
+                    elif low = "-verify" then cfg <- { cfg with DoVerify = true }; i <- i + 1
+                    elif low = "-noout" then cfg <- { cfg with NoOut = true }; i <- i + 1
+                    elif low = "-text" then cfg <- { cfg with ShowText = true }; i <- i + 1
+                    elif low = "-subject" then cfg <- { cfg with ShowSubject = true }; i <- i + 1
+                    elif low = "-pubkey" then cfg <- { cfg with ShowPubkey = true }; i <- i + 1
+                    elif low = "-key" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with KeyPath = args.[i + 1] }; i <- i + 2
                     elif low = "-passin" then
                         if i + 1 < 0 || i + 1 >= args.Length || args.[i + 1].Length = 0 then
-                            Console.ewriteln "safrssl req: -passin requires a non-empty pass:<secret> or file:<path>"
-                            errCode <- CliCommon.cliExitError
+                            errOpt <- Some (PkiMsg "safrssl req: -passin requires a non-empty pass:<secret> or file:<path>")
                         else
-                            passInSpec <- args.[i + 1]
+                            cfg <- { cfg with PassInSpec = args.[i + 1] }
                             i <- i + 2
-                    elif low = "-subj" && i + 1 >= 0 && i + 1 < args.Length then subjStr <- args.[i + 1]; i <- i + 2
-                    elif low = "-in" && i + 1 >= 0 && i + 1 < args.Length then inPath <- args.[i + 1]; i <- i + 2
-                    elif low = "-inform" && i + 1 >= 0 && i + 1 < args.Length then inform <- CliCommon.toLowerAscii args.[i + 1]; i <- i + 2
-                    elif low = "-out" && i + 1 >= 0 && i + 1 < args.Length then outPath <- args.[i + 1]; i <- i + 2
-                    elif low = "-outform" && i + 1 >= 0 && i + 1 < args.Length then outForm <- CliCommon.toLowerAscii args.[i + 1]; i <- i + 2
+                    elif low = "-subj" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with SubjStr = args.[i + 1] }; i <- i + 2
+                    elif low = "-in" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with InPath = args.[i + 1] }; i <- i + 2
+                    elif low = "-inform" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with Inform = CliCommon.toLowerAscii args.[i + 1] }; i <- i + 2
+                    elif low = "-out" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with OutPath = args.[i + 1] }; i <- i + 2
+                    elif low = "-outform" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with OutForm = CliCommon.toLowerAscii args.[i + 1] }; i <- i + 2
                     elif low = "-sha1" || low = "-md5" then
-                        errCode <- CliCommon.emitTierRedRefusal $"req {a}" "MD5/SHA-1 are permanently barred from CSR operations (SAFRSSL-ADL-10)"
+                        errOpt <- Some (PkiTierRed { Subject = $"req {a}"; Detail = "MD5/SHA-1 are permanently barred from CSR operations (SAFRSSL-ADL-10)" })
                     else
-                        Console.ewriteln $"safrssl req: unknown option '{a}'"
-                        errCode <- CliCommon.cliExitError
-        if errCode <> 0 then errCode
-        elif isNew then
+                        errOpt <- Some (PkiMsg $"safrssl req: unknown option '{a}'")
+        match errOpt with
+        | Some se -> Error se
+        | None -> Ok cfg
+
+    let executeReq (cfg: ReqConfig) : int =
+        let opts = cfg.Opts
+        let isNew = cfg.IsNew
+        let doVerify = cfg.DoVerify
+        let keyPath = cfg.KeyPath
+        let passInSpec = cfg.PassInSpec
+        let subjStr = cfg.SubjStr
+        let inPath = cfg.InPath
+        let inform = cfg.Inform
+        let outPath = cfg.OutPath
+        let outForm = cfg.OutForm
+        let noOut = cfg.NoOut
+        let showText = cfg.ShowText
+        let showSubject = cfg.ShowSubject
+        let showPubkey = cfg.ShowPubkey
+        if isNew then
             if keyPath.Length = 0 then
                 Console.ewriteln "safrssl req -new: missing -key <file>"
                 CliCommon.cliExitError
@@ -1168,59 +1362,90 @@ module PkiCmds : gradeZero =
                             | Ok () -> CliCommon.cliExitOk
                         else CliCommon.cliExitOk
 
+    let cmdReq (args: string array) : int =
+        match parseReqArgs args with
+        | Error se -> emitPkiStageErr se
+        | Ok cfg -> executeReq cfg
+
     // ======================== verify ========================
-    let cmdVerify (args: string array) : int =
-        let mutable opts = Policy.defaultOptions
-        let mutable caFile = ""
-        let mutable caPath = ""
-        let mutable hasUntrustedArg = false
-        let mutable untrustedPath = ""
-        let mutable verifyHost = ""
-        let mutable purposeStr = "any"
-        let mutable showChain = false
-        let mutable certPath = ""
+    type VerifyConfig = {
+        Opts: PolicyOptions
+        CaFile: string
+        CaPath: string
+        HasUntrustedArg: bool
+        UntrustedPath: string
+        VerifyHost: string
+        PurposeStr: string
+        ShowChain: bool
+        CertPath: string
+    }
+
+    let defaultVerifyConfig : VerifyConfig = {
+        Opts = Policy.defaultOptions
+        CaFile = ""
+        CaPath = ""
+        HasUntrustedArg = false
+        UntrustedPath = ""
+        VerifyHost = ""
+        PurposeStr = "any"
+        ShowChain = false
+        CertPath = ""
+    }
+
+    let parseVerifyArgs (args: string array) : Result<VerifyConfig, PkiStageErr> =
+        let mutable cfg = defaultVerifyConfig
         let mutable i = 1
-        let mutable errCode = 0
-        while i >= 0 && i < args.Length && errCode = 0 do
+        let mutable errOpt : option<PkiStageErr> = None
+        while i >= 0 && i < args.Length && errOpt = None do
             let a = args.[i]
             let low = CliCommon.toLowerAscii a
             let nxt = if i + 1 >= 0 && i + 1 < args.Length then args.[i + 1] else ""
             match CliCommon.checkTierRedFlag a nxt with
-            | Some reason -> errCode <- CliCommon.emitTierRedRefusal "verify" reason
+            | Some reason -> errOpt <- Some (PkiTierRed { Subject = "verify"; Detail = reason })
             | None ->
-                match CliCommon.tryConsumePolicyFlag opts args i with
-                | Error e -> Console.ewriteln $"safrssl verify: {e}"; errCode <- CliCommon.cliExitError
+                match CliCommon.tryConsumePolicyFlag cfg.Opts args i with
+                | Error e -> errOpt <- Some (PkiMsg $"safrssl verify: {e}")
                 | Ok (ni, nopts) ->
                     if ni <> i then
-                        opts <- nopts; i <- ni
-                    elif a = "-CAfile" && i + 1 >= 0 && i + 1 < args.Length then caFile <- args.[i + 1]; i <- i + 2
-                    elif a = "-CApath" && i + 1 >= 0 && i + 1 < args.Length then caPath <- args.[i + 1]; i <- i + 2
+                        cfg <- { cfg with Opts = nopts }; i <- ni
+                    elif a = "-CAfile" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with CaFile = args.[i + 1] }; i <- i + 2
+                    elif a = "-CApath" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with CaPath = args.[i + 1] }; i <- i + 2
                     elif low = "-untrusted" then
                         if i + 1 < 0 || i + 1 >= args.Length then
-                            Console.ewriteln "safrssl verify: -untrusted requires a file path"
-                            errCode <- CliCommon.cliExitError
-                        elif hasUntrustedArg then
-                            Console.ewriteln "safrssl verify: duplicate -untrusted option is not supported"
-                            errCode <- CliCommon.cliExitError
+                            errOpt <- Some (PkiMsg "safrssl verify: -untrusted requires a file path")
+                        elif cfg.HasUntrustedArg then
+                            errOpt <- Some (PkiMsg "safrssl verify: duplicate -untrusted option is not supported")
                         elif args.[i + 1].Length = 0 then
-                            Console.ewriteln "safrssl verify: -untrusted requires a non-empty file path"
-                            errCode <- CliCommon.cliExitError
+                            errOpt <- Some (PkiMsg "safrssl verify: -untrusted requires a non-empty file path")
                         else
-                            hasUntrustedArg <- true
-                            untrustedPath <- args.[i + 1]
+                            cfg <- { cfg with HasUntrustedArg = true; UntrustedPath = args.[i + 1] }
                             i <- i + 2
-                    elif low = "-verify_hostname" && i + 1 >= 0 && i + 1 < args.Length then verifyHost <- args.[i + 1]; i <- i + 2
-                    elif low = "-purpose" && i + 1 >= 0 && i + 1 < args.Length then purposeStr <- CliCommon.toLowerAscii args.[i + 1]; i <- i + 2
-                    elif low = "-show_chain" then showChain <- true; i <- i + 1
-                    elif not (CliCommon.strStartsWith a "-") && certPath.Length = 0 then certPath <- a; i <- i + 1
+                    elif low = "-verify_hostname" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with VerifyHost = args.[i + 1] }; i <- i + 2
+                    elif low = "-purpose" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with PurposeStr = CliCommon.toLowerAscii args.[i + 1] }; i <- i + 2
+                    elif low = "-show_chain" then cfg <- { cfg with ShowChain = true }; i <- i + 1
+                    elif not (CliCommon.strStartsWith a "-") && cfg.CertPath.Length = 0 then cfg <- { cfg with CertPath = a }; i <- i + 1
                     else
-                        Console.ewriteln $"safrssl verify: unknown option '{a}'"
-                        errCode <- CliCommon.cliExitError
-        if errCode <> 0 then errCode
-        elif certPath.Length = 0 then
-            Console.ewriteln "Usage: safrssl verify [-CAfile <file>] [-CApath <dir>] [-untrusted <file>] [-verify_hostname <host>] [-purpose sslserver|sslclient|any] [-show_chain] <cert.pem>"
-            CliCommon.cliExitError
-        else
+                        errOpt <- Some (PkiMsg $"safrssl verify: unknown option '{a}'")
+        match errOpt with
+        | Some se -> Error se
+        | None ->
+            if cfg.CertPath.Length = 0 then
+                Error (PkiUsage "Usage: safrssl verify [-CAfile <file>] [-CApath <dir>] [-untrusted <file>] [-verify_hostname <host>] [-purpose sslserver|sslclient|any] [-show_chain] <cert.pem>")
+            else Ok cfg
+
+    let cmdVerify (args: string array) : int =
+        match parseVerifyArgs args with
+        | Error se -> emitPkiStageErr se
+        | Ok cfg ->
+            let opts = cfg.Opts
+            let caFile = cfg.CaFile
+            let caPath = cfg.CaPath
+            let hasUntrustedArg = cfg.HasUntrustedArg
+            let untrustedPath = cfg.UntrustedPath
+            let verifyHost = cfg.VerifyHost
+            let purposeStr = cfg.PurposeStr
+            let showChain = cfg.ShowChain
+            let certPath = cfg.CertPath
             let bundleRes =
                 if caFile.Length > 0 then LinuxAdapter.loadTrustAnchorsFromFile opts caFile
                 elif caPath.Length > 0 then LinuxAdapter.loadTrustAnchorsFromDir opts caPath
@@ -1285,301 +1510,356 @@ module PkiCmds : gradeZero =
         elif low = "sha512" || low = "hkdf-sha512" then Ok CmsHkdfSha512
         else Error $"Unsupported CMS HKDF '{s}'"
 
-    let cmdCms (args: string array) : int =
-        let mutable opts = Policy.defaultOptions
-        // mode: 1=sign, 2=verify, 3=encrypt, 4=decrypt
-        let mutable mode = 0
-        let mutable signerPath = ""
-        let mutable inKeyPath = ""
-        let mutable passInSpec = ""
-        let mutable certFilePath = ""
-        let mutable caFilePath = ""
-        let mutable recipPath = ""
-        let mutable mdStr = "sha384"
-        let mutable hkdfStr = "sha384"
-        let mutable inPath = ""
-        let mutable outPath = ""
-        let mutable inform = "der"
-        let mutable outForm = "der"
-        let mutable includeAttrs = true
-        let mutable noVerify = false
+    type CmsMode =
+        | CmsModeNone
+        | CmsModeSign
+        | CmsModeVerify
+        | CmsModeEncrypt
+        | CmsModeDecrypt
+
+    type CmsConfig = {
+        Opts: PolicyOptions
+        Mode: CmsMode
+        SignerPath: string
+        InKeyPath: string
+        PassInSpec: string
+        CertFilePath: string
+        CaFilePath: string
+        RecipPath: string
+        MdStr: string
+        HkdfStr: string
+        InPath: string
+        OutPath: string
+        Inform: string
+        OutForm: string
+        IncludeAttrs: bool
+        NoVerify: bool
+    }
+
+    let defaultCmsConfig : CmsConfig = {
+        Opts = Policy.defaultOptions
+        Mode = CmsModeNone
+        SignerPath = ""
+        InKeyPath = ""
+        PassInSpec = ""
+        CertFilePath = ""
+        CaFilePath = ""
+        RecipPath = ""
+        MdStr = "sha384"
+        HkdfStr = "sha384"
+        InPath = ""
+        OutPath = ""
+        Inform = "der"
+        OutForm = "der"
+        IncludeAttrs = true
+        NoVerify = false
+    }
+
+    let parseCmsArgs (args: string array) : Result<CmsConfig, PkiStageErr> =
+        let mutable cfg = defaultCmsConfig
         let mutable i = 1
-        let mutable errCode = 0
-        while i >= 0 && i < args.Length && errCode = 0 do
+        let mutable errOpt : option<PkiStageErr> = None
+        while i >= 0 && i < args.Length && errOpt = None do
             let a = args.[i]
             let low = CliCommon.toLowerAscii a
             let nxt = if i + 1 >= 0 && i + 1 < args.Length then args.[i + 1] else ""
             match CliCommon.checkTierRedFlag a nxt with
-            | Some reason -> errCode <- CliCommon.emitTierRedRefusal "cms" reason
+            | Some reason -> errOpt <- Some (PkiTierRed { Subject = "cms"; Detail = reason })
             | None ->
-                match CliCommon.tryConsumePolicyFlag opts args i with
-                | Error e -> Console.ewriteln $"safrssl cms: {e}"; errCode <- CliCommon.cliExitError
+                match CliCommon.tryConsumePolicyFlag cfg.Opts args i with
+                | Error e -> errOpt <- Some (PkiMsg $"safrssl cms: {e}")
                 | Ok (ni, nopts) ->
                     if ni <> i then
-                        opts <- nopts; i <- ni
-                    elif low = "-sign" then mode <- 1; i <- i + 1
-                    elif low = "-verify" then mode <- 2; i <- i + 1
-                    elif low = "-encrypt" then mode <- 3; i <- i + 1
-                    elif low = "-decrypt" then mode <- 4; i <- i + 1
+                        cfg <- { cfg with Opts = nopts }; i <- ni
+                    elif low = "-sign" then cfg <- { cfg with Mode = CmsModeSign }; i <- i + 1
+                    elif low = "-verify" then cfg <- { cfg with Mode = CmsModeVerify }; i <- i + 1
+                    elif low = "-encrypt" then cfg <- { cfg with Mode = CmsModeEncrypt }; i <- i + 1
+                    elif low = "-decrypt" then cfg <- { cfg with Mode = CmsModeDecrypt }; i <- i + 1
                     elif low = "-binary" || low = "-nodetach" then i <- i + 1
-                    elif low = "-noattr" then includeAttrs <- false; i <- i + 1
-                    elif low = "-noverify" then noVerify <- true; i <- i + 1
-                    elif low = "-signer" && i + 1 >= 0 && i + 1 < args.Length then signerPath <- args.[i + 1]; i <- i + 2
-                    elif low = "-inkey" && i + 1 >= 0 && i + 1 < args.Length then inKeyPath <- args.[i + 1]; i <- i + 2
+                    elif low = "-noattr" then cfg <- { cfg with IncludeAttrs = false }; i <- i + 1
+                    elif low = "-noverify" then cfg <- { cfg with NoVerify = true }; i <- i + 1
+                    elif low = "-signer" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with SignerPath = args.[i + 1] }; i <- i + 2
+                    elif low = "-inkey" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with InKeyPath = args.[i + 1] }; i <- i + 2
                     elif low = "-passin" then
                         if i + 1 < 0 || i + 1 >= args.Length || args.[i + 1].Length = 0 then
-                            Console.ewriteln "safrssl cms: -passin requires a non-empty pass:<secret> or file:<path>"
-                            errCode <- CliCommon.cliExitError
+                            errOpt <- Some (PkiMsg "safrssl cms: -passin requires a non-empty pass:<secret> or file:<path>")
                         else
-                            passInSpec <- args.[i + 1]
+                            cfg <- { cfg with PassInSpec = args.[i + 1] }
                             i <- i + 2
-                    elif low = "-certfile" && i + 1 >= 0 && i + 1 < args.Length then certFilePath <- args.[i + 1]; i <- i + 2
-                    elif a = "-CAfile" && i + 1 >= 0 && i + 1 < args.Length then caFilePath <- args.[i + 1]; i <- i + 2
-                    elif low = "-recip" && i + 1 >= 0 && i + 1 < args.Length then recipPath <- args.[i + 1]; i <- i + 2
-                    elif low = "-md" && i + 1 >= 0 && i + 1 < args.Length then mdStr <- CliCommon.toLowerAscii args.[i + 1]; i <- i + 2
-                    elif low = "-hkdf" && i + 1 >= 0 && i + 1 < args.Length then hkdfStr <- CliCommon.toLowerAscii args.[i + 1]; i <- i + 2
-                    elif low = "-in" && i + 1 >= 0 && i + 1 < args.Length then inPath <- args.[i + 1]; i <- i + 2
-                    elif low = "-out" && i + 1 >= 0 && i + 1 < args.Length then outPath <- args.[i + 1]; i <- i + 2
-                    elif low = "-inform" && i + 1 >= 0 && i + 1 < args.Length then inform <- CliCommon.toLowerAscii args.[i + 1]; i <- i + 2
-                    elif low = "-outform" && i + 1 >= 0 && i + 1 < args.Length then outForm <- CliCommon.toLowerAscii args.[i + 1]; i <- i + 2
-                    elif not (CliCommon.strStartsWith a "-") && recipPath.Length = 0 && mode = 3 then recipPath <- a; i <- i + 1
+                    elif low = "-certfile" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with CertFilePath = args.[i + 1] }; i <- i + 2
+                    elif a = "-CAfile" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with CaFilePath = args.[i + 1] }; i <- i + 2
+                    elif low = "-recip" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with RecipPath = args.[i + 1] }; i <- i + 2
+                    elif low = "-md" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with MdStr = CliCommon.toLowerAscii args.[i + 1] }; i <- i + 2
+                    elif low = "-hkdf" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with HkdfStr = CliCommon.toLowerAscii args.[i + 1] }; i <- i + 2
+                    elif low = "-in" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with InPath = args.[i + 1] }; i <- i + 2
+                    elif low = "-out" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with OutPath = args.[i + 1] }; i <- i + 2
+                    elif low = "-inform" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with Inform = CliCommon.toLowerAscii args.[i + 1] }; i <- i + 2
+                    elif low = "-outform" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with OutForm = CliCommon.toLowerAscii args.[i + 1] }; i <- i + 2
+                    elif not (CliCommon.strStartsWith a "-") && cfg.RecipPath.Length = 0 && cfg.Mode = CmsModeEncrypt then cfg <- { cfg with RecipPath = a }; i <- i + 1
                     else
-                        Console.ewriteln $"safrssl cms: unknown option '{a}'"
-                        errCode <- CliCommon.cliExitError
-        if errCode <> 0 then errCode
-        elif mode = 0 then
-            Console.ewriteln "Usage: safrssl cms (-sign|-verify|-encrypt|-decrypt) [-signer <cert>] [-inkey <key>] [-certfile <cert>] [-recip <cert>] [-md sha256|sha384|sha512|shake256] [-in <file>] [-out <file>] [-inform DER|PEM] [-outform DER|PEM]"
-            CliCommon.cliExitError
-        elif mode = 1 then
-            // CMS SignedData sign
-            if mdStr = "md5" || mdStr = "sha1" then
-                CliCommon.emitTierRedRefusal $"cms -sign -md {mdStr}" "MD5/SHA-1 are permanently barred from CMS signatures (SAFRSSL-ADL-10)"
-            elif signerPath.Length = 0 || inKeyPath.Length = 0 then
-                Console.ewriteln "safrssl cms -sign: requires -signer <cert.pem> and -inkey <key.pem>"
-                CliCommon.cliExitError
-            else
-                match parseCmsDigest mdStr with
-                | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
-                | Ok digAlg ->
-                    match loadCertDerFromFile signerPath "auto" with
+                        errOpt <- Some (PkiMsg $"safrssl cms: unknown option '{a}'")
+        match errOpt with
+        | Some se -> Error se
+        | None ->
+            if cfg.Mode = CmsModeNone then
+                Error (PkiUsage "Usage: safrssl cms (-sign|-verify|-encrypt|-decrypt) [-signer <cert>] [-inkey <key>] [-certfile <cert>] [-recip <cert>] [-md sha256|sha384|sha512|shake256] [-in <file>] [-out <file>] [-inform DER|PEM] [-outform DER|PEM]")
+            else Ok cfg
+
+    let cmdCms (args: string array) : int =
+        match parseCmsArgs args with
+        | Error se -> emitPkiStageErr se
+        | Ok cfg ->
+            let opts = cfg.Opts
+            let signerPath = cfg.SignerPath
+            let inKeyPath = cfg.InKeyPath
+            let passInSpec = cfg.PassInSpec
+            let certFilePath = cfg.CertFilePath
+            let caFilePath = cfg.CaFilePath
+            let recipPath = cfg.RecipPath
+            let mdStr = cfg.MdStr
+            let hkdfStr = cfg.HkdfStr
+            let inPath = cfg.InPath
+            let outPath = cfg.OutPath
+            let inform = cfg.Inform
+            let outForm = cfg.OutForm
+            let includeAttrs = cfg.IncludeAttrs
+            let noVerify = cfg.NoVerify
+            if cfg.Mode = CmsModeSign then
+                // CMS SignedData sign
+                if mdStr = "md5" || mdStr = "sha1" then
+                    CliCommon.emitTierRedRefusal $"cms -sign -md {mdStr}" "MD5/SHA-1 are permanently barred from CMS signatures (SAFRSSL-ADL-10)"
+                elif signerPath.Length = 0 || inKeyPath.Length = 0 then
+                    Console.ewriteln "safrssl cms -sign: requires -signer <cert.pem> and -inkey <key.pem>"
+                    CliCommon.cliExitError
+                else
+                    match parseCmsDigest mdStr with
                     | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
-                    | Ok certDer ->
-                        match loadPrivateKeyFile opts inKeyPath passInSpec with
-                        | Error ec -> ec
-                        | Ok dec ->
-                            let alg = Pkcs8.decodedAlgorithm dec
-                            let skLen = Pkcs8.expandedKeyLength dec
-                            if skLen < 0 then
+                    | Ok digAlg ->
+                        match loadCertDerFromFile signerPath "auto" with
+                        | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
+                        | Ok certDer ->
+                            match loadPrivateKeyFile opts inKeyPath passInSpec with
+                            | Error ec -> ec
+                            | Ok dec ->
+                                let alg = Pkcs8.decodedAlgorithm dec
+                                let skLen = Pkcs8.expandedKeyLength dec
+                                if skLen < 0 then
+                                    Pkcs8.zeroizePkcs8KeyWith CliCommon.zeroizeBytes dec
+                                    CliCommon.cliExitError
+                                else
+                                let skBuf : int array = Array.zeroCreate skLen
+                                let copySk = Pkcs8.copyExpandedKeyInto dec (View.ofArray skBuf)
                                 Pkcs8.zeroizePkcs8KeyWith CliCommon.zeroizeBytes dec
-                                CliCommon.cliExitError
-                            else
-                            let skBuf : int array = Array.zeroCreate skLen
-                            let copySk = Pkcs8.copyExpandedKeyInto dec (View.ofArray skBuf)
-                            Pkcs8.zeroizePkcs8KeyWith CliCommon.zeroizeBytes dec
-                            let mutable rc = CliCommon.cliExitOk
-                            let mutable cmsLen = 0
-                            let cmsOut : int array = Array.zeroCreate 262144
-                            match copySk with
-                            | Error pe -> rc <- emitPkcsErr "cms -sign" pe
-                            | Ok _ ->
-                                match CliCommon.readInputBytes inPath 131072 with
-                                | Error e -> Console.ewriteln $"safrssl cms: {e}"; rc <- CliCommon.cliExitError
-                                | Ok content ->
-                                    let certV = View.asReadOnly (View.ofArray certDer)
-                                    let skV = View.asReadOnly (View.ofArray skBuf)
-                                    let contV = View.asReadOnly (View.ofArray content)
-                                    match alg with
-                                    | KeySignature sigAlg ->
-                                        match Pkcs.mapMlDsaParam sigAlg with
-                                        | Some mParam ->
-                                            let rnd32 : int array = Array.zeroCreate 32
-                                            match LinuxAdapter.readOsEntropyInto (View.ofArray rnd32) with
-                                            | Error _ -> Console.ewriteln "safrssl cms: OS CSPRNG failed"; rc <- CliCommon.cliExitError
-                                            | Ok () ->
-                                                match Cms.signMlDsaCmsDerInto opts mParam digAlg includeAttrs certV skV (View.asReadOnly (View.ofArray rnd32)) contV (View.ofArray cmsOut) with
-                                                | Error ce -> rc <- emitCmsErr "cms -sign" ce
-                                                | Ok n -> cmsLen <- n
-                                            CliCommon.zeroizeBytes rnd32
-                                        | None ->
-                                            match Pkcs.mapSlhDsaParam sigAlg with
-                                            | Some sParam ->
-                                                let nLen = slhSeedNOf sParam
-                                                if nLen <= 0 then rc <- CliCommon.cliExitError
-                                                else
-                                                let optRand : int array = Array.zeroCreate nLen
-                                                match LinuxAdapter.readOsEntropyInto (View.ofArray optRand) with
+                                let mutable rc = CliCommon.cliExitOk
+                                let mutable cmsLen = 0
+                                let cmsOut : int array = Array.zeroCreate 262144
+                                match copySk with
+                                | Error pe -> rc <- emitPkcsErr "cms -sign" pe
+                                | Ok _ ->
+                                    match CliCommon.readInputBytes inPath 131072 with
+                                    | Error e -> Console.ewriteln $"safrssl cms: {e}"; rc <- CliCommon.cliExitError
+                                    | Ok content ->
+                                        let certV = View.asReadOnly (View.ofArray certDer)
+                                        let skV = View.asReadOnly (View.ofArray skBuf)
+                                        let contV = View.asReadOnly (View.ofArray content)
+                                        match alg with
+                                        | KeySignature sigAlg ->
+                                            match Pkcs.mapMlDsaParam sigAlg with
+                                            | Some mParam ->
+                                                let rnd32 : int array = Array.zeroCreate 32
+                                                match LinuxAdapter.readOsEntropyInto (View.ofArray rnd32) with
                                                 | Error _ -> Console.ewriteln "safrssl cms: OS CSPRNG failed"; rc <- CliCommon.cliExitError
                                                 | Ok () ->
-                                                    match Cms.signSlhDsaCmsDerInto opts sigAlg digAlg includeAttrs certV skV (View.asReadOnly (View.ofArray optRand)) contV (View.ofArray cmsOut) with
+                                                    match Cms.signMlDsaCmsDerInto opts mParam digAlg includeAttrs certV skV (View.asReadOnly (View.ofArray rnd32)) contV (View.ofArray cmsOut) with
                                                     | Error ce -> rc <- emitCmsErr "cms -sign" ce
                                                     | Ok n -> cmsLen <- n
-                                                CliCommon.zeroizeBytes optRand
+                                                CliCommon.zeroizeBytes rnd32
                                             | None ->
-                                                Console.ewriteln "safrssl cms -sign: unsupported signer key algorithm"
-                                                rc <- CliCommon.cliExitError
-                                    | _ ->
-                                        rc <- CliCommon.emitPolicyError "cms -sign" ErrProhibitedForUsageRole
-                            CliCommon.zeroizeBytes skBuf
-                            if rc <> CliCommon.cliExitOk || cmsLen <= 0 || cmsLen > cmsOut.Length then
-                                if rc <> CliCommon.cliExitOk then rc else CliCommon.cliExitError
-                            else
-                                let cmsV = View.asReadOnly (View.slice 0 (cmsLen - 1) (View.ofArray cmsOut))
-                                let wr : Result<unit, string> =
-                                    if outForm = "pem" then
-                                        let lbl = CliCommon.strToBytes "CMS"
-                                        let pemOut : int array = Array.zeroCreate 400000
-                                        match PemCodec.pemEncodeInto (View.asReadOnly (View.ofArray lbl)) cmsV (View.ofArray pemOut) with
-                                        | Ok plen when plen > 0 && plen <= pemOut.Length -> CliCommon.writeOutputBytes outPath (View.asReadOnly (View.slice 0 (plen - 1) (View.ofArray pemOut))) false
-                                        | _ -> Error "Failed to PEM-encode CMS"
-                                    else
-                                        CliCommon.writeOutputBytes outPath cmsV false
-                                match wr with
-                                | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
-                                | Ok () -> CliCommon.cliExitOk
-        elif mode = 2 then
-            // CMS SignedData verify
-            let certSrc = if certFilePath.Length > 0 then certFilePath else signerPath
-            if certSrc.Length = 0 then
-                Console.ewriteln "safrssl cms -verify: requires -certfile <cert.pem> (or -signer <cert.pem>)"
-                CliCommon.cliExitError
-            else
-                match loadCertDerFromFile certSrc "auto" with
-                | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
-                | Ok certDer ->
-                    let chainRc =
-                        if noVerify then CliCommon.cliExitOk
-                        else
-                            let bundleRes =
-                                if caFilePath.Length > 0 then LinuxAdapter.loadTrustAnchorsFromFile opts caFilePath
-                                else LinuxAdapter.loadSystemTrustAnchors opts
-                            match bundleRes with
-                            | Error _ ->
-                                Console.ewriteln "safrssl cms -verify: failed to load PQ trust anchors (supply -CAfile or -noverify)"
-                                CliCommon.cliExitError
-                            | Ok bundle ->
-                                match X509Parser.parseCertificate (View.asReadOnly (View.ofArray certDer)) with
-                                | Error pe -> emitPkixErr "cms -verify" pe
-                                | Ok signerCert ->
-                                    match LinuxAdapter.wallClockNowDerTime () with
-                                    | Error _ -> Console.ewriteln "safrssl cms -verify: wall clock failed"; CliCommon.cliExitError
-                                    | Ok nowDt ->
-                                        let emptyInter : ParsedCertificate array = Array.create 0 signerCert
-                                        match ChainValidator.verifyCertificateChain opts signerCert emptyInter (TrustStore.trustAnchorsArray bundle) nowDt PurposeAny TargetNone with
-                                        | Error pe -> emitPkixErr "cms -verify" pe
-                                        | Ok _ -> CliCommon.cliExitOk
-                    if chainRc <> CliCommon.cliExitOk then chainRc
-                    else
-                    match CliCommon.readInputBytes inPath 400000 with
-                    | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
-                    | Ok raw ->
-                        match CliCommon.decodePemOrDerWithLabel (View.asReadOnly (View.ofArray raw)) inform "CMS" 262144 with
-                        | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
-                        | Ok cmsDer ->
-                            match Cms.verifyCmsSignedDataDer opts (View.asReadOnly (View.ofArray certDer)) (View.asReadOnly (View.ofArray cmsDer)) with
-                            | Error ce -> emitCmsErr "cms -verify" ce
-                            | Ok verified ->
-                                let clen = Cms.verifiedContentLength verified
-                                if clen < 0 then CliCommon.cliExitError
+                                                match Pkcs.mapSlhDsaParam sigAlg with
+                                                | Some sParam ->
+                                                    let nLen = slhSeedNOf sParam
+                                                    if nLen <= 0 then rc <- CliCommon.cliExitError
+                                                    else
+                                                    let optRand : int array = Array.zeroCreate nLen
+                                                    match LinuxAdapter.readOsEntropyInto (View.ofArray optRand) with
+                                                    | Error _ -> Console.ewriteln "safrssl cms: OS CSPRNG failed"; rc <- CliCommon.cliExitError
+                                                    | Ok () ->
+                                                        match Cms.signSlhDsaCmsDerInto opts sigAlg digAlg includeAttrs certV skV (View.asReadOnly (View.ofArray optRand)) contV (View.ofArray cmsOut) with
+                                                        | Error ce -> rc <- emitCmsErr "cms -sign" ce
+                                                        | Ok n -> cmsLen <- n
+                                                    CliCommon.zeroizeBytes optRand
+                                                | None ->
+                                                    Console.ewriteln "safrssl cms -sign: unsupported signer key algorithm"
+                                                    rc <- CliCommon.cliExitError
+                                        | _ ->
+                                            rc <- CliCommon.emitPolicyError "cms -sign" ErrProhibitedForUsageRole
+                                CliCommon.zeroizeBytes skBuf
+                                if rc <> CliCommon.cliExitOk || cmsLen <= 0 || cmsLen > cmsOut.Length then
+                                    if rc <> CliCommon.cliExitOk then rc else CliCommon.cliExitError
                                 else
-                                let content : int array = Array.zeroCreate clen
-                                match Cms.copyVerifiedContentInto verified (View.ofArray content) with
-                                | Error ce -> emitCmsErr "cms -verify" ce
-                                | Ok _ ->
-                                    Console.ewriteln "CMS Verification successful"
-                                    match CliCommon.writeOutputBytes outPath (View.asReadOnly (View.ofArray content)) false with
+                                    let cmsV = View.asReadOnly (View.slice 0 (cmsLen - 1) (View.ofArray cmsOut))
+                                    let wr : Result<unit, string> =
+                                        if outForm = "pem" then
+                                            let lbl = CliCommon.strToBytes "CMS"
+                                            let pemOut : int array = Array.zeroCreate 400000
+                                            match PemCodec.pemEncodeInto (View.asReadOnly (View.ofArray lbl)) cmsV (View.ofArray pemOut) with
+                                            | Ok plen when plen > 0 && plen <= pemOut.Length -> CliCommon.writeOutputBytes outPath (View.asReadOnly (View.slice 0 (plen - 1) (View.ofArray pemOut))) false
+                                            | _ -> Error "Failed to PEM-encode CMS"
+                                        else
+                                            CliCommon.writeOutputBytes outPath cmsV false
+                                    match wr with
                                     | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
                                     | Ok () -> CliCommon.cliExitOk
-        elif mode = 3 then
-            // CMS AuthEnvelopedData + RFC 9629 KEMRecipientInfo encrypt
-            if recipPath.Length = 0 then
-                Console.ewriteln "safrssl cms -encrypt: requires -recip <recipient_cert.pem> (or positional cert)"
-                CliCommon.cliExitError
+            elif cfg.Mode = CmsModeVerify then
+                // CMS SignedData verify
+                let certSrc = if certFilePath.Length > 0 then certFilePath else signerPath
+                if certSrc.Length = 0 then
+                    Console.ewriteln "safrssl cms -verify: requires -certfile <cert.pem> (or -signer <cert.pem>)"
+                    CliCommon.cliExitError
+                else
+                    match loadCertDerFromFile certSrc "auto" with
+                    | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
+                    | Ok certDer ->
+                        let chainRc =
+                            if noVerify then CliCommon.cliExitOk
+                            else
+                                let bundleRes =
+                                    if caFilePath.Length > 0 then LinuxAdapter.loadTrustAnchorsFromFile opts caFilePath
+                                    else LinuxAdapter.loadSystemTrustAnchors opts
+                                match bundleRes with
+                                | Error _ ->
+                                    Console.ewriteln "safrssl cms -verify: failed to load PQ trust anchors (supply -CAfile or -noverify)"
+                                    CliCommon.cliExitError
+                                | Ok bundle ->
+                                    match X509Parser.parseCertificate (View.asReadOnly (View.ofArray certDer)) with
+                                    | Error pe -> emitPkixErr "cms -verify" pe
+                                    | Ok signerCert ->
+                                        match LinuxAdapter.wallClockNowDerTime () with
+                                        | Error _ -> Console.ewriteln "safrssl cms -verify: wall clock failed"; CliCommon.cliExitError
+                                        | Ok nowDt ->
+                                            let emptyInter : ParsedCertificate array = Array.create 0 signerCert
+                                            match ChainValidator.verifyCertificateChain opts signerCert emptyInter (TrustStore.trustAnchorsArray bundle) nowDt PurposeAny TargetNone with
+                                            | Error pe -> emitPkixErr "cms -verify" pe
+                                            | Ok _ -> CliCommon.cliExitOk
+                        if chainRc <> CliCommon.cliExitOk then chainRc
+                        else
+                        match CliCommon.readInputBytes inPath 400000 with
+                        | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
+                        | Ok raw ->
+                            match CliCommon.decodePemOrDerWithLabel (View.asReadOnly (View.ofArray raw)) inform "CMS" 262144 with
+                            | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
+                            | Ok cmsDer ->
+                                match Cms.verifyCmsSignedDataDer opts (View.asReadOnly (View.ofArray certDer)) (View.asReadOnly (View.ofArray cmsDer)) with
+                                | Error ce -> emitCmsErr "cms -verify" ce
+                                | Ok verified ->
+                                    let clen = Cms.verifiedContentLength verified
+                                    if clen < 0 then CliCommon.cliExitError
+                                    else
+                                    let content : int array = Array.zeroCreate clen
+                                    match Cms.copyVerifiedContentInto verified (View.ofArray content) with
+                                    | Error ce -> emitCmsErr "cms -verify" ce
+                                    | Ok _ ->
+                                        Console.ewriteln "CMS Verification successful"
+                                        match CliCommon.writeOutputBytes outPath (View.asReadOnly (View.ofArray content)) false with
+                                        | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
+                                        | Ok () -> CliCommon.cliExitOk
+            elif cfg.Mode = CmsModeEncrypt then
+                // CMS AuthEnvelopedData + RFC 9629 KEMRecipientInfo encrypt
+                if recipPath.Length = 0 then
+                    Console.ewriteln "safrssl cms -encrypt: requires -recip <recipient_cert.pem> (or positional cert)"
+                    CliCommon.cliExitError
+                else
+                    match parseCmsHkdf hkdfStr with
+                    | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
+                    | Ok hkdfAlg ->
+                        match loadCertDerFromFile recipPath "auto" with
+                        | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
+                        | Ok certDer ->
+                            match CliCommon.readInputBytes inPath 131072 with
+                            | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
+                            | Ok ptBytes ->
+                                let m32 : int array = Array.zeroCreate 32
+                                let cek32 : int array = Array.zeroCreate 32
+                                let nonce12 : int array = Array.zeroCreate 12
+                                let ukmEmpty : int array = Array.zeroCreate 0
+                                let cmsOut : int array = Array.zeroCreate 262144
+                                let mutable rc = CliCommon.cliExitOk
+                                let mutable cmsLen = 0
+                                let r1 = LinuxAdapter.readOsEntropyInto (View.ofArray m32)
+                                let r2 = LinuxAdapter.readOsEntropyInto (View.ofArray cek32)
+                                let r3 = LinuxAdapter.readOsEntropyInto (View.ofArray nonce12)
+                                match r1 with
+                                | Error _ -> Console.ewriteln "safrssl cms: OS CSPRNG failed"; rc <- CliCommon.cliExitError
+                                | Ok () ->
+                                    match r2 with
+                                    | Error _ -> Console.ewriteln "safrssl cms: OS CSPRNG failed"; rc <- CliCommon.cliExitError
+                                    | Ok () ->
+                                        match r3 with
+                                        | Error _ -> Console.ewriteln "safrssl cms: OS CSPRNG failed"; rc <- CliCommon.cliExitError
+                                        | Ok () ->
+                                            match Cms.encryptKemAuthEnvelopedDerIntoWithWipe CliCommon.zeroizeBytes opts hkdfAlg (View.asReadOnly (View.ofArray certDer)) (View.asReadOnly (View.ofArray ukmEmpty)) (View.asReadOnly (View.ofArray m32)) (View.asReadOnly (View.ofArray cek32)) (View.asReadOnly (View.ofArray nonce12)) (View.asReadOnly (View.ofArray ptBytes)) (View.ofArray cmsOut) with
+                                            | Error ce -> rc <- emitCmsErr "cms -encrypt" ce
+                                            | Ok n -> cmsLen <- n
+                                CliCommon.zeroizeBytes m32
+                                CliCommon.zeroizeBytes cek32
+                                CliCommon.zeroizeBytes nonce12
+                                CliCommon.zeroizeBytes ptBytes
+                                if rc <> CliCommon.cliExitOk || cmsLen <= 0 || cmsLen > cmsOut.Length then
+                                    if rc <> CliCommon.cliExitOk then rc else CliCommon.cliExitError
+                                else
+                                    let cmsV = View.asReadOnly (View.slice 0 (cmsLen - 1) (View.ofArray cmsOut))
+                                    let wr : Result<unit, string> =
+                                        if outForm = "pem" then
+                                            let lbl = CliCommon.strToBytes "CMS"
+                                            let pemOut : int array = Array.zeroCreate 400000
+                                            match PemCodec.pemEncodeInto (View.asReadOnly (View.ofArray lbl)) cmsV (View.ofArray pemOut) with
+                                            | Ok plen when plen > 0 && plen <= pemOut.Length -> CliCommon.writeOutputBytes outPath (View.asReadOnly (View.slice 0 (plen - 1) (View.ofArray pemOut))) false
+                                            | _ -> Error "Failed to PEM-encode CMS"
+                                        else CliCommon.writeOutputBytes outPath cmsV false
+                                    match wr with
+                                    | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
+                                    | Ok () -> CliCommon.cliExitOk
             else
-                match parseCmsHkdf hkdfStr with
-                | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
-                | Ok hkdfAlg ->
+                // CMS AuthEnvelopedData + RFC 9629 KEMRecipientInfo decrypt
+                if recipPath.Length = 0 || inKeyPath.Length = 0 then
+                    Console.ewriteln "safrssl cms -decrypt: requires -recip <cert.pem> and -inkey <key.pem>"
+                    CliCommon.cliExitError
+                else
                     match loadCertDerFromFile recipPath "auto" with
                     | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
                     | Ok certDer ->
-                        match CliCommon.readInputBytes inPath 131072 with
-                        | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
-                        | Ok ptBytes ->
-                            let m32 : int array = Array.zeroCreate 32
-                            let cek32 : int array = Array.zeroCreate 32
-                            let nonce12 : int array = Array.zeroCreate 12
-                            let ukmEmpty : int array = Array.zeroCreate 0
-                            let cmsOut : int array = Array.zeroCreate 262144
-                            let mutable rc = CliCommon.cliExitOk
-                            let mutable cmsLen = 0
-                            let r1 = LinuxAdapter.readOsEntropyInto (View.ofArray m32)
-                            let r2 = LinuxAdapter.readOsEntropyInto (View.ofArray cek32)
-                            let r3 = LinuxAdapter.readOsEntropyInto (View.ofArray nonce12)
-                            match r1, r2, r3 with
-                            | Ok (), Ok (), Ok () ->
-                                match Cms.encryptKemAuthEnvelopedDerIntoWithWipe CliCommon.zeroizeBytes opts hkdfAlg (View.asReadOnly (View.ofArray certDer)) (View.asReadOnly (View.ofArray ukmEmpty)) (View.asReadOnly (View.ofArray m32)) (View.asReadOnly (View.ofArray cek32)) (View.asReadOnly (View.ofArray nonce12)) (View.asReadOnly (View.ofArray ptBytes)) (View.ofArray cmsOut) with
-                                | Error ce -> rc <- emitCmsErr "cms -encrypt" ce
-                                | Ok n -> cmsLen <- n
-                            | _ ->
-                                Console.ewriteln "safrssl cms: OS CSPRNG failed"; rc <- CliCommon.cliExitError
-                            CliCommon.zeroizeBytes m32
-                            CliCommon.zeroizeBytes cek32
-                            CliCommon.zeroizeBytes nonce12
-                            CliCommon.zeroizeBytes ptBytes
-                            if rc <> CliCommon.cliExitOk || cmsLen <= 0 || cmsLen > cmsOut.Length then
-                                if rc <> CliCommon.cliExitOk then rc else CliCommon.cliExitError
-                            else
-                                let cmsV = View.asReadOnly (View.slice 0 (cmsLen - 1) (View.ofArray cmsOut))
-                                let wr : Result<unit, string> =
-                                    if outForm = "pem" then
-                                        let lbl = CliCommon.strToBytes "CMS"
-                                        let pemOut : int array = Array.zeroCreate 400000
-                                        match PemCodec.pemEncodeInto (View.asReadOnly (View.ofArray lbl)) cmsV (View.ofArray pemOut) with
-                                        | Ok plen when plen > 0 && plen <= pemOut.Length -> CliCommon.writeOutputBytes outPath (View.asReadOnly (View.slice 0 (plen - 1) (View.ofArray pemOut))) false
-                                        | _ -> Error "Failed to PEM-encode CMS"
-                                    else CliCommon.writeOutputBytes outPath cmsV false
-                                match wr with
-                                | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
-                                | Ok () -> CliCommon.cliExitOk
-        else
-            // CMS AuthEnvelopedData + RFC 9629 KEMRecipientInfo decrypt
-            if recipPath.Length = 0 || inKeyPath.Length = 0 then
-                Console.ewriteln "safrssl cms -decrypt: requires -recip <cert.pem> and -inkey <key.pem>"
-                CliCommon.cliExitError
-            else
-                match loadCertDerFromFile recipPath "auto" with
-                | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
-                | Ok certDer ->
-                    match CliCommon.loadPrivateKeyDerWithPass opts inKeyPath passInSpec with
-                    | Error ec -> ec
-                    | Ok keyDer ->
-                        match CliCommon.readInputBytes inPath 400000 with
-                            | Error e ->
-                                CliCommon.zeroizeBytes keyDer
-                                Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
-                            | Ok cmsRaw ->
-                                match CliCommon.decodePemOrDerWithLabel (View.asReadOnly (View.ofArray cmsRaw)) inform "CMS" 262144 with
+                        match CliCommon.loadPrivateKeyDerWithPass opts inKeyPath passInSpec with
+                        | Error ec -> ec
+                        | Ok keyDer ->
+                            match CliCommon.readInputBytes inPath 400000 with
                                 | Error e ->
                                     CliCommon.zeroizeBytes keyDer
                                     Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
-                                | Ok cmsDer ->
-                                    let decRes = Cms.decryptKemAuthEnvelopedDerWithWipe CliCommon.zeroizeBytes opts (View.asReadOnly (View.ofArray certDer)) (View.asReadOnly (View.ofArray keyDer)) (View.asReadOnly (View.ofArray cmsDer))
-                                    CliCommon.zeroizeBytes keyDer
-                                    match decRes with
-                                    | Error ce -> emitCmsErr "cms -decrypt" ce
-                                    | Ok dec ->
-                                        let plen = Cms.decryptedPlaintextLength dec
-                                        if plen < 0 then
+                                | Ok cmsRaw ->
+                                    match CliCommon.decodePemOrDerWithLabel (View.asReadOnly (View.ofArray cmsRaw)) inform "CMS" 262144 with
+                                    | Error e ->
+                                        CliCommon.zeroizeBytes keyDer
+                                        Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
+                                    | Ok cmsDer ->
+                                        let decRes = Cms.decryptKemAuthEnvelopedDerWithWipe CliCommon.zeroizeBytes opts (View.asReadOnly (View.ofArray certDer)) (View.asReadOnly (View.ofArray keyDer)) (View.asReadOnly (View.ofArray cmsDer))
+                                        CliCommon.zeroizeBytes keyDer
+                                        match decRes with
+                                        | Error ce -> emitCmsErr "cms -decrypt" ce
+                                        | Ok dec ->
+                                            let plen = Cms.decryptedPlaintextLength dec
+                                            if plen < 0 then
+                                                Cms.zeroizeDecryptedCmsWith CliCommon.zeroizeBytes dec
+                                                CliCommon.cliExitError
+                                            else
+                                            let ptBuf : int array = Array.zeroCreate plen
+                                            let cr = Cms.copyDecryptedPlaintextInto dec (View.ofArray ptBuf)
                                             Cms.zeroizeDecryptedCmsWith CliCommon.zeroizeBytes dec
-                                            CliCommon.cliExitError
-                                        else
-                                        let ptBuf : int array = Array.zeroCreate plen
-                                        let cr = Cms.copyDecryptedPlaintextInto dec (View.ofArray ptBuf)
-                                        Cms.zeroizeDecryptedCmsWith CliCommon.zeroizeBytes dec
-                                        match cr with
-                                        | Error ce -> CliCommon.zeroizeBytes ptBuf; emitCmsErr "cms -decrypt" ce
-                                        | Ok _ ->
-                                            let wr = CliCommon.writeOutputBytes outPath (View.asReadOnly (View.ofArray ptBuf)) true
-                                            CliCommon.zeroizeBytes ptBuf
-                                            match wr with
-                                            | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
-                                            | Ok () -> CliCommon.cliExitOk
+                                            match cr with
+                                            | Error ce -> CliCommon.zeroizeBytes ptBuf; emitCmsErr "cms -decrypt" ce
+                                            | Ok _ ->
+                                                let wr = CliCommon.writeOutputBytes outPath (View.asReadOnly (View.ofArray ptBuf)) true
+                                                CliCommon.zeroizeBytes ptBuf
+                                                match wr with
+                                                | Error e -> Console.ewriteln $"safrssl cms: {e}"; CliCommon.cliExitError
+                                                | Ok () -> CliCommon.cliExitOk
+
