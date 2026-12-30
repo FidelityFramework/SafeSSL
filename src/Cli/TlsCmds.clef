@@ -163,6 +163,25 @@ module TlsCmds : gradeZero =
         CliCommon.zeroizeBytes rand32
         res
 
+    let appendEarlyServerAppKeyLogInto
+        (conn: TlsConnection)
+        (dstBuf: int array)
+        (curLen: int) : Result<int, string> =
+        let rand32 : int array = Array.zeroCreate 32
+        let secBuf : int array = Array.zeroCreate 48
+        let res : Result<int, string> =
+            match Handshake.connCopyClientRandomInto conn (View.ofArray rand32) with
+            | Error he -> Error $"keylog ClientRandom export failed ({Handshake.hsAutomatonErrTag he})"
+            | Ok _ ->
+                match Handshake.exportEarlyServerAppTrafficSecretInto conn (View.ofArray secBuf) with
+                | Error he -> Error $"keylog early server app secret export failed ({Handshake.hsAutomatonErrTag he})"
+                | Ok sLen when sLen > 0 ->
+                    appendKeyLogLineInto "SERVER_TRAFFIC_SECRET_0" rand32 secBuf sLen dstBuf curLen
+                | Ok _ -> Error "keylog secret length zero"
+        CliCommon.zeroizeBytes secBuf
+        CliCommon.zeroizeBytes rand32
+        res
+
     let flushKeyLogBuf (path: string) (buf: int array) (len: int) : Result<unit, string> =
         if len <= 0 || len > buf.Length then Error "keylog buffer empty"
         else CliCommon.writeOutputBytes path (View.asReadOnly (View.slice 0 (len - 1) (View.ofArray buf))) true
@@ -822,8 +841,6 @@ module TlsCmds : gradeZero =
         PassInSpec: string
         GroupsSpec: string
         SuitesSpec: string
-        HasGroupsArg: bool
-        HasSuitesArg: bool
         SendText: string
         KeyLogPath: string
         KeyUpdateFlag: bool
@@ -846,8 +863,6 @@ module TlsCmds : gradeZero =
         PassInSpec = ""
         GroupsSpec = ""
         SuitesSpec = ""
-        HasGroupsArg = false
-        HasSuitesArg = false
         SendText = ""
         KeyLogPath = ""
         KeyUpdateFlag = false
@@ -898,7 +913,7 @@ module TlsCmds : gradeZero =
                         elif args.[i + 1].Length = 0 then
                             errOpt <- Some (TlsMsg "safrssl s_client: -groups requires a non-empty list")
                         else
-                            cfg <- { cfg with HasGroupsArg = true; GroupsSpec = args.[i + 1] }
+                            cfg <- { cfg with GroupsSpec = args.[i + 1] }
                             i <- i + 2
                     elif low = "-ciphersuites" then
                         if i + 1 < 0 || i + 1 >= args.Length then
@@ -906,7 +921,7 @@ module TlsCmds : gradeZero =
                         elif args.[i + 1].Length = 0 then
                             errOpt <- Some (TlsMsg "safrssl s_client: -ciphersuites requires a non-empty list")
                         else
-                            cfg <- { cfg with HasSuitesArg = true; SuitesSpec = args.[i + 1] }
+                            cfg <- { cfg with SuitesSpec = args.[i + 1] }
                             i <- i + 2
                     elif low = "-send" && i + 1 >= 0 && i + 1 < args.Length then cfg <- { cfg with SendText = args.[i + 1] }; i <- i + 2
                     elif low = "-keylogfile" then
@@ -1383,8 +1398,6 @@ module TlsCmds : gradeZero =
         AlpnStr: string
         GroupsSpec: string
         SuitesSpec: string
-        HasGroupsArg: bool
-        HasSuitesArg: bool
         NAccept: int
         NumTickets: int
         ReplyText: string
@@ -1407,8 +1420,6 @@ module TlsCmds : gradeZero =
         AlpnStr = ""
         GroupsSpec = ""
         SuitesSpec = ""
-        HasGroupsArg = false
-        HasSuitesArg = false
         NAccept = 1
         NumTickets = 0
         ReplyText = ""
@@ -1454,7 +1465,7 @@ module TlsCmds : gradeZero =
                         elif args.[i + 1].Length = 0 then
                             errOpt <- Some (TlsMsg "safrssl s_server: -groups requires a non-empty list")
                         else
-                            cfg <- { cfg with HasGroupsArg = true; GroupsSpec = args.[i + 1] }
+                            cfg <- { cfg with GroupsSpec = args.[i + 1] }
                             i <- i + 2
                     elif low = "-ciphersuites" then
                         if i + 1 < 0 || i + 1 >= args.Length then
@@ -1462,7 +1473,7 @@ module TlsCmds : gradeZero =
                         elif args.[i + 1].Length = 0 then
                             errOpt <- Some (TlsMsg "safrssl s_server: -ciphersuites requires a non-empty list")
                         else
-                            cfg <- { cfg with HasSuitesArg = true; SuitesSpec = args.[i + 1] }
+                            cfg <- { cfg with SuitesSpec = args.[i + 1] }
                             i <- i + 2
                     elif low = "-naccept" && i + 1 >= 0 && i + 1 < args.Length then
                         match CliCommon.parseDecimalInt args.[i + 1] with
@@ -1739,6 +1750,14 @@ module TlsCmds : gradeZero =
                                                                 | Ok () -> ()
                                                                 | Error ke -> Console.ewriteln $"safrssl s_server: {ke}"; internalFatal <- true; connRc <- CliCommon.cliExitError
                                                             | Error ke -> Console.ewriteln $"safrssl s_server: {ke}"; internalFatal <- true; connRc <- CliCommon.cliExitError
+                                                            if connRc = CliCommon.cliExitOk then
+                                                                match appendEarlyServerAppKeyLogInto conn srvKeyLogBuf srvKeyLogLen with
+                                                                | Ok earlyLen ->
+                                                                    // Keep srvKeyLogLen at the 2-line HS boundary so PhaseConnected writes exact canonical 4-line NSS order.
+                                                                    match flushKeyLogBuf keyLogPath srvKeyLogBuf earlyLen with
+                                                                    | Ok () -> ()
+                                                                    | Error ke -> Console.ewriteln $"safrssl s_server: {ke}"; internalFatal <- true; connRc <- CliCommon.cliExitError
+                                                                | Error ke -> Console.ewriteln $"safrssl s_server: {ke}"; internalFatal <- true; connRc <- CliCommon.cliExitError
                                                         if keyLogPath.Length > 0 && step.Phase = PhaseConnected && connRc = CliCommon.cliExitOk then
                                                             match appendKeyLogEpochInto conn true srvKeyLogBuf srvKeyLogLen with
                                                             | Ok nLen ->

@@ -322,11 +322,11 @@ sub run_psk_mutation_case {
         $r->{c2_rc} == 1 &&
         $r->{prx_rc} == 0 &&
         $r->{srv_rc} == 1 &&
-        $r->{prx_out} =~ /^SERVER_ALERT level=2 desc=47 encrypted=0$/m &&
+        $r->{prx_out} =~ /^SERVER_ALERT level=2 desc=109 encrypted=0$/m &&
         $r->{prx_out} =~ /^PROXY_OK=1$/m &&
-        $r->{srv_err} =~ /handshake rejected \(HS_ILLEGAL_PARAMETER, alert=47\)/
+        $r->{srv_err} =~ /handshake rejected \(HS_MISSING_EXTENSION, alert=109\)/
     );
-    ok($ok, "70-test_tls13kexmodes: DELETE_EXTENSION (missing psk_key_exchange_modes -> HS_ILLEGAL_PARAMETER, alert 47)")
+    ok($ok, "70-test_tls13kexmodes: DELETE_EXTENSION (missing psk_key_exchange_modes -> HS_MISSING_EXTENSION, alert 109)")
         or diag("c2=$r->{c2_rc} prx=$r->{prx_rc} srv=$r->{srv_rc}\nprx_out=$r->{prx_out}\nprx_err=$r->{prx_err}\nsrv_err=$r->{srv_err}");
 }
 {
@@ -466,7 +466,8 @@ sub run_psk_mutation_case {
         $r->{srv_rc} == 1 &&
         $r->{prx_out} =~ /^CLIENT_ALERT level=2 desc=47 encrypted=0$/m &&
         $r->{prx_out} =~ /^FWD_UNENC_ALERT_TO_SRV=1$/m &&
-        $r->{prx_out} =~ /^SERVER_ALERT level=2 desc=10 encrypted=1$/m &&
+        $r->{prx_out} =~ /^SERVER_APP_KEY_READY=1$/m &&
+        $r->{prx_out} =~ /^SERVER_ALERT level=2 desc=10 encrypted=1 epoch=app$/m &&
         $r->{prx_out} =~ /^PROXY_OK=1$/m &&
         $r->{cli_err} =~ /handshake failed \(HS_SESSION_ID_ECHO_MISMATCH, alert=47\)/ &&
         $r->{srv_err} =~ /handshake rejected \(REC_UNEXPECTED_MESSAGE, alert=10\)/

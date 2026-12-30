@@ -273,7 +273,8 @@ static int wait_for_keylog(const char *path, KeyLogSecrets *out, int need_app, i
     while (elapsed <= timeout_ms) {
         parse_keylogfile(path, out);
         if (!need_app && out->has_client_hs && out->has_server_hs) return 1;
-        if (need_app && out->has_client_app && out->has_server_app) return 1;
+        if (need_app == 1 && out->has_client_app && out->has_server_app) return 1;
+        if (need_app == 2 && out->has_server_app) return 1;
         sleep_ms(5);
         elapsed += 5;
     }
@@ -522,9 +523,14 @@ static void capture_and_forward_server_alert(int srv_fd, int cli_fd) {
     fflush(stdout);
 }
 
-static void capture_server_hs_alert(int srv_fd, TrafficKeyState *srv_hs_ks) {
+static void capture_server_app_alert(int srv_fd, TrafficKeyState *srv_app_ks) {
     TlsRecord rec;
     uint8_t pt[MAX_REC_BODY];
+    if (!srv_app_ks || !srv_app_ks->ready) {
+        printf("SERVER_ALERT level=0 desc=0 encrypted=0\n");
+        fflush(stdout);
+        return;
+    }
     for (int tries = 0; tries < 8; tries++) {
         int r = recv_record(srv_fd, &rec, 3000);
         if (r <= 0) break;
@@ -535,13 +541,13 @@ static void capture_server_hs_alert(int srv_fd, TrafficKeyState *srv_hs_ks) {
             fflush(stdout);
             return;
         }
-        if (rec.type == 23 && srv_hs_ks && srv_hs_ks->ready) {
+        if (rec.type == 23) {
             size_t pt_len = 0;
             uint8_t inner_type = 0;
-            if (decrypt_tls13_record(srv_hs_ks, srv_hs_ks->seq, &rec, pt, &pt_len, &inner_type)) {
-                srv_hs_ks->seq++;
+            if (decrypt_tls13_record(srv_app_ks, srv_app_ks->seq, &rec, pt, &pt_len, &inner_type)) {
+                srv_app_ks->seq++;
                 if (inner_type == 21 && pt_len == 2) {
-                    printf("SERVER_ALERT level=%u desc=%u encrypted=1\n",
+                    printf("SERVER_ALERT level=%u desc=%u encrypted=1 epoch=app\n",
                            (unsigned)pt[0], (unsigned)pt[1]);
                     fflush(stdout);
                     return;
@@ -1102,7 +1108,17 @@ int main(int argc, char **argv) {
                 if (send_record(srv_fd, &cli_alert)) {
                     printf("FWD_UNENC_ALERT_TO_SRV=1\n");
                     fflush(stdout);
-                    capture_server_hs_alert(srv_fd, &srv_hs_ks);
+                    /* Post-ServerFinished, SafrSSL server switches write keys to SERVER_TRAFFIC_SECRET_0 (SafrSSL#79, 4f3221e). */
+                    if (wait_for_keylog(keylog_path, &secrets, 2, 2000) && secrets.has_server_app &&
+                        init_traffic_key(&srv_app_ks, secrets.server_app)) {
+                        printf("SERVER_APP_KEY_READY=1\n");
+                        fflush(stdout);
+                        capture_server_app_alert(srv_fd, &srv_app_ks);
+                    } else {
+                        printf("SERVER_APP_KEY_READY=0\n");
+                        printf("SERVER_ALERT level=0 desc=0 encrypted=0\n");
+                        fflush(stdout);
+                    }
                 }
                 got_unenc = 1;
                 break;

@@ -172,6 +172,7 @@ signature
     val deriveHandshakeTrafficKeyIvInto (ks: KeyScheduleState) (role: TrafficRole) (outKey: View<int>) (outIv12: View<int>) : Result<unit, KeyScheduleError>
     val deriveApplicationTrafficKeyIvInto (ks: KeyScheduleState) (role: TrafficRole) (outKey: View<int>) (outIv12: View<int>) : Result<unit, KeyScheduleError>
     val deriveEarlyServerAppKeyIvIntoWithWipe (wipe: int array -> unit) (ks: KeyScheduleState) (chToSfHash: ReadOnlyView<int>) (outKey: View<int>) (outIv12: View<int>) : Result<unit, KeyScheduleError>
+    val copyEarlyServerAppTrafficSecretIntoWithWipe (wipe: int array -> unit) (ks: KeyScheduleState) (chToSfHash: ReadOnlyView<int>) (outSecret: View<int>) : Result<int, KeyScheduleError>
     val deriveHandshakeFinishedKeyInto (ks: KeyScheduleState) (role: TrafficRole) (outKey: View<int>) : Result<int, KeyScheduleError>
     val computeHandshakeFinishedInto (ks: KeyScheduleState) (role: TrafficRole) (transcriptHash: ReadOnlyView<int>) (outVerifyData: View<int>) : Result<int, KeyScheduleError>
     val verifyHandshakeFinished (ks: KeyScheduleState) (role: TrafficRole) (transcriptHash: ReadOnlyView<int>) (peerVerifyData: ReadOnlyView<int>) : Result<unit, KeyScheduleError>
@@ -1652,6 +1653,56 @@ module KeySchedule : gradeZero =
         | Error e ->
             Octets.zeroize outKey
             Octets.zeroize outIv12
+            if (match e with | KsScheduleRetired -> false | _ -> true) then
+                retireWithError ks e
+            Error e
+
+    let copyEarlyServerAppTrafficSecretIntoWithWipe
+        (wipe: int array -> unit)
+        (ks: KeyScheduleState)
+        (chToSfHash: ReadOnlyView<int>)
+        (outSecret: View<int>) : Result<int, KeyScheduleError> =
+        let res : Result<int, KeyScheduleError> =
+            if ksIsRetired ks then
+                Error KsScheduleRetired
+            elif (match ks.Epoch with | EpochHandshake -> false | _ -> true) || not ks.HsTrafficDerived then
+                Error KsInvalidStateTransition
+            elif View.length chToSfHash <> ks.HashLen then
+                Error KsInvalidHashLength
+            elif not (Octets.allOctetsValid chToSfHash) then
+                Error KsInvalidOctet
+            elif ks.HashLen <= 0 || ks.HashLen > ks.HandshakeSecret.Length || ks.HashLen > ks.ZeroHashBuf.Length || ks.HashLen > ks.ScratchA.Length || ks.HashLen > ks.ScratchB.Length || ks.HashLen > ks.ScratchC.Length then
+                Error KsInvalidSecretLength
+            elif View.length outSecret < ks.HashLen then
+                Error KsBufferTooSmall
+            else
+                let hlen = ks.HashLen
+                match deriveEmptyDerivedSecret ks ks.HandshakeSecret with
+                | Error e -> Error e
+                | Ok () ->
+                    let derivedRo = View.slice 0 (hlen - 1) (View.asReadOnly (View.ofArray ks.ScratchA))
+                    let zeroIkm = View.slice 0 (hlen - 1) (View.asReadOnly (View.ofArray ks.ZeroHashBuf))
+                    let masterView = View.slice 0 (hlen - 1) (View.ofArray ks.ScratchB)
+                    match hkdfExtractInternal ks.Suite derivedRo zeroIkm masterView with
+                    | Error e -> Error e
+                    | Ok _ ->
+                        let masterRo = View.slice 0 (hlen - 1) (View.asReadOnly (View.ofArray ks.ScratchB))
+                        let srvApView = View.slice 0 (hlen - 1) (View.ofArray ks.ScratchC)
+                        match deriveSecretWithHashInternal ks.Suite masterRo (View.asReadOnly (View.ofArray lblServerApTraffic)) chToSfHash srvApView with
+                        | Error e -> Error e
+                        | Ok _ ->
+                            let mutable k = 0
+                            while k >= 0 && k < hlen && k < ks.ScratchC.Length && k < View.length outSecret do
+                                outSecret.[k] <- ks.ScratchC.[k]
+                                k <- k + 1
+                            Ok hlen
+        wipe ks.ScratchA
+        wipe ks.ScratchB
+        wipe ks.ScratchC
+        match res with
+        | Ok n -> Ok n
+        | Error e ->
+            Octets.zeroize outSecret
             if (match e with | KsScheduleRetired -> false | _ -> true) then
                 retireWithError ks e
             Error e
