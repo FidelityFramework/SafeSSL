@@ -13,8 +13,8 @@ fi
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BOGO_PIN="f24cd3cd5e22fcfda0080cfe2da127db5b26e8d3"
 OSSL_BIN="${OSSL_BIN:-$(command -v openssl)}"
-EXPECTED_PASS_B=221
-EXPECTED_CATALOG_TOTAL=2990
+EXPECTED_PASS_B=234
+EXPECTED_CATALOG_TOTAL=3003
 
 mkdir -p "$ROOT_DIR/build" "$ROOT_DIR/tests/build"
 WORK="$(mktemp -d "$ROOT_DIR/build/.tmp-m5-bogo.XXXXXX")"
@@ -224,6 +224,7 @@ fi
 cat > "$WORK/expected_pass_names.txt" <<'PASSEOF'
 ALPNClient-EmptyProtocolName-TLS-TLS13
 ALPNClient-RejectUnknown-TLS-TLS13
+Alert
 AlwaysSelectPSKIdentity-TLS13
 AppDataBeforeHandshake
 AppDataBeforeHandshake-Empty
@@ -294,9 +295,12 @@ FragmentAlert
 GarbageInitialRecordVersion-TLS12
 GarbageInitialRecordVersion-TLS13
 HelloRetryRequest-Cookie-TLS13
+HelloRetryRequest-DuplicateCookie-TLS13
+HelloRetryRequest-Empty-TLS13
 HelloRetryRequest-EmptyCookie-TLS13
 HelloRetryRequest-Unknown-TLS13
 IgnoreClientVersionOrder
+IgnoreLegacyVersion-TLS13
 JustConfiguringMLKEMWorks-MLKEM1024
 JustConfiguringMLKEMWorks-X25519MLKEM768
 KeyUpdate-FromClient
@@ -305,6 +309,7 @@ KeyUpdate-InvalidRequestMode
 KeyUpdate-Requested
 KeyUpdate-ToClient
 KeyUpdate-ToServer
+LargeCiphertext
 LargePlaintext
 LargePlaintext-TLS13-Padded-16383-1
 LargePlaintext-TLS13-Padded-16384-1
@@ -325,6 +330,8 @@ NoNullCompression-TLS12
 NoNullCompression-TLS13
 NoSSL3-Client
 NoSSL3-Server
+NoSharedCipher-TLS13
+NoSupportedCurves-TLS13
 NoSupportedVersions
 PAKE-NormalClient-UnsolicitedPAKEInServerHello
 PackedEncryptedHandshake-TLS13
@@ -340,6 +347,7 @@ PostQuantumEnabledByDefaultForAServer
 PostQuantumEnabledByDefaultInClients
 RejectEmptyCertificateAuthorities-Client-TLS-TLS13
 RejectEmptyCertificateAuthorities-Server-TLS-TLS13
+RequireAnyClientCertificate-TLS13
 Resume-Client-TLS13-TLS13-TLS
 Resume-Server-ExtraIdentityNoBinder
 Resume-Server-ExtraIdentityNoBinder-SecondBinder
@@ -383,6 +391,7 @@ Server-VerifyDefault-ML-DSA-44-TLS13
 Server-VerifyDefault-ML-DSA-65-TLS13
 Server-VerifyDefault-ML-DSA-87-TLS13
 ServerBogusVersion
+ServerHelloBogusCipher-TLS13
 ServerNameExtensionClientMismatch-TLS-TLS13
 ServerNameExtensionClientMissing-TLS-TLS13
 ServerPaddingServer-NoServerSupport
@@ -404,7 +413,10 @@ TLS13-Client-UnknownTicketFlags-4
 TLS13-RecordPadding-TLS
 TLS13-SendNoKEMModesWithPSK-Server
 TLS13-Server-NoResumptionAcrossNames
+TLS13-Server-NoSharedCipher
 TLS13-TestBadTicketAge-Client
+TLS13-WrongOuterRecord-TLS
+TLSFatalBadPackets
 TooManyChangeCipherSpec-Client-TLS13
 TooManyChangeCipherSpec-Server-TLS13
 TooManyKeyUpdates
@@ -433,6 +445,7 @@ VersionNegotiation-Client2-TLS13-TLS13-TLS
 VersionNegotiation-Server-TLS13-TLS13-TLS
 VersionNegotiation-Server2-TLS13-TLS13-TLS
 VersionNegotiationExtension-TLS13-TLS
+VersionTolerance-TLS13
 VersionTooLow
 WrongMessageType-ClientHello-TLS
 WrongMessageType-TLS13-CertificateRequest-TLS
