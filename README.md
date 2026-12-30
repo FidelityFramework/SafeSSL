@@ -2,14 +2,14 @@
 
 Post-quantum TLS 1.3 in [Clef](https://clef-lang.com/). SafrSSL brings a native Clef interface, the `safrssl` command line and OpenSSL-compatible `libssl` and `libcrypto` interfaces into one project.
 
-**In development** · [Architecture](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Architecture-and-Cross-Platform-Distribution) · [Qualification](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Public-Proof-Dossier-and-OpenSSL-Test-Qualification) · [Decision ledger](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Architectural-Decision-Ledger) · [Roadmap](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Implementation-Roadmap) · [Issues](https://forge.brdpt.dev/Braidpoint/SafrSSL/issues)
+**In development** · [Architecture](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Architecture-and-Cross-Platform-Distribution) · [Install guide](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/C-Shim-Installation-and-Deployment-Guide) · [Qualification](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Public-Proof-Dossier-and-OpenSSL-Test-Qualification) · [Decision ledger](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Architectural-Decision-Ledger) · [Roadmap](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Implementation-Roadmap) · [Issues](https://forge.brdpt.dev/Braidpoint/SafrSSL/issues)
 
 ## Start here
 
 | I work with | First stop | What to check |
 |---|---|---|
 | 🟦 **Clef** | [TLS 1.3](src/Tls13) · [Certificate validation](src/Pkix) | Follow the handshake, certificate policy and typed errors. |
-| 🟪 **C and C++** | [Headers](include/openssl) · [Exports](exports) | Compare the symbols your application needs with the [compatibility scope](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Architectural-Decision-Ledger). |
+| 🟪 **C and C++** | [Headers](include/openssl) · [Exports](exports) · [Install guide](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/C-Shim-Installation-and-Deployment-Guide) | Compare the symbols your application needs with the [compatibility scope](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Architectural-Decision-Ledger). |
 | 🟩 **Command line** | [CLI](src/Cli) · [Packaging work](https://forge.brdpt.dev/Braidpoint/SafrSSL/issues/20) | Check the command surface and target before choosing an artifact. |
 | 🟧 **Verification** | [Tests](tests) · [Qualification matrix](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Public-Proof-Dossier-and-OpenSSL-Test-Qualification) | Match the result to its exact build, target and declared exclusions. |
 

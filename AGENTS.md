@@ -1,6 +1,6 @@
 # SafrSSL Agent & Engineering Contract
 
-SafrSSL is a clean-room, post-quantum replacement for OpenSSL (`libcrypto`, `libssl`, `safrssl` CLI) written in Pure-NTU Clef over `Fidelity.Cryptography` and `Fidelity.Platform`. All architectural rulings live on the [SafrSSL Wiki](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Home) and [Architectural Decision Ledger](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Architectural-Decision-Ledger) (`SAFRSSL-ADL-00` through `SAFRSSL-ADL-10`).
+SafrSSL is a clean-room, post-quantum replacement for OpenSSL (`libcrypto`, `libssl`, `safrssl` CLI) written in Pure-NTU Clef over `Fidelity.Cryptography` and `Fidelity.Platform`. All architectural rulings live on the [SafrSSL Wiki](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Home) and [Architectural Decision Ledger](https://forge.brdpt.dev/Braidpoint/SafrSSL/wiki/Architectural-Decision-Ledger) (`SAFRSSL-ADL-00` through `SAFRSSL-ADL-19`).
 
 ## Non-Negotiable Rules
 
@@ -16,12 +16,13 @@ SafrSSL is a clean-room, post-quantum replacement for OpenSSL (`libcrypto`, `lib
 7. **OpenSSL Oracle & Adversarial Blind Audit (`SAFRSSL-ADL-09`):** Validate every increment against official KATs and the live OpenSSL 4.x/3.5+ oracle (`openssl` / `test/recipes/*`), include positive, exact-reason negative, and fault-injection controls, and run independent adversarial review (Codex + Claude Code) under `fidelity-colloquium` and `fidelity-blind-audit` before landing on `main`.
 8. **Branch & Lease Discipline:** All work is on `main` (no branches, no out-of-tree patches). Run all builds and test suites under Bozzetto work leases (`acquire_full_build_lease` / `acquire_test_suite_lease`).
 
-## Clef 0.5.0 & Pre-Audit Engineering Invariants
+## Clef 0.7.0.3 & Pre-Audit Engineering Invariants
 
-9. **Clef `0.5.0-selfhost` Codegen & Memory Discipline:**
+9. **Clef `0.7.0.3` (pure-Clef native toolchain, zero-.NET) Codegen & Memory Discipline:**
    - `View.slice lo hi v` is **inclusive** `[lo..hi]` (`length = hi - lo + 1`). Never slice `0 0` for an empty view; guard `len > 0` or pass `Array.zeroCreate 0` / an explicit flag.
    - Never call `Array.zeroCreate` on payload-DU, `Result`, or record arrays (`clef#239`); use flat `int array` SoA tables.
    - Keep dynamic local arrays `<= 16` per lexical block (`Alex#78`), always `let`-bind dynamic buffers (no anonymous `View.ofArray (Array.zeroCreate n)` arguments), use indexed `while` loops over views (`clef#246`), keep helper functions top-level (`clef#234`), and keep hot/reusable workspaces stack-resident (`0/0` allocs) or strictly matched `malloc == free` with zeroization on every exit path.
+   - **Landed M9 C-ABI surface:** `78/78` `libssl` exports, `192/192` `libcrypto` exports, macro-only `SAFRSSL_CTRL_*` controls (`0x53410001..23`: STEKS `#62`, SNI hot-reload and OCSP/CRL revocation `#63`, RFC 8446 §4.6.2 Post-Handshake Auth `#64`), and out-of-band static `EkmOutStage` pool staging (`ekmStage0..7`) for `SSL_export_keying_material` caller zeroization with zero steady-state heap delta (`N50_delta=0`, `N100_delta=0`).
 10. **Parser, Policy & Revocation Seams:**
    - Public parser/validator entrypoints accept a single self-contained `ReadOnlyView<int>` and return typed `Result<'T, 'E>` diagnostics (never parallel `rawBase`, `baseOffset`, and `FlatDecoder` arguments or lossy `bool` error collapse). Internal decoder slices extract bytes via `Asn1.windowStart`, `Asn1.remaining`, and `Asn1.copyBoundRangeInto` with zero manual caller offset arithmetic.
    - Every local `FlatDecoder` rejection path calls `Asn1.retireDecoder`.
