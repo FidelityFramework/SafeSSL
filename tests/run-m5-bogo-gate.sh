@@ -13,8 +13,8 @@ fi
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BOGO_PIN="f24cd3cd5e22fcfda0080cfe2da127db5b26e8d3"
 OSSL_BIN="${OSSL_BIN:-$(command -v openssl)}"
-EXPECTED_PASS_B=234
-EXPECTED_CATALOG_TOTAL=3003
+EXPECTED_PASS_B=239
+EXPECTED_CATALOG_TOTAL=3008
 
 mkdir -p "$ROOT_DIR/build" "$ROOT_DIR/tests/build"
 WORK="$(mktemp -d "$ROOT_DIR/build/.tmp-m5-bogo.XXXXXX")"
@@ -161,8 +161,8 @@ echo "=== 4. Wire-level RFC 8446 D.4 CCS self-test (O2) ==="
 ./tests/build/bogo_shim -safrssl-ccs-selftest \
     -cert-file "$WORK/srv.pem" -key-file "$WORK/srv.key" -trust-cert "$WORK/ca.pem" \
     > "$WORK/ccs_selftest_o2.log" 2>&1
-grep -qx 'CCS_SELFTEST_PASS 8/8' "$WORK/ccs_selftest_o2.log"
-echo "  [PASS] CCS wire-level self-test (O2): 8/8 passed"
+grep -qx 'CCS_SELFTEST_PASS 9/9' "$WORK/ccs_selftest_o2.log"
+echo "  [PASS] CCS wire-level self-test (O2): 9/9 passed"
 
 echo "=== 5. Pass B: Full TCP BoGo catalog (strict alert-delimited ErrorMap, exact PASS set locked) ==="
 PASS_B_JSON="$ROOT_DIR/build/m5-bogo-pass-b.json"
@@ -256,8 +256,10 @@ Client-VerifyDefault-ML-DSA-65-TLS13
 Client-VerifyDefault-ML-DSA-87-TLS13
 ClientAuth-NoCertificate-Client-TLS13-TLS-Sync
 ClientAuth-NoCertificate-Client-TLS13-TLS-Sync-PackHandshake
+ClientAuth-NoCertificate-Client-TLS13-TLS-Sync-SplitHandshakeRecords
 ClientAuth-NoCertificate-Server-TLS13-TLS-Sync
 ClientAuth-NoCertificate-Server-TLS13-TLS-Sync-PackHandshake
+ClientAuth-NoCertificate-Server-TLS13-TLS-Sync-SplitHandshakeRecords
 CurveTest-Client-MLKEM1024-TLS13
 CurveTest-Client-X25519MLKEM768-TLS13
 CurveTest-Invalid-LowOrderX25519Point-Client-X25519MLKEM768-TLS13
@@ -279,6 +281,7 @@ CurveTest-SetX25519HighBit-Server-X25519MLKEM768-TLS13
 CustomTicketExtension-TLS13
 DoubleAlert
 DuplicateKeyShares-TLS13
+EmptyCertificateList-TLS13
 EmptyEncryptedExtensions-TLS13
 EmptySessionID-TLS13
 ExportKeyingMaterial-Small-TLS-TLS13
@@ -292,6 +295,7 @@ ExtraCompressionMethods-TLS13
 ExtraPSKIdentity-TLS13
 FallbackSCSV-VersionMatch-TLS13
 FragmentAlert
+FragmentedClientVersion
 GarbageInitialRecordVersion-TLS12
 GarbageInitialRecordVersion-TLS13
 HelloRetryRequest-Cookie-TLS13
@@ -320,6 +324,7 @@ MinimumVersion-Client2-TLS13-TLS12-TLS
 MinimumVersion-Client2-TLS13-TLS13-TLS
 MinimumVersion-Server2-TLS13-TLS12-TLS
 MinimumVersion-Server2-TLS13-TLS13-TLS
+MissingKeyShare-Client-TLS13
 MissingKeyShare-Server-TLS13
 MultiplePQGroups-MLKEM1024
 MultiplePQGroups-X25519MLKEM768
@@ -488,7 +493,7 @@ UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1:exitcode=42:log_path=$WORK/ubs
     "$WORK/bogo_shim_asan" -safrssl-ccs-selftest \
     -cert-file "$WORK/srv.pem" -key-file "$WORK/srv.key" -trust-cert "$WORK/ca.pem" \
     > "$ASAN_LOG" 2>&1
-grep -qx 'CCS_SELFTEST_PASS 8/8' "$ASAN_LOG"
+grep -qx 'CCS_SELFTEST_PASS 9/9' "$ASAN_LOG"
 
 PASS_C_TESTS="$(printf '%s;' \
     'ALPNClient-EmptyProtocolName-TLS-TLS13' \
@@ -539,7 +544,7 @@ if grep -qE 'ERROR: (Leak|Address)Sanitizer|runtime error:' "$ASAN_LOG"; then
     exit 1
 fi
 PC_PASS="$(jq '[.tests[] | select(.actual == "PASS")] | length' "$PASS_C_JSON")"
-echo "  [PASS] Pass C ASan+UBSan+LSan: CCS selftest 8/8 + $PC_PASS/$EXPECTED_PASS_C BoGo passed, 0 leaks, 0 UB, 0 log_path files"
+echo "  [PASS] Pass C ASan+UBSan+LSan: CCS selftest 9/9 + $PC_PASS/$EXPECTED_PASS_C BoGo passed, 0 leaks, 0 UB, 0 log_path files"
 
 echo "=== 7. Mandatory Discriminating Fault-Injection Mutants (14/14 BEFORE report signing) ==="
 MUT_PASS=0

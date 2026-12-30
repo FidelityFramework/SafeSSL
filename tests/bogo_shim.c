@@ -1207,7 +1207,106 @@ static int run_ccs_selftest(const ShimConfig *cfg) {
         }
     }
 
-    printf("CCS_SELFTEST_PASS 8/8\n");
+    /* Check 9: Single SSL_accept consumes an initial ClientHello split across 80+ 16-byte TLS records */
+    {
+        SSL *fc = SSL_new(cctx);
+        SSL *fs = SSL_new(sctx);
+        BIO *f1 = BIO_new(BIO_s_mem());
+        BIO *f2 = BIO_new(BIO_s_mem());
+        BIO *f3 = BIO_new(BIO_s_mem());
+        BIO *f4 = BIO_new(BIO_s_mem());
+        if (!fc || !fs || !f1 || !f2 || !f3 || !f4) {
+            if (f1) BIO_free(f1);
+            if (f2) BIO_free(f2);
+            if (f3) BIO_free(f3);
+            if (f4) BIO_free(f4);
+            if (fc) SSL_free(fc);
+            if (fs) SSL_free(fs);
+            fprintf(stderr, "CCS_SELFTEST_FAIL split_hs_80_alloc\n");
+            goto cleanup;
+        }
+        SSL_set_bio(fc, f4, f1);
+        SSL_set_bio(fs, f2, f3);
+        (void)SSL_set_tlsext_host_name(fc, "test");
+        int fc_init = SSL_connect(fc);
+        if (fc_init == 1 || SSL_get_error(fc, fc_init) != SSL_ERROR_WANT_READ) {
+            SSL_free(fc);
+            SSL_free(fs);
+            fprintf(stderr, "CCS_SELFTEST_FAIL split_hs_80_ch1_state rc=%d\n", fc_init);
+            goto cleanup;
+        }
+        size_t ch1_len = bio_drain_all(f1, wire, 262144);
+        if (ch1_len <= 80 || wire[0] != 22) {
+            SSL_free(fc);
+            SSL_free(fs);
+            fprintf(stderr, "CCS_SELFTEST_FAIL split_hs_80_ch1_wire len=%zu type=%u\n",
+                    ch1_len, ch1_len > 0 ? (unsigned)wire[0] : 0u);
+            goto cleanup;
+        }
+        size_t pos = 0;
+        int n_recs = 0;
+        int frame_ok = 1;
+        while (pos < ch1_len) {
+            if (pos + 5 > ch1_len || wire[pos] != 22) {
+                frame_ok = 0;
+                break;
+            }
+            size_t rlen = ((size_t)wire[pos + 3] << 8) | (size_t)wire[pos + 4];
+            if (rlen == 0 || pos + 5 + rlen > ch1_len) {
+                frame_ok = 0;
+                break;
+            }
+            size_t off = pos + 5;
+            size_t end = off + rlen;
+            while (off < end) {
+                size_t chunk = end - off;
+                if (chunk > 16) chunk = 16;
+                unsigned char rec[21];
+                rec[0] = 22;
+                rec[1] = 3;
+                rec[2] = 1;
+                rec[3] = 0;
+                rec[4] = (unsigned char)chunk;
+                memcpy(rec + 5, wire + off, chunk);
+                if (BIO_write(f2, rec, (int)(5 + chunk)) != (int)(5 + chunk)) {
+                    frame_ok = 0;
+                    break;
+                }
+                off += chunk;
+                n_recs++;
+            }
+            if (!frame_ok) break;
+            pos = end;
+        }
+        if (!frame_ok || n_recs < 80) {
+            SSL_free(fc);
+            SSL_free(fs);
+            fprintf(stderr, "CCS_SELFTEST_FAIL split_hs_80_frame ok=%d n_recs=%d\n", frame_ok, n_recs);
+            goto cleanup;
+        }
+        int fs_step = SSL_accept(fs);
+        size_t srv_pending = (size_t)BIO_ctrl_pending(f3);
+        if (srv_pending == 0) {
+            SSL_free(fc);
+            SSL_free(fs);
+            fprintf(stderr, "CCS_SELFTEST_FAIL split_hs_80 fs_step=%d pending=%zu n_recs=%d\n",
+                    fs_step, srv_pending, n_recs);
+            goto cleanup;
+        }
+        (void)bio_forward_all(f3, f4);
+        int fc_rc = SSL_connect(fc);
+        (void)bio_forward_all(f1, f2);
+        int fs_rc = SSL_accept(fs);
+        SSL_free(fc);
+        SSL_free(fs);
+        if (fc_rc != 1 || fs_rc != 1) {
+            fprintf(stderr, "CCS_SELFTEST_FAIL split_hs_80_complete fc=%d fs=%d n_recs=%d\n",
+                    fc_rc, fs_rc, n_recs);
+            goto cleanup;
+        }
+    }
+
+    printf("CCS_SELFTEST_PASS 9/9\n");
     rc = 0;
 
 cleanup:
