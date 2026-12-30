@@ -66,6 +66,10 @@ extern "C" {
 #ifndef SSL_OP_NO_TICKET
 #define SSL_OP_NO_TICKET         0x00004000U
 #endif
+#define SSL_SESS_CACHE_OFF       0x0000
+#define SSL_SESS_CACHE_CLIENT    0x0001
+#define SSL_SESS_CACHE_SERVER    0x0002
+#define SSL_SESS_CACHE_BOTH      (SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_SERVER)
 #define SSL_OP_NO_SSLv3          SSL_OP_BIT(25)
 #define SSL_OP_NO_TLSv1          SSL_OP_BIT(26)
 #define SSL_OP_NO_TLSv1_2        SSL_OP_BIT(27)
@@ -73,6 +77,8 @@ extern "C" {
 #define SSL_OP_NO_TLSv1_3        SSL_OP_BIT(29)
 
 /* SSL_ctrl / SSL_CTX_ctrl command codes (exact OpenSSL 3.5+ values) */
+#define SSL_CTRL_SET_SESS_CACHE_MODE      44
+#define SSL_CTRL_GET_SESS_CACHE_MODE      45
 #define SSL_CTRL_SET_TLSEXT_HOSTNAME      55
 #define SSL_CTRL_SET_GROUPS_LIST          92
 #define SSL_CTRL_SET_CURVES_LIST          SSL_CTRL_SET_GROUPS_LIST
@@ -164,8 +170,16 @@ void SSL_get0_alpn_selected(const SSL *ssl, const unsigned char **data, unsigned
 const char *SSL_get_servername(const SSL *s, const int type);
 long SSL_get_verify_result(const SSL *ssl);
 X509 *SSL_get1_peer_certificate(const SSL *s);
+SSL_SESSION *SSL_get1_session(SSL *ssl);
+int SSL_set_session(SSL *to, SSL_SESSION *session);
+void SSL_SESSION_free(SSL_SESSION *ses);
+int SSL_session_reused(const SSL *s);
 
 /* OpenSSL 3.5+ ctrl convenience macros (identical wire commands to stock ssl.h / tls1.h) */
+#define SSL_CTX_set_session_cache_mode(ctx, m) \
+    SSL_CTX_ctrl((ctx), SSL_CTRL_SET_SESS_CACHE_MODE, (m), NULL)
+#define SSL_CTX_get_session_cache_mode(ctx) \
+    SSL_CTX_ctrl((ctx), SSL_CTRL_GET_SESS_CACHE_MODE, 0, NULL)
 #define SSL_CTX_set_min_proto_version(ctx, version) \
     SSL_CTX_ctrl((ctx), SSL_CTRL_SET_MIN_PROTO_VERSION, (version), NULL)
 #define SSL_CTX_set_max_proto_version(ctx, version) \

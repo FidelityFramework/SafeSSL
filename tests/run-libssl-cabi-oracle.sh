@@ -19,7 +19,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FARSCAPE_BIN="${FARSCAPE_BIN:-/home/hhh/repos/Farscape/clef/build/Farscape}"
 OSSL_BIN="${OSSL_BIN:-$(command -v openssl)}"
 LOG_DIR="${SAFRSSL_ORACLE_LOG_DIR:-}"
-EXPECTED_CONSUMER_PASSES=258
+EXPECTED_CONSUMER_PASSES=271
 
 PASS=0
 FAIL=0
@@ -139,10 +139,10 @@ VER_CNT="$(grep -cE '^        [A-Za-z0-9_]+;$' exports/libssl.ver)"
 DEF_CNT="$(grep -cE '^    [A-Za-z0-9_]+$' exports/libssl.def)"
 MACHO_CNT="$(wc -l < exports/libssl.exports)"
 
-check "$([[ "$EXP_CNT" -eq 74 ]] && echo 1 || echo 0)" "libssl.so.3: exact 74 exported T symbols ($EXP_CNT)"
-check "$([[ "$NON_VER" -eq 0 && "$VER_300" -eq 59 && "$VER_320" -eq 1 && "$VER_SAFE" -eq 14 && "$SSL_SAFE_VER_EQ" -eq 1 && "$SSL_VERNEED_SAFE" -ge 1 && "$SSL_IMP_SAFE" -ge 1 ]] && echo 1 || echo 0)" "libssl.so.3: exact ELF versions (59 OPENSSL_3.0.0 + SSL_is_quic@@OPENSSL_3.2.0 + 14 SAFRSSL_1.0.0, set_eq=$SSL_SAFE_VER_EQ, verneed_safe=$SSL_VERNEED_SAFE, imp_safe=$SSL_IMP_SAFE, unversioned=$NON_VER)"
+check "$([[ "$EXP_CNT" -eq 78 ]] && echo 1 || echo 0)" "libssl.so.3: exact 78 exported T symbols ($EXP_CNT)"
+check "$([[ "$NON_VER" -eq 0 && "$VER_300" -eq 63 && "$VER_320" -eq 1 && "$VER_SAFE" -eq 14 && "$SSL_SAFE_VER_EQ" -eq 1 && "$SSL_VERNEED_SAFE" -ge 1 && "$SSL_IMP_SAFE" -ge 1 ]] && echo 1 || echo 0)" "libssl.so.3: exact ELF versions (63 OPENSSL_3.0.0 + SSL_is_quic@@OPENSSL_3.2.0 + 14 SAFRSSL_1.0.0, set_eq=$SSL_SAFE_VER_EQ, verneed_safe=$SSL_VERNEED_SAFE, imp_safe=$SSL_IMP_SAFE, unversioned=$NON_VER)"
 check "$([[ "$INTERNAL_LEAK" -eq 0 ]] && echo 1 || echo 0)" "libssl.so.3: zero leaked clef_/__phg_ symbols ($INTERNAL_LEAK)"
-check "$([[ "$STATIC_EXP_CNT" -eq 74 && "$STATIC_ALL_CNT" -eq 74 && "$STATIC_LEAK" -eq 0 ]] && echo 1 || echo 0)" "libssl.a: sealed static archive exposes exact 74 globals (T=$STATIC_EXP_CNT, all=$STATIC_ALL_CNT) & 0 leaks ($STATIC_LEAK)"
+check "$([[ "$STATIC_EXP_CNT" -eq 78 && "$STATIC_ALL_CNT" -eq 78 && "$STATIC_LEAK" -eq 0 ]] && echo 1 || echo 0)" "libssl.a: sealed static archive exposes exact 78 globals (T=$STATIC_EXP_CNT, all=$STATIC_ALL_CNT) & 0 leaks ($STATIC_LEAK)"
 check "$([[ "$CRYPTO_STATIC_EXP_CNT" -eq 192 && "$CRYPTO_STATIC_ALL_CNT" -eq 192 && "$CRYPTO_STATIC_LEAK" -eq 0 ]] && echo 1 || echo 0)" "libcrypto.a: sealed static archive exposes exact 192 globals (T=$CRYPTO_STATIC_EXP_CNT, all=$CRYPTO_STATIC_ALL_CNT) & 0 leaks ($CRYPTO_STATIC_LEAK)"
 check "$([[ "$SONAME_OK" -eq 1 ]] && echo 1 || echo 0)" "libssl.so.3: SONAME == libssl.so.3"
 check "$([[ "$NEEDED_CNT" -eq 2 && "$NEEDED_CRYPTO" -eq 1 && "$NEEDED_LIBC" -eq 1 ]] && echo 1 || echo 0)" "libssl.so.3: exact NEEDED=[libcrypto.so.3, libc.so.6]"
@@ -212,14 +212,14 @@ SO_HALFCLOSE_WIRE="$(awk '/<clef_m[0-9]+_processIncomingRecordHalfCloseInto>:/{p
 A_HALFCLOSE_WIRE="$(awk '/<clef_m[0-9]+_processIncomingRecordHalfCloseInto>:/{p=1; next} /^[0-9a-f]+ </{p=0} p && /R_X86_64_PLT32[[:space:]]+clef_m[0-9]+_zeroizeDirectionAppSecret/{c++} END{print c+0}' "$WORK/libssl_a.disasm")"
 check "$([[ "$BZERO_CALLS" -ge 10 && "$WIPE_Z_CALLS" -eq 15 && "$STATIC_WIPE_Z_CALLS" -eq 15 && "$STATIC_W_PLT_CALLS" -ge 1 && "$STATIC_SET_WIPE" -ge 2 && "$STATIC_RET_KS" -ge 2 && "$STATIC_RET_REC" -ge 2 && "$STATIC_RET_KSEC" -ge 1 && "$STATIC_RET_TICK" -eq 2 && "$STATIC_RESET_Z" -ge 1 && "$WIPE_RET_CALLS" -ge 1 && "$SET_WIPE_CALLS" -ge 2 && "$RET_KS_CALLS" -ge 2 && "$RET_REC_CALLS" -ge 2 && "$RET_KSEC_CALLS" -ge 1 && "$RET_TICK_CALLS" -eq 2 && "$RESET_Z_CALLS" -ge 1 && "$ZINT_VOL_CALLS" -ge 1 && "$VOL_CHK_CALLS" -ge 1 && "$CHK_W_CALLS" -ge 1 && "$W_PLT_CALLS" -ge 1 && "$SO_INTERMED_NONVOL" -eq 0 && "$A_INTERMED_NONVOL" -eq 0 && "$SO_INTERMED_VOL" -eq 12 && "$A_INTERMED_VOL" -eq 12 && "$SO_B1B3_VOL" -ge 30 && "$A_B1B3_VOL" -ge 30 && "$SO_PKCS8_WIRE" -eq 2 && "$A_PKCS8_WIRE" -eq 2 && "$SO_PKCS8_INNER" -eq 2 && "$A_PKCS8_INNER" -eq 2 && "$SSL_INNER_OK" -eq 1 && "$SO_HALFCLOSE_WIRE" -ge 1 && "$A_HALFCLOSE_WIRE" -ge 1 ]] && echo 1 || echo 0)" \
     "libssl.so.3+libssl.a: exact symbol-level explicit_bzero chain + PKCS#8/ASN.1/PEM + inner-decoders + TLS 1.3 half-close/encaps volatile wipes verified (so_wipe=$WIPE_Z_CALLS, a_wipe=$STATIC_WIPE_Z_CALLS, a_bzero=$STATIC_W_PLT_CALLS, setWipe=$SET_WIPE_CALLS/$STATIC_SET_WIPE, retireWith=$WIPE_RET_CALLS->ks=$RET_KS_CALLS/$STATIC_RET_KS+rec=$RET_REC_CALLS/$STATIC_RET_REC+ksec=$RET_KSEC_CALLS/$STATIC_RET_KSEC+tick=$RET_TICK_CALLS/$STATIC_RET_TICK, resetCtxSlot=$RESET_Z_CALLS/$STATIC_RESET_Z, intermed_vol=$SO_INTERMED_VOL/$A_INTERMED_VOL, b1b3_vol=$SO_B1B3_VOL/$A_B1B3_VOL, pkcs8_wire=$SO_PKCS8_WIRE/$A_PKCS8_WIRE, pkcs8_inner=$SO_PKCS8_INNER/$A_PKCS8_INNER, mlkem_in=$SO_MLKEM_IN|$A_MLKEM_IN, mldsa_in=$SO_MLDSA_IN|$A_MLDSA_IN, slhdsa_in=$SO_SLHDSA_IN|$A_SLHDSA_IN, fndsa_in=$SO_FNDSA_IN|$A_FNDSA_IN, halfclose_dirwipe=$SO_HALFCLOSE_WIRE/$A_HALFCLOSE_WIRE, intermed_nonvol=$SO_INTERMED_NONVOL/$A_INTERMED_NONVOL, zeroizeIntBuf->volatile->checked->words->plt=$ZINT_VOL_CALLS/$VOL_CHK_CALLS/$CHK_W_CALLS/$W_PLT_CALLS, total=$BZERO_CALLS)"
-check "$([[ "$VER_CNT" -eq 74 && "$DEF_CNT" -eq 74 && "$MACHO_CNT" -eq 74 ]] && echo 1 || echo 0)" "libssl: .ver/.def/.exports parity == 74"
+check "$([[ "$VER_CNT" -eq 78 && "$DEF_CNT" -eq 78 && "$MACHO_CNT" -eq 78 ]] && echo 1 || echo 0)" "libssl: .ver/.def/.exports parity == 78"
 
 nm -D --defined-only build/libssl.so.3 | awk '$2 == "T" { sub(/@@.*/, "", $3); print $3 }' | sort > "$WORK/syms_so.txt"
 grep -E '^        [A-Za-z0-9_]+;$' exports/libssl.ver | sed 's/^        //; s/;$//' | sort > "$WORK/syms_ver.txt"
 grep -E '^    [A-Za-z0-9_]+$' exports/libssl.def | sed 's/^    //' | sort > "$WORK/syms_def.txt"
 sed 's/^_//' exports/libssl.exports | sort > "$WORK/syms_macho.txt"
 check "$(cmp -s "$WORK/syms_so.txt" "$WORK/syms_ver.txt" && cmp -s "$WORK/syms_so.txt" "$WORK/syms_def.txt" && cmp -s "$WORK/syms_so.txt" "$WORK/syms_macho.txt" && echo 1 || echo 0)" \
-    "libssl: exact 74-symbol set equality across ELF/.ver/.def/.exports"
+    "libssl: exact 78-symbol set equality across ELF/.ver/.def/.exports"
 
 # Zone-A hygiene: signature-sealed gradeZero, zero FidelityExtern/raw C helpers, zero anonymous View.ofArray (Array.zeroCreate 0), zero marshal_raw
 SSL_ZONE_A_LEAKS="$(grep -nE 'FidelityExtern|snapshotBytesFromC|writeBytesToC|readU32FromC|writeU32ToC|writeU64ToC|cStrLenBounded|fsMarshalStaticCStrPtr|c_memcpy|c_explicit_bzero|c_strnlen|c_calloc|c_realloc|c_free|c_posix_|c_crypto_|c_ssl_errno' src/CAbi/LibSslCore.clef | wc -l || true)"
@@ -237,11 +237,11 @@ if [[ ! -f /usr/include/openssl-3/openssl/ssl.h || ! -d /usr/lib/openssl-3 ]]; t
 fi
 {
   echo '#include <openssl/ssl.h>'
-  sed -n '/^const SSL_METHOD \*TLS_method/,/^X509 \*SSL_get1_peer_certificate/p' include/openssl/ssl.h
+  sed -n '/^const SSL_METHOD \*TLS_method/,/^int SSL_session_reused/p' include/openssl/ssl.h
   echo 'int main(void) { return 0; }'
 } > "$WORK/compat_check.c"
 cc -std=c11 -Wall -Wextra -Werror -I/usr/include/openssl-3 -fsyntax-only "$WORK/compat_check.c"
-check "1" "include/openssl/ssl.h: all 60 stock prototypes match /usr/include/openssl-3/openssl/ssl.h (-Wall -Wextra -Werror)"
+check "1" "include/openssl/ssl.h: all 64 stock prototypes match /usr/include/openssl-3/openssl/ssl.h (-Wall -Wextra -Werror)"
 
 echo "=== 4. Generate live OpenSSL 4.1.1 ML-DSA-65 PKI fixtures ($("$OSSL_BIN" version)) ==="
 "$OSSL_BIN" genpkey -algorithm ML-DSA-65 -out "$WORK/ca.key" 2>/dev/null

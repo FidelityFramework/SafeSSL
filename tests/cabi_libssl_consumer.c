@@ -2281,6 +2281,139 @@ static int run_steady_loop(int iters, const char *ca_pem, const char *srv_chain,
     return 0;
 }
 
+static void test_client_session_resumption(const char *ca_pem, const char *srv_chain, const char *srv_key) {
+    SSL_CTX *sctx = SSL_CTX_new(TLS_server_method());
+    SSL_CTX *dctx = SSL_CTX_new(TLS_client_method());
+    SSL_CTX *cctx = SSL_CTX_new(TLS_client_method());
+    check(sctx && dctx && cctx, "session resumption: create SSL_CTX");
+    check(SSL_CTX_use_certificate_chain_file(sctx, srv_chain) == 1 &&
+          SSL_CTX_use_PrivateKey_file(sctx, srv_key, SSL_FILETYPE_PEM) == 1 &&
+          SSL_CTX_load_verify_locations(dctx, ca_pem, NULL) == 1 &&
+          SSL_CTX_load_verify_locations(cctx, ca_pem, NULL) == 1,
+          "session resumption: load creds and trust anchors");
+    SSL_CTX_set_verify(dctx, SSL_VERIFY_PEER, NULL);
+    SSL_CTX_set_verify(cctx, SSL_VERIFY_PEER, NULL);
+    check(SSL_CTX_get_session_cache_mode(dctx) == SSL_SESS_CACHE_SERVER,
+          "session resumption: default cache mode is SSL_SESS_CACHE_SERVER (zero client ticket retention)");
+    check(SSL_CTX_set_session_cache_mode(cctx, SSL_SESS_CACHE_CLIENT) == SSL_SESS_CACHE_SERVER &&
+          SSL_CTX_get_session_cache_mode(cctx) == SSL_SESS_CACHE_CLIENT,
+          "session resumption: SSL_CTX_set_session_cache_mode(SSL_SESS_CACHE_CLIENT) returns previous mode");
+
+    /* Default client discards tickets even after successful handshake and ticket-carrying read */
+    {
+        SSL *dc = SSL_new(dctx), *ds = SSL_new(sctx);
+        BIO *cw = BIO_new(BIO_s_mem()), *cr = BIO_new(BIO_s_mem());
+        BIO *sw = BIO_new(BIO_s_mem()), *sr = BIO_new(BIO_s_mem());
+        SSL_set_bio(dc, cr, cw); SSL_set_bio(ds, sr, sw);
+        SSL_set_tlsext_host_name(dc, "server.safrssl.test");
+        int ce = 0, se = 0;
+        int okd = pump_bio_handshake(dc, ds, cw, sr, sw, cr, &ce, &se);
+        int wd = SSL_write(ds, "hi", 2);
+        forward_bio(sw, cr);
+        unsigned char b[8];
+        int rd = SSL_read(dc, b, 2);
+        check(okd == 1 && wd == 2 && rd == 2 && SSL_get1_session(dc) == NULL,
+              "session resumption: default client returns NULL session after valid handshake+read");
+        SSL_free(dc); SSL_free(ds);
+    }
+
+    /* Opt-in client captures ticket, enforces destination eligibility, clears populated destination, refuses replay/stale with exact reason */
+    SSL_SESSION *sess = NULL;
+    SSL_SESSION *sess_clr = NULL;
+    {
+        SSL *c1 = SSL_new(cctx), *s1 = SSL_new(sctx);
+        BIO *cw = BIO_new(BIO_s_mem()), *cr = BIO_new(BIO_s_mem());
+        BIO *sw = BIO_new(BIO_s_mem()), *sr = BIO_new(BIO_s_mem());
+        SSL_set_bio(c1, cr, cw); SSL_set_bio(s1, sr, sw);
+        SSL_set_tlsext_host_name(c1, "server.safrssl.test");
+        int ce = 0, se = 0;
+        int ok1 = pump_bio_handshake(c1, s1, cw, sr, sw, cr, &ce, &se);
+        SSL_write(s1, "t1", 2); forward_bio(sw, cr);
+        unsigned char b[8]; int r1 = SSL_read(c1, b, 2);
+        sess = SSL_get1_session(c1);
+        check(ok1 == 1 && r1 == 2 && SSL_session_reused(c1) == 0 && sess != NULL,
+              "session resumption: initial client handshake captures SSL_SESSION");
+        SSL_free(c1); SSL_free(s1);
+    }
+    {
+        SSL *c1b = SSL_new(cctx), *s1b = SSL_new(sctx);
+        BIO *cw = BIO_new(BIO_s_mem()), *cr = BIO_new(BIO_s_mem());
+        BIO *sw = BIO_new(BIO_s_mem()), *sr = BIO_new(BIO_s_mem());
+        SSL_set_bio(c1b, cr, cw); SSL_set_bio(s1b, sr, sw);
+        SSL_set_tlsext_host_name(c1b, "server.safrssl.test");
+        int ce = 0, se = 0;
+        int ok1b = pump_bio_handshake(c1b, s1b, cw, sr, sw, cr, &ce, &se);
+        SSL_write(s1b, "t2", 2); forward_bio(sw, cr);
+        unsigned char b[8]; int r1b = SSL_read(c1b, b, 2);
+        sess_clr = SSL_get1_session(c1b);
+        check(ok1b == 1 && r1b == 2 && sess_clr != NULL,
+              "session resumption: second initial client handshake captures SSL_SESSION for clear test");
+        SSL_free(c1b); SSL_free(s1b);
+    }
+    if (sess && sess_clr) {
+        SSL_CTX *sboth = SSL_CTX_new(TLS_server_method());
+        check(sboth != NULL && SSL_CTX_set_session_cache_mode(sboth, SSL_SESS_CACHE_BOTH) == SSL_SESS_CACHE_SERVER &&
+              SSL_CTX_get_session_cache_mode(sboth) == SSL_SESS_CACHE_BOTH,
+              "session resumption: server SSL_CTX accepts SSL_SESS_CACHE_BOTH for role-only guard control");
+        SSL *c_def = SSL_new(dctx), *s_bad = SSL_new(sboth);
+        SSL *c2 = SSL_new(cctx), *c_dup = SSL_new(cctx), *s2 = SSL_new(sctx);
+        ERR_clear_error();
+        int bad_def = SSL_set_session(c_def, sess);
+        unsigned long e_def = ERR_get_error();
+        ERR_clear_error();
+        int bad_srv = SSL_set_session(s_bad, sess);
+        unsigned long e_srv = ERR_get_error();
+        check(bad_def == 0 && ERR_GET_REASON(e_def) == ERR_R_OPERATION_FAIL &&
+              bad_srv == 0 && ERR_GET_REASON(e_srv) == ERR_R_OPERATION_FAIL,
+              "session resumption: ineligible default/server destinations refused with ERR_R_OPERATION_FAIL preserving ticket");
+        SSL_free(c_def); SSL_free(s_bad); SSL_CTX_free(sboth);
+
+        int ok_tx = SSL_set_session(c2, sess);
+        ERR_clear_error();
+        int bad_replay = SSL_set_session(c_dup, sess);
+        unsigned long e_replay = ERR_get_error();
+        check(ok_tx == 1 && bad_replay == 0 && ERR_GET_REASON(e_replay) == ERR_R_OPERATION_FAIL,
+              "session resumption: single-use transfer succeeds once and refuses replay with ERR_R_OPERATION_FAIL");
+
+        /* Populate c_clr, then clear it via SSL_set_session(c_clr, NULL) and confirm full handshake (reused==0) */
+        SSL *c_clr = SSL_new(cctx), *s_clr = SSL_new(sctx);
+        BIO *clw = BIO_new(BIO_s_mem()), *clr = BIO_new(BIO_s_mem());
+        BIO *slw = BIO_new(BIO_s_mem()), *slr = BIO_new(BIO_s_mem());
+        int ok_pop = SSL_set_session(c_clr, sess_clr);
+        int ok_clr = SSL_set_session(c_clr, NULL);
+        SSL_SESSION_free(sess_clr);
+        SSL_set_bio(c_clr, clr, clw); SSL_set_bio(s_clr, slr, slw);
+        SSL_set_tlsext_host_name(c_clr, "server.safrssl.test");
+        int cce = 0, sce = 0;
+        int ok_clr_hs = pump_bio_handshake(c_clr, s_clr, clw, slr, slw, clr, &cce, &sce);
+        check(ok_pop == 1 && ok_clr == 1 && ok_clr_hs == 1 && SSL_session_reused(c_clr) == 0,
+              "session resumption: SSL_set_session(ssl, NULL) clears populated pending ticket");
+        SSL_free(c_clr); SSL_free(s_clr);
+
+        SSL_SESSION_free(sess);
+        ERR_clear_error();
+        int bad_stale = SSL_set_session(c_dup, sess);
+        unsigned long e_stale = ERR_get_error();
+        check(bad_stale == 0 && ERR_GET_REASON(e_stale) == SAFRSSL_ERR_R_HANDLE_STALE,
+              "session resumption: stale SSL_SESSION rejected after SSL_SESSION_free with SAFRSSL_ERR_R_HANDLE_STALE");
+
+        BIO *cw = BIO_new(BIO_s_mem()), *cr = BIO_new(BIO_s_mem());
+        BIO *sw = BIO_new(BIO_s_mem()), *sr = BIO_new(BIO_s_mem());
+        SSL_set_bio(c2, cr, cw); SSL_set_bio(s2, sr, sw);
+        SSL_set_tlsext_host_name(c2, "server.safrssl.test");
+        int ce = 0, se = 0;
+        int ok2 = pump_bio_handshake(c2, s2, cw, sr, sw, cr, &ce, &se);
+        X509 *rcert = SSL_get1_peer_certificate(c2);
+        check(ok2 == 1 && SSL_session_reused(c2) == 1 && rcert != NULL,
+              "session resumption: resumed client reports SSL_session_reused==1 and restores peer cert");
+        if (rcert) X509_free(rcert);
+        SSL_free(c2); SSL_free(c_dup); SSL_free(s2);
+    }
+    SSL_CTX_free(sctx);
+    SSL_CTX_free(dctx);
+    SSL_CTX_free(cctx);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 6 && strcmp(argv[1], "--steady-loop") == 0) {
         return run_steady_loop(atoi(argv[2]), argv[3], argv[4], argv[5]);
@@ -2309,6 +2442,7 @@ int main(int argc, char **argv) {
     test_policy_and_downgrade_refusal(p256_cert, srv_chain, srv_key, cli_key);
     test_handle_safety_and_callback_poison(ca_pem, srv_chain, srv_key, p256_cert);
     test_mutual_bio_handshake(ca_pem, srv_chain, srv_key, cli_cert, cli_key);
+    test_client_session_resumption(ca_pem, srv_chain, srv_key);
     test_server_side_policy_enforcement(ca_pem, srv_chain, srv_key);
     test_fatal_alert_and_truncation(ca_pem, srv_chain, srv_key);
     test_tcp_fd_loopback_and_truncation(ca_pem, srv_chain, srv_key);

@@ -102,6 +102,10 @@ signature
     val impl_SSL_get_servername (ssl: int) (nameType: int) : string
     val impl_SSL_get_verify_result (ssl: int) : int
     val impl_SSL_get1_peer_certificate (ssl: int) : int
+    val impl_SSL_get1_session (ssl: int) : int
+    val impl_SSL_set_session (toSsl: int) (session: int) : int
+    val impl_SSL_SESSION_free (ses: int) : unit
+    val impl_SSL_session_reused (ssl: int) : int
     val impl_SAFRSSL_SSL_CTX_set_security_profile (ctx: int) (profile: int) : int
     val impl_SAFRSSL_SSL_CTX_set_amber_opt_in (ctx: int) (mask: int) : int
     val impl_SAFRSSL_SSL_CTX_get_last_warning (ctx: int) : int
@@ -143,6 +147,10 @@ module SslCore : gradeZero =
     let literal SSL_KEY_UPDATE_REQUESTED        = 1
 
     let literal SSL_OP_NO_TICKET                = 16384      // 1 <<< 14 (0x00004000)
+    let literal SSL_SESS_CACHE_OFF              = 0
+    let literal SSL_SESS_CACHE_CLIENT           = 1
+    let literal SSL_SESS_CACHE_SERVER           = 2
+    let literal SSL_SESS_CACHE_BOTH             = 3
     let literal SSL_OP_NO_SSLv3                 = 33554432   // 1 <<< 25
     let literal SSL_OP_NO_TLSv1                 = 67108864   // 1 <<< 26
     let literal SSL_OP_NO_TLSv1_2               = 134217728  // 1 <<< 27
@@ -172,8 +180,9 @@ module SslCore : gradeZero =
     let literal SAFRSSL_WARN_NONE                    = 0
     let literal SAFRSSL_WARN_GROVER_128_MARGIN       = 1
 
-    let literal MAX_SSL_CTX_SLOTS    = 64
-    let literal MAX_SSL_SLOTS        = 128
+    let literal MAX_SSL_CTX_SLOTS     = 64
+    let literal MAX_SSL_SLOTS         = 128
+    let literal MAX_SSL_SESSION_SLOTS = 64
     let literal MAX_TLS_RECORD_WIRE  = 18437
     let literal MAX_FLIGHT_WIRE      = 262144
     let literal MAX_RX_WIRE_BUF      = 65536
@@ -607,7 +616,16 @@ module SslCore : gradeZero =
         TicketLock: int array
         mutable HasTicketStore: bool
         mutable CachedTicketStoreOpt: option<ServerTicketStore>
+        mutable SessionCacheMode: int
         ScratchRnd32: int array
+    }
+
+    type SslSessionState = {
+        SlotIdx: int
+        Lock: int array
+        mutable InUse: bool
+        mutable Consumed: bool
+        mutable TicketOpt: option<PskResumptionTicket>
     }
 
     type SslConnState = {
@@ -643,6 +661,8 @@ module SslCore : gradeZero =
         mutable TlsConnOpt: option<TlsConnection>
         mutable TlsWorkspaceOpt: option<TlsConnWorkspace>
         mutable TicketStoreCtxIdx: int
+        mutable SessionCacheMode: int
+        mutable PendingResumeTicketOpt: option<PskResumptionTicket>
         mutable PendingNstSlot: int
         mutable PendingNstGen: int
         mutable ClientStarted: bool
@@ -722,7 +742,17 @@ module SslCore : gradeZero =
             TicketLock = Array.zeroCreate 1
             HasTicketStore = false
             CachedTicketStoreOpt = ticketStoreNone
+            SessionCacheMode = SSL_SESS_CACHE_SERVER
             ScratchRnd32 = Array.zeroCreate 32
+        }
+
+    let mkEmptySessionSlot (slotIdx: int) : SslSessionState =
+        {
+            SlotIdx = slotIdx
+            Lock = Array.zeroCreate 1
+            InUse = false
+            Consumed = true
+            TicketOpt = None
         }
 
     let mkEmptySslSlot (slotIdx: int) : SslConnState =
@@ -759,6 +789,8 @@ module SslCore : gradeZero =
             TlsConnOpt = tlsConnNone
             TlsWorkspaceOpt = tlsWorkspaceNone
             TicketStoreCtxIdx = -1
+            SessionCacheMode = SSL_SESS_CACHE_SERVER
+            PendingResumeTicketOpt = None
             PendingNstSlot = -1
             PendingNstGen = 0
             ClientStarted = false
@@ -817,6 +849,11 @@ module SslCore : gradeZero =
     let sslTableCell : option<HandleTable> array = Array.create 1 None
     let sslSlots : SslConnState array = Array.create MAX_SSL_SLOTS (mkEmptySslSlot 0)
 
+    let sessTableLock : int array = Array.zeroCreate 1
+    let sessTableInit : int array = Array.zeroCreate 1
+    let sessTableCell : option<HandleTable> array = Array.create 1 None
+    let sessSlots : SslSessionState array = Array.create MAX_SSL_SESSION_SLOTS (mkEmptySessionSlot 0)
+
     let ensureCtxTable () : option<HandleTable> =
         if Atomic.Acquire.loadAt ctxTableInit 0 = 2 then ctxTableCell.[0]
         else
@@ -852,6 +889,51 @@ module SslCore : gradeZero =
                 | Error _ -> ()
             sslSpinRelease sslTableLock
             sslTableCell.[0]
+
+    let ensureSessTable () : option<HandleTable> =
+        if Atomic.Acquire.loadAt sessTableInit 0 = 2 then sessTableCell.[0]
+        else
+            sslSpinAcquire sessTableLock
+            if Atomic.Acquire.loadAt sessTableInit 0 <> 2 then
+                let mutable i = 0
+                while i < MAX_SSL_SESSION_SLOTS do
+                    sessSlots.[i] <- mkEmptySessionSlot i
+                    i <- i + 1
+                match CAbi.createTable MAX_SSL_SESSION_SLOTS with
+                | Ok tbl ->
+                    sessTableCell.[0] <- Some tbl
+                    registerSslHandleTable TAG_SSL_SESSION tbl
+                    Atomic.Release.storeAt sessTableInit 0 2
+                | Error _ -> ()
+            sslSpinRelease sessTableLock
+            sessTableCell.[0]
+
+    let acquireSessLocked (sessHandle: int) : Result<SslSessionState, int> =
+        match ensureSessTable () with
+        | None -> Error ERR_R_INTERNAL_ERROR
+        | Some tbl ->
+            match sslValidateHandle tbl sessHandle TAG_SSL_SESSION with
+            | Ok idx when idx >= 0 && idx < MAX_SSL_SESSION_SLOTS ->
+                let ses = sessSlots.[idx]
+                sslSpinAcquire ses.Lock
+                match sslValidateHandle tbl sessHandle TAG_SSL_SESSION with
+                | Ok idx2 when idx2 = idx && ses.InUse -> Ok ses
+                | Ok _ ->
+                    sslSpinRelease ses.Lock
+                    Error SAFRSSL_ERR_R_HANDLE_STALE
+                | Error he ->
+                    sslSpinRelease ses.Lock
+                    Error (mapSslHandleErrToReason he)
+            | Ok _ -> Error SAFRSSL_ERR_R_HANDLE_INVALID
+            | Error he -> Error (mapSslHandleErrToReason he)
+
+    let resetSessSlot (ses: SslSessionState) : unit =
+        match ses.TicketOpt with
+        | Some t -> Handshake.retirePskTicketWith zeroizeIntBuf t
+        | None -> ()
+        ses.TicketOpt <- None
+        ses.Consumed <- true
+        ses.InUse <- false
 
     // Lock-and-revalidate helpers prevent handle-reuse TOCTOU races under concurrent SSL_free + SSL_new.
     let acquireCtxLocked (ctxHandle: int) : Result<SslCtxState, int> =
@@ -907,6 +989,7 @@ module SslCore : gradeZero =
         c.UseDefaultPaths <- false
         c.AlpnWire <- emptyOctetArr
         c.VerifyCallbackPoisoned <- false
+        c.SessionCacheMode <- SSL_SESS_CACHE_SERVER
         if c.HasTicketStore then
             match c.CachedTicketStoreOpt with
             | Some store -> Handshake.retireServerTicketStoreWith zeroizeIntBuf store
@@ -953,6 +1036,10 @@ module SslCore : gradeZero =
         match s.TlsConnOpt with
         | Some conn -> Handshake.retireConnectionWith zeroizeIntBuf conn
         | None -> ()
+        match s.PendingResumeTicketOpt with
+        | Some t -> Handshake.retirePskTicketWith zeroizeIntBuf t
+        | None -> ()
+        s.PendingResumeTicketOpt <- None
         match s.TlsWorkspaceOpt with
         | Some ws -> Handshake.zeroizeConnectionWorkspaceWith zeroizeIntBuf ws
         | None -> ()
@@ -1387,6 +1474,8 @@ module SslCore : gradeZero =
                                             let nw = Handshake.createConnectionWorkspace ()
                                             s.TlsWorkspaceOpt <- Some nw
                                             nw
+                                    let resumeOpt = s.PendingResumeTicketOpt
+                                    s.PendingResumeTicketOpt <- None
                                     match Handshake.createClientConnectionWithWorkspace
                                         ws
                                         s.Opts
@@ -1399,13 +1488,18 @@ module SslCore : gradeZero =
                                         emptyRo
                                         peerAuth
                                         localId
-                                        None with
-                                    | Error he -> Error (mapHandshakeErrToReason he)
+                                        resumeOpt with
+                                    | Error he ->
+                                        match resumeOpt with
+                                        | Some t -> Handshake.retirePskTicketWith zeroizeIntBuf t
+                                        | None -> ()
+                                        Error (mapHandshakeErrToReason he)
                                     | Ok conn ->
-                                        // Bind volatile explicit_bzero wipe hook, zero-alloc discard-ticket mode, and live monotonic clock (SAFRSSL-ADL-16 §5)
+                                        // Bind volatile explicit_bzero wipe hook, client cache policy, and live monotonic clock (SAFRSSL-ADL-16 §5)
                                         Handshake.setConnectionVolatileWipe conn zeroizeIntBuf
                                         Handshake.setDeferKeyUpdateReply conn true
-                                        if not (Handshake.setClientDiscardReceivedTickets conn true) then
+                                        let discardTickets = (s.SessionCacheMode &&& SSL_SESS_CACHE_CLIENT) = 0
+                                        if not (Handshake.setClientDiscardReceivedTickets conn discardTickets) then
                                             Handshake.retireConnection conn
                                             Error ERR_R_INTERNAL_ERROR
                                         elif not (refreshConnClockMs s conn) then
@@ -1826,6 +1920,7 @@ module SslCore : gradeZero =
                             c.VerifyMode <- SSL_VERIFY_NONE
                             c.VerifyCallbackPoisoned <- false
                             c.IsQuic <- false
+                            c.SessionCacheMode <- SSL_SESS_CACHE_SERVER
                             if roleHint <> 1 then
                                 match c.CachedTicketStoreOpt with
                                 | Some _ -> ()
@@ -1882,6 +1977,15 @@ module SslCore : gradeZero =
                     else sslPushError ERR_R_UNSUPPORTED; 0
                 elif cmd = SSL_CTRL_GET_MIN_PROTO_VERSION || cmd = SSL_CTRL_GET_MAX_PROTO_VERSION then
                     TLS1_3_VERSION
+                elif cmd = SSL_CTRL_SET_SESS_CACHE_MODE then
+                    if larg < 0 || (larg &&& (~~~SSL_SESS_CACHE_BOTH)) <> 0 then
+                        sslPushError ERR_R_PASSED_INVALID_ARGUMENT; 0
+                    else
+                        let prev = c.SessionCacheMode
+                        c.SessionCacheMode <- larg
+                        prev
+                elif cmd = SSL_CTRL_GET_SESS_CACHE_MODE then
+                    c.SessionCacheMode
                 elif cmd = SSL_CTRL_SET_GROUPS_LIST then
                     if not pargPresent || pargBytes.Length <= 0 then
                         sslPushError ERR_R_PASSED_NULL_PARAMETER; 0
@@ -2311,6 +2415,8 @@ module SslCore : gradeZero =
                             s.PrivKeyRaw <- copyIntArray c.PrivKeyRaw
                             s.IsQuic <- c.IsQuic
                             s.TicketStoreCtxIdx <- if c.HasTicketStore then c.SlotIdx else -1
+                            s.SessionCacheMode <- c.SessionCacheMode
+                            s.PendingResumeTicketOpt <- None
                             s.PendingNstSlot <- -1
                             s.PendingNstGen <- 0
                             s.RBio <- 0
@@ -3277,6 +3383,142 @@ module SslCore : gradeZero =
             sslSpinRelease s.Lock
             h
 
+    let impl_SSL_get1_session (ssl: int) : int =
+        match acquireSslLocked ssl with
+        | Error r -> sslPushError r; 0
+        | Ok s ->
+            let h =
+                if s.PermanentlyRetired || not s.HandshakeDone || (s.SessionCacheMode &&& SSL_SESS_CACHE_CLIENT) = 0 then
+                    0
+                else
+                    match s.TlsConnOpt with
+                    | None -> 0
+                    | Some conn ->
+                        match Handshake.connRole conn with
+                        | TlsServer -> 0
+                        | TlsClient ->
+                            match Handshake.connTakeReceivedTicket conn with
+                            | None -> 0
+                            | Some t ->
+                                if Handshake.ticketIsConsumed t then
+                                    Handshake.retirePskTicketWith zeroizeIntBuf t
+                                    0
+                                else
+                                    match ensureSessTable () with
+                                    | None ->
+                                        Handshake.retirePskTicketWith zeroizeIntBuf t
+                                        sslPushError ERR_R_INTERNAL_ERROR
+                                        0
+                                    | Some tbl ->
+                                        sslSpinAcquire sessTableLock
+                                        let sh =
+                                            match sslAllocHandle tbl TAG_SSL_SESSION with
+                                            | Error he ->
+                                                Handshake.retirePskTicketWith zeroizeIntBuf t
+                                                sslPushError (mapSslHandleErrToReason he)
+                                                0
+                                            | Ok nh ->
+                                                match sslValidateHandle tbl nh TAG_SSL_SESSION with
+                                                | Error he ->
+                                                    Handshake.retirePskTicketWith zeroizeIntBuf t
+                                                    sslPushError (mapSslHandleErrToReason he)
+                                                    0
+                                                | Ok sidx ->
+                                                    let ses = sessSlots.[sidx]
+                                                    sslSpinAcquire ses.Lock
+                                                    resetSessSlot ses
+                                                    ses.InUse <- true
+                                                    ses.Consumed <- false
+                                                    ses.TicketOpt <- Some t
+                                                    sslSpinRelease ses.Lock
+                                                    nh
+                                        sslSpinRelease sessTableLock
+                                        sh
+            sslSpinRelease s.Lock
+            h
+
+    let impl_SSL_set_session (toSsl: int) (session: int) : int =
+        match acquireSslLocked toSsl with
+        | Error r -> sslPushError r; 0
+        | Ok s ->
+            let rc =
+                if s.PermanentlyRetired || s.ClientStarted || s.HandshakeDone then
+                    sslPushError ERR_R_OPERATION_FAIL
+                    0
+                elif session = 0 then
+                    match s.PendingResumeTicketOpt with
+                    | Some t -> Handshake.retirePskTicketWith zeroizeIntBuf t
+                    | None -> ()
+                    s.PendingResumeTicketOpt <- None
+                    1
+                elif s.RoleHint = 2 || (s.SessionCacheMode &&& SSL_SESS_CACHE_CLIENT) = 0 then
+                    sslPushError ERR_R_OPERATION_FAIL
+                    0
+                else
+                    match acquireSessLocked session with
+                    | Error r ->
+                        sslPushError r
+                        0
+                    | Ok ses ->
+                        let tr =
+                            if ses.Consumed then
+                                sslPushError ERR_R_OPERATION_FAIL
+                                0
+                            else
+                                match ses.TicketOpt with
+                                | None ->
+                                    sslPushError ERR_R_OPERATION_FAIL
+                                    0
+                                | Some t ->
+                                    if Handshake.ticketIsConsumed t then
+                                        ses.Consumed <- true
+                                        Handshake.retirePskTicketWith zeroizeIntBuf t
+                                        ses.TicketOpt <- None
+                                        sslPushError ERR_R_OPERATION_FAIL
+                                        0
+                                    else
+                                        match s.PendingResumeTicketOpt with
+                                        | Some old -> Handshake.retirePskTicketWith zeroizeIntBuf old
+                                        | None -> ()
+                                        s.PendingResumeTicketOpt <- Some t
+                                        if s.RoleHint = 0 then s.RoleHint <- 1
+                                        ses.TicketOpt <- None
+                                        ses.Consumed <- true
+                                        1
+                        sslSpinRelease ses.Lock
+                        tr
+            sslSpinRelease s.Lock
+            rc
+
+    let impl_SSL_SESSION_free (ses: int) : unit =
+        if ses <> 0 then
+            match ensureSessTable () with
+            | None -> ()
+            | Some tbl ->
+                sslSpinAcquire sessTableLock
+                match sslValidateHandle tbl ses TAG_SSL_SESSION with
+                | Ok idx when idx >= 0 && idx < MAX_SSL_SESSION_SLOTS ->
+                    let slot = sessSlots.[idx]
+                    sslSpinAcquire slot.Lock
+                    resetSessSlot slot
+                    let _ = sslFreeHandle tbl ses TAG_SSL_SESSION
+                    sslSpinRelease slot.Lock
+                | _ -> ()
+                sslSpinRelease sessTableLock
+
+    let impl_SSL_session_reused (ssl: int) : int =
+        match acquireSslLocked ssl with
+        | Error r -> sslPushError r; 0
+        | Ok s ->
+            let reused =
+                if s.PermanentlyRetired then 0
+                else
+                    match s.TlsConnOpt with
+                    | Some conn when Handshake.connIsPskResumed conn -> 1
+                    | _ -> 0
+            sslSpinRelease s.Lock
+            reused
+
     // =========================================================================
     // 6. SafrSSL Explicit Policy & Tier Amber Extensions (3)
     // =========================================================================
@@ -3720,6 +3962,10 @@ let impl_SSL_get0_alpn_selected (ssl: int) (alpnStage: int array) (lenOut: int a
 let impl_SSL_get_servername (ssl: int) (nameType: int) : string = SslCore.impl_SSL_get_servername ssl nameType
 let impl_SSL_get_verify_result (ssl: int) : int = SslCore.impl_SSL_get_verify_result ssl
 let impl_SSL_get1_peer_certificate (ssl: int) : int = SslCore.impl_SSL_get1_peer_certificate ssl
+let impl_SSL_get1_session (ssl: int) : int = SslCore.impl_SSL_get1_session ssl
+let impl_SSL_set_session (toSsl: int) (session: int) : int = SslCore.impl_SSL_set_session toSsl session
+let impl_SSL_SESSION_free (ses: int) : unit = SslCore.impl_SSL_SESSION_free ses
+let impl_SSL_session_reused (ssl: int) : int = SslCore.impl_SSL_session_reused ssl
 let impl_SAFRSSL_SSL_CTX_set_security_profile (ctx: int) (profile: int) : int = SslCore.impl_SAFRSSL_SSL_CTX_set_security_profile ctx profile
 let impl_SAFRSSL_SSL_CTX_set_amber_opt_in (ctx: int) (mask: int) : int = SslCore.impl_SAFRSSL_SSL_CTX_set_amber_opt_in ctx mask
 let impl_SAFRSSL_SSL_CTX_get_last_warning (ctx: int) : int = SslCore.impl_SAFRSSL_SSL_CTX_get_last_warning ctx

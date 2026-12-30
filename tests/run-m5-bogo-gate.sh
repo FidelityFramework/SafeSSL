@@ -13,8 +13,8 @@ fi
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BOGO_PIN="f24cd3cd5e22fcfda0080cfe2da127db5b26e8d3"
 OSSL_BIN="${OSSL_BIN:-$(command -v openssl)}"
-EXPECTED_PASS_B=187
-EXPECTED_CATALOG_TOTAL=2956
+EXPECTED_PASS_B=196
+EXPECTED_CATALOG_TOTAL=2965
 
 mkdir -p "$ROOT_DIR/build" "$ROOT_DIR/tests/build"
 WORK="$(mktemp -d "$ROOT_DIR/build/.tmp-m5-bogo.XXXXXX")"
@@ -161,8 +161,8 @@ echo "=== 4. Wire-level RFC 8446 D.4 CCS self-test (O2) ==="
 ./tests/build/bogo_shim -safrssl-ccs-selftest \
     -cert-file "$WORK/srv.pem" -key-file "$WORK/srv.key" -trust-cert "$WORK/ca.pem" \
     > "$WORK/ccs_selftest_o2.log" 2>&1
-grep -qx 'CCS_SELFTEST_PASS 7/7' "$WORK/ccs_selftest_o2.log"
-echo "  [PASS] CCS wire-level self-test (O2): 7/7 passed"
+grep -qx 'CCS_SELFTEST_PASS 8/8' "$WORK/ccs_selftest_o2.log"
+echo "  [PASS] CCS wire-level self-test (O2): 8/8 passed"
 
 echo "=== 5. Pass B: Full TCP BoGo catalog (strict alert-delimited ErrorMap, exact PASS set locked) ==="
 PASS_B_JSON="$ROOT_DIR/build/m5-bogo-pass-b.json"
@@ -232,6 +232,7 @@ AppDataBeforeTLS13KeyChange-Empty
 BadECDHECurve-TLS13
 BadFinished-Client-TLS13
 BadFinished-Server-TLS13
+CertificateInResumption-TLS13
 CheckRecordVersion-TLS12
 CheckRecordVersion-TLS13
 ClientAuth-NoCertificate-Client-TLS13-TLS-Sync
@@ -250,6 +251,12 @@ Client-Sign-ML-DSA-87-TLS13
 Client-Sign-Negotiate-ML-DSA-44-TLS13
 Client-Sign-Negotiate-ML-DSA-65-TLS13
 Client-Sign-Negotiate-ML-DSA-87-TLS13
+Client-Verify-ML-DSA-44-TLS13
+Client-Verify-ML-DSA-65-TLS13
+Client-Verify-ML-DSA-87-TLS13
+Client-VerifyDefault-ML-DSA-44-TLS13
+Client-VerifyDefault-ML-DSA-65-TLS13
+Client-VerifyDefault-ML-DSA-87-TLS13
 CurveTest-Client-MLKEM1024-TLS13
 CurveTest-Client-X25519MLKEM768-TLS13
 CurveTest-Invalid-LowOrderX25519Point-Client-X25519MLKEM768-TLS13
@@ -328,6 +335,7 @@ PartialEncryptedExtensionsWithServerHello-NoCCS
 PartialSecondClientHelloAfterFirst
 PostQuantumEnabledByDefaultForAServer
 PostQuantumEnabledByDefaultInClients
+Resume-Client-TLS13-TLS13-TLS
 Resume-Server-ExtraIdentityNoBinder
 Resume-Server-ExtraIdentityNoBinder-SecondBinder
 Resume-Server-ExtraPSKBinder
@@ -385,6 +393,7 @@ TLS13-Client-UnknownTicketFlags-3
 TLS13-Client-UnknownTicketFlags-4
 TLS13-RecordPadding-TLS
 TLS13-Server-NoResumptionAcrossNames
+TLS13-TestBadTicketAge-Client
 TLS-ECH-Server-Disabled
 TooManyChangeCipherSpec-Client-TLS13
 TooManyChangeCipherSpec-Server-TLS13
@@ -441,7 +450,7 @@ UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1:exitcode=42:log_path=$WORK/ubs
     "$WORK/bogo_shim_asan" -safrssl-ccs-selftest \
     -cert-file "$WORK/srv.pem" -key-file "$WORK/srv.key" -trust-cert "$WORK/ca.pem" \
     > "$ASAN_LOG" 2>&1
-grep -qx 'CCS_SELFTEST_PASS 7/7' "$ASAN_LOG"
+grep -qx 'CCS_SELFTEST_PASS 8/8' "$ASAN_LOG"
 
 PASS_C_TESTS="$(printf '%s;' \
     'ALPNClient-EmptyProtocolName-TLS-TLS13' \
@@ -492,7 +501,7 @@ if grep -qE 'ERROR: (Leak|Address)Sanitizer|runtime error:' "$ASAN_LOG"; then
     exit 1
 fi
 PC_PASS="$(jq '[.tests[] | select(.actual == "PASS")] | length' "$PASS_C_JSON")"
-echo "  [PASS] Pass C ASan+UBSan+LSan: CCS selftest 7/7 + $PC_PASS/$EXPECTED_PASS_C BoGo passed, 0 leaks, 0 UB, 0 log_path files"
+echo "  [PASS] Pass C ASan+UBSan+LSan: CCS selftest 8/8 + $PC_PASS/$EXPECTED_PASS_C BoGo passed, 0 leaks, 0 UB, 0 log_path files"
 
 echo "=== 7. Mandatory Discriminating Fault-Injection Mutants (14/14 BEFORE report signing) ==="
 MUT_PASS=0
@@ -674,13 +683,13 @@ jq -n \
             upstreamRunnerSha256: $runner_sha,
             opensslOracle: $ossl_ver
         },
-        ccsWireSelftest: { o2: "7/7", asanUbsanLsan: "7/7" },
+        ccsWireSelftest: { o2: "8/8", asanUbsanLsan: "8/8" },
         tierAmberControl: { optInPositive: "PASS", warningVerified: "SAFRSSL_WARN_GROVER_128_MARGIN", missingOptInNegative: "reason=4097" },
         asanUbsanLsan: "clean_0_leaks_0_ub_0_logpath_files",
         passes: {
             passA_unmodifiedUpstream: { handshakerSupported: "No", defaultRsaCredentialRefused: "reason=4099" },
             passB_fullStrictTcpCatalog: { total: $pb_total, pass: $pb_pass, fail: $pb_fail, skip: $pb_skip, nonTcpEntries: 0, unexpected: 0, exactPassSetLocked: true },
-            passC_asanUbsanLsan: { pass: $pc_pass, fail: 0, skip: 0, ccsSelftest: "7/7" }
+            passC_asanUbsanLsan: { pass: $pc_pass, fail: 0, skip: 0, ccsSelftest: "8/8" }
         },
         wildcardRules: $wc_rules,
         exactDisabledTotal: $d_total,

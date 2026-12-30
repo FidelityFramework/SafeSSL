@@ -431,6 +431,11 @@ module Handshake : gradeZero =
         mutable TicketIdLen: int
         ResumptionPsk: int array
         mutable PskLen: int
+        mutable PeerCertValidated: bool
+        mutable HasPeerLeafFingerprint: bool
+        PeerLeafFingerprint: int array
+        PeerLeafDer: int array
+        mutable PeerLeafDerLen: int
         mutable Consumed: bool
     }
 
@@ -587,6 +592,7 @@ module Handshake : gradeZero =
         mutable PeerLeafDerLen: int
         mutable HasPeerLeafFingerprint: bool
         PeerLeafFingerprintBuf: int array
+        mutable StagedPskPeerCert: bool
         // Snapshotted transcript hash CH..ServerFinished (needed by server after verifying ClientFinished!)
         SfHashBuf: int array
         mutable SfHashLen: int
@@ -1086,8 +1092,13 @@ module Handshake : gradeZero =
         t.Consumed <- true
         t.TicketIdLen <- 0
         t.PskLen <- 0
+        t.PeerCertValidated <- false
+        t.HasPeerLeafFingerprint <- false
+        t.PeerLeafDerLen <- 0
         wipe t.ResumptionPsk
         wipe t.TicketId
+        wipe t.PeerLeafFingerprint
+        wipe t.PeerLeafDer
 
     let retirePskTicket (t: PskResumptionTicket) : unit =
         retirePskTicketWith defaultConnWipe t
@@ -1102,6 +1113,11 @@ module Handshake : gradeZero =
             TicketIdLen = 0
             ResumptionPsk = emptyOctetBuf
             PskLen = 0
+            PeerCertValidated = false
+            HasPeerLeafFingerprint = false
+            PeerLeafFingerprint = emptyOctetBuf
+            PeerLeafDer = emptyOctetBuf
+            PeerLeafDerLen = 0
             Consumed = true
         }
 
@@ -1122,7 +1138,8 @@ module Handshake : gradeZero =
     let setConnectionNowMs (conn: TlsConnection) (nowMs: int) : unit =
         if nowMs >= 0 then conn.CurrentTimeMs <- nowMs
     let ticketIsConsumed (t: PskResumptionTicket) : bool = t.Consumed
-    let ticketSecretsZeroed (t: PskResumptionTicket) : bool = arrayAllZero t.ResumptionPsk
+    let ticketSecretsZeroed (t: PskResumptionTicket) : bool =
+        arrayAllZero t.ResumptionPsk && arrayAllZero t.PeerLeafFingerprint && arrayAllZero t.PeerLeafDer
 
     let makeEmptySlot () : TicketStoreSlot = {
         Occupied = false
@@ -1505,6 +1522,7 @@ module Handshake : gradeZero =
         conn.PeerLeafDerLen <- 0
         conn.PeerCertValidated <- false
         conn.HasPeerLeafFingerprint <- false
+        conn.StagedPskPeerCert <- false
         conn.HasClientTrustCtx <- false
         conn.SfHashLen <- 0
         conn.Ch1Len <- 0
@@ -1576,6 +1594,7 @@ module Handshake : gradeZero =
         conn.PeerLeafDerLen <- 0
         conn.PeerCertValidated <- false
         conn.HasPeerLeafFingerprint <- false
+        conn.StagedPskPeerCert <- false
         conn.HasClientTrustCtx <- false
         conn.SfHashLen <- 0
         conn.Ch1Len <- 0
@@ -1711,7 +1730,8 @@ module Handshake : gradeZero =
                 else Error HsRecordBoundaryViolation
             else
                 Ok 0
-    let connPeerCertValidated (conn: TlsConnection) : bool = conn.PeerCertValidated
+    let connPeerCertValidated (conn: TlsConnection) : bool =
+        connOwnsWorkspace conn && not conn.StagedPskPeerCert && conn.PeerCertValidated
     let connAlpnMatched (conn: TlsConnection) : bool = conn.AlpnMatched
 
     let connClientAppGeneration (conn: TlsConnection) : int =
@@ -1784,17 +1804,17 @@ module Handshake : gradeZero =
             Ok conn.SniLen
 
     let connCopyPeerLeafDerInto (conn: TlsConnection) (outBuf: View<int>) : Result<int, HandshakeError> =
-        if not (connOwnsWorkspace conn) || conn.PeerLeafDerLen <= 0 then Ok 0
+        if not (connOwnsWorkspace conn) || conn.StagedPskPeerCert || conn.PeerLeafDerLen <= 0 then Ok 0
         elif View.length outBuf < conn.PeerLeafDerLen then Error HsOutputBufferTooSmall
         else
             copyArrRangeToView conn.PeerLeafDerBuf 0 outBuf 0 conn.PeerLeafDerLen
             Ok conn.PeerLeafDerLen
 
     let connHasPeerLeafFingerprint (conn: TlsConnection) : bool =
-        connOwnsWorkspace conn && conn.PeerCertValidated && conn.HasPeerLeafFingerprint
+        connOwnsWorkspace conn && not conn.StagedPskPeerCert && conn.PeerCertValidated && conn.HasPeerLeafFingerprint
 
     let connCopyPeerLeafFingerprintInto (conn: TlsConnection) (outBuf: View<int>) : Result<int, HandshakeError> =
-        if not (connOwnsWorkspace conn) || not (conn.PeerCertValidated && conn.HasPeerLeafFingerprint) then Ok 0
+        if not (connOwnsWorkspace conn) || conn.StagedPskPeerCert || not (conn.PeerCertValidated && conn.HasPeerLeafFingerprint) then Ok 0
         elif View.length outBuf < MAX_HASH_LEN then Error HsOutputBufferTooSmall
         else
             copyArrRangeToView conn.PeerLeafFingerprintBuf 0 outBuf 0 MAX_HASH_LEN
@@ -1930,6 +1950,7 @@ module Handshake : gradeZero =
             PeerLeafDerLen = 0
             HasPeerLeafFingerprint = false
             PeerLeafFingerprintBuf = ws.PeerLeafFingerprintBuf
+            StagedPskPeerCert = false
             SfHashBuf = ws.SfHashBuf
             SfHashLen = 0
             LocalQuicTpBuf = ws.LocalQuicTpBuf
@@ -2725,7 +2746,12 @@ module Handshake : gradeZero =
                         if isTicketExpiredAt conn.CurrentTimeMs t.IssuedAtMs t.LifetimeSeconds then
                             // RFC 8446 §4.6.1: expired ticket or unset clock MUST NOT be offered; erase and proceed with full 1-RTT handshake
                             t.Consumed <- true
+                            t.PeerCertValidated <- false
+                            t.HasPeerLeafFingerprint <- false
+                            t.PeerLeafDerLen <- 0
                             conn.WipeBuf t.ResumptionPsk
+                            conn.WipeBuf t.PeerLeafFingerprint
+                            conn.WipeBuf t.PeerLeafDer
                         else
                             match createFreshKsWithWipe conn t.Suite with
                             | Error ke ->
@@ -2747,8 +2773,24 @@ module Handshake : gradeZero =
                                     pskErrVal <- HsKeyScheduleErr ke
                                 | Ok () ->
                                     conn.OfferedPskKsOpt <- Some pks
+                                    // Stage peer leaf cert provenance until ServerHello confirms PSK acceptance (never exposed while StagedPskPeerCert = true)
+                                    if t.PeerCertValidated && t.PeerLeafDerLen > 0 && t.PeerLeafDerLen <= conn.PeerLeafDerBuf.Length && t.PeerLeafDerLen <= t.PeerLeafDer.Length then
+                                        copyArrRangeToView t.PeerLeafDer 0 (View.ofArray conn.PeerLeafDerBuf) 0 t.PeerLeafDerLen
+                                        conn.PeerLeafDerLen <- t.PeerLeafDerLen
+                                        if t.HasPeerLeafFingerprint && t.PeerLeafFingerprint.Length >= MAX_HASH_LEN then
+                                            copyArrFixed48 t.PeerLeafFingerprint conn.PeerLeafFingerprintBuf
+                                            conn.HasPeerLeafFingerprint <- true
+                                        else
+                                            conn.HasPeerLeafFingerprint <- false
+                                        conn.PeerCertValidated <- true
+                                        conn.StagedPskPeerCert <- true
                                     t.Consumed <- true
+                                    t.PeerCertValidated <- false
+                                    t.HasPeerLeafFingerprint <- false
+                                    t.PeerLeafDerLen <- 0
                                     conn.WipeBuf t.ResumptionPsk
+                                    conn.WipeBuf t.PeerLeafFingerprint
+                                    conn.WipeBuf t.PeerLeafDer
                                     hasPsk <- true
                                     // RFC 8446 §4.2.11.1: obfuscated_ticket_age = (ticket_age_ms + ticket_age_add) mod 2^32
                                     pskAge <- (elapsedMs + t.AgeAdd) &&& 0xFFFFFFFF
@@ -3161,8 +3203,16 @@ module Handshake : gradeZero =
                                         else
                                             conn.OfferedPskKsOpt <- None
                                             conn.PskResumed <- true
+                                            conn.StagedPskPeerCert <- false
                                             Ok pks
                                 else
+                                    if conn.StagedPskPeerCert then
+                                        conn.StagedPskPeerCert <- false
+                                        conn.PeerCertValidated <- false
+                                        conn.HasPeerLeafFingerprint <- false
+                                        conn.PeerLeafDerLen <- 0
+                                        conn.WipeBuf conn.PeerLeafFingerprintBuf
+                                        conn.WipeBuf conn.PeerLeafDerBuf
                                     match conn.OfferedPskKsOpt with
                                     | Some pks ->
                                         KeySchedule.retireKeySchedule pks
@@ -3501,7 +3551,7 @@ module Handshake : gradeZero =
                         else
                         if conn.DiscardReceivedTickets then
                             conn.WipeBuf conn.SecScratch
-                        elif conn.HasReceivedTicket && conn.ReceivedTicket.TicketId.Length >= pnst.TicketLength && conn.ReceivedTicket.ResumptionPsk.Length >= pskLen then
+                        elif conn.HasReceivedTicket && conn.ReceivedTicket.TicketId.Length >= pnst.TicketLength && conn.ReceivedTicket.ResumptionPsk.Length >= pskLen && conn.ReceivedTicket.PeerLeafDer.Length >= conn.PeerLeafDerLen && conn.ReceivedTicket.PeerLeafFingerprint.Length >= MAX_HASH_LEN then
                             let existing = conn.ReceivedTicket
                             retirePskTicketWith conn.WipeBuf existing
                             copyRoRangeToArr msgRo pnst.TicketOffset existing.TicketId 0 pnst.TicketLength
@@ -3510,6 +3560,13 @@ module Handshake : gradeZero =
                                 existing.ResumptionPsk.[pi] <- conn.SecScratch.[pi] &&& 255
                                 pi <- pi + 1
                             conn.WipeBuf conn.SecScratch
+                            if conn.PeerCertValidated && conn.PeerLeafDerLen > 0 && conn.PeerLeafDerLen <= existing.PeerLeafDer.Length && conn.PeerLeafDerLen <= conn.PeerLeafDerBuf.Length then
+                                copyArrRangeToView conn.PeerLeafDerBuf 0 (View.ofArray existing.PeerLeafDer) 0 conn.PeerLeafDerLen
+                                existing.PeerLeafDerLen <- conn.PeerLeafDerLen
+                                if conn.HasPeerLeafFingerprint then
+                                    copyArrFixed48 conn.PeerLeafFingerprintBuf existing.PeerLeafFingerprint
+                                    existing.HasPeerLeafFingerprint <- true
+                                existing.PeerCertValidated <- true
                             existing.Suite <- conn.SelectedSuite
                             existing.LifetimeSeconds <- pnst.LifetimeSeconds
                             existing.AgeAdd <- pnst.AgeAdd
@@ -3528,6 +3585,14 @@ module Handshake : gradeZero =
                             conn.WipeBuf conn.SecScratch
                             let tidBuf : int array = Array.zeroCreate MAX_CLIENT_TICKET_ID_LEN
                             copyRoRangeToArr msgRo pnst.TicketOffset tidBuf 0 pnst.TicketLength
+                            let leafDerLen = if conn.PeerCertValidated && conn.PeerLeafDerLen > 0 && conn.PeerLeafDerLen <= conn.PeerLeafDerBuf.Length then conn.PeerLeafDerLen else 0
+                            let leafDerBuf : int array = Array.zeroCreate (if leafDerLen > 0 then leafDerLen else 0)
+                            if leafDerLen > 0 then
+                                copyArrRangeToView conn.PeerLeafDerBuf 0 (View.ofArray leafDerBuf) 0 leafDerLen
+                            let leafFpBuf : int array = Array.zeroCreate MAX_HASH_LEN
+                            let hasLeafFp = conn.PeerCertValidated && conn.HasPeerLeafFingerprint && leafDerLen > 0
+                            if hasLeafFp then
+                                copyArrFixed48 conn.PeerLeafFingerprintBuf leafFpBuf
                             conn.HasReceivedTicket <- true
                             conn.ReceivedTicket <- {
                                 Suite = conn.SelectedSuite
@@ -3538,6 +3603,11 @@ module Handshake : gradeZero =
                                 TicketIdLen = pnst.TicketLength
                                 ResumptionPsk = pskBuf
                                 PskLen = pskLen
+                                PeerCertValidated = conn.PeerCertValidated && leafDerLen > 0
+                                HasPeerLeafFingerprint = hasLeafFp
+                                PeerLeafFingerprint = leafFpBuf
+                                PeerLeafDer = leafDerBuf
+                                PeerLeafDerLen = leafDerLen
                                 Consumed = false
                             }
                         conn.DroppedTicketLen <- 0

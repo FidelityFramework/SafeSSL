@@ -438,6 +438,9 @@ static SSL_CTX *setup_ctx(const ShimConfig *cfg) {
     }
 
     /* Trust store & peer verification */
+    if (!cfg->is_server && cfg->resume_count > 0) {
+        (void)SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT);
+    }
     if (cfg->trust_cert) {
         if (SSL_CTX_load_verify_locations(ctx, cfg->trust_cert, NULL) != 1) {
             print_safrssl_errors("SSL_CTX_load_verify_locations");
@@ -473,7 +476,7 @@ static SSL_CTX *setup_ctx(const ShimConfig *cfg) {
     return ctx;
 }
 
-static int run_one_connection(SSL_CTX *ctx, const ShimConfig *cfg) {
+static int run_one_connection(SSL_CTX *ctx, const ShimConfig *cfg, SSL_SESSION **saved_sess) {
     int fd = connect_to_runner(cfg);
     if (fd < 0) return 1;
 
@@ -485,6 +488,14 @@ static int run_one_connection(SSL_CTX *ctx, const ShimConfig *cfg) {
     }
 
     int rc = 1;
+    if (!cfg->is_server && saved_sess && *saved_sess != NULL) {
+        if (SSL_set_session(ssl, *saved_sess) != 1) {
+            print_ssl_failure(ssl, "SSL_set_session");
+            goto cleanup;
+        }
+        SSL_SESSION_free(*saved_sess);
+        *saved_sess = NULL;
+    }
     if (SSL_set_fd(ssl, fd) != 1) {
         print_ssl_failure(ssl, "SSL_set_fd");
         goto cleanup;
@@ -653,6 +664,14 @@ static int run_one_connection(SSL_CTX *ctx, const ShimConfig *cfg) {
         }
         OPENSSL_cleanse(buf, rsz);
         free(buf);
+    }
+
+    if (!cfg->is_server && cfg->resume_count > 0 && saved_sess != NULL) {
+        SSL_SESSION *got = SSL_get1_session(ssl);
+        if (got != NULL) {
+            if (*saved_sess != NULL) SSL_SESSION_free(*saved_sess);
+            *saved_sess = got;
+        }
     }
 
     int sd = SSL_shutdown(ssl);
@@ -1063,7 +1082,132 @@ static int run_ccs_selftest(const ShimConfig *cfg) {
         SSL_free(qsrv);
     }
 
-    printf("CCS_SELFTEST_PASS 7/7\n");
+    /* Check 8: Client SSL_SESSION resumption, peer cert restoration, single-use replay refusal, stale handle refusal */
+    {
+        /* Default client mode discards tickets so SSL_get1_session returns NULL */
+        SSL *dcli = SSL_new(cctx);
+        SSL *dsrv = SSL_new(sctx);
+        BIO *dc2s_w = BIO_new(BIO_s_mem());
+        BIO *dc2s_r = BIO_new(BIO_s_mem());
+        BIO *ds2c_w = BIO_new(BIO_s_mem());
+        BIO *ds2c_r = BIO_new(BIO_s_mem());
+        if (!dcli || !dsrv || !dc2s_w || !dc2s_r || !ds2c_w || !ds2c_r) {
+            if (dc2s_w) BIO_free(dc2s_w);
+            if (dc2s_r) BIO_free(dc2s_r);
+            if (ds2c_w) BIO_free(ds2c_w);
+            if (ds2c_r) BIO_free(ds2c_r);
+            if (dcli) SSL_free(dcli);
+            if (dsrv) SSL_free(dsrv);
+            fprintf(stderr, "CCS_SELFTEST_FAIL sess_default_alloc\n");
+            goto cleanup;
+        }
+        SSL_set_bio(dcli, ds2c_r, dc2s_w);
+        SSL_set_bio(dsrv, dc2s_r, ds2c_w);
+        (void)SSL_set_tlsext_host_name(dcli, "test");
+        (void)SSL_connect(dcli); (void)bio_forward_all(dc2s_w, dc2s_r);
+        (void)SSL_accept(dsrv); (void)bio_forward_all(ds2c_w, ds2c_r);
+        if (SSL_connect(dcli) != 1) { SSL_free(dcli); SSL_free(dsrv); fprintf(stderr, "CCS_SELFTEST_FAIL sess_def_c1\n"); goto cleanup; }
+        (void)bio_forward_all(dc2s_w, dc2s_r);
+        if (SSL_accept(dsrv) != 1) { SSL_free(dcli); SSL_free(dsrv); fprintf(stderr, "CCS_SELFTEST_FAIL sess_def_s1\n"); goto cleanup; }
+        if (SSL_write(dsrv, "ok", 2) != 2) { SSL_free(dcli); SSL_free(dsrv); fprintf(stderr, "CCS_SELFTEST_FAIL sess_def_write\n"); goto cleanup; }
+        (void)bio_forward_all(ds2c_w, ds2c_r);
+        unsigned char tmpb[8];
+        if (SSL_read(dcli, tmpb, 2) != 2) { SSL_free(dcli); SSL_free(dsrv); fprintf(stderr, "CCS_SELFTEST_FAIL sess_def_read\n"); goto cleanup; }
+        SSL_SESSION *def_sess = SSL_get1_session(dcli);
+        SSL_free(dcli); SSL_free(dsrv);
+        if (def_sess != NULL) { SSL_SESSION_free(def_sess); fprintf(stderr, "CCS_SELFTEST_FAIL sess_default_not_null\n"); goto cleanup; }
+
+        /* Explicit SSL_SESS_CACHE_CLIENT round-trip + peer cert restoration + single-use replay refusal */
+        SSL_CTX *rcctx = SSL_CTX_new(TLS_client_method());
+        if (!rcctx || SSL_CTX_load_verify_locations(rcctx, cfg->trust_cert, NULL) != 1) {
+            if (rcctx) SSL_CTX_free(rcctx);
+            fprintf(stderr, "CCS_SELFTEST_FAIL sess_ctx_init\n");
+            goto cleanup;
+        }
+        SSL_CTX_set_verify(rcctx, SSL_VERIFY_PEER, NULL);
+        long prev_mode = SSL_CTX_set_session_cache_mode(rcctx, SSL_SESS_CACHE_CLIENT);
+        if (prev_mode != SSL_SESS_CACHE_SERVER || SSL_CTX_get_session_cache_mode(rcctx) != SSL_SESS_CACHE_CLIENT) {
+            SSL_CTX_free(rcctx);
+            fprintf(stderr, "CCS_SELFTEST_FAIL sess_cache_mode prev=%ld\n", prev_mode);
+            goto cleanup;
+        }
+        SSL *c1 = SSL_new(rcctx), *s1 = SSL_new(sctx);
+        BIO *b1 = BIO_new(BIO_s_mem()), *b2 = BIO_new(BIO_s_mem()), *b3 = BIO_new(BIO_s_mem()), *b4 = BIO_new(BIO_s_mem());
+        if (!c1 || !s1 || !b1 || !b2 || !b3 || !b4) {
+            if (b1) BIO_free(b1);
+            if (b2) BIO_free(b2);
+            if (b3) BIO_free(b3);
+            if (b4) BIO_free(b4);
+            if (c1) SSL_free(c1);
+            if (s1) SSL_free(s1);
+            SSL_CTX_free(rcctx);
+            fprintf(stderr, "CCS_SELFTEST_FAIL sess_c1_alloc\n");
+            goto cleanup;
+        }
+        SSL_set_bio(c1, b4, b1); SSL_set_bio(s1, b2, b3);
+        (void)SSL_set_tlsext_host_name(c1, "test");
+        (void)SSL_connect(c1); (void)bio_forward_all(b1, b2);
+        (void)SSL_accept(s1); (void)bio_forward_all(b3, b4);
+        if (SSL_connect(c1) != 1) { SSL_free(c1); SSL_free(s1); SSL_CTX_free(rcctx); fprintf(stderr, "CCS_SELFTEST_FAIL sess_c1_hs\n"); goto cleanup; }
+        (void)bio_forward_all(b1, b2);
+        if (SSL_accept(s1) != 1) { SSL_free(c1); SSL_free(s1); SSL_CTX_free(rcctx); fprintf(stderr, "CCS_SELFTEST_FAIL sess_s1_hs\n"); goto cleanup; }
+        (void)SSL_write(s1, "t1", 2); (void)bio_forward_all(b3, b4);
+        if (SSL_read(c1, tmpb, 2) != 2) { SSL_free(c1); SSL_free(s1); SSL_CTX_free(rcctx); fprintf(stderr, "CCS_SELFTEST_FAIL sess_c1_read\n"); goto cleanup; }
+        SSL_SESSION *sess = SSL_get1_session(c1);
+        SSL_free(c1); SSL_free(s1);
+        if (!sess) { SSL_CTX_free(rcctx); fprintf(stderr, "CCS_SELFTEST_FAIL sess_capture_null\n"); goto cleanup; }
+
+        SSL *c2 = SSL_new(rcctx), *c2_dup = SSL_new(rcctx), *s2 = SSL_new(sctx);
+        BIO *d1 = BIO_new(BIO_s_mem()), *d2 = BIO_new(BIO_s_mem()), *d3 = BIO_new(BIO_s_mem()), *d4 = BIO_new(BIO_s_mem());
+        if (!c2 || !c2_dup || !s2 || !d1 || !d2 || !d3 || !d4) {
+            if (d1) BIO_free(d1);
+            if (d2) BIO_free(d2);
+            if (d3) BIO_free(d3);
+            if (d4) BIO_free(d4);
+            if (c2) SSL_free(c2);
+            if (c2_dup) SSL_free(c2_dup);
+            if (s2) SSL_free(s2);
+            SSL_SESSION_free(sess);
+            SSL_CTX_free(rcctx);
+            fprintf(stderr, "CCS_SELFTEST_FAIL sess_c2_alloc\n");
+            goto cleanup;
+        }
+        if (SSL_set_session(c2, sess) != 1 || SSL_set_session(c2_dup, sess) != 0) {
+            SSL_free(c2); SSL_free(c2_dup); SSL_free(s2);
+            BIO_free(d1); BIO_free(d2); BIO_free(d3); BIO_free(d4);
+            SSL_SESSION_free(sess); SSL_CTX_free(rcctx);
+            fprintf(stderr, "CCS_SELFTEST_FAIL sess_single_use_transfer\n");
+            goto cleanup;
+        }
+        SSL_SESSION_free(sess);
+        ERR_clear_error();
+        if (SSL_set_session(c2_dup, sess) != 0 || ERR_GET_REASON(ERR_get_error()) != SAFRSSL_ERR_R_HANDLE_STALE) {
+            SSL_free(c2); SSL_free(c2_dup); SSL_free(s2);
+            BIO_free(d1); BIO_free(d2); BIO_free(d3); BIO_free(d4);
+            SSL_CTX_free(rcctx);
+            fprintf(stderr, "CCS_SELFTEST_FAIL sess_stale_not_rejected\n");
+            goto cleanup;
+        }
+        SSL_free(c2_dup);
+        SSL_set_bio(c2, d4, d1); SSL_set_bio(s2, d2, d3);
+        (void)SSL_set_tlsext_host_name(c2, "test");
+        (void)SSL_connect(c2); (void)bio_forward_all(d1, d2);
+        (void)SSL_accept(s2); (void)bio_forward_all(d3, d4);
+        int c2_rc = SSL_connect(c2);
+        (void)bio_forward_all(d1, d2);
+        int s2_rc = SSL_accept(s2);
+        int reused = SSL_session_reused(c2);
+        X509 *rcert = SSL_get1_peer_certificate(c2);
+        if (rcert) X509_free(rcert);
+        SSL_free(c2); SSL_free(s2); SSL_CTX_free(rcctx);
+        if (c2_rc != 1 || s2_rc != 1 || reused != 1 || rcert == NULL) {
+            fprintf(stderr, "CCS_SELFTEST_FAIL sess_resume c2=%d s2=%d reused=%d cert=%d\n",
+                    c2_rc, s2_rc, reused, rcert != NULL);
+            goto cleanup;
+        }
+    }
+
+    printf("CCS_SELFTEST_PASS 8/8\n");
     rc = 0;
 
 cleanup:
@@ -1240,10 +1384,12 @@ int main(int argc, char **argv) {
     if (!ctx) return 1;
 
     int rc = 0;
+    SSL_SESSION *saved_sess = NULL;
     for (int i = 0; i < cfg.resume_count + 1; i++) {
-        rc = run_one_connection(ctx, &cfg);
+        rc = run_one_connection(ctx, &cfg, &saved_sess);
         if (rc != 0) break;
     }
+    if (saved_sess != NULL) SSL_SESSION_free(saved_sess);
 
     SSL_CTX_free(ctx);
     return rc;
