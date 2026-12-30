@@ -731,7 +731,7 @@ run_mutant() {
 
     # 6. Resumed mTLS leaf DER restore
     run_mutant M_HS_RESUMED_LEAF_DER src/Tls13/Handshake.clef libssl chk_resumed_leaf_der \
-        's/conn\.PeerLeafDerLen <- slot\.PeerLeafDerLen/conn.PeerLeafDerLen <- 0/ || die "no match"'
+        's/conn\.PeerLeafDer\.Len <- slot\.PeerLeafDerLen/conn.PeerLeafDer.Len <- 0/ || die "no match"'
 
     # 7-8. B4 CLI ordering guards
     run_mutant M_CLI_KU_APP_BEFORE_DONE src/Cli/TlsCmds.clef cli chk_b4b_early_app \

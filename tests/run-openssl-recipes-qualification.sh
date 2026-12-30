@@ -162,7 +162,7 @@ run_gate() {
 if [[ "${SAFRSSL_QUAL_FAST_NEG_ONLY:-0}" != "1" && "${SAFRSSL_QUAL_TAP_SELFTEST_ONLY:-0}" != "1" ]]; then
     mkdir -p tests/build
     run_gate G_LIBCRYPTO   "bash tests/run-libcrypto-cabi-oracle.sh"
-    run_gate G_LIBSSL      "mkdir -p '$WORK/libssl_sub' && SAFRSSL_ORACLE_LOG_DIR='$WORK/libssl_sub' bash tests/run-libssl-cabi-oracle.sh && echo '=== cabi_libssl_consumer per-assertion log ===' && cat '$WORK/libssl_sub/cabi_libssl_dyn.log'"
+    run_gate G_LIBSSL      "mkdir -p '$WORK/libssl_sub' && rc=0; SAFRSSL_ORACLE_LOG_DIR='$WORK/libssl_sub' bash tests/run-libssl-cabi-oracle.sh || rc=\$?; if [[ -f '$WORK/libssl_sub/cabi_libssl_dyn.log' ]]; then echo '=== cabi_libssl_consumer per-assertion log ==='; cat '$WORK/libssl_sub/cabi_libssl_dyn.log'; fi; exit \$rc"
     run_gate G_CLI         "SAFRSSL_BIN='$SAFRSSL_BIN' bash tests/run-cli-openssl-oracle.sh"
     run_gate G_TLSPROXY    "SAFRSSL_BIN='$SAFRSSL_BIN' bash tests/run-tlsproxy-sslrecords-oracle.sh"
     run_gate G_SLHDSA      "clef compile tests/PkixTests.fidproj -o tests/build/SafrSSL.PkixTests && tests/build/SafrSSL.PkixTests && bash tests/run-slhdsa-12set-openssl-oracle.sh tests/build/SafrSSL.PkixTests"

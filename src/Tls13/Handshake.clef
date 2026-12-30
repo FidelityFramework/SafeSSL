@@ -560,7 +560,7 @@ module Handshake : gradeZero =
 
     type ConnectedTrafficState =
         | TrafficOpen of rr: RecordLayerState * wr: RecordLayerState
-        | TrafficReadClosed of wr: RecordLayerState * readErr: HandshakeError * readAlertCode: int * readDirZeroed: bool
+        | TrafficReadClosed of wr: RecordLayerState * readDirZeroed: bool
         | TrafficWriteClosed of rr: RecordLayerState * writeDirZeroed: bool
 
     type ConnState =
@@ -1511,7 +1511,7 @@ module Handshake : gradeZero =
             KeySchedule.setKeyScheduleVolatileWipe ks wipe
             RecordLayer.setRecordVolatileWipe rr wipe
             RecordLayer.setRecordVolatileWipe wr wipe
-        | StConnected (ks, _, TrafficReadClosed (wr, _, _, _)) ->
+        | StConnected (ks, _, TrafficReadClosed (wr, _)) ->
             KeySchedule.setKeyScheduleVolatileWipe ks wipe
             RecordLayer.setRecordVolatileWipe wr wipe
         | StConnected (ks, _, TrafficWriteClosed (rr, _)) ->
@@ -1688,13 +1688,13 @@ module Handshake : gradeZero =
             conn.SfHash.Len <- 0
             conn.Ch1.Len <- 0
 
+    let stRetiredCleanTrue : ConnState = StRetired (None, 0, true)
+    let stRetiredCleanFalse : ConnState = StRetired (None, 0, false)
+    let stRetiredCloseNotifyTrue : ConnState = StRetired (Some HsPeerCloseNotify, ALERT_CLOSE_NOTIFY, true)
+    let stRetiredCloseNotifyFalse : ConnState = StRetired (Some HsPeerCloseNotify, ALERT_CLOSE_NOTIFY, false)
+
     let retireConnection (conn: TlsConnection) : unit =
         let prevState = conn.State
-        let (finalErr, finalAlert) =
-            match prevState with
-            | StRetired (eOpt, ac, _) -> (eOpt, ac)
-            | StConnected (_, _, TrafficReadClosed (_, rErr, rAlert, _)) -> (Some rErr, rAlert)
-            | _ -> (None, 0)
         let ownsWs = connOwnsWorkspace conn
         clearConnNonStateFields conn ownsWs
         let handlesZeroed =
@@ -1747,7 +1747,7 @@ module Handshake : gradeZero =
                         && KeySchedule.transcriptStateZeroed ts
                         && RecordLayer.recordStateSecretsZeroed rr && RecordLayer.recordStateScratchZeroed rr
                         && RecordLayer.recordStateSecretsZeroed wr && RecordLayer.recordStateScratchZeroed wr
-                    | StConnected (ks, ts, TrafficReadClosed (wr, _, _, readDirZeroed)) ->
+                    | StConnected (ks, ts, TrafficReadClosed (wr, readDirZeroed)) ->
                         KeySchedule.retireKeySchedule ks
                         KeySchedule.retireTranscript ts
                         RecordLayer.retireRecordState wr
@@ -1790,7 +1790,13 @@ module Handshake : gradeZero =
                 match prevState with
                 | StRetired (_, _, prevZero) -> prevZero
                 | _ -> true
-        conn.State <- StRetired (finalErr, finalAlert, handlesZeroed)
+        conn.State <-
+            match prevState with
+            | StRetired _ -> prevState
+            | StConnected (_, _, TrafficReadClosed _) ->
+                if handlesZeroed then stRetiredCloseNotifyTrue else stRetiredCloseNotifyFalse
+            | _ ->
+                if handlesZeroed then stRetiredCleanTrue else stRetiredCleanFalse
 
     let retireConnectionWithTerminal (conn: TlsConnection) (overrideErr: option<HandshakeError>) (overrideAlert: int) : unit =
         retireConnection conn
@@ -1802,11 +1808,6 @@ module Handshake : gradeZero =
 
     let retireConnectionWith (wipe: int array -> unit) (conn: TlsConnection) : unit =
         let prevState = conn.State
-        let (finalErr, finalAlert) =
-            match prevState with
-            | StRetired (eOpt, ac, _) -> (eOpt, ac)
-            | StConnected (_, _, TrafficReadClosed (_, rErr, rAlert, _)) -> (Some rErr, rAlert)
-            | _ -> (None, 0)
         let ownsWs = connOwnsWorkspace conn
         clearConnNonStateFields conn ownsWs
         let handlesZeroed =
@@ -1859,7 +1860,7 @@ module Handshake : gradeZero =
                         && KeySchedule.transcriptStateZeroed ts
                         && RecordLayer.recordStateSecretsZeroed rr && RecordLayer.recordStateScratchZeroed rr
                         && RecordLayer.recordStateSecretsZeroed wr && RecordLayer.recordStateScratchZeroed wr
-                    | StConnected (ks, ts, TrafficReadClosed (wr, _, _, readDirZeroed)) ->
+                    | StConnected (ks, ts, TrafficReadClosed (wr, readDirZeroed)) ->
                         KeySchedule.retireKeyScheduleWith wipe ks
                         KeySchedule.retireTranscript ts
                         RecordLayer.retireRecordStateWith wipe wr
@@ -1903,7 +1904,13 @@ module Handshake : gradeZero =
                 match prevState with
                 | StRetired (_, _, prevZero) -> prevZero
                 | _ -> true
-        conn.State <- StRetired (finalErr, finalAlert, handlesZeroed)
+        conn.State <-
+            match prevState with
+            | StRetired _ -> prevState
+            | StConnected (_, _, TrafficReadClosed _) ->
+                if handlesZeroed then stRetiredCloseNotifyTrue else stRetiredCloseNotifyFalse
+            | _ ->
+                if handlesZeroed then stRetiredCleanTrue else stRetiredCleanFalse
 
     let failWithAlert (conn: TlsConnection) (err: HandshakeError) : Result<'a, HandshakeError> =
         let alertDesc = hsAutomatonAlertCode err
@@ -1936,7 +1943,7 @@ module Handshake : gradeZero =
                     | Ok er -> conn.PendingAlert.Len <- er.BytesWritten
                     | Error _ -> conn.PendingAlert.Len <- 0
                 else conn.PendingAlert.Len <- 0
-            | StConnected (_, _, TrafficReadClosed (wr, _, _, _)) ->
+            | StConnected (_, _, TrafficReadClosed (wr, _)) ->
                 if not (RecordLayer.recordStateIsRetired wr) then
                     match RecordLayer.encryptRecordInto wr conn.Opts ContentAlert (View.asReadOnly (View.ofArray alertBytes)) 0 (View.ofArray conn.PendingAlert.Data) with
                     | Ok er -> conn.PendingAlert.Len <- er.BytesWritten
@@ -1982,12 +1989,12 @@ module Handshake : gradeZero =
     let connTerminalError (conn: TlsConnection) : option<HandshakeError> =
         match conn.State with
         | StRetired (errOpt, _, _) -> errOpt
-        | StConnected (_, _, TrafficReadClosed (_, readErr, _, _)) -> Some readErr
+        | StConnected (_, _, TrafficReadClosed _) -> Some HsPeerCloseNotify
         | _ -> None
     let connTerminalAlertCode (conn: TlsConnection) : int =
         match conn.State with
         | StRetired (_, alertCode, _) -> alertCode
-        | StConnected (_, _, TrafficReadClosed (_, _, readAlert, _)) -> readAlert
+        | StConnected (_, _, TrafficReadClosed _) -> ALERT_CLOSE_NOTIFY
         | _ -> 0
     let connHasPendingAlert (conn: TlsConnection) : bool = connOwnsWorkspace conn && conn.PendingAlert.Len > 0
     let connHasPendingHandshakeFragment (conn: TlsConnection) : bool = connOwnsWorkspace conn && conn.HsReasm.Len > 0
@@ -2142,7 +2149,7 @@ module Handshake : gradeZero =
                 && KeySchedule.transcriptStateZeroed ts
                 && RecordLayer.recordStateSecretsZeroed rr && RecordLayer.recordStateScratchZeroed rr
                 && RecordLayer.recordStateSecretsZeroed wr && RecordLayer.recordStateScratchZeroed wr
-            | StConnected (ks, ts, TrafficReadClosed (wr, _, _, readDirZeroed)) ->
+            | StConnected (ks, ts, TrafficReadClosed (wr, readDirZeroed)) ->
                 readDirZeroed
                 && KeySchedule.ksAllSecretsZeroed ks
                 && KeySchedule.transcriptStateZeroed ts
@@ -5625,7 +5632,7 @@ module Handshake : gradeZero =
                     let rrZero = RecordLayer.recordStateSecretsZeroed rr && RecordLayer.recordStateScratchZeroed rr
                     let readRole = match conn.Role with | TlsClient -> RoleServer | TlsServer -> RoleClient
                     KeySchedule.zeroizeDirectionAppSecret ks readRole
-                    conn.State <- StConnected (ks, ts, TrafficReadClosed (wr, HsPeerCloseNotify, ALERT_CLOSE_NOTIFY, rrZero))
+                    conn.State <- StConnected (ks, ts, TrafficReadClosed (wr, rrZero))
                 | _ ->
                     retireConnectionWithTerminal conn (Some HsPeerCloseNotify) ALERT_CLOSE_NOTIFY
                 Error HsPeerCloseNotify
@@ -5738,7 +5745,7 @@ module Handshake : gradeZero =
                         let rrZero = RecordLayer.recordStateSecretsZeroed rrCur && RecordLayer.recordStateScratchZeroed rrCur
                         let readRole = match conn.Role with | TlsClient -> RoleServer | TlsServer -> RoleClient
                         KeySchedule.zeroizeDirectionAppSecret ks readRole
-                        conn.State <- StConnected (ks, ts, TrafficReadClosed (wrCur, HsPeerCloseNotify, ALERT_CLOSE_NOTIFY, rrZero))
+                        conn.State <- StConnected (ks, ts, TrafficReadClosed (wrCur, rrZero))
                     | _ ->
                         retireConnectionWithTerminal conn (Some HsPeerCloseNotify) ALERT_CLOSE_NOTIFY
                 Error HsPeerCloseNotify
@@ -5807,7 +5814,7 @@ module Handshake : gradeZero =
             | Error re ->
                 Octets.zeroize outRecord
                 failWithAlert conn (HsRecordErr re)
-        | StConnected (_, _, TrafficReadClosed (wr, _, _, _)) when not conn.IsQuic ->
+        | StConnected (_, _, TrafficReadClosed (wr, _)) when not conn.IsQuic ->
             match RecordLayer.encryptRecordBytesInto wr conn.Opts ContentApplicationData plaintext 0 outRecord with
             | Ok wireLen ->
                 conn.ConsecutiveKeyUpdateCount <- 0
@@ -5852,7 +5859,7 @@ module Handshake : gradeZero =
             Octets.zeroize outRecord
             Error HsConnectionRetired
         | StConnected (ks, _, TrafficOpen (_, wr)) when not conn.IsQuic -> sendKeyUpdateWithWriter conn ks wr mode outRecord
-        | StConnected (ks, _, TrafficReadClosed (wr, _, _, _)) when not conn.IsQuic -> sendKeyUpdateWithWriter conn ks wr mode outRecord
+        | StConnected (ks, _, TrafficReadClosed (wr, _)) when not conn.IsQuic -> sendKeyUpdateWithWriter conn ks wr mode outRecord
         | _ ->
             Octets.zeroize outRecord
             Error HsUnexpectedMessage
@@ -5898,7 +5905,7 @@ module Handshake : gradeZero =
         | _ when not conn.KeyUpdateReplyPending ->
             Ok 0
         | StConnected (ks, _, TrafficOpen (_, wr)) when not conn.IsQuic -> flushPendingKeyUpdateWithWriter conn ks wr outRecord
-        | StConnected (ks, _, TrafficReadClosed (wr, _, _, _)) when not conn.IsQuic -> flushPendingKeyUpdateWithWriter conn ks wr outRecord
+        | StConnected (ks, _, TrafficReadClosed (wr, _)) when not conn.IsQuic -> flushPendingKeyUpdateWithWriter conn ks wr outRecord
         | _ ->
             Octets.zeroize outRecord
             Error HsUnexpectedMessage
@@ -5992,7 +5999,7 @@ module Handshake : gradeZero =
             Error HsConnectionRetired
         | TlsServer, StConnected (ks, _, TrafficOpen (_, wr)) ->
             serverIssueNewSessionTicketCore conn ks wr lifetimeSeconds ageAdd nonce ticketId outRecord
-        | TlsServer, StConnected (ks, _, TrafficReadClosed (wr, _, _, _)) ->
+        | TlsServer, StConnected (ks, _, TrafficReadClosed (wr, _)) ->
             serverIssueNewSessionTicketCore conn ks wr lifetimeSeconds ageAdd nonce ticketId outRecord
         | _ ->
             Octets.zeroize outRecord
@@ -6025,7 +6032,7 @@ module Handshake : gradeZero =
                         match RecordLayer.encryptRecordInto wr conn.Opts ContentAlert (View.asReadOnly (View.ofArray closeBytes)) 0 outRecord with
                         | Ok er -> Ok er.BytesWritten
                         | Error re -> Error (HsRecordErr re)
-                    | StConnected (_, _, TrafficReadClosed (wr, _, _, _)) ->
+                    | StConnected (_, _, TrafficReadClosed (wr, _)) ->
                         match RecordLayer.encryptRecordInto wr conn.Opts ContentAlert (View.asReadOnly (View.ofArray closeBytes)) 0 outRecord with
                         | Ok er -> Ok er.BytesWritten
                         | Error re -> Error (HsRecordErr re)
@@ -6070,7 +6077,7 @@ module Handshake : gradeZero =
                         match RecordLayer.encryptRecordInto wr conn.Opts ContentAlert (View.asReadOnly (View.ofArray closeBytes)) 0 outRecord with
                         | Ok er -> Ok er.BytesWritten
                         | Error re -> Error (HsRecordErr re)
-                    | StConnected (_, _, TrafficReadClosed (wr, _, _, _)) ->
+                    | StConnected (_, _, TrafficReadClosed (wr, _)) ->
                         match RecordLayer.encryptRecordInto wr conn.Opts ContentAlert (View.asReadOnly (View.ofArray closeBytes)) 0 outRecord with
                         | Ok er -> Ok er.BytesWritten
                         | Error re -> Error (HsRecordErr re)

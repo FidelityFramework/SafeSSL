@@ -349,9 +349,9 @@ assert_fn_lit proofs/rocq/SafrSslCombinerDowngrade.v '^Definition suite_admitted
 assert_fn_lit proofs/rocq/SafrSslCombinerDowngrade.v '^Definition suite_admitted ' '^  end\.$' '\| ProfilePqStrict => Z\.eqb s 4866 \|\| Z\.eqb s 4867$' R_STRICT_SUITE
 
 # PhaseConnected post-handshake restriction parity (8 definition-scoped checks)
-assert_fn_lit src/Tls13/Handshake.clef 'let dispatchSingleHandshakeMessage$' 'let mustEndOnRecordBoundary ' '\| TlsClient, PhaseConnected, HsMsgNewSessionTicket ->' SRC_CONN_C_NST
-assert_fn_lit src/Tls13/Handshake.clef 'let dispatchSingleHandshakeMessage$' 'let mustEndOnRecordBoundary ' '\| TlsClient, PhaseConnected, HsMsgKeyUpdate ->' SRC_CONN_C_KU
-assert_fn_lit src/Tls13/Handshake.clef 'let dispatchSingleHandshakeMessage$' 'let mustEndOnRecordBoundary ' '\| TlsServer, PhaseConnected, HsMsgKeyUpdate ->' SRC_CONN_S_KU
+assert_fn_lit src/Tls13/Handshake.clef 'let dispatchSingleHandshakeMessage$' 'let mustEndOnRecordBoundary ' '\| TlsClient, StConnected \(ks, _, _\), HsMsgNewSessionTicket ->' SRC_CONN_C_NST
+assert_fn_lit src/Tls13/Handshake.clef 'let dispatchSingleHandshakeMessage$' 'let mustEndOnRecordBoundary ' '\| TlsClient, StConnected \(ks, _, traffic\), HsMsgKeyUpdate ->' SRC_CONN_C_KU
+assert_fn_lit src/Tls13/Handshake.clef 'let dispatchSingleHandshakeMessage$' 'let mustEndOnRecordBoundary ' '\| TlsServer, StConnected \(ks, _, traffic\), HsMsgKeyUpdate ->' SRC_CONN_S_KU
 assert_fn_lit src/Tls13/Handshake.clef 'let dispatchSingleHandshakeMessage$' 'let mustEndOnRecordBoundary ' '\| _ -> Error HsUnexpectedMessage$' SRC_CONN_REJ
 assert_fn_lit proofs/rocq/SafrSslHandshakeFsm.v '^Definition step_client ' '^  end\.$' '\| PhaseConnected, EvRecvNewSessionTicket true => st$' R_CONN_C_NST
 assert_fn_lit proofs/rocq/SafrSslHandshakeFsm.v '^Definition step_client ' '^  end\.$' '\| PhaseConnected, EvRecvKeyUpdate true => st$' R_CONN_C_KU
@@ -367,8 +367,8 @@ assert_arm_lit src/Tls13/Handshake.clef "$TK_FN_SP" "$TK_FN_EP" '^        \| Cli
 assert_arm_lit src/Tls13/Handshake.clef "$TK_FN_SP" "$TK_FN_EP" '^        \| ClientAuthRequired ->$' '^        \| |^$' '^            slot\.PeerCertValidated$' SRC_TK_REQ_CERT
 assert_arm_lit src/Tls13/Handshake.clef "$TK_FN_SP" "$TK_FN_EP" '^        \| ClientAuthRequired ->$' '^        \| |^$' '^            && slot\.HasPeerLeafFingerprint$' SRC_TK_REQ_FP
 assert_arm_lit src/Tls13/Handshake.clef "$TK_FN_SP" "$TK_FN_EP" '^        \| ClientAuthRequired ->$' '^        \| |^$' '^            && digestMatches$' SRC_TK_REQ_DIG
-assert_fn_lit src/Tls13/Handshake.clef 'let serverHandleClientCertificate ' 'let serverHandleClientCertVerify ' 'elif pcm\.EntryCount = 0 then' SRC_CC_EMPTY
-assert_fn_lit src/Tls13/Handshake.clef 'let serverHandleClientCertificate ' 'let serverHandleClientCertVerify ' 'match validatePeerCertificateMessage conn PurposeClientAuth' SRC_CC_VAL
+assert_fn_lit src/Tls13/Handshake.clef 'let serverHandleClientCertificate$' 'let serverHandleClientCertVerify$' 'elif pcm\.EntryCount = 0 then' SRC_CC_EMPTY
+assert_fn_lit src/Tls13/Handshake.clef 'let serverHandleClientCertificate$' 'let serverHandleClientCertVerify$' 'match validatePeerCertificateMessage conn PurposeClientAuth' SRC_CC_VAL
 assert_fn_lit src/Tls13/HandshakeCodec.clef 'let parseCertificateVerify ' 'let encodeFinishedInto ' 'SigOffset = 8$' SRC_CV_SIGOFF
 assert_fn_lit proofs/rocq/SafrSslHandshakeFsm.v '^Definition ticket_admissible_for_client_auth ' '^  end\.$' 'negb tk\.\(tk_has_client_trust_ctx\) && negb tk\.\(tk_peer_cert_validated\)' R_TK_NONE
 assert_fn_lit proofs/rocq/SafrSslHandshakeFsm.v '^Definition ticket_admissible_for_client_auth ' '^  end\.$' 'tk\.\(tk_digest_matches\) && \(negb tk\.\(tk_peer_cert_validated\) \|\| tk\.\(tk_has_peer_leaf_fp\)\)' R_TK_OPT

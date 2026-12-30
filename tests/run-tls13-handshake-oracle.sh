@@ -112,7 +112,7 @@ RC_TRAN="$(grep -Ec "callq?[[:space:]].*<${ZERO_TRAN_FN}>" "$WORKDIR/ret_conn.tx
 RC_MALLOC="$(grep -Ec "callq?[[:space:]].*<malloc@plt>" "$WORKDIR/ret_conn.txt" || true)"
 assert_exact "elf_retireConnection_exact_erasure" \
     "w=$RC_WIPE tick=$RC_TICK rec=$RC_REC ks=$RC_KS ts=$RC_TS kex=$RC_KEX tran=$RC_TRAN m=$RC_MALLOC" \
-    "w=10 tick=2 rec=2 ks=2 ts=1 kex=1 tran=1 m=0"
+    "w=13 tick=2 rec=8 ks=7 ts=7 kex=2 tran=1 m=0"
 
 llvm-objdump -d --disassemble-symbols="$ZERO_TRAN_FN" "$BIN" > "$WORKDIR/zero_tran.txt"
 ZT_WIPE="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/zero_tran.txt" || true)"
@@ -124,7 +124,7 @@ llvm-objdump -d --disassemble-symbols="$RET_TICK_WITH_FN" "$BIN" > "$WORKDIR/ret
 RTW_WIPE="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/ret_tick_w.txt" || true)"
 llvm-objdump -d --disassemble-symbols="$RET_STORE_FN" "$BIN" > "$WORKDIR/ret_store.txt"
 RS_WIPE="$(grep -Ec "callq?[[:space:]].*<(__clef_apply_0|${ZERO_FN})>" "$WORKDIR/ret_store.txt" || true)"
-assert_exact "elf_retireTicketAndStore_exact" "t=$RT_DEL tw=$RTW_WIPE s=$RS_WIPE" "t=1 tw=2 s=5"
+assert_exact "elf_retireTicketAndStore_exact" "t=$RT_DEL tw=$RTW_WIPE s=$RS_WIPE" "t=1 tw=4 s=5"
 
 llvm-objdump -d --disassemble-symbols="$CLI_START_FN" "$BIN" > "$WORKDIR/cli_start.txt"
 CS_ZERO="$(grep -Ec "callq?[[:space:]].*<${ZERO_FN}>" "$WORKDIR/cli_start.txt" || true)"
@@ -465,6 +465,8 @@ static unsigned char g_cli_hs_secret[64];
 static size_t g_cli_hs_secret_len = 0;
 static unsigned char g_srv_hs_secret[64];
 static size_t g_srv_hs_secret_len = 0;
+static unsigned char g_srv_ap_secret[64];
+static size_t g_srv_ap_secret_len = 0;
 static unsigned char g_cli_ap_secret[64];
 static size_t g_cli_ap_secret_len = 0;
 
@@ -494,6 +496,11 @@ static void keylog_cb(const SSL *ssl, const char *line) {
         size_t l = 0;
         unsigned char *b = hex_to_bytes(sec, &l);
         if (l <= sizeof(g_srv_hs_secret)) { memcpy(g_srv_hs_secret, b, l); g_srv_hs_secret_len = l; }
+        free(b);
+    } else if (strcmp(label, "SERVER_TRAFFIC_SECRET_0") == 0) {
+        size_t l = 0;
+        unsigned char *b = hex_to_bytes(sec, &l);
+        if (l <= sizeof(g_srv_ap_secret)) { memcpy(g_srv_ap_secret, b, l); g_srv_ap_secret_len = l; }
         free(b);
     } else if (strcmp(label, "CLIENT_TRAFFIC_SECRET_0") == 0) {
         size_t l = 0;
@@ -910,6 +917,7 @@ static int cmd_ossl_client(int argc, char **argv) {
 
     g_cli_hs_secret_len = 0;
     g_srv_hs_secret_len = 0;
+    g_srv_ap_secret_len = 0;
     g_cli_ap_secret_len = 0;
     g_peer_alert_seen = 0; g_peer_alert_level = 0; g_peer_alert_desc = 0;
 
@@ -1057,16 +1065,16 @@ static int cmd_ossl_client(int argc, char **argv) {
                                  "EMPTY", "0", NULL };
             CmdOut s2 = run_child(t12_args);
             int pa_lvl = 0, pa_desc = 0;
-            if (strlen(s2.alert) > 0 && g_srv_hs_secret_len == 48) {
-                /* Decrypt SafrSSL Server's Handshake-epoch wire alert using OpenSSL's keylogged SERVER_HANDSHAKE_TRAFFIC_SECRET (seq=4 after EE/Cert/CV/SF) */
-                unsigned char shs_k[32], shs_iv[12];
-                hkdf_expand_label_sha384(g_srv_hs_secret, 48, "key", shs_k, 32);
-                hkdf_expand_label_sha384(g_srv_hs_secret, 48, "iv", shs_iv, 12);
+            if (strlen(s2.alert) > 0 && g_srv_ap_secret_len == 48) {
+                /* Post-ServerFinished, SafrSSL switches server write keys to SERVER_TRAFFIC_SECRET_0 (seq=0; SafrSSL#79 4f3221e). */
+                unsigned char sap_k[32], sap_iv[12];
+                hkdf_expand_label_sha384(g_srv_ap_secret, 48, "key", sap_k, 32);
+                hkdf_expand_label_sha384(g_srv_ap_secret, 48, "iv", sap_iv, 12);
                 size_t alen = 0;
                 unsigned char *araw = hex_to_bytes(s2.alert, &alen);
                 unsigned char a_itype = 0;
                 size_t a_plen = 0;
-                unsigned char *apt = aead_open_tls13_record(shs_k, shs_iv, 4, araw, alen, &a_itype, &a_plen);
+                unsigned char *apt = aead_open_tls13_record(sap_k, sap_iv, 0, araw, alen, &a_itype, &a_plen);
                 if (a_itype == 21 && a_plen == 2) { pa_lvl = apt[0]; pa_desc = apt[1]; }
                 free(apt); free(araw);
             }
