@@ -1,0 +1,799 @@
+///{ SafrSSL.Tls13.TicketStek: Stateless AEAD-encrypted TLS 1.3 session tickets (STEKS)
+     with bounded 4-slot key-rotation rings and cryptographically bound mTLS provenance
+     (SafrSSL#62, SafrSSL#61, SAFRSSL-ADL-00, SAFRSSL-ADL-06, SAFRSSL-ADL-07,
+      SAFRSSL-ADL-08, SAFRSSL-ADL-09).
+     - Pure-NTU Zone A core (0 cExtern, 0 jsExtern, 0 let rec, gradeZero, signature-sealed).
+     - Single source of cryptographic truth (SAFRSSL-ADL-06): seals and opens ticket state
+       strictly via SafrSSL.Symmetric (AES-256-GCM or AES-256-GCM-SIV, Tier Green).
+     - Flat statically bounded 4-slot key ring with active/grace/retired lifecycle,
+       deterministic volatile byte zeroization on eviction, key retirement, ring retirement,
+       and plaintext staging retirement (SAFRSSL-ADL-07, SAFRSSL-ADL-08).
+     - Wire format (fixed header authenticated as AEAD AAD):
+       [0..3]   "STEK" (0x53 0x54 0x45 0x4B)
+       [4]      version = 1
+       [5]      aeadMode (1 = AES-256-GCM, 2 = AES-256-GCM-SIV)
+       [6..7]   reserved = 0x0000
+       [8..23]  keyName (16 bytes)
+       [24..35] nonce (12 bytes)
+       [36..]   ciphertext (166 + peerLeafDerLen bytes) || tag (16 bytes)
+     - Authenticated plaintext payload:
+       [0..1]     suiteCode (uint16 BE: 0x1301, 0x1302, or 0x1303)
+       [2..9]     issuedAtMs (uint64 BE)
+       [10..13]   lifetimeSeconds (uint32 BE, 1..604800)
+       [14..17]   ageAdd (uint32 BE)
+       [18]       flags (bit0=PeerCertValidated, bit1=HasClientTrustCtx, bit2=HasPeerLeafFingerprint)
+       [19]       pskLen (32 or 48)
+       [20..21]   peerLeafDerLen (uint16 BE, 0..16000)
+       [22..69]   psk48 (zero-padded for 32-byte PSK)
+       [70..117]  clientTrustCtxDigest48
+       [118..165] peerLeafFingerprint48
+       [166..]    peerLeafDer
+}///
+module SafrSSL.Tls13.TicketStek
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open SafrSSL.Policy.Policy
+open SafrSSL.Symmetric.Symmetric
+
+type StekAeadMode =
+    | StekAes256Gcm
+    | StekAes256GcmSiv
+
+type StekError =
+    | StekRingRetired
+    | StekNoActiveKey
+    | StekInvalidKeyMaterial
+    | StekDuplicateKeyName
+    | StekKeyNotFound
+    | StekKeyRetired
+    | StekKeyNotYetValid
+    | StekKeyExpired
+    | StekMalformedTicket
+    | StekAuthFailed
+    | StekTicketExpired
+    | StekPolicyRejected of PolicyError
+    | StekOutputBufferTooSmall
+
+type StekTicketMeta = {
+    SuiteCode: int
+    IssuedAtMs: int
+    LifetimeSeconds: int
+    AgeAdd: int
+    PskLen: int
+    PeerCertValidated: bool
+    HasClientTrustCtx: bool
+    HasPeerLeafFingerprint: bool
+    PeerLeafDerLen: int
+    KeySlotIdx: int
+}
+
+signature
+    type StekKeyRing
+
+    val stekMaxKeys () : int
+    val stekKeyNameLen () : int
+    val stekKeyLen () : int
+    val stekNonceLen () : int
+    val stekTagLen () : int
+    val stekHeaderLen () : int
+    val stekFixedPtLen () : int
+    val stekMaxPeerLeafDerLen () : int
+    val stekMaxWireLen () : int
+    val stekMaxLifetimeSeconds () : int
+
+    val createStekKeyRing () : StekKeyRing
+    val setStekKeyRingVolatileWipe (ring: StekKeyRing) (wipe: int array -> unit) : unit
+    val installStekKey
+        (ring: StekKeyRing)
+        (mode: StekAeadMode)
+        (keyName16: ReadOnlyView<int>)
+        (key32: ReadOnlyView<int>)
+        (notBeforeMs: int)
+        (notAfterMs: int) : Result<int, StekError>
+    val setStekKeyWindow
+        (ring: StekKeyRing)
+        (keyName16: ReadOnlyView<int>)
+        (notBeforeMs: int)
+        (notAfterMs: int) : Result<unit, StekError>
+    val retireStekKeyByName (ring: StekKeyRing) (keyName16: ReadOnlyView<int>) : Result<unit, StekError>
+    val retireStekKeyRingWith (wipe: int array -> unit) (ring: StekKeyRing) : unit
+    val resetStekKeyRingWith (wipe: int array -> unit) (ring: StekKeyRing) : unit
+    val retireStekKeyRing (ring: StekKeyRing) : unit
+    val stekKeyRingAllZeroed (ring: StekKeyRing) : bool
+    val stekKeyRingIsRetired (ring: StekKeyRing) : bool
+    val stekKeyRingActiveCount (ring: StekKeyRing) : int
+    val stekKeyRingActiveKeyNameInto (ring: StekKeyRing) (outName16: View<int>) : Result<unit, StekError>
+
+    val sealStekTicketInto
+        (opts: PolicyOptions)
+        (ring: StekKeyRing)
+        (nonce12: ReadOnlyView<int>)
+        (suiteCode: int)
+        (issuedAtMs: int)
+        (lifetimeSeconds: int)
+        (ageAdd: int)
+        (psk: ReadOnlyView<int>)
+        (peerCertValidated: bool)
+        (hasClientTrustCtx: bool)
+        (clientTrustCtxDigest48: ReadOnlyView<int>)
+        (hasPeerLeafFingerprint: bool)
+        (peerLeafFingerprint48: ReadOnlyView<int>)
+        (peerLeafDer: ReadOnlyView<int>)
+        (outTicket: View<int>) : Result<int, StekError>
+
+    val openStekTicketInto
+        (opts: PolicyOptions)
+        (ring: StekKeyRing)
+        (nowMs: int)
+        (wireTicket: ReadOnlyView<int>)
+        (outPsk48: View<int>)
+        (outTrustDigest48: View<int>)
+        (outLeafFp48: View<int>)
+        (outLeafDer: View<int>) : Result<StekTicketMeta, StekError>
+end
+
+module TicketStek : gradeZero =
+    let literal STEK_MAX_KEYS = 4
+    let literal STEK_KEY_NAME_LEN = 16
+    let literal STEK_KEY_LEN = 32
+    let literal STEK_NONCE_LEN = 12
+    let literal STEK_TAG_LEN = 16
+    let literal STEK_HEADER_LEN = 36
+    let literal STEK_FIXED_PT_LEN = 166
+    let literal STEK_MAX_PEER_LEAF_DER = 16000
+    let literal STEK_MAX_WIRE_LEN = 16218
+    let literal STEK_MAX_LIFETIME_SECONDS = 604800
+
+    let literal STEK_SLOT_EMPTY = 0
+    let literal STEK_SLOT_ACTIVE = 1
+    let literal STEK_SLOT_GRACE = 2
+    let literal STEK_SLOT_RETIRED = 3
+
+    let literal STEK_MODE_GCM = 1
+    let literal STEK_MODE_GCM_SIV = 2
+
+    let stekMaxKeys () : int = STEK_MAX_KEYS
+    let stekKeyNameLen () : int = STEK_KEY_NAME_LEN
+    let stekKeyLen () : int = STEK_KEY_LEN
+    let stekNonceLen () : int = STEK_NONCE_LEN
+    let stekTagLen () : int = STEK_TAG_LEN
+    let stekHeaderLen () : int = STEK_HEADER_LEN
+    let stekFixedPtLen () : int = STEK_FIXED_PT_LEN
+    let stekMaxPeerLeafDerLen () : int = STEK_MAX_PEER_LEAF_DER
+    let stekMaxWireLen () : int = STEK_MAX_WIRE_LEN
+    let stekMaxLifetimeSeconds () : int = STEK_MAX_LIFETIME_SECONDS
+
+    type StekKeySlot = {
+        mutable State: int
+        mutable AeadMode: StekAeadMode
+        KeyName16: int array
+        Key32: int array
+        mutable NotBeforeMs: int
+        mutable NotAfterMs: int
+        mutable InstallSeq: int
+    }
+
+    type StekKeyRing = {
+        Slots: StekKeySlot array
+        mutable ActiveSlot: int
+        mutable NextSeq: int
+        mutable Retired: bool
+        mutable WipeBuf: int array -> unit
+    }
+
+    let defaultStekWipe (buf: int array) : unit =
+        Octets.zeroize (View.ofArray buf)
+
+    let modeToByte (m: StekAeadMode) : int =
+        match m with
+        | StekAes256Gcm -> STEK_MODE_GCM
+        | StekAes256GcmSiv -> STEK_MODE_GCM_SIV
+
+    let arrAllZero (arr: int array) : bool =
+        let mutable acc = 0
+        let mutable i = 0
+        while i >= 0 && i < arr.Length do
+            acc <- acc ||| (arr.[i] &&& 255)
+            i <- i + 1
+        acc = 0
+
+    let roAllZero (v: ReadOnlyView<int>) : bool =
+        let n = View.length v
+        let mutable acc = 0
+        let mutable i = 0
+        while i >= 0 && i < n do
+            acc <- acc ||| (v.[i] &&& 255)
+            i <- i + 1
+        acc = 0
+
+    let copyRoToArrAt (src: ReadOnlyView<int>) (srcOff: int) (dst: int array) (dstOff: int) (len: int) : unit =
+        if len > 0 && srcOff >= 0 && dstOff >= 0 && srcOff + len <= View.length src && dstOff + len <= dst.Length then
+            let mutable i = 0
+            while i >= 0 && i < len && srcOff + i < View.length src && dstOff + i < dst.Length do
+                dst.[dstOff + i] <- src.[srcOff + i] &&& 255
+                i <- i + 1
+
+    let copyArrToViewAt (src: int array) (srcOff: int) (dst: View<int>) (dstOff: int) (len: int) : unit =
+        if len > 0 && srcOff >= 0 && dstOff >= 0 && srcOff + len <= src.Length && dstOff + len <= View.length dst then
+            let mutable i = 0
+            while i >= 0 && i < len && srcOff + i < src.Length && dstOff + i < View.length dst do
+                dst.[dstOff + i] <- src.[srcOff + i] &&& 255
+                i <- i + 1
+
+    let copyRoToViewAt (src: ReadOnlyView<int>) (srcOff: int) (dst: View<int>) (dstOff: int) (len: int) : unit =
+        if len > 0 && srcOff >= 0 && dstOff >= 0 && srcOff + len <= View.length src && dstOff + len <= View.length dst then
+            let mutable i = 0
+            while i >= 0 && i < len && srcOff + i < View.length src && dstOff + i < View.length dst do
+                dst.[dstOff + i] <- src.[srcOff + i] &&& 255
+                i <- i + 1
+
+    let writeU16BeArr (dst: int array) (off: int) (v: int) : unit =
+        if off >= 0 && off + 2 <= dst.Length then
+            dst.[off] <- (v >>> 8) &&& 255
+            dst.[off + 1] <- v &&& 255
+
+    let writeU32BeArr (dst: int array) (off: int) (v: int) : unit =
+        if off >= 0 && off + 4 <= dst.Length then
+            dst.[off] <- (v >>> 24) &&& 255
+            dst.[off + 1] <- (v >>> 16) &&& 255
+            dst.[off + 2] <- (v >>> 8) &&& 255
+            dst.[off + 3] <- v &&& 255
+
+    let writeU64BeArr (dst: int array) (off: int) (v: int) : unit =
+        if off >= 0 && off + 8 <= dst.Length then
+            dst.[off] <- (v >>> 56) &&& 255
+            dst.[off + 1] <- (v >>> 48) &&& 255
+            dst.[off + 2] <- (v >>> 40) &&& 255
+            dst.[off + 3] <- (v >>> 32) &&& 255
+            dst.[off + 4] <- (v >>> 24) &&& 255
+            dst.[off + 5] <- (v >>> 16) &&& 255
+            dst.[off + 6] <- (v >>> 8) &&& 255
+            dst.[off + 7] <- v &&& 255
+
+    let readU16BeArr (src: int array) (off: int) : int =
+        if off >= 0 && off + 2 <= src.Length then
+            ((src.[off] &&& 255) <<< 8) ||| (src.[off + 1] &&& 255)
+        else 0
+
+    let readU32BeArr (src: int array) (off: int) : int =
+        if off >= 0 && off + 4 <= src.Length then
+            ((src.[off] &&& 255) <<< 24)
+            ||| ((src.[off + 1] &&& 255) <<< 16)
+            ||| ((src.[off + 2] &&& 255) <<< 8)
+            ||| (src.[off + 3] &&& 255)
+        else 0
+
+    let readU64BeArr (src: int array) (off: int) : int =
+        if off >= 0 && off + 8 <= src.Length then
+            ((src.[off] &&& 255) <<< 56)
+            ||| ((src.[off + 1] &&& 255) <<< 48)
+            ||| ((src.[off + 2] &&& 255) <<< 40)
+            ||| ((src.[off + 3] &&& 255) <<< 32)
+            ||| ((src.[off + 4] &&& 255) <<< 24)
+            ||| ((src.[off + 5] &&& 255) <<< 16)
+            ||| ((src.[off + 6] &&& 255) <<< 8)
+            ||| (src.[off + 7] &&& 255)
+        else 0
+
+    let expectedPskLenForSuite (suiteCode: int) : int =
+        if suiteCode = 0x1302 then 48
+        elif suiteCode = 0x1301 || suiteCode = 0x1303 then 32
+        else 0
+
+    let makeEmptyStekSlot () : StekKeySlot = {
+        State = STEK_SLOT_EMPTY
+        AeadMode = StekAes256Gcm
+        KeyName16 = Array.zeroCreate STEK_KEY_NAME_LEN
+        Key32 = Array.zeroCreate STEK_KEY_LEN
+        NotBeforeMs = -1
+        NotAfterMs = -1
+        InstallSeq = 0
+    }
+
+    let createStekKeyRing () : StekKeyRing =
+        let slots : StekKeySlot array = [
+            makeEmptyStekSlot ()
+            makeEmptyStekSlot ()
+            makeEmptyStekSlot ()
+            makeEmptyStekSlot ()
+        ]
+        { Slots = slots; ActiveSlot = -1; NextSeq = 1; Retired = false; WipeBuf = defaultStekWipe }
+
+    let setStekKeyRingVolatileWipe (ring: StekKeyRing) (wipe: int array -> unit) : unit =
+        ring.WipeBuf <- wipe
+
+    let validWindow (notBeforeMs: int) (notAfterMs: int) : bool =
+        if notBeforeMs < -1 || notAfterMs < -1 then false
+        elif notBeforeMs >= 0 && notAfterMs >= 0 && notAfterMs < notBeforeMs then false
+        else true
+
+    let ctNameEqArrRo (a: int array) (b: ReadOnlyView<int>) (bOff: int) : bool =
+        if a.Length < STEK_KEY_NAME_LEN || bOff < 0 || bOff + STEK_KEY_NAME_LEN > View.length b then
+            false
+        else
+            let aRo = View.slice 0 (STEK_KEY_NAME_LEN - 1) (View.asReadOnly (View.ofArray a))
+            let bRo = View.slice bOff (bOff + STEK_KEY_NAME_LEN - 1) b
+            Octets.constantTimeEqual aRo bRo
+
+    let installStekKey
+        (ring: StekKeyRing)
+        (mode: StekAeadMode)
+        (keyName16: ReadOnlyView<int>)
+        (key32: ReadOnlyView<int>)
+        (notBeforeMs: int)
+        (notAfterMs: int) : Result<int, StekError> =
+        if ring.Retired then
+            Error StekRingRetired
+        elif View.length keyName16 <> STEK_KEY_NAME_LEN
+             || View.length key32 <> STEK_KEY_LEN
+             || not (Octets.allOctetsValid keyName16)
+             || not (Octets.allOctetsValid key32)
+             || roAllZero key32
+             || not (validWindow notBeforeMs notAfterMs) then
+            Error StekInvalidKeyMaterial
+        else
+            let mutable dupFound = false
+            let mutable retiredSameIdx = -1
+            let mutable emptyIdx = -1
+            let mutable retiredIdx = -1
+            let mutable oldestGraceIdx = -1
+            let mutable oldestGraceSeq = 0
+            let mutable i = 0
+            while i >= 0 && i < STEK_MAX_KEYS && i < ring.Slots.Length do
+                let s = ring.Slots.[i]
+                if (s.State = STEK_SLOT_ACTIVE || s.State = STEK_SLOT_GRACE) && ctNameEqArrRo s.KeyName16 keyName16 0 then
+                    dupFound <- true
+                elif s.State = STEK_SLOT_RETIRED && ctNameEqArrRo s.KeyName16 keyName16 0 then
+                    retiredSameIdx <- i
+                if s.State = STEK_SLOT_EMPTY && emptyIdx < 0 then
+                    emptyIdx <- i
+                elif s.State = STEK_SLOT_RETIRED && retiredIdx < 0 then
+                    retiredIdx <- i
+                elif s.State = STEK_SLOT_GRACE then
+                    if oldestGraceIdx < 0 || s.InstallSeq < oldestGraceSeq then
+                        oldestGraceIdx <- i
+                        oldestGraceSeq <- s.InstallSeq
+                i <- i + 1
+            if dupFound then
+                Error StekDuplicateKeyName
+            else
+                let targetIdx =
+                    if retiredSameIdx >= 0 then retiredSameIdx
+                    elif emptyIdx >= 0 then emptyIdx
+                    elif retiredIdx >= 0 then retiredIdx
+                    elif oldestGraceIdx >= 0 then oldestGraceIdx
+                    else 0
+                let mutable j = 0
+                while j >= 0 && j < STEK_MAX_KEYS && j < ring.Slots.Length do
+                    let s = ring.Slots.[j]
+                    if j = targetIdx then
+                        ring.WipeBuf s.Key32
+                        ring.WipeBuf s.KeyName16
+                        copyRoToArrAt keyName16 0 s.KeyName16 0 STEK_KEY_NAME_LEN
+                        copyRoToArrAt key32 0 s.Key32 0 STEK_KEY_LEN
+                        s.AeadMode <- mode
+                        s.State <- STEK_SLOT_ACTIVE
+                        s.NotBeforeMs <- notBeforeMs
+                        s.NotAfterMs <- notAfterMs
+                        s.InstallSeq <- ring.NextSeq
+                    elif s.State = STEK_SLOT_ACTIVE then
+                        s.State <- STEK_SLOT_GRACE
+                    j <- j + 1
+                ring.ActiveSlot <- targetIdx
+                ring.NextSeq <- ring.NextSeq + 1
+                Ok targetIdx
+
+    let setStekKeyWindow
+        (ring: StekKeyRing)
+        (keyName16: ReadOnlyView<int>)
+        (notBeforeMs: int)
+        (notAfterMs: int) : Result<unit, StekError> =
+        if ring.Retired then
+            Error StekRingRetired
+        elif View.length keyName16 <> STEK_KEY_NAME_LEN
+             || not (Octets.allOctetsValid keyName16)
+             || not (validWindow notBeforeMs notAfterMs) then
+            Error StekInvalidKeyMaterial
+        else
+            let mutable matched = false
+            let mutable sawRetired = false
+            let mutable i = 0
+            while i >= 0 && i < STEK_MAX_KEYS && i < ring.Slots.Length do
+                let s = ring.Slots.[i]
+                if ctNameEqArrRo s.KeyName16 keyName16 0 then
+                    if s.State = STEK_SLOT_ACTIVE || s.State = STEK_SLOT_GRACE then
+                        s.NotBeforeMs <- notBeforeMs
+                        s.NotAfterMs <- notAfterMs
+                        matched <- true
+                    elif s.State = STEK_SLOT_RETIRED then
+                        sawRetired <- true
+                i <- i + 1
+            if matched then Ok ()
+            elif sawRetired then Error StekKeyRetired
+            else Error StekKeyNotFound
+
+    let retireStekKeyByName (ring: StekKeyRing) (keyName16: ReadOnlyView<int>) : Result<unit, StekError> =
+        if ring.Retired then
+            Error StekRingRetired
+        elif View.length keyName16 <> STEK_KEY_NAME_LEN || not (Octets.allOctetsValid keyName16) then
+            Error StekInvalidKeyMaterial
+        else
+            let mutable retiredAny = false
+            let mutable alreadyRetired = false
+            let mutable i = 0
+            while i >= 0 && i < STEK_MAX_KEYS && i < ring.Slots.Length do
+                let s = ring.Slots.[i]
+                if ctNameEqArrRo s.KeyName16 keyName16 0 then
+                    if s.State = STEK_SLOT_ACTIVE || s.State = STEK_SLOT_GRACE then
+                        let wasActive = s.State = STEK_SLOT_ACTIVE
+                        s.State <- STEK_SLOT_RETIRED
+                        s.NotBeforeMs <- -1
+                        s.NotAfterMs <- -1
+                        ring.WipeBuf s.Key32
+                        if wasActive then
+                            ring.ActiveSlot <- -1
+                        retiredAny <- true
+                    elif s.State = STEK_SLOT_RETIRED then
+                        alreadyRetired <- true
+                i <- i + 1
+            if retiredAny then Ok ()
+            elif alreadyRetired then Error StekKeyRetired
+            else Error StekKeyNotFound
+
+    let retireStekKeyRingWith (wipe: int array -> unit) (ring: StekKeyRing) : unit =
+        ring.Retired <- true
+        ring.ActiveSlot <- -1
+        let mutable i = 0
+        while i >= 0 && i < STEK_MAX_KEYS && i < ring.Slots.Length do
+            let s = ring.Slots.[i]
+            s.State <- STEK_SLOT_RETIRED
+            s.NotBeforeMs <- -1
+            s.NotAfterMs <- -1
+            s.InstallSeq <- 0
+            wipe s.Key32
+            wipe s.KeyName16
+            i <- i + 1
+
+    let resetStekKeyRingWith (wipe: int array -> unit) (ring: StekKeyRing) : unit =
+        let mutable i = 0
+        while i >= 0 && i < STEK_MAX_KEYS && i < ring.Slots.Length do
+            let s = ring.Slots.[i]
+            s.State <- STEK_SLOT_EMPTY
+            s.NotBeforeMs <- -1
+            s.NotAfterMs <- -1
+            s.InstallSeq <- 0
+            wipe s.Key32
+            wipe s.KeyName16
+            i <- i + 1
+        ring.ActiveSlot <- -1
+        ring.NextSeq <- 1
+        ring.Retired <- false
+
+    let retireStekKeyRing (ring: StekKeyRing) : unit =
+        retireStekKeyRingWith ring.WipeBuf ring
+
+    let stekKeyRingAllZeroed (ring: StekKeyRing) : bool =
+        let mutable ok = true
+        let mutable i = 0
+        while i >= 0 && i < STEK_MAX_KEYS && i < ring.Slots.Length do
+            let s = ring.Slots.[i]
+            if not (arrAllZero s.Key32) || not (arrAllZero s.KeyName16) then
+                ok <- false
+            i <- i + 1
+        ok
+
+    let stekKeyRingIsRetired (ring: StekKeyRing) : bool = ring.Retired
+
+    let stekKeyRingActiveCount (ring: StekKeyRing) : int =
+        let mutable cnt = 0
+        let mutable i = 0
+        while i >= 0 && i < STEK_MAX_KEYS && i < ring.Slots.Length do
+            let st = ring.Slots.[i].State
+            if st = STEK_SLOT_ACTIVE || st = STEK_SLOT_GRACE then
+                cnt <- cnt + 1
+            i <- i + 1
+        cnt
+
+    let stekKeyRingActiveKeyNameInto (ring: StekKeyRing) (outName16: View<int>) : Result<unit, StekError> =
+        if View.length outName16 < STEK_KEY_NAME_LEN then
+            Octets.zeroize outName16
+            Error StekOutputBufferTooSmall
+        elif ring.Retired then
+            Octets.zeroize outName16
+            Error StekRingRetired
+        else
+            let mutable found = false
+            let mutable i = 0
+            while i >= 0 && i < STEK_MAX_KEYS && i < ring.Slots.Length do
+                let s = ring.Slots.[i]
+                if s.State = STEK_SLOT_ACTIVE then
+                    copyArrToViewAt s.KeyName16 0 outName16 0 STEK_KEY_NAME_LEN
+                    found <- true
+                i <- i + 1
+            if found then Ok ()
+            else
+                Octets.zeroize outName16
+                Error StekNoActiveKey
+
+    let checkKeyWindow (notBeforeMs: int) (notAfterMs: int) (tsMs: int) : Result<unit, StekError> =
+        if tsMs < 0 then Error StekTicketExpired
+        elif notBeforeMs >= 0 && tsMs < notBeforeMs then Error StekKeyNotYetValid
+        elif notAfterMs >= 0 && tsMs > notAfterMs then Error StekKeyExpired
+        else Ok ()
+
+    let clearOpenOutputs (outPsk48: View<int>) (outTrustDigest48: View<int>) (outLeafFp48: View<int>) (outLeafDer: View<int>) : unit =
+        Octets.zeroize outPsk48
+        Octets.zeroize outTrustDigest48
+        Octets.zeroize outLeafFp48
+        Octets.zeroize outLeafDer
+
+    let sealStekTicketInto
+        (opts: PolicyOptions)
+        (ring: StekKeyRing)
+        (nonce12: ReadOnlyView<int>)
+        (suiteCode: int)
+        (issuedAtMs: int)
+        (lifetimeSeconds: int)
+        (ageAdd: int)
+        (psk: ReadOnlyView<int>)
+        (peerCertValidated: bool)
+        (hasClientTrustCtx: bool)
+        (clientTrustCtxDigest48: ReadOnlyView<int>)
+        (hasPeerLeafFingerprint: bool)
+        (peerLeafFingerprint48: ReadOnlyView<int>)
+        (peerLeafDer: ReadOnlyView<int>)
+        (outTicket: View<int>) : Result<int, StekError> =
+        let pskLen = View.length psk
+        let expPskLen = expectedPskLenForSuite suiteCode
+        let derLen = if peerCertValidated then View.length peerLeafDer else 0
+        let ptLen = STEK_FIXED_PT_LEN + derLen
+        let wireLen = STEK_HEADER_LEN + ptLen + STEK_TAG_LEN
+        if ring.Retired then
+            Octets.zeroize outTicket
+            Error StekRingRetired
+        elif View.length nonce12 <> STEK_NONCE_LEN
+             || not (Octets.allOctetsValid nonce12)
+             || expPskLen = 0
+             || pskLen <> expPskLen
+             || not (Octets.allOctetsValid psk)
+             || issuedAtMs < 0
+             || lifetimeSeconds <= 0
+             || lifetimeSeconds > STEK_MAX_LIFETIME_SECONDS
+             || derLen < 0
+             || derLen > STEK_MAX_PEER_LEAF_DER
+             || (hasClientTrustCtx && (View.length clientTrustCtxDigest48 < 48 || not (Octets.allOctetsValid clientTrustCtxDigest48)))
+             || (hasPeerLeafFingerprint && (View.length peerLeafFingerprint48 < 48 || not (Octets.allOctetsValid peerLeafFingerprint48)))
+             || (derLen > 0 && not (Octets.allOctetsValid peerLeafDer)) then
+            Octets.zeroize outTicket
+            Error StekMalformedTicket
+        elif View.length outTicket < wireLen then
+            Octets.zeroize outTicket
+            Error StekOutputBufferTooSmall
+        else
+            let mutable activeFound = false
+            let mutable activeMode = StekAes256Gcm
+            let activeName : int array = Array.zeroCreate STEK_KEY_NAME_LEN
+            let activeKey : int array = Array.zeroCreate STEK_KEY_LEN
+            let mutable activeNb = -1
+            let mutable activeNa = -1
+            let mutable i = 0
+            while i >= 0 && i < STEK_MAX_KEYS && i < ring.Slots.Length do
+                let s = ring.Slots.[i]
+                if s.State = STEK_SLOT_ACTIVE then
+                    activeFound <- true
+                    activeMode <- s.AeadMode
+                    copyArrToViewAt s.KeyName16 0 (View.ofArray activeName) 0 STEK_KEY_NAME_LEN
+                    copyArrToViewAt s.Key32 0 (View.ofArray activeKey) 0 STEK_KEY_LEN
+                    activeNb <- s.NotBeforeMs
+                    activeNa <- s.NotAfterMs
+                i <- i + 1
+            let res : Result<int, StekError> =
+                if not activeFound then
+                    Error StekNoActiveKey
+                else
+                    match checkKeyWindow activeNb activeNa issuedAtMs with
+                    | Error e -> Error e
+                    | Ok () ->
+                        if ptLen <= 0 || STEK_HEADER_LEN + ptLen > wireLen || wireLen > View.length outTicket then
+                            Error StekOutputBufferTooSmall
+                        else
+                        let hdr : int array = Array.zeroCreate STEK_HEADER_LEN
+                        hdr.[0] <- 0x53 // 'S'
+                        hdr.[1] <- 0x54 // 'T'
+                        hdr.[2] <- 0x45 // 'E'
+                        hdr.[3] <- 0x4B // 'K'
+                        hdr.[4] <- 1
+                        hdr.[5] <- modeToByte activeMode
+                        hdr.[6] <- 0
+                        hdr.[7] <- 0
+                        copyArrToViewAt activeName 0 (View.ofArray hdr) 8 STEK_KEY_NAME_LEN
+                        copyRoToArrAt nonce12 0 hdr 24 STEK_NONCE_LEN
+                        copyArrToViewAt hdr 0 outTicket 0 STEK_HEADER_LEN
+                        let ptBuf : int array = Array.zeroCreate ptLen
+                        writeU16BeArr ptBuf 0 suiteCode
+                        writeU64BeArr ptBuf 2 issuedAtMs
+                        writeU32BeArr ptBuf 10 lifetimeSeconds
+                        writeU32BeArr ptBuf 14 ageAdd
+                        let flags =
+                            (if peerCertValidated then 1 else 0)
+                            ||| (if hasClientTrustCtx then 2 else 0)
+                            ||| (if hasPeerLeafFingerprint then 4 else 0)
+                        if ptBuf.Length >= STEK_FIXED_PT_LEN then
+                            ptBuf.[18] <- flags
+                            ptBuf.[19] <- pskLen
+                        writeU16BeArr ptBuf 20 derLen
+                        copyRoToArrAt psk 0 ptBuf 22 pskLen
+                        if hasClientTrustCtx then
+                            copyRoToArrAt clientTrustCtxDigest48 0 ptBuf 70 48
+                        if hasPeerLeafFingerprint then
+                            copyRoToArrAt peerLeafFingerprint48 0 ptBuf 118 48
+                        if derLen > 0 then
+                            copyRoToArrAt peerLeafDer 0 ptBuf STEK_FIXED_PT_LEN derLen
+                        let keyRo = View.slice 0 (STEK_KEY_LEN - 1) (View.asReadOnly (View.ofArray activeKey))
+                        let aadRo = View.slice 0 (STEK_HEADER_LEN - 1) (View.asReadOnly (View.ofArray hdr))
+                        let ptRo = View.slice 0 (ptLen - 1) (View.asReadOnly (View.ofArray ptBuf))
+                        let outCt = View.slice STEK_HEADER_LEN (STEK_HEADER_LEN + ptLen - 1) outTicket
+                        let outTag = View.slice (STEK_HEADER_LEN + ptLen) (wireLen - 1) outTicket
+                        let aeadRes =
+                            match activeMode with
+                            | StekAes256Gcm ->
+                                Symmetric.sealAes256GcmInto opts RoleGeneralAead keyRo nonce12 aadRo ptRo outCt outTag
+                            | StekAes256GcmSiv ->
+                                Symmetric.sealAes256GcmSivInto opts keyRo nonce12 aadRo ptRo outCt outTag
+                        ring.WipeBuf ptBuf
+                        match aeadRes with
+                        | Ok _ -> Ok wireLen
+                        | Error (PolicyRejected pe) -> Error (StekPolicyRejected pe)
+                        | Error (CryptoFailed _) -> Error StekAuthFailed
+            ring.WipeBuf activeKey
+            ring.WipeBuf activeName
+            match res with
+            | Ok n -> Ok n
+            | Error e ->
+                Octets.zeroize outTicket
+                Error e
+
+    let openStekTicketInto
+        (opts: PolicyOptions)
+        (ring: StekKeyRing)
+        (nowMs: int)
+        (wireTicket: ReadOnlyView<int>)
+        (outPsk48: View<int>)
+        (outTrustDigest48: View<int>)
+        (outLeafFp48: View<int>)
+        (outLeafDer: View<int>) : Result<StekTicketMeta, StekError> =
+        let wLen = View.length wireTicket
+        let minWireLen = STEK_HEADER_LEN + STEK_FIXED_PT_LEN + STEK_TAG_LEN
+        if View.length outPsk48 < 48 || View.length outTrustDigest48 < 48 || View.length outLeafFp48 < 48 then
+            clearOpenOutputs outPsk48 outTrustDigest48 outLeafFp48 outLeafDer
+            Error StekOutputBufferTooSmall
+        elif ring.Retired then
+            clearOpenOutputs outPsk48 outTrustDigest48 outLeafFp48 outLeafDer
+            Error StekRingRetired
+        elif nowMs < 0
+             || wLen < minWireLen
+             || wLen > STEK_MAX_WIRE_LEN
+             || not (Octets.allOctetsValid wireTicket) then
+            clearOpenOutputs outPsk48 outTrustDigest48 outLeafFp48 outLeafDer
+            Error StekMalformedTicket
+        elif wireTicket.[0] <> 0x53 || wireTicket.[1] <> 0x54 || wireTicket.[2] <> 0x45 || wireTicket.[3] <> 0x4B
+             || wireTicket.[4] <> 1
+             || (wireTicket.[5] <> STEK_MODE_GCM && wireTicket.[5] <> STEK_MODE_GCM_SIV)
+             || wireTicket.[6] <> 0 || wireTicket.[7] <> 0 then
+            clearOpenOutputs outPsk48 outTrustDigest48 outLeafFp48 outLeafDer
+            Error StekMalformedTicket
+        else
+            let wireModeByte = wireTicket.[5]
+            let mutable matchedIdx = -1
+            let mutable matchedState = STEK_SLOT_EMPTY
+            let mutable matchedModeByte = 0
+            let mutable matchedNb = -1
+            let mutable matchedNa = -1
+            let matchedKey : int array = Array.zeroCreate STEK_KEY_LEN
+            let mutable i = 0
+            while i >= 0 && i < STEK_MAX_KEYS && i < ring.Slots.Length do
+                let s = ring.Slots.[i]
+                if s.State <> STEK_SLOT_EMPTY && ctNameEqArrRo s.KeyName16 wireTicket 8 then
+                    let isLive = s.State = STEK_SLOT_ACTIVE || s.State = STEK_SLOT_GRACE
+                    let prevLive = matchedState = STEK_SLOT_ACTIVE || matchedState = STEK_SLOT_GRACE
+                    if isLive || not prevLive then
+                        matchedIdx <- i
+                        matchedState <- s.State
+                        matchedModeByte <- modeToByte s.AeadMode
+                        matchedNb <- s.NotBeforeMs
+                        matchedNa <- s.NotAfterMs
+                        if isLive then
+                            copyArrToViewAt s.Key32 0 (View.ofArray matchedKey) 0 STEK_KEY_LEN
+                i <- i + 1
+            let ptLen = wLen - STEK_HEADER_LEN - STEK_TAG_LEN
+            let res : Result<StekTicketMeta, StekError> =
+                if matchedIdx < 0 then
+                    Error StekKeyNotFound
+                elif matchedState = STEK_SLOT_RETIRED then
+                    Error StekKeyRetired
+                elif matchedModeByte <> wireModeByte then
+                    Error StekMalformedTicket
+                else
+                    match checkKeyWindow matchedNb matchedNa nowMs with
+                    | Error e -> Error e
+                    | Ok () ->
+                        let keyRo = View.slice 0 (STEK_KEY_LEN - 1) (View.asReadOnly (View.ofArray matchedKey))
+                        let nonceRo = View.slice 24 35 wireTicket
+                        let aadRo = View.slice 0 (STEK_HEADER_LEN - 1) wireTicket
+                        let ctRo = View.slice STEK_HEADER_LEN (STEK_HEADER_LEN + ptLen - 1) wireTicket
+                        let tagRo = View.slice (STEK_HEADER_LEN + ptLen) (wLen - 1) wireTicket
+                        let ptBuf : int array = Array.zeroCreate ptLen
+                        let ptView = View.slice 0 (ptLen - 1) (View.ofArray ptBuf)
+                        let openRes =
+                            if wireModeByte = STEK_MODE_GCM then
+                                Symmetric.openAes256GcmIntoWithWipe ring.WipeBuf opts RoleGeneralAead keyRo nonceRo aadRo ctRo tagRo ptView
+                            else
+                                Symmetric.openAes256GcmSivInto opts keyRo nonceRo aadRo ctRo tagRo ptView
+                        let parsed : Result<StekTicketMeta, StekError> =
+                            match openRes with
+                            | Error (PolicyRejected pe) -> Error (StekPolicyRejected pe)
+                            | Error (CryptoFailed _) -> Error StekAuthFailed
+                            | Ok _ ->
+                                let suiteCode = readU16BeArr ptBuf 0
+                                let issuedAtMs = readU64BeArr ptBuf 2
+                                let lifetimeSeconds = readU32BeArr ptBuf 10
+                                let ageAdd = readU32BeArr ptBuf 14
+                                let flags = if ptLen >= 19 then ptBuf.[18] &&& 255 else 255
+                                let pskLen = if ptLen >= 20 then ptBuf.[19] &&& 255 else 0
+                                let derLen = readU16BeArr ptBuf 20
+                                let expPskLen = expectedPskLenForSuite suiteCode
+                                if expPskLen = 0
+                                   || pskLen <> expPskLen
+                                   || (flags &&& 248) <> 0
+                                   || issuedAtMs < 0
+                                   || lifetimeSeconds <= 0
+                                   || lifetimeSeconds > STEK_MAX_LIFETIME_SECONDS
+                                   || derLen < 0
+                                   || derLen > STEK_MAX_PEER_LEAF_DER
+                                   || STEK_FIXED_PT_LEN + derLen <> ptLen then
+                                    Error StekMalformedTicket
+                                elif nowMs < issuedAtMs || nowMs - issuedAtMs > lifetimeSeconds * 1000 then
+                                    Error StekTicketExpired
+                                else
+                                    let peerCertValidated = (flags &&& 1) <> 0
+                                    let hasClientTrustCtx = (flags &&& 2) <> 0
+                                    let hasPeerLeafFingerprint = (flags &&& 4) <> 0
+                                    if (not peerCertValidated && (hasPeerLeafFingerprint || derLen > 0))
+                                       || (derLen > 0 && View.length outLeafDer < derLen) then
+                                        if derLen > 0 && View.length outLeafDer < derLen then
+                                            Error StekOutputBufferTooSmall
+                                        else
+                                            Error StekMalformedTicket
+                                    else
+                                        Octets.zeroize outPsk48
+                                        Octets.zeroize outTrustDigest48
+                                        Octets.zeroize outLeafFp48
+                                        Octets.zeroize outLeafDer
+                                        copyArrToViewAt ptBuf 22 outPsk48 0 pskLen
+                                        if hasClientTrustCtx then
+                                            copyArrToViewAt ptBuf 70 outTrustDigest48 0 48
+                                        if hasPeerLeafFingerprint then
+                                            copyArrToViewAt ptBuf 118 outLeafFp48 0 48
+                                        if derLen > 0 then
+                                            copyArrToViewAt ptBuf STEK_FIXED_PT_LEN outLeafDer 0 derLen
+                                        Ok {
+                                            SuiteCode = suiteCode
+                                            IssuedAtMs = issuedAtMs
+                                            LifetimeSeconds = lifetimeSeconds
+                                            AgeAdd = ageAdd
+                                            PskLen = pskLen
+                                            PeerCertValidated = peerCertValidated
+                                            HasClientTrustCtx = hasClientTrustCtx
+                                            HasPeerLeafFingerprint = hasPeerLeafFingerprint
+                                            PeerLeafDerLen = derLen
+                                            KeySlotIdx = matchedIdx
+                                        }
+                        ring.WipeBuf ptBuf
+                        parsed
+            ring.WipeBuf matchedKey
+            match res with
+            | Ok meta -> Ok meta
+            | Error e ->
+                clearOpenOutputs outPsk48 outTrustDigest48 outLeafFp48 outLeafDer
+                Error e

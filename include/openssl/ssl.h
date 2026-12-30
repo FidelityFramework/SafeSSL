@@ -211,6 +211,19 @@ int SSL_session_reused(const SSL *s);
 #define SSL_get_cipher(s) \
     SSL_CIPHER_get_name(SSL_get_current_cipher(s))
 
+/* OpenSSL 3.5+ & SafrSSL stateless AEAD session ticket (STEKS) controls (SafrSSL#62) */
+#define SSL_CTRL_GET_TLSEXT_TICKET_KEYS 58
+#define SSL_CTRL_SET_TLSEXT_TICKET_KEYS 59
+#define SSL_CTX_set_tlsext_ticket_keys(ctx, keys, keylen) \
+    SSL_CTX_ctrl((ctx), SSL_CTRL_SET_TLSEXT_TICKET_KEYS, (long)(keylen), (void *)(keys))
+#define SAFRSSL_STEK_AEAD_AES256_GCM 1
+#define SAFRSSL_STEK_AEAD_AES256_GCM_SIV 2
+#define SAFRSSL_CTRL_STEK_INSTALL_KEY 0x53410001
+#define SAFRSSL_CTRL_STEK_RETIRE_KEY 0x53410002
+#define SAFRSSL_CTRL_STEK_RETIRE_ALL 0x53410003
+#define SAFRSSL_CTRL_STEK_KEY_COUNT 0x53410004
+#define SAFRSSL_CTRL_STEK_SET_KEY_WINDOW 0x53410005
+
 /* SafrSSL explicit policy & Tier Amber extensions on SSL_CTX / SSL */
 int SAFRSSL_SSL_CTX_set_security_profile(SSL_CTX *ctx, int profile);
 int SAFRSSL_SSL_CTX_set_amber_opt_in(SSL_CTX *ctx, unsigned int mask);

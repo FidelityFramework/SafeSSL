@@ -1,0 +1,288 @@
+///{ SafrSSL#62 STEKS unit test suite:
+     Covers AES-256-GCM and AES-256-GCM-SIV stateless ticket sealing/opening,
+     4-slot key rotation and 5th-key eviction with volatile zeroization,
+     explicit key retirement (StekKeyRetired), ring retirement (StekRingRetired + all-zeroed),
+     tampered header/AAD/ciphertext/tag (StekAuthFailed + wiped outputs),
+     validity windows, ticket expiration, duplicate/all-zero key rejection,
+     and cross-policy mTLS provenance binding (WOLF-03 / SafrSSL#61).
+}///
+module SafrSSL.TicketStekTests
+
+open Fidelity.Cryptography.Core.Octets
+open SafrSSL.Policy.Policy
+open SafrSSL.Tls13.TicketStek
+
+let mutable gPassed = 0
+let mutable gFailed = 0
+
+let assertTrue (name: string) (cond: bool) : unit =
+    if cond then
+        gPassed <- gPassed + 1
+        Console.writeln ("PASS [" + name + "]")
+    else
+        gFailed <- gFailed + 1
+        Console.ewriteln ("FAIL [" + name + "]")
+
+let makePattern (len: int) (seed: int) : int array =
+    let n = if len > 0 then len else 0
+    let buf : int array = Array.zeroCreate n
+    let mutable i = 0
+    while i >= 0 && i < n do
+        buf.[i] <- (seed + i * 17 + 3) &&& 255
+        i <- i + 1
+    buf
+
+let arraysEqual (a: int array) (b: int array) (len: int) : bool =
+    if a.Length < len || b.Length < len then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i >= 0 && i < len do
+            if (a.[i] &&& 255) <> (b.[i] &&& 255) then ok <- false
+            i <- i + 1
+        ok
+
+let allZero (a: int array) : bool =
+    let mutable acc = 0
+    let mutable i = 0
+    while i >= 0 && i < a.Length do
+        acc <- acc ||| (a.[i] &&& 255)
+        i <- i + 1
+    acc = 0
+
+let defaultOpts () : PolicyOptions = Policy.defaultOptions
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let opts = defaultOpts ()
+    let name1 = makePattern 16 0x11
+    let key1 = makePattern 32 0x21
+    let name2 = makePattern 16 0x33
+    let key2 = makePattern 32 0x41
+    let name3 = makePattern 16 0x55
+    let key3 = makePattern 32 0x61
+    let name4 = makePattern 16 0x77
+    let key4 = makePattern 32 0x81
+    let name5 = makePattern 16 0x99
+    let key5 = makePattern 32 0xA1
+    let zeroKey : int array = Array.zeroCreate 32
+    let nonce12 = makePattern 12 0xC1
+    let psk48 = makePattern 48 0xD1
+    let psk32 = makePattern 32 0xE1
+    let trust48 = makePattern 48 0xF1
+    let fp48 = makePattern 48 0x19
+    let der = makePattern 256 0x37
+
+    let wireMax = TicketStek.stekMaxWireLen ()
+    let wireBuf : int array = Array.zeroCreate wireMax
+    let outPsk : int array = Array.zeroCreate 48
+    let outTrust : int array = Array.zeroCreate 48
+    let outFp : int array = Array.zeroCreate 48
+    let outDer : int array = Array.zeroCreate 512
+
+    // 1. All-zero key rejected
+    let ring = TicketStek.createStekKeyRing ()
+    let rZero =
+        TicketStek.installStekKey
+            ring
+            StekAes256Gcm
+            (View.asReadOnly (View.ofArray name1))
+            (View.asReadOnly (View.ofArray zeroKey))
+            (-1)
+            (-1)
+    assertTrue "stek.reject_all_zero_key" (match rZero with | Error StekInvalidKeyMaterial -> true | _ -> false)
+
+    // 2. Install key1 (AES-256-GCM) & duplicate rejected
+    let r1 =
+        TicketStek.installStekKey
+            ring
+            StekAes256Gcm
+            (View.asReadOnly (View.ofArray name1))
+            (View.asReadOnly (View.ofArray key1))
+            1000
+            100000
+    assertTrue "stek.install_key1_ok" (match r1 with | Ok 0 -> true | _ -> false)
+    let rDup =
+        TicketStek.installStekKey
+            ring
+            StekAes256Gcm
+            (View.asReadOnly (View.ofArray name1))
+            (View.asReadOnly (View.ofArray key2))
+            (-1)
+            (-1)
+    assertTrue "stek.reject_duplicate_key_name" (match rDup with | Error StekDuplicateKeyName -> true | _ -> false)
+
+    // 3. Seal & open AES-256-GCM with mTLS provenance + leaf DER
+    let seal1 =
+        TicketStek.sealStekTicketInto
+            opts
+            ring
+            (View.asReadOnly (View.ofArray nonce12))
+            0x1302
+            5000
+            60
+            0x12345678
+            (View.asReadOnly (View.ofArray psk48))
+            true
+            true
+            (View.asReadOnly (View.ofArray trust48))
+            true
+            (View.asReadOnly (View.ofArray fp48))
+            (View.asReadOnly (View.ofArray der))
+            (View.ofArray wireBuf)
+    let w1Len = match seal1 with | Ok n -> n | Error _ -> 0
+    assertTrue "stek.gcm_seal_exact_len" (w1Len = 36 + 166 + 256 + 16)
+
+    let emptyArr : int array = Array.zeroCreate 0
+    let emptyRo = View.asReadOnly (View.ofArray emptyArr)
+    let wire1Ro = if w1Len > 0 && w1Len <= wireBuf.Length then View.slice 0 (w1Len - 1) (View.asReadOnly (View.ofArray wireBuf)) else emptyRo
+    let open1 =
+        TicketStek.openStekTicketInto
+            opts
+            ring
+            10000
+            wire1Ro
+            (View.ofArray outPsk)
+            (View.ofArray outTrust)
+            (View.ofArray outFp)
+            (View.ofArray outDer)
+    let open1Ok =
+        match open1 with
+        | Ok m ->
+            m.SuiteCode = 0x1302
+            && m.IssuedAtMs = 5000
+            && m.LifetimeSeconds = 60
+            && m.AgeAdd = 0x12345678
+            && m.PskLen = 48
+            && m.PeerCertValidated
+            && m.HasClientTrustCtx
+            && m.HasPeerLeafFingerprint
+            && m.PeerLeafDerLen = 256
+            && arraysEqual outPsk psk48 48
+            && arraysEqual outTrust trust48 48
+            && arraysEqual outFp fp48 48
+            && arraysEqual outDer der 256
+        | Error _ -> false
+    assertTrue "stek.gcm_open_exact_mtls_roundtrip" open1Ok
+
+    // 4. Tampered AAD (header) and ciphertext rejected with StekAuthFailed & outputs wiped
+    let badLen = if w1Len > 0 && w1Len <= wireBuf.Length then w1Len else 0
+    let badBuf : int array = Array.zeroCreate badLen
+    let mutable bi = 0
+    while bi >= 0 && bi < badLen && bi < wireBuf.Length do
+        badBuf.[bi] <- wireBuf.[bi]
+        bi <- bi + 1
+    if badLen >= 41 then badBuf.[6] <- 1
+    let badRo = if badLen > 0 && badLen <= badBuf.Length then View.slice 0 (badLen - 1) (View.asReadOnly (View.ofArray badBuf)) else wire1Ro
+    let rBadHdr = TicketStek.openStekTicketInto opts ring 10000 badRo (View.ofArray outPsk) (View.ofArray outTrust) (View.ofArray outFp) (View.ofArray outDer)
+    assertTrue "stek.reject_tampered_hdr_reserved" ((match rBadHdr with | Error StekMalformedTicket -> true | _ -> false) && allZero outPsk && allZero outDer)
+    let fillSentinel (buf: int array) (v: int) : unit =
+        let mutable fi = 0
+        while fi >= 0 && fi < buf.Length do
+            buf.[fi] <- v &&& 255
+            fi <- fi + 1
+    fillSentinel outPsk 0xAA
+    fillSentinel outTrust 0xBB
+    fillSentinel outFp 0xCC
+    fillSentinel outDer 0xDD
+    if badLen >= 41 then
+        badBuf.[6] <- 0
+        badBuf.[40] <- (badBuf.[40] ^^^ 0x40) &&& 255
+    let rBadCt = TicketStek.openStekTicketInto opts ring 10000 badRo (View.ofArray outPsk) (View.ofArray outTrust) (View.ofArray outFp) (View.ofArray outDer)
+    assertTrue "stek.reject_tampered_ct_wipes_outputs" ((match rBadCt with | Error StekAuthFailed -> true | _ -> false) && allZero outPsk && allZero outTrust && allZero outFp && allZero outDer)
+
+    // 5. Key window (not yet valid / expired) & ticket expiration
+    let rNotYet = TicketStek.openStekTicketInto opts ring 500 wire1Ro (View.ofArray outPsk) (View.ofArray outTrust) (View.ofArray outFp) (View.ofArray outDer)
+    assertTrue "stek.reject_key_not_yet_valid" (match rNotYet with | Error StekKeyNotYetValid -> true | _ -> false)
+    let rKeyExp = TicketStek.openStekTicketInto opts ring 100001 wire1Ro (View.ofArray outPsk) (View.ofArray outTrust) (View.ofArray outFp) (View.ofArray outDer)
+    assertTrue "stek.reject_key_expired" (match rKeyExp with | Error StekKeyExpired -> true | _ -> false)
+    let rTickExp = TicketStek.openStekTicketInto opts ring 66000 wire1Ro (View.ofArray outPsk) (View.ofArray outTrust) (View.ofArray outFp) (View.ofArray outDer)
+    assertTrue "stek.reject_ticket_expired" (match rTickExp with | Error StekTicketExpired -> true | _ -> false)
+
+    // 6. Key rotation: install key2 (AES-256-GCM-SIV), key1 moves to grace & still opens
+    let r2 =
+        TicketStek.installStekKey
+            ring
+            StekAes256GcmSiv
+            (View.asReadOnly (View.ofArray name2))
+            (View.asReadOnly (View.ofArray key2))
+            (-1)
+            (-1)
+    assertTrue "stek.install_key2_siv_ok" ((match r2 with | Ok 1 -> true | _ -> false) && TicketStek.stekKeyRingActiveCount ring = 2)
+    let rGrace = TicketStek.openStekTicketInto opts ring 10000 wire1Ro (View.ofArray outPsk) (View.ofArray outTrust) (View.ofArray outFp) (View.ofArray outDer)
+    assertTrue "stek.grace_key1_still_opens" (match rGrace with | Ok _ -> true | Error _ -> false)
+
+    let wire2Buf : int array = Array.zeroCreate wireMax
+    let seal2 =
+        TicketStek.sealStekTicketInto
+            opts
+            ring
+            (View.asReadOnly (View.ofArray nonce12))
+            0x1303
+            5000
+            60
+            0x01020304
+            (View.asReadOnly (View.ofArray psk32))
+            false
+            false
+            emptyRo
+            false
+            emptyRo
+            emptyRo
+            (View.ofArray wire2Buf)
+    let w2Len = match seal2 with | Ok n -> n | Error _ -> 0
+    assertTrue "stek.siv_seal_exact_len" (w2Len = 36 + 166 + 16)
+    let wire2Ro = if w2Len > 0 && w2Len <= wire2Buf.Length then View.slice 0 (w2Len - 1) (View.asReadOnly (View.ofArray wire2Buf)) else emptyRo
+    let open2 = TicketStek.openStekTicketInto opts ring 10000 wire2Ro (View.ofArray outPsk) (View.ofArray outTrust) (View.ofArray outFp) (View.ofArray outDer)
+    let open2Ok =
+        match open2 with
+        | Ok m -> m.SuiteCode = 0x1303 && m.PskLen = 32 && not m.PeerCertValidated && arraysEqual outPsk psk32 32
+        | Error _ -> false
+    assertTrue "stek.siv_open_exact_roundtrip" open2Ok
+
+    // 7. Cross-ring decryption with identical key2 succeeds (multi-worker stateless proof)
+    let workerB = TicketStek.createStekKeyRing ()
+    let _ = TicketStek.installStekKey workerB StekAes256GcmSiv (View.asReadOnly (View.ofArray name2)) (View.asReadOnly (View.ofArray key2)) (-1) (-1)
+    let openB = TicketStek.openStekTicketInto opts workerB 10000 wire2Ro (View.ofArray outPsk) (View.ofArray outTrust) (View.ofArray outFp) (View.ofArray outDer)
+    assertTrue "stek.cross_worker_stateless_open_ok" (match openB with | Ok m -> m.SuiteCode = 0x1303 | Error _ -> false)
+
+    // 8. Fill 4-slot ring & install 5th key -> oldest grace (key1) evicted
+    let _ = TicketStek.installStekKey ring StekAes256Gcm (View.asReadOnly (View.ofArray name3)) (View.asReadOnly (View.ofArray key3)) (-1) (-1)
+    let _ = TicketStek.installStekKey ring StekAes256Gcm (View.asReadOnly (View.ofArray name4)) (View.asReadOnly (View.ofArray key4)) (-1) (-1)
+    assertTrue "stek.ring_full_4_active" (TicketStek.stekKeyRingActiveCount ring = 4)
+    let r5 = TicketStek.installStekKey ring StekAes256Gcm (View.asReadOnly (View.ofArray name5)) (View.asReadOnly (View.ofArray key5)) (-1) (-1)
+    assertTrue "stek.evict_oldest_grace_slot0" ((match r5 with | Ok 0 -> true | _ -> false) && TicketStek.stekKeyRingActiveCount ring = 4)
+    let rEvicted = TicketStek.openStekTicketInto opts ring 10000 wire1Ro (View.ofArray outPsk) (View.ofArray outTrust) (View.ofArray outFp) (View.ofArray outDer)
+    assertTrue "stek.evicted_key1_not_found" (match rEvicted with | Error StekKeyNotFound -> true | _ -> false)
+
+    // 9. Explicit key retirement returns exact StekKeyRetired
+    let rRet2 = TicketStek.retireStekKeyByName ring (View.asReadOnly (View.ofArray name2))
+    assertTrue "stek.retire_key2_ok" (match rRet2 with | Ok () -> true | Error _ -> false)
+    let rRetOpen = TicketStek.openStekTicketInto opts ring 10000 wire2Ro (View.ofArray outPsk) (View.ofArray outTrust) (View.ofArray outFp) (View.ofArray outDer)
+    assertTrue "stek.retired_key2_exact_error" (match rRetOpen with | Error StekKeyRetired -> true | _ -> false)
+
+    // 9b. Reinstalling a previously retired name into a ring with an earlier empty/retired slot never leaves stale retired shadow
+    let rs = TicketStek.createStekKeyRing ()
+    let _ = TicketStek.installStekKey rs StekAes256Gcm (View.asReadOnly (View.ofArray name1)) (View.asReadOnly (View.ofArray key1)) (-1) (-1)
+    let _ = TicketStek.installStekKey rs StekAes256GcmSiv (View.asReadOnly (View.ofArray name2)) (View.asReadOnly (View.ofArray key2)) (-1) (-1)
+    let _ = TicketStek.retireStekKeyByName rs (View.asReadOnly (View.ofArray name1))
+    let _ = TicketStek.retireStekKeyByName rs (View.asReadOnly (View.ofArray name2))
+    let rRe2 = TicketStek.installStekKey rs StekAes256GcmSiv (View.asReadOnly (View.ofArray name2)) (View.asReadOnly (View.ofArray key2)) (-1) (-1)
+    let rRe2Open = TicketStek.openStekTicketInto opts rs 10000 wire2Ro (View.ofArray outPsk) (View.ofArray outTrust) (View.ofArray outFp) (View.ofArray outDer)
+    assertTrue "stek.reinstall_retired_name_no_shadow" ((match rRe2 with | Ok 1 -> true | _ -> false) && (match rRe2Open with | Ok m -> m.SuiteCode = 0x1303 | Error _ -> false))
+    TicketStek.retireStekKeyRing rs
+
+    // 10. Ring retirement permanently disables & zeroes all key/name buffers
+    TicketStek.retireStekKeyRing ring
+    let rRingClosed = TicketStek.openStekTicketInto opts ring 10000 wire2Ro (View.ofArray outPsk) (View.ofArray outTrust) (View.ofArray outFp) (View.ofArray outDer)
+    assertTrue "stek.ring_retired_and_all_zeroed" (
+        (match rRingClosed with | Error StekRingRetired -> true | _ -> false)
+        && TicketStek.stekKeyRingIsRetired ring
+        && TicketStek.stekKeyRingActiveCount ring = 0
+        && TicketStek.stekKeyRingAllZeroed ring
+    )
+    TicketStek.retireStekKeyRing workerB
+    assertTrue "stek.workerB_all_zeroed" (TicketStek.stekKeyRingAllZeroed workerB)
+
+    Console.writeln $"=== TicketStekTests Summary: {gPassed} passed, {gFailed} failed ==="
+    if gFailed = 0 then 0 else 1

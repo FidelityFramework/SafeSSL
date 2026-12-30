@@ -42,6 +42,7 @@ open SafrSSL.Tls13.Tls13
 open SafrSSL.Tls13.RecordLayer
 open SafrSSL.Tls13.KeySchedule
 open SafrSSL.Tls13.HandshakeCodec
+open SafrSSL.Tls13.TicketStek
 
 type TlsRole =
     | TlsClient
@@ -157,6 +158,7 @@ signature
     val retirePskTicket (t: PskResumptionTicket) : unit
     val retirePskTicketWith (wipe: int array -> unit) (t: PskResumptionTicket) : unit
     val setClientDiscardReceivedTickets (conn: TlsConnection) (discard: bool) : bool
+    val setServerStekKeyRing (conn: TlsConnection) (ringOpt: option<StekKeyRing>) : Result<unit, HandshakeError>
     val serverLastIssuedTicketSlot (conn: TlsConnection) : int
     val serverLastIssuedTicketGen (conn: TlsConnection) : int
     val serverRetireTicketSlotWith (wipe: int array -> unit) (store: ServerTicketStore) (slotIdx: int) (gen: int) : bool
@@ -613,6 +615,7 @@ module Handshake : gradeZero =
         CrSigs: BoundedBuf
         ServerHrrCookie: BoundedBuf
         TicketStoreOpt: option<ServerTicketStore>
+        mutable StekRingOpt: option<StekKeyRing>
         mutable OfferedTicketOpt: option<PskResumptionTicket>
         mutable HasReceivedTicket: bool
         mutable DiscardReceivedTickets: bool
@@ -1228,6 +1231,69 @@ module Handshake : gradeZero =
             PeerLeafDerLen = 0
             Consumed = true
         }
+
+    let stekRingNone : option<StekKeyRing> = None
+
+    let stekSuiteCode (suite: TlsCipherSuite) : int =
+        match suite with
+        | SuiteAes128GcmSha256 -> 0x1301
+        | SuiteAes256GcmSha384 -> 0x1302
+        | SuiteChaCha20Poly1305Sha256 -> 0x1303
+
+    let serverStekAdmissibleForClientAuth
+        (conn: TlsConnection)
+        (peerCertValidated: bool)
+        (hasClientTrustCtx: bool)
+        (hasPeerLeafFingerprint: bool)
+        (trustDigest48: int array) : bool =
+        let digestMatches =
+            if not (hasClientTrustCtx && conn.HasClientTrustCtx)
+               || trustDigest48.Length < MAX_HASH_LEN
+               || conn.ClientTrustCtxDigest.Length < MAX_HASH_LEN then
+                false
+            else
+                let tRo = View.slice 0 (MAX_HASH_LEN - 1) (View.asReadOnly (View.ofArray trustDigest48))
+                match conn.PeerAuthOpt with
+                | Some (AuthPlantsLandmark _) ->
+                    let liveDigest : int array = Array.zeroCreate MAX_HASH_LEN
+                    let eq =
+                        if computeLivePlantsLandmarkDigestInto conn liveDigest then
+                            let lRo = View.slice 0 (MAX_HASH_LEN - 1) (View.asReadOnly (View.ofArray liveDigest))
+                            Octets.constantTimeEqual tRo lRo
+                        else false
+                    Octets.zeroize (View.ofArray liveDigest)
+                    eq
+                | _ ->
+                    let cRo = View.slice 0 (MAX_HASH_LEN - 1) (View.asReadOnly (View.ofArray conn.ClientTrustCtxDigest))
+                    Octets.constantTimeEqual tRo cRo
+        match conn.ClientAuthPol with
+        | ClientAuthNone ->
+            not hasClientTrustCtx && not peerCertValidated
+        | ClientAuthOptional ->
+            digestMatches
+            && (not peerCertValidated || hasPeerLeafFingerprint)
+        | ClientAuthRequired ->
+            peerCertValidated
+            && hasPeerLeafFingerprint
+            && digestMatches
+
+    let setServerStekKeyRing (conn: TlsConnection) (ringOpt: option<StekKeyRing>) : Result<unit, HandshakeError> =
+        if stateIsRetired conn.State then
+            Error HsConnectionRetired
+        elif (match conn.Role with | TlsServer -> false | TlsClient -> true)
+             || not (stateIsStart conn.State) then
+            Error HsInvalidConfig
+        else
+            match ringOpt with
+            | Some ring ->
+                if TicketStek.stekKeyRingIsRetired ring then
+                    Error HsInvalidConfig
+                else
+                    conn.StekRingOpt <- ringOpt
+                    Ok ()
+            | None ->
+                conn.StekRingOpt <- stekRingNone
+                Ok ()
 
     let setClientDiscardReceivedTickets (conn: TlsConnection) (discard: bool) : bool =
         if stateIsRetired conn.State
@@ -2241,6 +2307,7 @@ module Handshake : gradeZero =
             CrSigs = ws.CrSigs
             ServerHrrCookie = ws.ServerHrrCookie
             TicketStoreOpt = ticketStoreOpt
+            StekRingOpt = stekRingNone
             OfferedTicketOpt = None
             HasReceivedTicket = false
             DiscardReceivedTickets = false
@@ -4167,6 +4234,173 @@ module Handshake : gradeZero =
                 Error (HsKeyScheduleErr ke)
             | Ok () -> Ok ks
 
+    let serverInitEarlyKeyScheduleFromStek
+        (conn: TlsConnection)
+        (ring: StekKeyRing)
+        (msgRo: ReadOnlyView<int>)
+        (pch: ParsedClientHello)
+        (isCh2: bool)
+        (hlen: int) : Result<KeyScheduleState, HandshakeError> =
+        if pch.PskIdentityOffset < 0
+           || pch.PskIdentityLength <= 0
+           || pch.PskIdentityOffset + pch.PskIdentityLength > View.length msgRo
+           || pch.PskBinderLength <> hlen
+           || pch.PskTruncatedChLength <= 0
+           || pch.PskTruncatedChLength > View.length msgRo
+           || hlen <= 0 then
+            initEmptyEarlyKs conn pch.SelectedSuite
+        else
+            let idRo = View.slice pch.PskIdentityOffset (pch.PskIdentityOffset + pch.PskIdentityLength - 1) msgRo
+            let pskBuf : int array = Array.zeroCreate 48
+            let trustBuf : int array = Array.zeroCreate 48
+            let fpBuf : int array = Array.zeroCreate 48
+            let derBuf : int array = Array.zeroCreate (TicketStek.stekMaxPeerLeafDerLen ())
+            let openRes =
+                TicketStek.openStekTicketInto
+                    conn.Opts
+                    ring
+                    conn.CurrentTimeMs
+                    idRo
+                    (View.ofArray pskBuf)
+                    (View.ofArray trustBuf)
+                    (View.ofArray fpBuf)
+                    (View.ofArray derBuf)
+            let finalRes : Result<KeyScheduleState, HandshakeError> =
+                match openRes with
+                | Error _ ->
+                    initEmptyEarlyKs conn pch.SelectedSuite
+                | Ok meta ->
+                    let expCode = stekSuiteCode pch.SelectedSuite
+                    if meta.SuiteCode <> expCode
+                       || meta.PskLen <> hlen
+                       || not (serverStekAdmissibleForClientAuth conn meta.PeerCertValidated meta.HasClientTrustCtx meta.HasPeerLeafFingerprint trustBuf) then
+                        initEmptyEarlyKs conn pch.SelectedSuite
+                    else
+                        match createKsWithWipe conn pch.SelectedSuite with
+                        | Error ke -> Error (HsKeyScheduleErr ke)
+                        | Ok ks ->
+                            if meta.PskLen <= 0 || meta.PskLen > pskBuf.Length then
+                                KeySchedule.retireKeySchedule ks
+                                Error HsUnexpectedMessage
+                            else
+                            let slotPskRo = View.slice 0 (meta.PskLen - 1) (View.asReadOnly (View.ofArray pskBuf))
+                            match KeySchedule.advanceToEarlySecret ks slotPskRo with
+                            | Error ke ->
+                                KeySchedule.retireKeySchedule ks
+                                Error (HsKeyScheduleErr ke)
+                            | Ok () ->
+                                let truncChRo = View.slice 0 (pch.PskTruncatedChLength - 1) msgRo
+                                let partialHashBuf : int array = Array.zeroCreate hlen
+                                let mutable pHashOk = false
+                                let mutable pHashErr : HandshakeError = hsErrDefault
+                                if isCh2 then
+                                    match conn.State with
+                                    | StServerWaitClientHello2 ts ->
+                                        match KeySchedule.transcriptUpdate ts truncChRo with
+                                        | Error ke -> pHashErr <- HsKeyScheduleErr ke
+                                        | Ok () ->
+                                            match KeySchedule.transcriptSnapshotInto ts (View.ofArray partialHashBuf) with
+                                            | Error ke -> pHashErr <- HsKeyScheduleErr ke
+                                            | Ok _ ->
+                                                if pch.PskTruncatedChLength < 0 || pch.PskTruncatedChLength >= View.length msgRo then
+                                                    pHashErr <- HsUnexpectedMessage
+                                                else
+                                                    let tailRo = View.slice pch.PskTruncatedChLength (View.length msgRo - 1) msgRo
+                                                    match KeySchedule.transcriptUpdate ts tailRo with
+                                                    | Error ke -> pHashErr <- HsKeyScheduleErr ke
+                                                    | Ok () -> pHashOk <- true
+                                    | _ ->
+                                        pHashErr <- HsUnexpectedMessage
+                                else
+                                    match KeySchedule.createTranscript conn.Opts pch.SelectedSuite with
+                                    | Error ke -> pHashErr <- HsKeyScheduleErr ke
+                                    | Ok pts ->
+                                        match KeySchedule.transcriptUpdate pts truncChRo with
+                                        | Error ke -> pHashErr <- HsKeyScheduleErr ke
+                                        | Ok () ->
+                                            match KeySchedule.transcriptSnapshotInto pts (View.ofArray partialHashBuf) with
+                                            | Error ke -> pHashErr <- HsKeyScheduleErr ke
+                                            | Ok _ -> pHashOk <- true
+                                        KeySchedule.retireTranscript pts
+                                if not pHashOk then
+                                    conn.WipeBuf partialHashBuf
+                                    KeySchedule.retireKeySchedule ks
+                                    Error pHashErr
+                                elif pch.PskBinderOffset < 0 || pch.PskBinderLength <= 0 || pch.PskBinderOffset + pch.PskBinderLength > View.length msgRo then
+                                    conn.WipeBuf partialHashBuf
+                                    KeySchedule.retireKeySchedule ks
+                                    Error HsPskBinderMismatch
+                                else
+                                    let peerBindRo = View.slice pch.PskBinderOffset (pch.PskBinderOffset + pch.PskBinderLength - 1) msgRo
+                                    match KeySchedule.verifyPskBinder ks (View.asReadOnly (View.ofArray partialHashBuf)) peerBindRo with
+                                    | Error _ ->
+                                        conn.WipeBuf partialHashBuf
+                                        KeySchedule.retireKeySchedule ks
+                                        Error HsPskBinderMismatch
+                                    | Ok () ->
+                                        conn.WipeBuf partialHashBuf
+                                        if meta.HasClientTrustCtx && conn.HasClientTrustCtx then
+                                            copyArrFixed48 trustBuf conn.ClientTrustCtxDigest
+                                        let restoreClientAuth =
+                                            meta.PeerCertValidated
+                                            && (match conn.ClientAuthPol with | ClientAuthNone -> false | _ -> true)
+                                        if restoreClientAuth then
+                                            conn.PeerCertValidated <- true
+                                            if meta.HasPeerLeafFingerprint then
+                                                copyArrFixed48 fpBuf conn.PeerLeafFingerprintBuf
+                                                conn.HasPeerLeafFingerprint <- true
+                                            if meta.PeerLeafDerLen > 0 && meta.PeerLeafDerLen <= conn.PeerLeafDer.Data.Length && meta.PeerLeafDerLen <= derBuf.Length then
+                                                copyArrRangeToView derBuf 0 (View.ofArray conn.PeerLeafDer.Data) 0 meta.PeerLeafDerLen
+                                                conn.PeerLeafDer.Len <- meta.PeerLeafDerLen
+                                        conn.PskResumed <- true
+                                        Ok ks
+            conn.WipeBuf pskBuf
+            conn.WipeBuf trustBuf
+            conn.WipeBuf fpBuf
+            conn.WipeBuf derBuf
+            finalRes
+
+    let precheckStekPsk
+        (conn: TlsConnection)
+        (ring: StekKeyRing)
+        (msgRo: ReadOnlyView<int>)
+        (pch: ParsedClientHello)
+        (hlen: int) : PskPrecheckStatus =
+        if pch.PskIdentityOffset < 0
+           || pch.PskIdentityLength <= 0
+           || pch.PskIdentityOffset + pch.PskIdentityLength > View.length msgRo
+           || pch.PskBinderLength <> hlen
+           || hlen <= 0 then
+            PskNoResume
+        else
+            let idRo = View.slice pch.PskIdentityOffset (pch.PskIdentityOffset + pch.PskIdentityLength - 1) msgRo
+            let pskBuf : int array = Array.zeroCreate 48
+            let trustBuf : int array = Array.zeroCreate 48
+            let fpBuf : int array = Array.zeroCreate 48
+            let derBuf : int array = Array.zeroCreate (TicketStek.stekMaxPeerLeafDerLen ())
+            let openRes =
+                TicketStek.openStekTicketInto
+                    conn.Opts
+                    ring
+                    conn.CurrentTimeMs
+                    idRo
+                    (View.ofArray pskBuf)
+                    (View.ofArray trustBuf)
+                    (View.ofArray fpBuf)
+                    (View.ofArray derBuf)
+            let verdict =
+                match openRes with
+                | Ok meta when meta.SuiteCode = stekSuiteCode pch.SelectedSuite
+                               && meta.PskLen = hlen
+                               && serverStekAdmissibleForClientAuth conn meta.PeerCertValidated meta.HasClientTrustCtx meta.HasPeerLeafFingerprint trustBuf ->
+                    PskWillResume
+                | _ -> PskNoResume
+            conn.WipeBuf pskBuf
+            conn.WipeBuf trustBuf
+            conn.WipeBuf fpBuf
+            conn.WipeBuf derBuf
+            verdict
+
     let serverInitEarlyKeySchedule
         (conn: TlsConnection)
         (msgRo: ReadOnlyView<int>)
@@ -4176,9 +4410,11 @@ module Handshake : gradeZero =
         if not pch.HasPreSharedKey then
             initEmptyEarlyKs conn pch.SelectedSuite
         else
-            match conn.TicketStoreOpt with
-            | None -> initEmptyEarlyKs conn pch.SelectedSuite
-            | Some store ->
+            match conn.StekRingOpt, conn.TicketStoreOpt with
+            | Some ring, _ ->
+                serverInitEarlyKeyScheduleFromStek conn ring msgRo pch isCh2 hlen
+            | None, None -> initEmptyEarlyKs conn pch.SelectedSuite
+            | None, Some store ->
                 match storeLookupTicket store msgRo pch.PskIdentityOffset pch.PskIdentityLength with
                 | Error TicketConsumedReplay ->
                     Error HsTicketReplayRejected
@@ -5365,9 +5601,11 @@ module Handshake : gradeZero =
                     let pskLookupStatus : PskPrecheckStatus =
                         if not pch.HasPreSharedKey then PskNoResume
                         else
-                            match conn.TicketStoreOpt with
-                            | None -> PskNoResume
-                            | Some store ->
+                            match conn.StekRingOpt, conn.TicketStoreOpt with
+                            | Some ring, _ ->
+                                precheckStekPsk conn ring msgRo pch hlen
+                            | None, None -> PskNoResume
+                            | None, Some store ->
                                 match storeLookupTicket store msgRo pch.PskIdentityOffset pch.PskIdentityLength with
                                 | Error TicketConsumedReplay -> PskReplayAborts
                                 | Error TicketNotFound -> PskNoResume
@@ -5910,6 +6148,85 @@ module Handshake : gradeZero =
             Octets.zeroize outRecord
             Error HsUnexpectedMessage
 
+    let serverIssueStekNewSessionTicketCore
+        (conn: TlsConnection)
+        (ring: StekKeyRing)
+        (ks: KeyScheduleState)
+        (wr: RecordLayerState)
+        (lifetimeSeconds: int)
+        (ageAdd: int)
+        (nonce: ReadOnlyView<int>)
+        (ticketId: ReadOnlyView<int>)
+        (outRecord: View<int>) : Result<int, HandshakeError> =
+        let tidLen = View.length ticketId
+        let nonceLen = View.length nonce
+        let hlen = KeySchedule.hashLengthForSuite conn.SelectedSuite
+        let stekNonceLen = TicketStek.stekNonceLen ()
+        let maxDerLen = TicketStek.stekMaxPeerLeafDerLen ()
+        let derLen = if conn.PeerCertValidated then conn.PeerLeafDer.Len else 0
+        if hlen <= 0 || hlen > conn.SecScratch.Length
+           || tidLen < stekNonceLen
+           || nonceLen < 0
+           || derLen < 0 || derLen > maxDerLen || derLen > conn.PeerLeafDer.Data.Length then
+            Octets.zeroize outRecord
+            Error HsInvalidConfig
+        else
+            let maxStekWire = TicketStek.stekMaxWireLen ()
+            let stekBuf : int array = Array.zeroCreate maxStekWire
+            let pskView = View.slice 0 (hlen - 1) (View.ofArray conn.SecScratch)
+            let res : Result<int, HandshakeError> =
+                match KeySchedule.deriveResumptionPskInto ks nonce pskView with
+                | Error ke -> Error (HsKeyScheduleErr ke)
+                | Ok _ ->
+                    let nonce12Ro = View.slice 0 (stekNonceLen - 1) ticketId
+                    let pskRo = View.slice 0 (hlen - 1) (View.asReadOnly (View.ofArray conn.SecScratch))
+                    let trustRo =
+                        if conn.ClientTrustCtxDigest.Length >= MAX_HASH_LEN then View.slice 0 (MAX_HASH_LEN - 1) (View.asReadOnly (View.ofArray conn.ClientTrustCtxDigest))
+                        else emptyOctets ()
+                    let fpRo =
+                        if conn.PeerLeafFingerprintBuf.Length >= MAX_HASH_LEN then View.slice 0 (MAX_HASH_LEN - 1) (View.asReadOnly (View.ofArray conn.PeerLeafFingerprintBuf))
+                        else emptyOctets ()
+                    let derRo =
+                        if derLen > 0 then View.slice 0 (derLen - 1) (View.asReadOnly (View.ofArray conn.PeerLeafDer.Data))
+                        else emptyOctets ()
+                    match TicketStek.sealStekTicketInto
+                              conn.Opts
+                              ring
+                              nonce12Ro
+                              (stekSuiteCode conn.SelectedSuite)
+                              conn.CurrentTimeMs
+                              lifetimeSeconds
+                              ageAdd
+                              pskRo
+                              conn.PeerCertValidated
+                              conn.HasClientTrustCtx
+                              trustRo
+                              (conn.PeerCertValidated && conn.HasPeerLeafFingerprint)
+                              fpRo
+                              derRo
+                              (View.ofArray stekBuf) with
+                    | Error _ -> Error HsInvalidConfig
+                    | Ok stekLen ->
+                        if stekLen <= 0 || stekLen > maxStekWire || 15 + nonceLen + stekLen > conn.WorkBuf.Length then
+                            Error HsOutputBufferTooSmall
+                        else
+                            let stekRo = View.slice 0 (stekLen - 1) (View.asReadOnly (View.ofArray stekBuf))
+                            match HandshakeCodec.encodeNewSessionTicketInto lifetimeSeconds ageAdd nonce stekRo (View.ofArray conn.WorkBuf) with
+                            | Error ce -> Error (HsCodecErr ce)
+                            | Ok nstLen ->
+                                if nstLen <= 0 || nstLen > conn.WorkBuf.Length then Error (HsCodecErr HsDecodeError)
+                                else
+                                    let nstRo = View.slice 0 (nstLen - 1) (View.asReadOnly (View.ofArray conn.WorkBuf))
+                                    emitEncryptedHandshakeToOut conn wr nstRo outRecord 0
+            conn.WipeBuf stekBuf
+            conn.WipeBuf conn.SecScratch
+            conn.WipeBuf conn.WorkBuf
+            match res with
+            | Ok n -> Ok n
+            | Error e ->
+                Octets.zeroize outRecord
+                failWithAlert conn e
+
     let serverIssueNewSessionTicketCore
         (conn: TlsConnection)
         (ks: KeyScheduleState)
@@ -5923,11 +6240,13 @@ module Handshake : gradeZero =
             Octets.zeroize outRecord
             Error HsInvalidConfig
         else
-            match conn.TicketStoreOpt with
-            | None ->
+            match conn.StekRingOpt, conn.TicketStoreOpt with
+            | Some ring, _ ->
+                serverIssueStekNewSessionTicketCore conn ring ks wr lifetimeSeconds ageAdd nonce ticketId outRecord
+            | None, None ->
                 Octets.zeroize outRecord
                 Error HsInvalidConfig
-            | Some store ->
+            | None, Some store ->
                 let tidLen = View.length ticketId
                 let nonceLen = View.length nonce
                 let hlen = KeySchedule.hashLengthForSuite conn.SelectedSuite

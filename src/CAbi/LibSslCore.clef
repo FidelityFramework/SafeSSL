@@ -20,6 +20,7 @@
 module SafrSSL.CAbi.LibSslCore
 
 open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Sha256
 open SafrSSL.Policy.Policy
 open SafrSSL.Asn1.Asn1
 open SafrSSL.Asn1.DerCodec
@@ -37,6 +38,7 @@ open SafrSSL.Tls13.Tls13
 open SafrSSL.Tls13.RecordLayer
 open SafrSSL.Tls13.KeySchedule
 open SafrSSL.Tls13.HandshakeCodec
+open SafrSSL.Tls13.TicketStek
 open SafrSSL.Tls13.Handshake
 open SafrSSL.CAbi.CAbi
 open SafrSSL.CAbi.SslBoundaryMem
@@ -197,6 +199,7 @@ module SslCore : gradeZero =
     let tlsConnNone : option<TlsConnection> = None
     let tlsWorkspaceNone : option<TlsConnWorkspace> = None
     let ticketStoreNone : option<ServerTicketStore> = None
+    let stekRingNone : option<StekKeyRing> = None
     let pskTicketNone : option<PskResumptionTicket> = None
     let certPemLabel : int array = [ 67; 69; 82; 84; 73; 70; 73; 67; 65; 84; 69 ]
     let beginCertLine : int array =
@@ -617,6 +620,8 @@ module SslCore : gradeZero =
         TicketLock: int array
         mutable HasTicketStore: bool
         mutable CachedTicketStoreOpt: option<ServerTicketStore>
+        mutable HasStekRing: bool
+        mutable CachedStekRingOpt: option<StekKeyRing>
         mutable SessionCacheMode: int
         ScratchRnd32: int array
     }
@@ -743,6 +748,8 @@ module SslCore : gradeZero =
             TicketLock = Array.zeroCreate 1
             HasTicketStore = false
             CachedTicketStoreOpt = ticketStoreNone
+            HasStekRing = false
+            CachedStekRingOpt = stekRingNone
             SessionCacheMode = SSL_SESS_CACHE_SERVER
             ScratchRnd32 = Array.zeroCreate 32
         }
@@ -1005,6 +1012,11 @@ module SslCore : gradeZero =
             | Some store -> Handshake.retireServerTicketStoreWith zeroizeIntBuf store
             | None -> ()
             c.HasTicketStore <- false
+        if c.HasStekRing then
+            match c.CachedStekRingOpt with
+            | Some ring -> TicketStek.retireStekKeyRingWith zeroizeIntBuf ring
+            | None -> ()
+            c.HasStekRing <- false
         c.RefCount <- 0
         c.InUse <- false
 
@@ -1012,6 +1024,17 @@ module SslCore : gradeZero =
         let ci = s.TicketStoreCtxIdx
         if ci >= 0 && ci < MAX_SSL_CTX_SLOTS && ci < ctxSlots.Length then ctxSlots.[ci].CachedTicketStoreOpt
         else ticketStoreNone
+
+    let getConnStekRingOpt (s: SslConnState) : option<StekKeyRing> =
+        let ci = s.TicketStoreCtxIdx
+        let mutable out : option<StekKeyRing> = stekRingNone
+        if ci >= 0 && ci < MAX_SSL_CTX_SLOTS then
+            let mutable i = 0
+            while i >= 0 && i < MAX_SSL_CTX_SLOTS && i < ctxSlots.Length do
+                if i = ci && ctxSlots.[i].HasStekRing then
+                    out <- ctxSlots.[i].CachedStekRingOpt
+                i <- i + 1
+        out
 
     let acquireConnTicketLock (s: SslConnState) : bool =
         let ci = s.TicketStoreCtxIdx
@@ -1625,8 +1648,13 @@ module SslCore : gradeZero =
                                     | Error r -> Error r
                                     | Ok clientPeerAuthOpt ->
                                         let sigAlgs = if s.SigAlgsSet then s.SigAlgs else defaultSigAlgsForOpts s.Opts
+                                        let allowTickets = not s.IsQuic && (s.OptionsMask &&& SSL_OP_NO_TICKET) = 0
+                                        let srvStekRingOpt = if allowTickets then getConnStekRingOpt s else stekRingNone
                                         let srvTicketStoreOpt =
-                                            if not s.IsQuic && (s.OptionsMask &&& SSL_OP_NO_TICKET) = 0 then getConnTicketStoreOpt s
+                                            if allowTickets then
+                                                match srvStekRingOpt with
+                                                | Some _ -> ticketStoreNone
+                                                | None -> getConnTicketStoreOpt s
                                             else ticketStoreNone
                                         let ws =
                                             match s.TlsWorkspaceOpt with
@@ -1657,10 +1685,17 @@ module SslCore : gradeZero =
                                                 Handshake.retireConnection conn
                                                 Error ERR_R_INTERNAL_ERROR
                                             else
+                                            let srvStekOk : Result<unit, HandshakeError> =
+                                                match srvStekRingOpt with
+                                                | Some _ -> Handshake.setServerStekKeyRing conn srvStekRingOpt
+                                                | None -> Ok ()
                                             let srvAlpnOk : Result<unit, HandshakeError> =
-                                                if s.AlpnWire.Length > 0 then
-                                                    Handshake.setAlpnProtocolList conn (View.asReadOnly (View.ofArray s.AlpnWire))
-                                                else Ok ()
+                                                match srvStekOk with
+                                                | Ok () ->
+                                                    if s.AlpnWire.Length > 0 then
+                                                        Handshake.setAlpnProtocolList conn (View.asReadOnly (View.ofArray s.AlpnWire))
+                                                    else Ok ()
+                                                | Error he -> Error he
                                             let srvCfgOk : Result<unit, HandshakeError> =
                                                 match srvAlpnOk with
                                                 | Ok () ->
@@ -2057,6 +2092,30 @@ module SslCore : gradeZero =
 
     let impl_SSL_CTX_free (ctx: int) : unit = releaseCtxRef ctx
 
+    let ensureCtxStekRing (c: SslCtxState) : StekKeyRing =
+        match c.CachedStekRingOpt with
+        | Some r ->
+            if not c.HasStekRing || TicketStek.stekKeyRingIsRetired r then
+                TicketStek.resetStekKeyRingWith zeroizeIntBuf r
+            r
+        | None ->
+            let nr = TicketStek.createStekKeyRing ()
+            TicketStek.setStekKeyRingVolatileWipe nr zeroizeIntBuf
+            c.CachedStekRingOpt <- Some nr
+            nr
+
+    let readI64BeFromArr (src: int array) (off: int) : int =
+        if off >= 0 && off + 8 <= src.Length then
+            ((src.[off] &&& 255) <<< 56)
+            ||| ((src.[off + 1] &&& 255) <<< 48)
+            ||| ((src.[off + 2] &&& 255) <<< 40)
+            ||| ((src.[off + 3] &&& 255) <<< 32)
+            ||| ((src.[off + 4] &&& 255) <<< 24)
+            ||| ((src.[off + 5] &&& 255) <<< 16)
+            ||| ((src.[off + 6] &&& 255) <<< 8)
+            ||| (src.[off + 7] &&& 255)
+        else -1
+
     let impl_SSL_CTX_ctrl (ctx: int) (cmd: int) (larg: int) (pargBytes: int array) (pargPresent: bool) : int =
         match acquireCtxLocked ctx with
         | Error r -> sslPushError r; 0
@@ -2098,6 +2157,130 @@ module SslCore : gradeZero =
                             c.SigAlgsSet <- true
                             1
                         | Error r -> sslPushError r; 0
+                elif cmd = SSL_CTRL_GET_TLSEXT_TICKET_KEYS then
+                    sslPushError ERR_R_UNSUPPORTED; 0
+                elif cmd = SSL_CTRL_SET_TLSEXT_TICKET_KEYS then
+                    if not pargPresent && larg = 0 then 80
+                    elif larg = 48 then
+                        zeroizeIntBuf pargBytes
+                        sslPushError ERR_R_UNSUPPORTED; 0
+                    elif not pargPresent || larg <> 80 || pargBytes.Length <> 80 then
+                        zeroizeIntBuf pargBytes
+                        sslPushError ERR_R_PASSED_INVALID_ARGUMENT; 0
+                    else
+                        let name16 : int array = Array.zeroCreate 16
+                        let keyMat64 : int array = Array.zeroCreate 64
+                        let derived32 : int array = Array.zeroCreate 32
+                        let mutable i = 0
+                        while i >= 0 && i < 16 && i < pargBytes.Length do
+                            name16.[i] <- pargBytes.[i] &&& 255
+                            i <- i + 1
+                        let mutable nonzero = 0
+                        let mutable j = 0
+                        while j >= 0 && j < 64 && 16 + j < pargBytes.Length do
+                            let b = pargBytes.[16 + j] &&& 255
+                            keyMat64.[j] <- b
+                            nonzero <- nonzero ||| b
+                            j <- j + 1
+                        let rc =
+                            if nonzero = 0 then
+                                sslPushError ERR_R_PASSED_INVALID_ARGUMENT; 0
+                            else
+                                match Sha256.hashInto keyMat64 derived32 with
+                                | Error _ -> sslPushError ERR_R_INTERNAL_ERROR; 0
+                                | Ok () ->
+                                    sslSpinAcquire c.TicketLock
+                                    let ring = ensureCtxStekRing c
+                                    let ir =
+                                        TicketStek.installStekKey
+                                            ring
+                                            StekAes256Gcm
+                                            (View.slice 0 15 (View.asReadOnly (View.ofArray name16)))
+                                            (View.slice 0 31 (View.asReadOnly (View.ofArray derived32)))
+                                            (-1)
+                                            (-1)
+                                    sslSpinRelease c.TicketLock
+                                    match ir with
+                                    | Ok _ ->
+                                        c.HasStekRing <- true
+                                        1
+                                    | Error _ -> sslPushError ERR_R_OPERATION_FAIL; 0
+                        zeroizeIntBuf name16
+                        zeroizeIntBuf keyMat64
+                        zeroizeIntBuf derived32
+                        zeroizeIntBuf pargBytes
+                        rc
+                elif cmd = SAFRSSL_CTRL_STEK_INSTALL_KEY then
+                    if not pargPresent || pargBytes.Length <> 48
+                       || (larg <> SAFRSSL_STEK_AEAD_AES256_GCM && larg <> SAFRSSL_STEK_AEAD_AES256_GCM_SIV) then
+                        zeroizeIntBuf pargBytes
+                        sslPushError ERR_R_PASSED_INVALID_ARGUMENT; 0
+                    else
+                        let mode = if larg = SAFRSSL_STEK_AEAD_AES256_GCM_SIV then StekAes256GcmSiv else StekAes256Gcm
+                        let name16Ro = View.slice 0 15 (View.asReadOnly (View.ofArray pargBytes))
+                        let key32Ro = View.slice 16 47 (View.asReadOnly (View.ofArray pargBytes))
+                        sslSpinAcquire c.TicketLock
+                        let ring = ensureCtxStekRing c
+                        let ir = TicketStek.installStekKey ring mode name16Ro key32Ro (-1) (-1)
+                        sslSpinRelease c.TicketLock
+                        zeroizeIntBuf pargBytes
+                        match ir with
+                        | Ok _ ->
+                            c.HasStekRing <- true
+                            1
+                        | Error _ -> sslPushError ERR_R_OPERATION_FAIL; 0
+                elif cmd = SAFRSSL_CTRL_STEK_RETIRE_KEY then
+                    if not pargPresent || pargBytes.Length <> 16 || larg <> 16 then
+                        zeroizeIntBuf pargBytes
+                        sslPushError ERR_R_PASSED_INVALID_ARGUMENT; 0
+                    else
+                        let name16Ro = View.slice 0 15 (View.asReadOnly (View.ofArray pargBytes))
+                        sslSpinAcquire c.TicketLock
+                        let rr =
+                            match c.CachedStekRingOpt with
+                            | Some ring -> TicketStek.retireStekKeyByName ring name16Ro
+                            | None -> Error StekKeyNotFound
+                        sslSpinRelease c.TicketLock
+                        zeroizeIntBuf pargBytes
+                        match rr with
+                        | Ok () -> 1
+                        | Error _ -> sslPushError ERR_R_OPERATION_FAIL; 0
+                elif cmd = SAFRSSL_CTRL_STEK_SET_KEY_WINDOW then
+                    if not pargPresent || pargBytes.Length <> 32 || larg <> 32 then
+                        zeroizeIntBuf pargBytes
+                        sslPushError ERR_R_PASSED_INVALID_ARGUMENT; 0
+                    else
+                        let name16Ro = View.slice 0 15 (View.asReadOnly (View.ofArray pargBytes))
+                        let nb = readI64BeFromArr pargBytes 16
+                        let na = readI64BeFromArr pargBytes 24
+                        sslSpinAcquire c.TicketLock
+                        let wr =
+                            match c.CachedStekRingOpt with
+                            | Some ring -> TicketStek.setStekKeyWindow ring name16Ro nb na
+                            | None -> Error StekKeyNotFound
+                        sslSpinRelease c.TicketLock
+                        zeroizeIntBuf pargBytes
+                        match wr with
+                        | Ok () -> 1
+                        | Error _ -> sslPushError ERR_R_OPERATION_FAIL; 0
+                elif cmd = SAFRSSL_CTRL_STEK_RETIRE_ALL then
+                    sslSpinAcquire c.TicketLock
+                    match c.CachedStekRingOpt with
+                    | Some ring -> TicketStek.retireStekKeyRingWith zeroizeIntBuf ring
+                    | None -> ()
+                    c.HasStekRing <- false
+                    sslSpinRelease c.TicketLock
+                    1
+                elif cmd = SAFRSSL_CTRL_STEK_KEY_COUNT then
+                    sslSpinAcquire c.TicketLock
+                    let cnt =
+                        if c.HasStekRing then
+                            match c.CachedStekRingOpt with
+                            | Some ring -> TicketStek.stekKeyRingActiveCount ring
+                            | None -> 0
+                        else 0
+                    sslSpinRelease c.TicketLock
+                    cnt
                 else
                     sslPushError ERR_R_UNSUPPORTED; 0
             sslSpinRelease c.Lock
@@ -2513,7 +2696,7 @@ module SslCore : gradeZero =
                             s.HasPrivKey <- c.HasPrivKey
                             s.PrivKeyRaw <- copyIntArray c.PrivKeyRaw
                             s.IsQuic <- c.IsQuic
-                            s.TicketStoreCtxIdx <- if c.HasTicketStore then c.SlotIdx else -1
+                            s.TicketStoreCtxIdx <- if c.HasTicketStore || c.HasStekRing then c.SlotIdx else -1
                             s.SessionCacheMode <- c.SessionCacheMode
                             s.PendingResumeTicketOpt <- pskTicketNone
                             s.PendingNstSlot <- -1
