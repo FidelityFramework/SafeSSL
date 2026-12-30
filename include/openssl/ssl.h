@@ -224,6 +224,29 @@ int SSL_session_reused(const SSL *s);
 #define SAFRSSL_CTRL_STEK_KEY_COUNT 0x53410004
 #define SAFRSSL_CTRL_STEK_SET_KEY_WINDOW 0x53410005
 
+/* OpenSSL 3.5+ & SafrSSL SNI hot-reload, OCSP stapling, CRL & revocation cache controls (SafrSSL#63) */
+#define TLSEXT_STATUSTYPE_ocsp                      1
+#define SSL_CTRL_SET_TLSEXT_STATUS_REQ_TYPE         65
+#define SSL_CTRL_GET_TLSEXT_STATUS_REQ_OCSP_RESP    70
+#define SSL_CTRL_SET_TLSEXT_STATUS_REQ_OCSP_RESP    71
+#define SSL_set_tlsext_status_type(ssl, type) \
+    SSL_ctrl((ssl), SSL_CTRL_SET_TLSEXT_STATUS_REQ_TYPE, (long)(type), NULL)
+#define SSL_CTX_set_tlsext_status_type(ctx, type) \
+    SSL_CTX_ctrl((ctx), SSL_CTRL_SET_TLSEXT_STATUS_REQ_TYPE, (long)(type), NULL)
+#define SSL_CTX_set_tlsext_status_ocsp_resp(ctx, resp, len) \
+    SSL_CTX_ctrl((ctx), SSL_CTRL_SET_TLSEXT_STATUS_REQ_OCSP_RESP, (long)(len), (void *)(resp))
+#define SSL_set_tlsext_status_ocsp_resp(ssl, resp, len) \
+    SSL_ctrl((ssl), SSL_CTRL_SET_TLSEXT_STATUS_REQ_OCSP_RESP, (long)(len), (void *)(resp))
+#define SAFRSSL_CTRL_SNI_BIND_CTX                   0x53410011
+#define SAFRSSL_CTRL_SNI_UNBIND                     0x53410012
+#define SAFRSSL_CTRL_SNI_GET_GENERATION             0x53410013
+#define SAFRSSL_CTRL_SNI_SET_STRICT                 0x53410014
+#define SAFRSSL_CTRL_OCSP_REQUIRE                   0x53410015
+#define SAFRSSL_CTRL_OCSP_SET_CACHE_ON              0x53410016
+#define SAFRSSL_CTRL_OCSP_CACHE_STATS               0x53410017
+#define SAFRSSL_CTRL_ADD_CRL_DER                    0x53410018
+#define SAFRSSL_CTRL_OCSP_PEER_STAPLE_LEN           0x53410019
+
 /* SafrSSL explicit policy & Tier Amber extensions on SSL_CTX / SSL */
 int SAFRSSL_SSL_CTX_set_security_profile(SSL_CTX *ctx, int profile);
 int SAFRSSL_SSL_CTX_set_amber_opt_in(SSL_CTX *ctx, unsigned int mask);

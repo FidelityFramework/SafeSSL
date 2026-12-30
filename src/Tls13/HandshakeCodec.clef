@@ -114,6 +114,7 @@ type ParsedClientHello = {
     HasQuicTransportParams: bool
     QuicTransportParamsOffset: int
     QuicTransportParamsLength: int
+    HasStatusRequest: bool
 }
 
 type ParsedServerHello = {
@@ -161,6 +162,9 @@ type ParsedCertificateMessage = {
     EntryCount: int
     EntryOffsets: int array
     EntryLengths: int array
+    HasLeafOcspResp: bool
+    LeafOcspRespOffset: int
+    LeafOcspRespLength: int
 }
 
 type ParsedCertificateVerify = {
@@ -200,6 +204,7 @@ type ClientHelloBuildParams = {
     SniHost: ReadOnlyView<int>
     AlpnProtocol: ReadOnlyView<int>
     IncludePskDheKe: bool
+    RequestOcspStaple: bool
     Cookie: ReadOnlyView<int>
     QuicTransportParams: ReadOnlyView<int>
     PskIdentity: ReadOnlyView<int>
@@ -373,7 +378,14 @@ signature
         (context: ReadOnlyView<int>)
         (certEntries: ReadOnlyView<int> array)
         (outMsg: View<int>) : Result<int, HandshakeCodecError>
+    val encodeCertificateWithOcspInto
+        (allowEmptyList: bool)
+        (context: ReadOnlyView<int>)
+        (certEntries: ReadOnlyView<int> array)
+        (leafOcspResp: ReadOnlyView<int>)
+        (outMsg: View<int>) : Result<int, HandshakeCodecError>
     val parseCertificate (allowEmptyList: bool) (msg: ReadOnlyView<int>) : Result<ParsedCertificateMessage, HandshakeCodecError>
+    val peekClientHelloSniInto (msg: ReadOnlyView<int>) (outSni: View<int>) : Result<int, HandshakeCodecError>
 
     val encodeCertificateVerifyInto
         (opts: PolicyOptions)
@@ -426,6 +438,7 @@ module HandshakeCodec : gradeZero =
 
     // ExtensionType wire codes
     let literal EXT_SERVER_NAME = 0x0000
+    let literal EXT_STATUS_REQUEST = 0x0005
     let literal EXT_SUPPORTED_GROUPS = 0x000A
     let literal EXT_SIGNATURE_ALGORITHMS = 0x000D
     let literal EXT_ALPN = 0x0010
@@ -442,6 +455,7 @@ module HandshakeCodec : gradeZero =
     let literal MAX_TICKET_LIFETIME = 604800
     let literal MAX_CERT_ENTRIES = 16
     let literal MAX_EXTENSIONS = 32
+    let literal MAX_OCSP_STAPLE_WIRE = 65527
     let literal MAX_MLKEM_DK_LEN = 3168
 
     // Retired / non-admitted NamedGroup wire codes
@@ -1679,11 +1693,12 @@ module HandshakeCodec : gradeZero =
                             elif alpnLen > 0 then 4 + 2 + 1 + alpnLen
                             else 0
                         let extCookieSize = if cookieLen > 0 then 4 + 2 + cookieLen else 0
+                        let extStatusReqSize = if p.RequestOcspStaple then 9 else 0
                         let extQuicTpSize = if quicTpLen > 0 then 4 + quicTpLen else 0
                         let extPskModeSize = if p.IncludePskDheKe || pskIdLen > 0 then 4 + 2 else 0
                         let extPskPayload = if pskIdLen > 0 then 2 + (2 + pskIdLen + 4) + 2 + (1 + pskBindLen) else 0
                         let extPskSize = if pskIdLen > 0 then 4 + extPskPayload else 0
-                        let extTotalLen = extSvSize + extGrpSize + extSigSize + extKsSize + extSniSize + extAlpnSize + extCookieSize + extQuicTpSize + extPskModeSize + extPskSize
+                        let extTotalLen = extSvSize + extGrpSize + extSigSize + extKsSize + extSniSize + extAlpnSize + extCookieSize + extStatusReqSize + extQuicTpSize + extPskModeSize + extPskSize
                         let bodyLen = 2 + 32 + 1 + sidLen + 2 + (csCount * 2) + 2 + 2 + extTotalLen
                         let totalLen = 4 + bodyLen
                         if extPskPayload > 65535 || extTotalLen > 65535 || bodyLen > 16777215 then
@@ -1775,6 +1790,15 @@ module HandshakeCodec : gradeZero =
                                     |> Asn1.wireWriterThenU16BE outMsg (2 + cookieLen)
                                     |> Asn1.wireWriterThenU16BE outMsg cookieLen
                                     |> Asn1.wireWriterThenView outMsg p.Cookie
+                            // optional RFC 6066 status_request (ocsp)
+                            if p.RequestOcspStaple then
+                                rw <-
+                                    rw
+                                    |> Asn1.wireWriterThenU16BE outMsg EXT_STATUS_REQUEST
+                                    |> Asn1.wireWriterThenU16BE outMsg 5
+                                    |> Asn1.wireWriterThenU8 outMsg 1
+                                    |> Asn1.wireWriterThenU16BE outMsg 0
+                                    |> Asn1.wireWriterThenU16BE outMsg 0
                             // optional RFC 9001 §8.2 quic_transport_parameters (0x0039)
                             if quicTpLen > 0 then
                                 rw <-
@@ -2250,6 +2274,7 @@ module HandshakeCodec : gradeZero =
                                     let mutable hasQuicTp = false
                                     let mutable quicTpOff = 0
                                     let mutable quicTpLen = 0
+                                    let mutable hasStatusRequest = false
                                     let mutable hasPskModesExt = false
                                     let mutable hasPskDheKe = false
                                     let mutable pskOff = -1
@@ -2298,6 +2323,37 @@ module HandshakeCodec : gradeZero =
                                                 elif et = EXT_ALPN then
                                                     alpnOff <- dataOff
                                                     alpnLen <- el
+                                                elif et = EXT_STATUS_REQUEST then
+                                                    if el < 5 || dataOff < 0 || dataOff + el > View.length msg then
+                                                        err <- Some HsDecodeError
+                                                    elif (msg.[dataOff] &&& 255) <> 1 then
+                                                        err <- Some HsIllegalParameter
+                                                    else
+                                                        let respIdListLen = readU16BE msg (dataOff + 1)
+                                                        let respStart = dataOff + 3
+                                                        let respEnd = respStart + respIdListLen
+                                                        if respEnd + 2 > dataOff + el then
+                                                            err <- Some HsDecodeError
+                                                        else
+                                                            // RFC 6066 §8: validate each ResponderID entry (u16 len > 0, exact span)
+                                                            let mutable rp = respStart
+                                                            while rp < respEnd && (match err with | None -> true | Some _ -> false) do
+                                                                if rp + 2 > respEnd then
+                                                                    err <- Some HsDecodeError
+                                                                else
+                                                                    let idLen = readU16BE msg rp
+                                                                    if idLen <= 0 || rp + 2 + idLen > respEnd then
+                                                                        err <- Some HsDecodeError
+                                                                    else
+                                                                        rp <- rp + 2 + idLen
+                                                            match err with
+                                                            | Some _ -> ()
+                                                            | None ->
+                                                                let reqExtLen = readU16BE msg respEnd
+                                                                if rp <> respEnd || respEnd + 2 + reqExtLen <> dataOff + el then
+                                                                    err <- Some HsDecodeError
+                                                                else
+                                                                    hasStatusRequest <- true
                                                 elif et = EXT_COOKIE then
                                                     if el < 3 then err <- Some HsDecodeError
                                                     else
@@ -2408,6 +2464,7 @@ module HandshakeCodec : gradeZero =
                                                             HasQuicTransportParams = hasQuicTp
                                                             QuicTransportParamsOffset = quicTpOff
                                                             QuicTransportParamsLength = quicTpLen
+                                                            HasStatusRequest = hasStatusRequest
                                                         }
 
     let parseClientHello (opts: PolicyOptions) (msg: ReadOnlyView<int>) : Result<ParsedClientHello, HandshakeCodecError> =
@@ -3046,14 +3103,19 @@ module HandshakeCodec : gradeZero =
     // §4.6.1 NewSessionTicket, §4.6.3 KeyUpdate
     // =========================================================================
 
-    let encodeCertificateInto
+    let encodeCertificateWithOcspInto
         (allowEmptyList: bool)
         (context: ReadOnlyView<int>)
         (certEntries: ReadOnlyView<int> array)
+        (leafOcspResp: ReadOnlyView<int>)
         (outMsg: View<int>) : Result<int, HandshakeCodecError> =
         let ctxLen = View.length context
         let n = certEntries.Length
+        let ocspLen = View.length leafOcspResp
         if ctxLen > 255 || (not allowEmptyList && n <= 0) || n > MAX_CERT_ENTRIES then
+            Octets.zeroize outMsg
+            Error HsIllegalParameter
+        elif ocspLen > 0 && (n <= 0 || ocspLen > MAX_OCSP_STAPLE_WIRE || not (Octets.allOctetsValid leafOcspResp)) then
             Octets.zeroize outMsg
             Error HsIllegalParameter
         elif not (Octets.allOctetsValid context) then
@@ -3068,7 +3130,8 @@ module HandshakeCodec : gradeZero =
                 if cl <= 0 || cl > 65535 || not (Octets.allOctetsValid certEntries.[i]) then
                     valid <- false
                 else
-                    listBytes <- listBytes + 3 + cl + 2
+                    let entryExtBytes = if i = 0 && ocspLen > 0 then 8 + ocspLen else 0
+                    listBytes <- listBytes + 3 + cl + 2 + entryExtBytes
                 i <- i + 1
             if not valid then
                 Octets.zeroize outMsg
@@ -3095,13 +3158,30 @@ module HandshakeCodec : gradeZero =
                             rw
                             |> Asn1.wireWriterThenU24BE outMsg cl
                             |> Asn1.wireWriterThenView outMsg entry
-                            |> Asn1.wireWriterThenU16BE outMsg 0
+                        if i = 0 && ocspLen > 0 then
+                            rw <-
+                                rw
+                                |> Asn1.wireWriterThenU16BE outMsg (8 + ocspLen)
+                                |> Asn1.wireWriterThenU16BE outMsg EXT_STATUS_REQUEST
+                                |> Asn1.wireWriterThenU16BE outMsg (4 + ocspLen)
+                                |> Asn1.wireWriterThenU8 outMsg 1
+                                |> Asn1.wireWriterThenU24BE outMsg ocspLen
+                                |> Asn1.wireWriterThenView outMsg leafOcspResp
+                        else
+                            rw <- Asn1.wireWriterThenU16BE outMsg 0 rw
                         i <- i + 1
                     match rw with
                     | Ok ww -> Ok (Asn1.wireWriterPos ww)
                     | Error _ ->
                         Octets.zeroize outMsg
                         Error HsBufferTooSmall
+
+    let encodeCertificateInto
+        (allowEmptyList: bool)
+        (context: ReadOnlyView<int>)
+        (certEntries: ReadOnlyView<int> array)
+        (outMsg: View<int>) : Result<int, HandshakeCodecError> =
+        encodeCertificateWithOcspInto allowEmptyList context certEntries (emptyOctets ()) outMsg
 
     let parseCertificate (allowEmptyList: bool) (msg: ReadOnlyView<int>) : Result<ParsedCertificateMessage, HandshakeCodecError> =
         match parseHandshakeHeader msg with
@@ -3125,6 +3205,9 @@ module HandshakeCodec : gradeZero =
                         let offs : int array = Array.zeroCreate MAX_CERT_ENTRIES
                         let lens : int array = Array.zeroCreate MAX_CERT_ENTRIES
                         let mutable count = 0
+                        let mutable hasLeafOcsp = false
+                        let mutable leafOcspOff = 0
+                        let mutable leafOcspLen = 0
                         let mutable p = listLenOff + 3
                         let mutable err : option<HandshakeCodecError> = hsCodecErrNone
                         while p < endMsg && (match err with | None -> true | Some _ -> false) do
@@ -3164,9 +3247,28 @@ module HandshakeCodec : gradeZero =
                                                     // RFC 8446 §4.4.2: reject unknown/unsolicited extension on Certificate entry (alert 110)
                                                     err <- Some HsUnsupportedExtension
                                                 else
-                                                    seenEntryExts.[seenEntryCount] <- et
-                                                    seenEntryCount <- seenEntryCount + 1
-                                                    ep <- ep + 4 + el
+                                                    if et = EXT_STATUS_REQUEST then
+                                                        if el < 5 || ep < 0 || ep + 4 + el > View.length msg || ep + 4 >= View.length msg then
+                                                            err <- Some HsDecodeError
+                                                        elif (msg.[ep + 4] &&& 255) <> 1 then
+                                                            err <- Some HsDecodeError
+                                                        else
+                                                            let ocspLen = readU24BE msg (ep + 5)
+                                                            if ocspLen <= 0 || 4 + ocspLen <> el then
+                                                                err <- Some HsDecodeError
+                                                            elif count = 0 then
+                                                                hasLeafOcsp <- true
+                                                                leafOcspOff <- ep + 8
+                                                                leafOcspLen <- ocspLen
+                                                    match err with
+                                                    | Some _ -> ()
+                                                    | None ->
+                                                        if seenEntryCount >= 0 && seenEntryCount < seenEntryExts.Length then
+                                                            seenEntryExts.[seenEntryCount] <- et
+                                                            seenEntryCount <- seenEntryCount + 1
+                                                            ep <- ep + 4 + el
+                                                        else
+                                                            err <- Some HsIllegalParameter
                                         match err with
                                         | Some _ -> ()
                                         | None ->
@@ -3188,6 +3290,9 @@ module HandshakeCodec : gradeZero =
                                     EntryCount = count
                                     EntryOffsets = offs
                                     EntryLengths = lens
+                                    HasLeafOcspResp = hasLeafOcsp
+                                    LeafOcspRespOffset = leafOcspOff
+                                    LeafOcspRespLength = leafOcspLen
                                 }
 
     let encodeCertificateVerifyInto
@@ -3487,3 +3592,70 @@ module HandshakeCodec : gradeZero =
                                 if modeByte = 0 then Ok KeyUpdateNotRequested
                                 elif modeByte = 1 then Ok KeyUpdateRequested
                                 else Error HsIllegalParameter
+
+    // Zero-alloc RFC 8446 §4.1.2 / RFC 6066 ClientHello SNI pre-parser for multi-tenant vhost selection.
+    // Returns Ok sniLen (0 when absent), lowercasing ASCII A..Z into outSni; fails closed on malformed framing.
+    let peekClientHelloSniInto (msg: ReadOnlyView<int>) (outSni: View<int>) : Result<int, HandshakeCodecError> =
+        match parseHandshakeHeader msg with
+        | Error e -> Error e
+        | Ok hdr ->
+            if hdr.MsgType <> HsMsgClientHello then Error HsUnexpectedMessageType
+            elif hdr.BodyLength < 39 || 4 + hdr.BodyLength > View.length msg then Error HsDecodeError
+            else
+                let endMsg = 4 + hdr.BodyLength
+                let sidLenOff = 4 + 2 + 32
+                let sidLen = msg.[sidLenOff] &&& 255
+                let csLenOff = sidLenOff + 1 + sidLen
+                if sidLen > 32 || csLenOff + 2 > endMsg then Error HsDecodeError
+                else
+                    let csLen = readU16BE msg csLenOff
+                    let compOff = csLenOff + 2 + csLen
+                    if csLen < 2 || (csLen &&& 1) <> 0 || compOff < 0 || compOff + 1 > endMsg || compOff >= View.length msg then Error HsDecodeError
+                    else
+                        let compLen = msg.[compOff] &&& 255
+                        let extLenOff = compOff + 1 + compLen
+                        if compLen < 1 || extLenOff + 2 > endMsg then Error HsDecodeError
+                        else
+                            let extLen = readU16BE msg extLenOff
+                            let extStart = extLenOff + 2
+                            let extEnd = extStart + extLen
+                            if extEnd <> endMsg then Error HsDecodeError
+                            else
+                                let mutable p = extStart
+                                let mutable sniOff = -1
+                                let mutable sniLen = 0
+                                let mutable err : option<HandshakeCodecError> = hsCodecErrNone
+                                let seenExts : int array = Array.zeroCreate MAX_EXTENSIONS
+                                let mutable seenCount = 0
+                                while p < extEnd && (match err with | None -> true | Some _ -> false) do
+                                    if p + 4 > extEnd then err <- Some HsDecodeError
+                                    else
+                                        let et = readU16BE msg p
+                                        let el = readU16BE msg (p + 2)
+                                        let dataOff = p + 4
+                                        if dataOff + el > extEnd then err <- Some HsDecodeError
+                                        elif seenContains seenExts seenCount et then err <- Some HsDuplicateExtension
+                                        elif seenCount >= MAX_EXTENSIONS then err <- Some HsIllegalParameter
+                                        else
+                                            seenExts.[seenCount] <- et
+                                            seenCount <- seenCount + 1
+                                            if et = EXT_SERVER_NAME then
+                                                sniOff <- dataOff
+                                                sniLen <- el
+                                            p <- dataOff + el
+                                match err with
+                                | Some e -> Error e
+                                | None ->
+                                    if sniOff < 0 then Ok 0
+                                    else
+                                        match parseSniExt msg sniOff sniLen with
+                                        | Error e -> Error e
+                                        | Ok (nameOff, nameLen) ->
+                                            if nameLen < 0 || nameLen > View.length outSni || nameOff < 0 || nameOff + nameLen > View.length msg then Error HsBufferTooSmall
+                                            else
+                                                let mutable i = 0
+                                                while i >= 0 && i < nameLen && nameOff + i < View.length msg && i < View.length outSni do
+                                                    let b = msg.[nameOff + i] &&& 255
+                                                    outSni.[i] <- if b >= 65 && b <= 90 then b + 32 else b
+                                                    i <- i + 1
+                                                Ok nameLen

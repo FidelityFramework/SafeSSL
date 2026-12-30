@@ -29,6 +29,7 @@ open SafrSSL.Pkix.Pkix
 open SafrSSL.Pkix.PkixOids
 open SafrSSL.Pkix.X509Parser
 open SafrSSL.Pkix.ChainValidator
+open SafrSSL.Pkix.Revocation
 open SafrSSL.Pkcs.Pkcs
 open SafrSSL.Pkcs.Pkcs8
 open SafrSSL.Platform.Platform
@@ -185,6 +186,7 @@ module SslCore : gradeZero =
     let literal MAX_SSL_CTX_SLOTS     = 64
     let literal MAX_SSL_SLOTS         = 128
     let literal MAX_SSL_SESSION_SLOTS = 64
+    let literal MAX_CTX_RELEASE_QUEUE = 1025
     let literal MAX_TLS_RECORD_WIRE  = 18437
     let literal MAX_FLIGHT_WIRE      = 262144
     let literal MAX_RX_WIRE_BUF      = 65536
@@ -193,11 +195,15 @@ module SslCore : gradeZero =
     let literal MAX_CHAIN_CERTS      = 8
     let literal MAX_CERT_FILE_BYTES  = 262144
     let literal MAX_KEY_FILE_BYTES   = 131072
+    let literal MAX_SNI_VHOSTS       = 16
+    let literal MAX_CTX_CRLS         = 4
+    let literal ALERT_UNRECOGNIZED_NAME = 112
 
     let emptyOctetArr : int array = Array.zeroCreate 0
     let emptyAnchors : ParsedCertificate array = [ ]
     let tlsConnNone : option<TlsConnection> = None
     let tlsWorkspaceNone : option<TlsConnWorkspace> = None
+    let revCacheNone : option<RevocationCache> = None
     let ticketStoreNone : option<ServerTicketStore> = None
     let stekRingNone : option<StekKeyRing> = None
     let pskTicketNone : option<PskResumptionTicket> = None
@@ -559,6 +565,8 @@ module SslCore : gradeZero =
         | PkixSignatureInvalid -> X509_V_ERR_CERT_SIGNATURE_FAILURE
         | PkixCertificateNotYetValid -> X509_V_ERR_CERT_NOT_YET_VALID
         | PkixCertificateExpired -> X509_V_ERR_CERT_HAS_EXPIRED
+        | PkixOcspExpired -> X509_V_ERR_CERT_HAS_EXPIRED
+        | PkixCrlExpired -> X509_V_ERR_CERT_HAS_EXPIRED
         | PkixUntrustedRoot -> X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY
         | PkixCertificateRevoked -> X509_V_ERR_CERT_REVOKED
         | PkixHostnameMismatch -> X509_V_ERR_HOSTNAME_MISMATCH
@@ -623,6 +631,20 @@ module SslCore : gradeZero =
         mutable HasStekRing: bool
         mutable CachedStekRingOpt: option<StekKeyRing>
         mutable SessionCacheMode: int
+        SniVhostTargets: int array
+        SniVhostHostBytes: int array
+        SniVhostHostLens: int array
+        mutable SniVhostCount: int
+        mutable SniVhostGen: int
+        mutable SniStrictMode: bool
+        mutable RequestOcspStaple: bool
+        mutable RequireOcspStaple: bool
+        mutable OcspStapleDer: int array
+        RevCacheLock: int array
+        mutable HasRevCache: bool
+        mutable CachedRevCacheOpt: option<RevocationCache>
+        CrlDerList: int array array
+        mutable CrlCount: int
         ScratchRnd32: int array
     }
 
@@ -668,6 +690,13 @@ module SslCore : gradeZero =
         mutable TlsWorkspaceOpt: option<TlsConnWorkspace>
         mutable TicketStoreCtxIdx: int
         mutable SessionCacheMode: int
+        mutable SniVhostResolved: bool
+        mutable RequestOcspStaple: bool
+        mutable RequireOcspStaple: bool
+        mutable OcspStapleDer: int array
+        mutable RevCacheCtxIdx: int
+        CrlDerList: int array array
+        mutable CrlCount: int
         mutable PendingResumeTicketOpt: option<PskResumptionTicket>
         mutable PendingNstSlot: int
         mutable PendingNstGen: int
@@ -751,6 +780,20 @@ module SslCore : gradeZero =
             HasStekRing = false
             CachedStekRingOpt = stekRingNone
             SessionCacheMode = SSL_SESS_CACHE_SERVER
+            SniVhostTargets = Array.zeroCreate MAX_SNI_VHOSTS
+            SniVhostHostBytes = Array.zeroCreate (MAX_SNI_VHOSTS * 256)
+            SniVhostHostLens = Array.zeroCreate MAX_SNI_VHOSTS
+            SniVhostCount = 0
+            SniVhostGen = 0
+            SniStrictMode = false
+            RequestOcspStaple = false
+            RequireOcspStaple = false
+            OcspStapleDer = emptyOctetArr
+            RevCacheLock = Array.zeroCreate 1
+            HasRevCache = false
+            CachedRevCacheOpt = revCacheNone
+            CrlDerList = Array.create MAX_CTX_CRLS emptyOctetArr
+            CrlCount = 0
             ScratchRnd32 = Array.zeroCreate 32
         }
 
@@ -798,6 +841,13 @@ module SslCore : gradeZero =
             TlsWorkspaceOpt = tlsWorkspaceNone
             TicketStoreCtxIdx = -1
             SessionCacheMode = SSL_SESS_CACHE_SERVER
+            SniVhostResolved = false
+            RequestOcspStaple = false
+            RequireOcspStaple = false
+            OcspStapleDer = emptyOctetArr
+            RevCacheCtxIdx = -1
+            CrlDerList = Array.create MAX_CTX_CRLS emptyOctetArr
+            CrlCount = 0
             PendingResumeTicketOpt = pskTicketNone
             PendingNstSlot = -1
             PendingNstGen = 0
@@ -847,6 +897,8 @@ module SslCore : gradeZero =
             SigningRandScratch = emptyOctetArr
         }
 
+    // Lock order globally: sniDispatchLock -> ctxTableLock -> c.Lock -> sslTableLock -> s.Lock
+    let sniDispatchLock : int array = Array.zeroCreate 1
     let ctxTableLock : int array = Array.zeroCreate 1
     let ctxTableInit : int array = Array.zeroCreate 1
     let ctxTableCell : option<HandleTable> array = Array.create 1 None
@@ -1017,6 +1069,27 @@ module SslCore : gradeZero =
             | Some ring -> TicketStek.retireStekKeyRingWith zeroizeIntBuf ring
             | None -> ()
             c.HasStekRing <- false
+        let mutable vi = 0
+        while vi >= 0 && vi < MAX_SNI_VHOSTS && vi < c.SniVhostTargets.Length && vi < c.SniVhostHostLens.Length do
+            c.SniVhostTargets.[vi] <- 0
+            c.SniVhostHostLens.[vi] <- 0
+            vi <- vi + 1
+        c.SniVhostCount <- 0
+        c.SniVhostGen <- 0
+        c.SniStrictMode <- false
+        c.RequestOcspStaple <- false
+        c.RequireOcspStaple <- false
+        c.OcspStapleDer <- emptyOctetArr
+        if c.HasRevCache then
+            match c.CachedRevCacheOpt with
+            | Some rc -> Revocation.resetRevocationCache rc
+            | None -> ()
+            c.HasRevCache <- false
+        let mutable cli = 0
+        while cli >= 0 && cli < MAX_CTX_CRLS && cli < c.CrlDerList.Length do
+            c.CrlDerList.[cli] <- emptyOctetArr
+            cli <- cli + 1
+        c.CrlCount <- 0
         c.RefCount <- 0
         c.InUse <- false
 
@@ -1047,6 +1120,49 @@ module SslCore : gradeZero =
         let ci = s.TicketStoreCtxIdx
         if ci >= 0 && ci < MAX_SSL_CTX_SLOTS && ci < ctxSlots.Length then
             sslSpinRelease ctxSlots.[ci].TicketLock
+
+    let getConnRevCacheOpt (s: SslConnState) : option<RevocationCache> =
+        let ci = s.RevCacheCtxIdx
+        let mutable out : option<RevocationCache> = revCacheNone
+        if ci >= 0 && ci < MAX_SSL_CTX_SLOTS then
+            let mutable i = 0
+            while i >= 0 && i < MAX_SSL_CTX_SLOTS && i < ctxSlots.Length do
+                if i = ci && ctxSlots.[i].HasRevCache then
+                    out <- ctxSlots.[i].CachedRevCacheOpt
+                i <- i + 1
+        out
+
+    let acquireConnRevCacheLock (s: SslConnState) : bool =
+        let ci = s.RevCacheCtxIdx
+        let mutable acquired = false
+        if ci >= 0 && ci < MAX_SSL_CTX_SLOTS then
+            let mutable i = 0
+            while i >= 0 && i < MAX_SSL_CTX_SLOTS && i < ctxSlots.Length do
+                if i = ci then
+                    sslSpinAcquire ctxSlots.[i].RevCacheLock
+                    acquired <- true
+                i <- i + 1
+        acquired
+
+    let releaseConnRevCacheLock (s: SslConnState) : unit =
+        let ci = s.RevCacheCtxIdx
+        if ci >= 0 && ci < MAX_SSL_CTX_SLOTS then
+            let mutable i = 0
+            while i >= 0 && i < MAX_SSL_CTX_SLOTS && i < ctxSlots.Length do
+                if i = ci then
+                    sslSpinRelease ctxSlots.[i].RevCacheLock
+                i <- i + 1
+
+    let ensureCtxRevCache (c: SslCtxState) : RevocationCache =
+        match c.CachedRevCacheOpt with
+        | Some rc ->
+            if not c.HasRevCache then
+                Revocation.resetRevocationCache rc
+            rc
+        | None ->
+            let rc = Revocation.createRevocationCache ()
+            c.CachedRevCacheOpt <- Some rc
+            rc
 
     let ensureSlotBuffers (s: SslConnState) : unit =
         if not s.BuffersReady then
@@ -1101,6 +1217,15 @@ module SslCore : gradeZero =
         s.ShutdownAlertFlushed <- false
         zeroizeIntBuf s.QuicOutBuf0
         s.QuicOutLen0 <- 0
+        s.OcspStapleDer <- emptyOctetArr
+        s.RequestOcspStaple <- false
+        s.RequireOcspStaple <- false
+        s.SniVhostResolved <- false
+        let mutable crlZ = 0
+        while crlZ >= 0 && crlZ < MAX_CTX_CRLS && crlZ < s.CrlDerList.Length do
+            s.CrlDerList.[crlZ] <- emptyOctetArr
+            crlZ <- crlZ + 1
+        s.CrlCount <- 0
         zeroizeIntBuf s.QuicOutBuf1
         s.QuicOutLen1 <- 0
         s.QuicOutCount <- 0
@@ -1612,10 +1737,36 @@ module SslCore : gradeZero =
                                             Handshake.retireConnection conn
                                             Error ERR_R_INTERNAL_ERROR
                                         else
-                                        let cliAlpnOk : Result<unit, HandshakeError> =
-                                            if s.AlpnWire.Length > 0 then
-                                                Handshake.setAlpnProtocolList conn (View.asReadOnly (View.ofArray s.AlpnWire))
+                                        let cliOcspOk : Result<unit, HandshakeError> =
+                                            if s.RequestOcspStaple || s.RequireOcspStaple then
+                                                Handshake.setClientOcspStatusRequest conn s.RequestOcspStaple s.RequireOcspStaple
                                             else Ok ()
+                                        let cliRevOk : Result<unit, HandshakeError> =
+                                            match cliOcspOk with
+                                            | Error he -> Error he
+                                            | Ok () ->
+                                                let mutable ce : Result<unit, HandshakeError> = Ok ()
+                                                if s.CrlCount > 0 then
+                                                    let crls : ReadOnlyView<int> array = Array.create s.CrlCount emptyRo
+                                                    let mutable ci = 0
+                                                    while ci >= 0 && ci < s.CrlCount && ci < s.CrlDerList.Length && ci < crls.Length do
+                                                        crls.[ci] <- View.asReadOnly (View.ofArray s.CrlDerList.[ci])
+                                                        ci <- ci + 1
+                                                    ce <- Handshake.setPeerCrls conn crls
+                                                match ce with
+                                                | Error he -> Error he
+                                                | Ok () ->
+                                                    let rcOpt = getConnRevCacheOpt s
+                                                    match rcOpt with
+                                                    | Some _ -> Handshake.setRevocationCache conn rcOpt
+                                                    | None -> Ok ()
+                                        let cliAlpnOk : Result<unit, HandshakeError> =
+                                            match cliRevOk with
+                                            | Error he -> Error he
+                                            | Ok () ->
+                                                if s.AlpnWire.Length > 0 then
+                                                    Handshake.setAlpnProtocolList conn (View.asReadOnly (View.ofArray s.AlpnWire))
+                                                else Ok ()
                                         let cliTpOk : Result<unit, HandshakeError> =
                                             match cliAlpnOk with
                                             | Ok () ->
@@ -1689,8 +1840,34 @@ module SslCore : gradeZero =
                                                 match srvStekRingOpt with
                                                 | Some _ -> Handshake.setServerStekKeyRing conn srvStekRingOpt
                                                 | None -> Ok ()
-                                            let srvAlpnOk : Result<unit, HandshakeError> =
+                                            let srvOcspOk : Result<unit, HandshakeError> =
                                                 match srvStekOk with
+                                                | Error he -> Error he
+                                                | Ok () ->
+                                                    if s.OcspStapleDer.Length > 0 then
+                                                        Handshake.setServerOcspStaple conn (View.asReadOnly (View.ofArray s.OcspStapleDer))
+                                                    else Ok ()
+                                            let srvRevOk : Result<unit, HandshakeError> =
+                                                match srvOcspOk with
+                                                | Error he -> Error he
+                                                | Ok () ->
+                                                    let mutable ce : Result<unit, HandshakeError> = Ok ()
+                                                    if s.CrlCount > 0 then
+                                                        let crls : ReadOnlyView<int> array = Array.create s.CrlCount emptyRo
+                                                        let mutable ci = 0
+                                                        while ci >= 0 && ci < s.CrlCount && ci < s.CrlDerList.Length && ci < crls.Length do
+                                                            crls.[ci] <- View.asReadOnly (View.ofArray s.CrlDerList.[ci])
+                                                            ci <- ci + 1
+                                                        ce <- Handshake.setPeerCrls conn crls
+                                                    match ce with
+                                                    | Error he -> Error he
+                                                    | Ok () ->
+                                                        let rcOpt = getConnRevCacheOpt s
+                                                        match rcOpt with
+                                                        | Some _ -> Handshake.setRevocationCache conn rcOpt
+                                                        | None -> Ok ()
+                                            let srvAlpnOk : Result<unit, HandshakeError> =
+                                                match srvRevOk with
                                                 | Ok () ->
                                                     if s.AlpnWire.Length > 0 then
                                                         Handshake.setAlpnProtocolList conn (View.asReadOnly (View.ofArray s.AlpnWire))
@@ -1914,7 +2091,10 @@ module SslCore : gradeZero =
                                             else
                                             let recRo = View.slice 0 (recLen - 1) (View.asReadOnly (View.ofArray recBuf))
                                             let hasTicketLock = acquireConnTicketLock s
-                                            match Handshake.processIncomingRecordHalfCloseInto conn recRo (View.asReadOnly (View.ofArray srvRand32)) (View.ofArray kexEnt) (View.ofArray outFlight) (View.ofArray outApp) with
+                                            let hasRevLock = acquireConnRevCacheLock s
+                                            let hsStepRes = Handshake.processIncomingRecordHalfCloseInto conn recRo (View.asReadOnly (View.ofArray srvRand32)) (View.ofArray kexEnt) (View.ofArray outFlight) (View.ofArray outApp)
+                                            if hasRevLock then releaseConnRevCacheLock s
+                                            match hsStepRes with
                                             | Error (HsPkixErr pe) ->
                                                 if hasTicketLock then releaseConnTicketLock s
                                                 s.VerifyResult <- mapPkixErrToX509Verify pe
@@ -2074,21 +2254,38 @@ module SslCore : gradeZero =
             match ensureCtxTable () with
             | None -> ()
             | Some tbl ->
-                sslSpinAcquire ctxTableLock
-                match sslValidateHandle tbl ctx TAG_SSL_CTX with
-                | Ok idx ->
-                    if idx >= 0 && idx < MAX_SSL_CTX_SLOTS && idx < ctxSlots.Length then
-                        let c = ctxSlots.[idx]
-                        sslSpinAcquire c.Lock
-                        if c.RefCount > 1 then
-                            c.RefCount <- c.RefCount - 1
-                        else
-                            resetCtxSlot c
-                            let _ = sslFreeHandle tbl ctx TAG_SSL_CTX
-                            ()
-                        sslSpinRelease c.Lock
-                | Error _ -> ()
-                sslSpinRelease ctxTableLock
+                let pending : int array = Array.zeroCreate MAX_CTX_RELEASE_QUEUE
+                pending.[0] <- ctx
+                let mutable head = 0
+                let mutable tail = 1
+                let mutable steps = 0
+                while head >= 0 && head < tail && head < pending.Length && steps < MAX_CTX_RELEASE_QUEUE do
+                    let cur = pending.[head]
+                    head <- head + 1
+                    steps <- steps + 1
+                    if cur <> 0 then
+                        sslSpinAcquire ctxTableLock
+                        match sslValidateHandle tbl cur TAG_SSL_CTX with
+                        | Ok idx ->
+                            if idx >= 0 && idx < MAX_SSL_CTX_SLOTS && idx < ctxSlots.Length then
+                                let c = ctxSlots.[idx]
+                                sslSpinAcquire c.Lock
+                                if c.RefCount > 1 then
+                                    c.RefCount <- c.RefCount - 1
+                                else
+                                    let mutable vi = 0
+                                    while vi >= 0 && vi < MAX_SNI_VHOSTS && vi < c.SniVhostTargets.Length do
+                                        let t = c.SniVhostTargets.[vi]
+                                        if t <> 0 && tail < pending.Length then
+                                            pending.[tail] <- t
+                                            tail <- tail + 1
+                                        vi <- vi + 1
+                                    resetCtxSlot c
+                                    let _ = sslFreeHandle tbl cur TAG_SSL_CTX
+                                    ()
+                                sslSpinRelease c.Lock
+                        | Error _ -> ()
+                        sslSpinRelease ctxTableLock
 
     let impl_SSL_CTX_free (ctx: int) : unit = releaseCtxRef ctx
 
@@ -2116,7 +2313,270 @@ module SslCore : gradeZero =
             ||| (src.[off + 7] &&& 255)
         else -1
 
+    let toLowerAsciiByte (b: int) : int =
+        let x = b &&& 255
+        if x >= 65 && x <= 90 then x + 32 else x
+
+    let isValidRfc1123Range (src: int array) (startOff: int) (len: int) : bool =
+        if len <= 0 || len > 255 || startOff < 0 || startOff + len > src.Length then false
+        else
+            let mutable ok = true
+            let mutable lblLen = 0
+            let mutable prevByte = 46
+            let mutable i = 0
+            while i < len && ok do
+                let c = toLowerAsciiByte src.[startOff + i]
+                if c = 46 then
+                    if lblLen = 0 || prevByte = 45 then ok <- false
+                    lblLen <- 0
+                elif (c >= 97 && c <= 122) || (c >= 48 && c <= 57) then
+                    lblLen <- lblLen + 1
+                    if lblLen > 63 then ok <- false
+                elif c = 45 then
+                    if lblLen = 0 then ok <- false
+                    lblLen <- lblLen + 1
+                    if lblLen > 63 then ok <- false
+                else
+                    ok <- false
+                prevByte <- c
+                i <- i + 1
+            ok && lblLen > 0 && prevByte <> 45
+
+    let isValidVhostPattern (src: int array) : bool =
+        let n = src.Length
+        if n <= 0 || n > 255 then false
+        elif n >= 3 && (src.[0] &&& 255) = 42 && (src.[1] &&& 255) = 46 then
+            // Leftmost single-label wildcard *.<suffix>: suffix must be valid RFC 1123 with >= 2 labels (at least one '.')
+            if not (isValidRfc1123Range src 2 (n - 2)) then false
+            else
+                let mutable hasDot = false
+                let mutable i = 2
+                while i < n && not hasDot do
+                    if (src.[i] &&& 255) = 46 then hasDot <- true
+                    i <- i + 1
+                hasDot
+        else
+            isValidRfc1123Range src 0 n
+
+    let vhostHostEquals (c: SslCtxState) (slotIdx: int) (patLower: int array) (patLen: int) : bool =
+        if slotIdx < 0 || slotIdx >= MAX_SNI_VHOSTS || slotIdx >= c.SniVhostHostLens.Length then false
+        elif c.SniVhostHostLens.[slotIdx] <> patLen then false
+        else
+            let baseOff = slotIdx * 256
+            let mutable eq = true
+            let mutable i = 0
+            while i < patLen && eq do
+                if baseOff + i >= c.SniVhostHostBytes.Length || i >= patLower.Length then eq <- false
+                elif c.SniVhostHostBytes.[baseOff + i] <> patLower.[i] then eq <- false
+                i <- i + 1
+            eq
+
+    let vhostWildcardMatches (c: SslCtxState) (slotIdx: int) (sniLower: int array) (sniLen: int) : bool =
+        if slotIdx < 0 || slotIdx >= MAX_SNI_VHOSTS || slotIdx >= c.SniVhostHostLens.Length then false
+        else
+            let pLen = c.SniVhostHostLens.[slotIdx]
+            let baseOff = slotIdx * 256
+            if pLen < 4 || baseOff + 1 >= c.SniVhostHostBytes.Length then false
+            elif c.SniVhostHostBytes.[baseOff] <> 42 || c.SniVhostHostBytes.[baseOff + 1] <> 46 then false
+            else
+                let sufLen = pLen - 2
+                // Must have one non-empty label before '.' + sufLen; use linear scan (0 tainted loads!)
+                if sniLen < sufLen + 2 || sniLen > sniLower.Length then false
+                else
+                    let mutable firstDot = -1
+                    let mutable dotCount = 0
+                    let mutable k = 0
+                    while k >= 0 && k < sniLen && k < sniLower.Length do
+                        if sniLower.[k] = 46 then
+                            if firstDot < 0 then firstDot <- k
+                            dotCount <- dotCount + 1
+                        k <- k + 1
+                    if firstDot <= 0 || dotCount < 2 || (sniLen - firstDot - 1) <> sufLen then false
+                    else
+                        let mutable eq = true
+                        let mutable sufIdx = 0
+                        let mutable m = 0
+                        while m >= 0 && m < sniLen && m < sniLower.Length && eq do
+                            if m > firstDot then
+                                if baseOff + 2 + sufIdx >= c.SniVhostHostBytes.Length then eq <- false
+                                elif c.SniVhostHostBytes.[baseOff + 2 + sufIdx] <> sniLower.[m] then eq <- false
+                                sufIdx <- sufIdx + 1
+                            m <- m + 1
+                        eq && sufIdx = sufLen
+
+    let sniReachableFrom (startHandle: int) (goalHandle: int) : bool =
+        // Called strictly while holding sniDispatchLock (acquires at most one c.Lock at a time; deduplicated at enqueue time; linear scan -> 0 tainted loads).
+        if startHandle = goalHandle then true
+        else
+        let pending : int array = Array.zeroCreate (MAX_SSL_CTX_SLOTS + 1)
+        let seen : int array = Array.zeroCreate MAX_SSL_CTX_SLOTS
+        let mutable seenCnt = 0
+        let mutable head = 0
+        let mutable tail = 0
+        let mutable found = false
+        let mutable steps = 0
+        if startHandle <> 0 && seen.Length > 0 && pending.Length > 0 then
+            seen.[0] <- startHandle
+            seenCnt <- 1
+            pending.[0] <- startHandle
+            tail <- 1
+        while head >= 0 && head < tail && head < pending.Length && not found && steps < MAX_SSL_CTX_SLOTS do
+            let cur = pending.[head]
+            head <- head + 1
+            steps <- steps + 1
+            if cur = goalHandle then
+                found <- true
+            elif cur <> 0 then
+                match acquireCtxLocked cur with
+                | Error _ -> ()
+                | Ok tc ->
+                    let mutable vi = 0
+                    while vi >= 0 && vi < MAX_SNI_VHOSTS && vi < tc.SniVhostTargets.Length && not found do
+                        let child = tc.SniVhostTargets.[vi]
+                        if child = goalHandle then
+                            found <- true
+                        elif child <> 0 then
+                            let mutable alreadySeen = false
+                            let mutable si = 0
+                            while si >= 0 && si < seenCnt && si < seen.Length && not alreadySeen do
+                                if seen.[si] = child then alreadySeen <- true
+                                si <- si + 1
+                            if not alreadySeen then
+                                if seenCnt >= 0 && seenCnt < seen.Length && tail >= 0 && tail < pending.Length then
+                                    seen.[seenCnt] <- child
+                                    seenCnt <- seenCnt + 1
+                                    pending.[tail] <- child
+                                    tail <- tail + 1
+                                else
+                                    // Fail closed on capacity overflow: refuse potentially cyclic edge
+                                    found <- true
+                        vi <- vi + 1
+                    sslSpinRelease tc.Lock
+        found
+
+    let bindSniVhost (listenerHandle: int) (targetHandle: int) (hostBytes: int array) : int =
+        if targetHandle = 0 || targetHandle = listenerHandle || not (isValidVhostPattern hostBytes) then
+            sslPushError ERR_R_PASSED_INVALID_ARGUMENT; 0
+        else
+            let hLen = hostBytes.Length
+            let patLower : int array = Array.zeroCreate hLen
+            let mutable pi = 0
+            while pi >= 0 && pi < hLen && pi < patLower.Length && pi < hostBytes.Length do
+                patLower.[pi] <- toLowerAsciiByte hostBytes.[pi]
+                pi <- pi + 1
+            sslSpinAcquire sniDispatchLock
+            let result =
+                // Reject cyclic vhost graphs (B2: listenerHandle reachable from targetHandle)
+                if sniReachableFrom targetHandle listenerHandle then
+                    sslPushError ERR_R_PASSED_INVALID_ARGUMENT; 0
+                else
+                    // Lock order step 1: validate & refcount targetCtx BEFORE touching listenerCtx
+                    let targetOk =
+                        match acquireCtxLocked targetHandle with
+                        | Error r -> sslPushError r; false
+                        | Ok tc ->
+                            let ok = tc.InUse && not tc.VerifyCallbackPoisoned && tc.HasPrivKey && tc.CertChainCount > 0
+                            if ok then tc.RefCount <- tc.RefCount + 1
+                            else sslPushError ERR_R_PASSED_INVALID_ARGUMENT
+                            sslSpinRelease tc.Lock
+                            ok
+                    if not targetOk then 0
+                    else
+                        // Lock order step 2: update listenerCtx atomically & increment generation
+                        let mutable oldTarget = 0
+                        let mutable bindFailed = false
+                        let mutable newGen = 0
+                        match acquireCtxLocked listenerHandle with
+                        | Error r ->
+                            bindFailed <- true
+                            sslPushError r
+                        | Ok lc ->
+                            let mutable existingIdx = -1
+                            let mutable freeIdx = -1
+                            let mutable i = 0
+                            while i >= 0 && i < MAX_SNI_VHOSTS && i < lc.SniVhostTargets.Length do
+                                let t = lc.SniVhostTargets.[i]
+                                if t = 0 then
+                                    if freeIdx < 0 then freeIdx <- i
+                                elif vhostHostEquals lc i patLower hLen then
+                                    existingIdx <- i
+                                i <- i + 1
+                            if existingIdx >= 0 && existingIdx < lc.SniVhostTargets.Length then
+                                oldTarget <- lc.SniVhostTargets.[existingIdx]
+                                lc.SniVhostTargets.[existingIdx] <- targetHandle
+                                lc.SniVhostGen <- lc.SniVhostGen + 1
+                                newGen <- lc.SniVhostGen
+                            elif freeIdx >= 0 && freeIdx < lc.SniVhostTargets.Length && freeIdx < lc.SniVhostHostLens.Length then
+                                let baseOff = freeIdx * 256
+                                let mutable bi = 0
+                                while bi >= 0 && bi < hLen && bi < patLower.Length && baseOff >= 0 && baseOff + bi < lc.SniVhostHostBytes.Length do
+                                    lc.SniVhostHostBytes.[baseOff + bi] <- patLower.[bi]
+                                    bi <- bi + 1
+                                lc.SniVhostHostLens.[freeIdx] <- hLen
+                                lc.SniVhostTargets.[freeIdx] <- targetHandle
+                                lc.SniVhostCount <- lc.SniVhostCount + 1
+                                lc.SniVhostGen <- lc.SniVhostGen + 1
+                                newGen <- lc.SniVhostGen
+                            else
+                                bindFailed <- true
+                                sslPushError ERR_R_OPERATION_FAIL
+                            sslSpinRelease lc.Lock
+                        if bindFailed then
+                            releaseCtxRef targetHandle
+                            0
+                        else
+                            if oldTarget <> 0 then releaseCtxRef oldTarget
+                            newGen
+            sslSpinRelease sniDispatchLock
+            result
+
+    let unbindSniVhost (listenerHandle: int) (hostBytes: int array) : int =
+        if not (isValidVhostPattern hostBytes) then
+            sslPushError ERR_R_PASSED_INVALID_ARGUMENT; 0
+        else
+            let hLen = hostBytes.Length
+            let patLower : int array = Array.zeroCreate hLen
+            let mutable pi = 0
+            while pi < hLen do
+                patLower.[pi] <- toLowerAsciiByte hostBytes.[pi]
+                pi <- pi + 1
+            sslSpinAcquire sniDispatchLock
+            let mutable oldTarget = 0
+            let mutable newGen = 0
+            match acquireCtxLocked listenerHandle with
+            | Error r -> sslPushError r
+            | Ok lc ->
+                let mutable i = 0
+                while i >= 0 && i < MAX_SNI_VHOSTS && i < lc.SniVhostTargets.Length && i < lc.SniVhostHostLens.Length && oldTarget = 0 do
+                    if lc.SniVhostTargets.[i] <> 0 && vhostHostEquals lc i patLower hLen then
+                        oldTarget <- lc.SniVhostTargets.[i]
+                        lc.SniVhostTargets.[i] <- 0
+                        lc.SniVhostHostLens.[i] <- 0
+                        if lc.SniVhostCount > 0 then lc.SniVhostCount <- lc.SniVhostCount - 1
+                        lc.SniVhostGen <- lc.SniVhostGen + 1
+                        newGen <- lc.SniVhostGen
+                    i <- i + 1
+                sslSpinRelease lc.Lock
+            if oldTarget <> 0 then
+                releaseCtxRef oldTarget
+                sslSpinRelease sniDispatchLock
+                newGen
+            else
+                sslSpinRelease sniDispatchLock
+                sslPushError ERR_R_OPERATION_FAIL; 0
+
     let impl_SSL_CTX_ctrl (ctx: int) (cmd: int) (larg: int) (pargBytes: int array) (pargPresent: bool) : int =
+        if cmd = SAFRSSL_CTRL_SNI_BIND_CTX then
+            if not pargPresent || pargBytes.Length <= 0 then
+                sslPushError ERR_R_PASSED_NULL_PARAMETER; 0
+            else
+                bindSniVhost ctx larg pargBytes
+        elif cmd = SAFRSSL_CTRL_SNI_UNBIND then
+            if not pargPresent || pargBytes.Length <= 0 then
+                sslPushError ERR_R_PASSED_NULL_PARAMETER; 0
+            else
+                unbindSniVhost ctx pargBytes
+        else
         match acquireCtxLocked ctx with
         | Error r -> sslPushError r; 0
         | Ok c ->
@@ -2281,6 +2741,77 @@ module SslCore : gradeZero =
                         else 0
                     sslSpinRelease c.TicketLock
                     cnt
+                elif cmd = SAFRSSL_CTRL_SNI_GET_GENERATION then
+                    c.SniVhostGen
+                elif cmd = SAFRSSL_CTRL_SNI_SET_STRICT then
+                    c.SniStrictMode <- (larg <> 0)
+                    1
+                elif cmd = SSL_CTRL_SET_TLSEXT_STATUS_REQ_TYPE then
+                    if larg = 0 then
+                        if c.RequireOcspStaple then
+                            sslPushError ERR_R_PASSED_INVALID_ARGUMENT; 0
+                        else
+                            c.RequestOcspStaple <- false; 1
+                    elif larg = TLSEXT_STATUSTYPE_ocsp then
+                        c.RequestOcspStaple <- true; 1
+                    else
+                        sslPushError ERR_R_UNSUPPORTED; 0
+                elif cmd = SSL_CTRL_GET_TLSEXT_STATUS_REQ_OCSP_RESP then
+                    if not pargPresent && larg = 0 then c.OcspStapleDer.Length
+                    else sslPushError ERR_R_UNSUPPORTED; 0
+                elif cmd = SSL_CTRL_SET_TLSEXT_STATUS_REQ_OCSP_RESP then
+                    if not pargPresent && larg = 0 then
+                        c.OcspStapleDer <- emptyOctetArr; 1
+                    elif not pargPresent || larg < 16 || larg > 65527 || pargBytes.Length <> larg then
+                        sslPushError ERR_R_PASSED_INVALID_ARGUMENT; 0
+                    else
+                        c.OcspStapleDer <- copyIntArray pargBytes; 1
+                elif cmd = SAFRSSL_CTRL_OCSP_REQUIRE then
+                    c.RequireOcspStaple <- (larg <> 0)
+                    if larg <> 0 then c.RequestOcspStaple <- true
+                    1
+                elif cmd = SAFRSSL_CTRL_OCSP_SET_CACHE_ON then
+                    sslSpinAcquire c.RevCacheLock
+                    if larg <> 0 then
+                        let _ = ensureCtxRevCache c
+                        c.HasRevCache <- true
+                    else
+                        match c.CachedRevCacheOpt with
+                        | Some rc -> Revocation.resetRevocationCache rc
+                        | None -> ()
+                        c.HasRevCache <- false
+                    sslSpinRelease c.RevCacheLock
+                    1
+                elif cmd = SAFRSSL_CTRL_OCSP_CACHE_STATS then
+                    sslSpinAcquire c.RevCacheLock
+                    let stat =
+                        if not c.HasRevCache then 0
+                        else
+                            match c.CachedRevCacheOpt with
+                            | None -> 0
+                            | Some rc ->
+                                if larg = 0 then Revocation.revocationCacheCount rc
+                                elif larg = 1 then Revocation.revocationCacheHits rc
+                                elif larg = 2 then Revocation.revocationCacheMisses rc
+                                else -1
+                    sslSpinRelease c.RevCacheLock
+                    stat
+                elif cmd = SAFRSSL_CTRL_ADD_CRL_DER then
+                    if not pargPresent && larg = 0 then
+                        let mutable ci = 0
+                        while ci >= 0 && ci < MAX_CTX_CRLS && ci < c.CrlDerList.Length do
+                            c.CrlDerList.[ci] <- emptyOctetArr
+                            ci <- ci + 1
+                        c.CrlCount <- 0
+                        1
+                    elif not pargPresent || larg < 16 || larg > Revocation.maxCrlBytes || pargBytes.Length <> larg then
+                        sslPushError ERR_R_PASSED_INVALID_ARGUMENT; 0
+                    elif c.CrlCount < 0 || c.CrlCount >= MAX_CTX_CRLS || c.CrlCount >= c.CrlDerList.Length then
+                        sslPushError ERR_R_OPERATION_FAIL; 0
+                    else
+                        c.CrlDerList.[c.CrlCount] <- copyIntArray pargBytes
+                        c.CrlCount <- c.CrlCount + 1
+                        1
                 else
                     sslPushError ERR_R_UNSUPPORTED; 0
             sslSpinRelease c.Lock
@@ -2698,6 +3229,19 @@ module SslCore : gradeZero =
                             s.IsQuic <- c.IsQuic
                             s.TicketStoreCtxIdx <- if c.HasTicketStore || c.HasStekRing then c.SlotIdx else -1
                             s.SessionCacheMode <- c.SessionCacheMode
+                            s.SniVhostResolved <- false
+                            s.RequestOcspStaple <- c.RequestOcspStaple
+                            s.RequireOcspStaple <- c.RequireOcspStaple
+                            s.OcspStapleDer <- copyIntArray c.OcspStapleDer
+                            s.RevCacheCtxIdx <- if c.HasRevCache then c.SlotIdx else -1
+                            let mutable crli = 0
+                            while crli >= 0 && crli < c.CrlCount && crli < s.CrlDerList.Length && crli < c.CrlDerList.Length do
+                                s.CrlDerList.[crli] <- copyIntArray c.CrlDerList.[crli]
+                                crli <- crli + 1
+                            while crli >= 0 && crli < MAX_CTX_CRLS && crli < s.CrlDerList.Length do
+                                s.CrlDerList.[crli] <- emptyOctetArr
+                                crli <- crli + 1
+                            s.CrlCount <- c.CrlCount
                             s.PendingResumeTicketOpt <- pskTicketNone
                             s.PendingNstSlot <- -1
                             s.PendingNstGen <- 0
@@ -2820,6 +3364,37 @@ module SslCore : gradeZero =
                         let g = Handshake.connSelectedGroup conn
                         if g > 0 then TLSEXT_NID_UNKNOWN_MASK ||| g else 0
                     | _ -> 0
+                elif cmd = SSL_CTRL_SET_TLSEXT_STATUS_REQ_TYPE then
+                    if larg = 0 then
+                        if s.RequireOcspStaple then
+                            sslPushError ERR_R_PASSED_INVALID_ARGUMENT; 0
+                        else
+                            s.RequestOcspStaple <- false; 1
+                    elif larg = TLSEXT_STATUSTYPE_ocsp then
+                        s.RequestOcspStaple <- true; 1
+                    else
+                        sslPushError ERR_R_UNSUPPORTED; 0
+                elif cmd = SSL_CTRL_GET_TLSEXT_STATUS_REQ_OCSP_RESP then
+                    if not pargPresent && larg = 0 then
+                        match s.TlsConnOpt with
+                        | Some conn -> Handshake.connPeerOcspStapleLength conn
+                        | None -> s.OcspStapleDer.Length
+                    else sslPushError ERR_R_UNSUPPORTED; 0
+                elif cmd = SSL_CTRL_SET_TLSEXT_STATUS_REQ_OCSP_RESP then
+                    if not pargPresent && larg = 0 then
+                        s.OcspStapleDer <- emptyOctetArr; 1
+                    elif not pargPresent || larg < 16 || larg > 65527 || pargBytes.Length <> larg then
+                        sslPushError ERR_R_PASSED_INVALID_ARGUMENT; 0
+                    else
+                        s.OcspStapleDer <- copyIntArray pargBytes; 1
+                elif cmd = SAFRSSL_CTRL_OCSP_REQUIRE then
+                    s.RequireOcspStaple <- (larg <> 0)
+                    if larg <> 0 then s.RequestOcspStaple <- true
+                    1
+                elif cmd = SAFRSSL_CTRL_OCSP_PEER_STAPLE_LEN then
+                    match s.TlsConnOpt with
+                    | Some conn -> Handshake.connPeerOcspStapleLength conn
+                    | None -> 0
                 else
                     sslPushError ERR_R_UNSUPPORTED; 0
             sslSpinRelease s.Lock
@@ -2964,7 +3539,383 @@ module SslCore : gradeZero =
             sslSpinRelease s.Lock
             rc
 
+    // Returns 1 if SNI dispatch or strict mode is active, 0 if neither, -1 if listener lookup fails (fail closed).
+    let ctxSniDispatchState (ctxHandle: int) : int =
+        if ctxHandle = 0 then -1
+        else
+            match acquireCtxLocked ctxHandle with
+            | Error _ -> -1
+            | Ok c ->
+                let has = c.SniVhostCount > 0 || c.SniStrictMode
+                sslSpinRelease c.Lock
+                if has then 1 else 0
+
+    // Non-destructive peek into s.RxWireBuf to assemble a plaintext ClientHello and extract SNI (0 when absent, -1 WANT_READ, -2 non-CH/fallback).
+    let peekServerClientHelloSniNonDestructive (s: SslConnState) (outSni: int array) : int =
+        let rxBuf = s.RxWireBuf
+        let tmp = s.ScratchChunk
+        let asm = s.ScratchOutFlight
+        let mutable res = -2
+        let mutable doneP = false
+        let mutable iters = 0
+        if rxBuf.Length < MAX_RX_WIRE_BUF || tmp.Length < 4096 || asm.Length < 69632 || outSni.Length < 255 then
+            res <- -2
+        else
+            while not doneP && iters < 64 do
+                iters <- iters + 1
+                let h0 = s.RxWireHead
+                let t0 = s.RxWireTail
+                if h0 < 0 || t0 < h0 || t0 > rxBuf.Length then
+                    res <- -2; doneP <- true
+                else
+                let mutable sp = h0
+                let mutable asmLen = 0
+                let mutable needMore = false
+                let mutable badFrame = false
+                let mutable haveCh = false
+                while not needMore && not badFrame && not haveCh do
+                    let avail = t0 - sp
+                    if avail < 5 || sp < 0 || sp + 4 >= rxBuf.Length then
+                        needMore <- true
+                    else
+                        let rt = rxBuf.[sp] &&& 255
+                        let rLen = ((rxBuf.[sp + 3] &&& 255) <<< 8) ||| (rxBuf.[sp + 4] &&& 255)
+                        if rt <> 22 || rLen <= 0 || rLen > 16384 then
+                            badFrame <- true
+                        elif avail < 5 + rLen then
+                            needMore <- true
+                        elif asmLen < 0 || asmLen + rLen > asm.Length then
+                            badFrame <- true
+                        else
+                            let mutable k = 0
+                            while k >= 0 && k < rLen && asmLen + k >= 0 && asmLen + k < asm.Length && sp + 5 + k >= 0 && sp + 5 + k < rxBuf.Length do
+                                asm.[asmLen + k] <- rxBuf.[sp + 5 + k] &&& 255
+                                k <- k + 1
+                            asmLen <- asmLen + rLen
+                            sp <- sp + 5 + rLen
+                            if asmLen >= 4 then
+                                if asm.[0] <> 1 then badFrame <- true
+                                else
+                                    let bodyLen = (asm.[1] <<< 16) ||| (asm.[2] <<< 8) ||| asm.[3]
+                                    if bodyLen < 39 || 4 + bodyLen > asm.Length then badFrame <- true
+                                    elif asmLen >= 4 + bodyLen then haveCh <- true
+                if badFrame then
+                    res <- -2; doneP <- true
+                elif haveCh then
+                    let bodyLen = (asm.[1] <<< 16) ||| (asm.[2] <<< 8) ||| asm.[3]
+                    let chEnd = 4 + bodyLen - 1
+                    if chEnd < 0 || chEnd >= asm.Length then res <- -2
+                    else
+                        let chRo = View.slice 0 chEnd (View.asReadOnly (View.ofArray asm))
+                        match HandshakeCodec.peekClientHelloSniInto chRo (View.ofArray outSni) with
+                        | Ok n -> res <- n
+                        | Error _ -> res <- -2
+                    doneP <- true
+                else
+                    // Pull more bytes from RBio into rxBuf without advancing RxWireHead past buffered records
+                    let mutable curTail = t0
+                    if h0 > 0 then
+                        let rem = t0 - h0
+                        if rem > 0 then
+                            let mutable m = 0
+                            while m >= 0 && m < rem && m < rxBuf.Length && h0 + m < rxBuf.Length do
+                                rxBuf.[m] <- rxBuf.[h0 + m]
+                                m <- m + 1
+                        s.RxWireHead <- 0
+                        s.RxWireTail <- rem
+                        curTail <- rem
+                    let freeSp = MAX_RX_WIRE_BUF - curTail
+                    if curTail < 0 || freeSp <= 0 then res <- -2; doneP <- true
+                    else
+                        let want = if freeSp > 4096 then 4096 else freeSp
+                        let got =
+                            if s.RBio = 0 then -1
+                            else
+                                let rfd = sslBioGetFd s.RBio
+                                if rfd >= 0 then sslFdReadChunk rfd tmp want
+                                else sslBioReadChunk s.RBio tmp want
+                        if got > 0 && got <= want && curTail + got <= rxBuf.Length then
+                            let mutable k = 0
+                            while k >= 0 && k < got && k < tmp.Length && curTail + k < rxBuf.Length do
+                                rxBuf.[curTail + k] <- tmp.[k] &&& 255
+                                k <- k + 1
+                            s.RxWireTail <- curTail + got
+                        elif got = -2 then
+                            res <- -1; doneP <- true
+                        else
+                            res <- -2; doneP <- true
+        zeroizeIntBuf tmp
+        zeroizeIntBuf asm
+        res
+
+    let emitBestEffortUnrecognizedNameAlert (s: SslConnState) : unit =
+        let alert7 = s.ScratchAlert512
+        if alert7.Length >= 7 then
+            alert7.[0] <- 21; alert7.[1] <- 3; alert7.[2] <- 3; alert7.[3] <- 0; alert7.[4] <- 2
+            alert7.[5] <- 2; alert7.[6] <- ALERT_UNRECOGNIZED_NAME
+            if appendTxWire s alert7 0 7 then
+                let _ = flushTxWire s
+                ()
+            zeroizeIntBuf alert7
+
+    // Deadlock-free SNI virtual-host resolution (lock order: never hold s.Lock while acquiring any c.Lock!).
+    let resolveServerSniVhostIfNeeded (ssl: int) (wantRole: int) : int =
+        let mutable needCheck = false
+        let mutable listenerCtx = 0
+        let mutable sniLen = -1
+        let sniBuf : int array = Array.zeroCreate 256
+        let step1 =
+            match acquireSslLocked ssl with
+            | Error _ -> 1
+            | Ok s ->
+                let active =
+                    not s.HandshakeDone
+                    && not s.PermanentlyRetired
+                    && not s.IsQuic
+                    && not s.SniVhostResolved
+                    && (s.RoleHint = 2 || (s.RoleHint = 0 && wantRole = 2))
+                    && (match s.TlsConnOpt with | None -> true | Some _ -> false)
+                if active then
+                    listenerCtx <- s.ParentCtxHandle
+                    needCheck <- (listenerCtx <> 0)
+                sslSpinRelease s.Lock
+                1
+        if not needCheck then step1
+        else
+            let dispState = ctxSniDispatchState listenerCtx
+            if dispState = 0 then
+                match acquireSslLocked ssl with
+                | Error _ -> 1
+                | Ok s ->
+                    s.SniVhostResolved <- true
+                    sslSpinRelease s.Lock
+                    1
+            elif dispState < 0 then
+                match acquireSslLocked ssl with
+                | Error r -> sslPushError r; -1
+                | Ok s ->
+                    s.SniVhostResolved <- true
+                    retireSlotOnFatal s ERR_R_OPERATION_FAIL
+                    sslSpinRelease s.Lock
+                    -1
+            else
+            let peekRes =
+                match acquireSslLocked ssl with
+                | Error _ -> 1
+                | Ok s ->
+                    if s.SniVhostResolved || s.PermanentlyRetired then
+                        sslSpinRelease s.Lock; 1
+                    else
+                        let pr = peekServerClientHelloSniNonDestructive s sniBuf
+                        if pr = -1 then
+                            s.LastError <- SSL_ERROR_WANT_READ
+                            sslSpinRelease s.Lock; -1
+                        elif pr = -2 then
+                            // B1: fail closed on peek failure (never mark resolved and continue with listener credentials)
+                            s.SniVhostResolved <- true
+                            retireSlotOnFatal s ERR_R_OPERATION_FAIL
+                            sslSpinRelease s.Lock; -1
+                        else
+                            sniLen <- pr
+                            sslSpinRelease s.Lock; 2
+            if peekRes <> 2 then peekRes
+            else
+                // Look up listenerCtx and pin matchedTarget atomically under sniDispatchLock (B1: zero UAF window, zero lock inversion!).
+                sslSpinAcquire sniDispatchLock
+                let mutable matchedTarget = 0
+                let mutable strictMode = false
+                let mutable listenerOk = false
+                match acquireCtxLocked listenerCtx with
+                | Error _ -> ()
+                | Ok lc ->
+                    listenerOk <- true
+                    strictMode <- lc.SniStrictMode
+                    if sniLen > 0 then
+                        let mutable i = 0
+                        while i < MAX_SNI_VHOSTS && i < lc.SniVhostTargets.Length && matchedTarget = 0 do
+                            if lc.SniVhostTargets.[i] <> 0 && vhostHostEquals lc i sniBuf sniLen then
+                                matchedTarget <- lc.SniVhostTargets.[i]
+                            i <- i + 1
+                        if matchedTarget = 0 then
+                            let mutable wi = 0
+                            while wi < MAX_SNI_VHOSTS && wi < lc.SniVhostTargets.Length && matchedTarget = 0 do
+                                if lc.SniVhostTargets.[wi] <> 0 && vhostWildcardMatches lc wi sniBuf sniLen then
+                                    matchedTarget <- lc.SniVhostTargets.[wi]
+                                wi <- wi + 1
+                    sslSpinRelease lc.Lock
+                if not listenerOk then
+                    sslSpinRelease sniDispatchLock
+                    match acquireSslLocked ssl with
+                    | Error r -> sslPushError r; -1
+                    | Ok s ->
+                        s.SniVhostResolved <- true
+                        retireSlotOnFatal s ERR_R_OPERATION_FAIL
+                        sslSpinRelease s.Lock
+                        -1
+                elif matchedTarget = 0 then
+                    sslSpinRelease sniDispatchLock
+                    if strictMode then
+                        match acquireSslLocked ssl with
+                        | Error r -> sslPushError r; -1
+                        | Ok s ->
+                            s.SniVhostResolved <- true
+                            s.LastTlsAlert <- ALERT_UNRECOGNIZED_NAME
+                            emitBestEffortUnrecognizedNameAlert s
+                            retireSlotOnFatal s ERR_R_OPERATION_FAIL
+                            sslSpinRelease s.Lock
+                            -1
+                    else
+                        match acquireSslLocked ssl with
+                        | Error _ -> 1
+                        | Ok s ->
+                            s.SniVhostResolved <- true
+                            sslSpinRelease s.Lock
+                            1
+                else
+                    // Snapshot matched target SSL_CTX and increment its RefCount WITHOUT holding s.Lock
+                    let mutable snapOk = false
+                    let mutable snOpts = Policy.defaultOptions
+                    let mutable snWarn = SAFRSSL_WARN_NONE
+                    let mutable snOptMask = SSL_OP_DEFAULT_NO_LEGACY
+                    let mutable snGroups = emptyOctetArr
+                    let mutable snGroupsSet = false
+                    let mutable snSigAlgs = emptyOctetArr
+                    let mutable snSigAlgsSet = false
+                    let mutable snSuites = emptyOctetArr
+                    let mutable snSuitesSet = false
+                    let mutable snAlpn = emptyOctetArr
+                    let mutable snVerifyMode = SSL_VERIFY_NONE
+                    let mutable snPoison = false
+                    let mutable snAnchors = emptyAnchors
+                    let mutable snHasAnchors = false
+                    let mutable snUseDefPaths = false
+                    let snChain : int array array = Array.create MAX_CHAIN_CERTS emptyOctetArr
+                    let mutable snChainCnt = 0
+                    let mutable snPrivAlg = AlgMlDsa65
+                    let mutable snHasPriv = false
+                    let mutable snPrivRaw = emptyOctetArr
+                    let mutable snTicketIdx = -1
+                    let mutable snCacheMode = SSL_SESS_CACHE_SERVER
+                    let mutable snReqOcsp = false
+                    let mutable snRequireOcsp = false
+                    let mutable snOcspDer = emptyOctetArr
+                    let mutable snRevIdx = -1
+                    let snCrls : int array array = Array.create MAX_CTX_CRLS emptyOctetArr
+                    let mutable snCrlCnt = 0
+                    match acquireCtxLocked matchedTarget with
+                    | Error _ -> ()
+                    | Ok tc ->
+                        if tc.InUse && not tc.VerifyCallbackPoisoned && tc.HasPrivKey && tc.CertChainCount > 0 then
+                            tc.RefCount <- tc.RefCount + 1
+                            snOpts <- tc.Opts
+                            snWarn <- tc.LastWarning
+                            snOptMask <- tc.OptionsMask
+                            snGroups <- tc.Groups
+                            snGroupsSet <- tc.GroupsSet
+                            snSigAlgs <- tc.SigAlgs
+                            snSigAlgsSet <- tc.SigAlgsSet
+                            snSuites <- tc.Suites
+                            snSuitesSet <- tc.SuitesSet
+                            snAlpn <- tc.AlpnWire
+                            snVerifyMode <- tc.VerifyMode
+                            snPoison <- tc.VerifyCallbackPoisoned
+                            snAnchors <- tc.Anchors
+                            snHasAnchors <- tc.HasAnchors
+                            snUseDefPaths <- tc.UseDefaultPaths
+                            let mutable ci = 0
+                            while ci < tc.CertChainCount && ci < snChain.Length && ci < tc.CertChainDer.Length do
+                                snChain.[ci] <- copyIntArray tc.CertChainDer.[ci]
+                                ci <- ci + 1
+                            snChainCnt <- tc.CertChainCount
+                            snPrivAlg <- tc.PrivKeyAlg
+                            snHasPriv <- tc.HasPrivKey
+                            snPrivRaw <- copyIntArray tc.PrivKeyRaw
+                            snTicketIdx <- if tc.HasTicketStore || tc.HasStekRing then tc.SlotIdx else -1
+                            snCacheMode <- tc.SessionCacheMode
+                            snReqOcsp <- tc.RequestOcspStaple
+                            snRequireOcsp <- tc.RequireOcspStaple
+                            snOcspDer <- copyIntArray tc.OcspStapleDer
+                            snRevIdx <- if tc.HasRevCache then tc.SlotIdx else -1
+                            let mutable cri = 0
+                            while cri < tc.CrlCount && cri < snCrls.Length && cri < tc.CrlDerList.Length do
+                                snCrls.[cri] <- copyIntArray tc.CrlDerList.[cri]
+                                cri <- cri + 1
+                            snCrlCnt <- tc.CrlCount
+                            snapOk <- true
+                        sslSpinRelease tc.Lock
+                    sslSpinRelease sniDispatchLock
+                    if not snapOk then
+                        // B1: fail closed on failed vhost acquisition (never fall back to listener credentials!)
+                        zeroizeIntBuf snPrivRaw
+                        match acquireSslLocked ssl with
+                        | Error r -> sslPushError r; -1
+                        | Ok s ->
+                            s.SniVhostResolved <- true
+                            retireSlotOnFatal s ERR_R_OPERATION_FAIL
+                            sslSpinRelease s.Lock
+                            -1
+                    else
+                        let mutable swapped = false
+                        match acquireSslLocked ssl with
+                        | Error _ -> ()
+                        | Ok s ->
+                            if s.InUse && not s.PermanentlyRetired && not s.SniVhostResolved then
+                                zeroizeIntBuf s.PrivKeyRaw
+                                s.ParentCtxHandle <- matchedTarget
+                                s.Opts <- snOpts
+                                s.LastWarning <- snWarn
+                                s.OptionsMask <- snOptMask
+                                s.Groups <- snGroups
+                                s.GroupsSet <- snGroupsSet
+                                s.SigAlgs <- snSigAlgs
+                                s.SigAlgsSet <- snSigAlgsSet
+                                s.Suites <- snSuites
+                                s.SuitesSet <- snSuitesSet
+                                s.AlpnWire <- snAlpn
+                                s.VerifyMode <- snVerifyMode
+                                s.VerifyCallbackPoisoned <- snPoison
+                                s.Anchors <- snAnchors
+                                s.HasAnchors <- snHasAnchors
+                                s.UseDefaultPaths <- snUseDefPaths
+                                let mutable ci = 0
+                                while ci < snChainCnt && ci < s.CertChainDer.Length && ci < snChain.Length do
+                                    s.CertChainDer.[ci] <- snChain.[ci]
+                                    ci <- ci + 1
+                                while ci < MAX_CHAIN_CERTS && ci < s.CertChainDer.Length do
+                                    s.CertChainDer.[ci] <- emptyOctetArr
+                                    ci <- ci + 1
+                                s.CertChainCount <- snChainCnt
+                                s.PrivKeyAlg <- snPrivAlg
+                                s.HasPrivKey <- snHasPriv
+                                s.PrivKeyRaw <- snPrivRaw
+                                s.TicketStoreCtxIdx <- snTicketIdx
+                                s.SessionCacheMode <- snCacheMode
+                                s.RequestOcspStaple <- snReqOcsp
+                                s.RequireOcspStaple <- snRequireOcsp
+                                s.OcspStapleDer <- snOcspDer
+                                s.RevCacheCtxIdx <- snRevIdx
+                                let mutable cri = 0
+                                while cri < snCrlCnt && cri < s.CrlDerList.Length && cri < snCrls.Length do
+                                    s.CrlDerList.[cri] <- snCrls.[cri]
+                                    cri <- cri + 1
+                                while cri < MAX_CTX_CRLS && cri < s.CrlDerList.Length do
+                                    s.CrlDerList.[cri] <- emptyOctetArr
+                                    cri <- cri + 1
+                                s.CrlCount <- snCrlCnt
+                                s.SniVhostResolved <- true
+                                swapped <- true
+                            sslSpinRelease s.Lock
+                        if swapped then
+                            releaseCtxRef listenerCtx
+                        else
+                            zeroizeIntBuf snPrivRaw
+                            releaseCtxRef matchedTarget
+                        1
+
     let impl_SSL_accept (ssl: int) : int =
+        let vhr = resolveServerSniVhostIfNeeded ssl 2
+        if vhr <= 0 then vhr
+        else
         match acquireSslLocked ssl with
         | Error r -> sslPushError r; -1
         | Ok s ->
@@ -2979,6 +3930,9 @@ module SslCore : gradeZero =
             rc
 
     let impl_SSL_do_handshake (ssl: int) : int =
+        let vhr = resolveServerSniVhostIfNeeded ssl 0
+        if vhr <= 0 then vhr
+        else
         match acquireSslLocked ssl with
         | Error r -> sslPushError r; -1
         | Ok s ->

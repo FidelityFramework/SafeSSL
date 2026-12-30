@@ -35,13 +35,33 @@ open SafrSSL.Pkix.X509Verify
 open SafrSSL.Pkix.ChainValidator
 
 signature
+    type RevocationCache
     val maxCrlBytes : int
     val maxCrlEntries : int
     val maxOcspBytes : int
+    val revocationCacheMaxEntries : int
+    val createRevocationCache () : RevocationCache
+    val resetRevocationCache (cache: RevocationCache) : unit
+    val revocationCacheCount (cache: RevocationCache) : int
+    val revocationCacheHits (cache: RevocationCache) : int
+    val revocationCacheMisses (cache: RevocationCache) : int
     val parseRevocationTime (dec: FlatDecoder) : Result<DerTime, PkixError>
     val verifyCrlAndCheckCert
         (opts: PolicyOptions)
         (crlDer: ReadOnlyView<int>)
+        (issuer: ParsedCertificate)
+        (target: ParsedCertificate)
+        (now: DerTime) : Result<unit, PkixError>
+    val verifyOcspStapleWithFreshness
+        (opts: PolicyOptions)
+        (ocspRespDer: ReadOnlyView<int>)
+        (issuer: ParsedCertificate)
+        (target: ParsedCertificate)
+        (now: DerTime) : Result<DerTime, PkixError>
+    val verifyOcspStapleCached
+        (opts: PolicyOptions)
+        (cacheOpt: option<RevocationCache>)
+        (ocspRespDer: ReadOnlyView<int>)
         (issuer: ParsedCertificate)
         (target: ParsedCertificate)
         (now: DerTime) : Result<unit, PkixError>
@@ -56,6 +76,324 @@ module Revocation : gradeZero =
     let maxCrlBytes : int = 524288
     let maxCrlEntries : int = 4096
     let maxOcspBytes : int = 131072
+    let literal revocationCacheMaxEntries = 32
+
+    type RevocationCache = {
+        EntryValid: int array
+        EntryKeys: int array
+        EntryThisYear: int array
+        EntryThisMonth: int array
+        EntryThisDay: int array
+        EntryThisHour: int array
+        EntryThisMin: int array
+        EntryThisSec: int array
+        EntryThisNano: int array
+        EntryExpYear: int array
+        EntryExpMonth: int array
+        EntryExpDay: int array
+        EntryExpHour: int array
+        EntryExpMin: int array
+        EntryExpSec: int array
+        EntryExpNano: int array
+        EntryLastSeq: int array
+        mutable ClockSeq: int
+        mutable HitCount: int
+        mutable MissCount: int
+        mutable ActiveCount: int
+    }
+
+    let zeroDerTime : DerTime = { Year = 0; Month = 0; Day = 0; Hour = 0; Minute = 0; Second = 0; Nanoseconds = 0 }
+
+    let createRevocationCache () : RevocationCache =
+        {
+            EntryValid = Array.zeroCreate revocationCacheMaxEntries
+            EntryKeys = Array.zeroCreate (revocationCacheMaxEntries * 32)
+            EntryThisYear = Array.zeroCreate revocationCacheMaxEntries
+            EntryThisMonth = Array.zeroCreate revocationCacheMaxEntries
+            EntryThisDay = Array.zeroCreate revocationCacheMaxEntries
+            EntryThisHour = Array.zeroCreate revocationCacheMaxEntries
+            EntryThisMin = Array.zeroCreate revocationCacheMaxEntries
+            EntryThisSec = Array.zeroCreate revocationCacheMaxEntries
+            EntryThisNano = Array.zeroCreate revocationCacheMaxEntries
+            EntryExpYear = Array.zeroCreate revocationCacheMaxEntries
+            EntryExpMonth = Array.zeroCreate revocationCacheMaxEntries
+            EntryExpDay = Array.zeroCreate revocationCacheMaxEntries
+            EntryExpHour = Array.zeroCreate revocationCacheMaxEntries
+            EntryExpMin = Array.zeroCreate revocationCacheMaxEntries
+            EntryExpSec = Array.zeroCreate revocationCacheMaxEntries
+            EntryExpNano = Array.zeroCreate revocationCacheMaxEntries
+            EntryLastSeq = Array.zeroCreate revocationCacheMaxEntries
+            ClockSeq = 0
+            HitCount = 0
+            MissCount = 0
+            ActiveCount = 0
+        }
+
+    let resetRevocationCache (cache: RevocationCache) : unit =
+        let ev = cache.EntryValid
+        let ek = cache.EntryKeys
+        let ty = cache.EntryThisYear
+        let tm = cache.EntryThisMonth
+        let td = cache.EntryThisDay
+        let th = cache.EntryThisHour
+        let tn = cache.EntryThisMin
+        let ts = cache.EntryThisSec
+        let tna = cache.EntryThisNano
+        let ey = cache.EntryExpYear
+        let em = cache.EntryExpMonth
+        let ed = cache.EntryExpDay
+        let eh = cache.EntryExpHour
+        let en = cache.EntryExpMin
+        let es = cache.EntryExpSec
+        let ena = cache.EntryExpNano
+        let el = cache.EntryLastSeq
+        let mutable i = 0
+        while i >= 0 && i < ev.Length && i < ty.Length && i < tm.Length && i < td.Length
+              && i < th.Length && i < tn.Length && i < ts.Length && i < tna.Length
+              && i < ey.Length && i < em.Length && i < ed.Length
+              && i < eh.Length && i < en.Length && i < es.Length && i < ena.Length && i < el.Length do
+            ev.[i] <- 0
+            ty.[i] <- 0
+            tm.[i] <- 0
+            td.[i] <- 0
+            th.[i] <- 0
+            tn.[i] <- 0
+            ts.[i] <- 0
+            tna.[i] <- 0
+            ey.[i] <- 0
+            em.[i] <- 0
+            ed.[i] <- 0
+            eh.[i] <- 0
+            en.[i] <- 0
+            es.[i] <- 0
+            ena.[i] <- 0
+            el.[i] <- 0
+            i <- i + 1
+        let mutable j = 0
+        while j < ek.Length do
+            ek.[j] <- 0
+            j <- j + 1
+        cache.ClockSeq <- 0
+        cache.HitCount <- 0
+        cache.MissCount <- 0
+        cache.ActiveCount <- 0
+
+    let revocationCacheCount (cache: RevocationCache) : int = cache.ActiveCount
+    let revocationCacheHits (cache: RevocationCache) : int = cache.HitCount
+    let revocationCacheMisses (cache: RevocationCache) : int = cache.MissCount
+
+    let cacheProfileCode (p: SecurityProfile) : int =
+        match p with
+        | ProfileDefaultPq -> 1
+        | ProfilePurePq -> 2
+        | ProfilePqStrict -> 3
+        | ProfileCnsa20 -> 4
+        | ProfileNistGeneralInterop -> 5
+
+    let cacheAmberMask (opts: PolicyOptions) : int =
+        (if opts.AllowAes128 then 1 else 0)
+        ||| (if opts.AllowUnauthenticatedModes then 2 else 0)
+        ||| (if opts.AllowLegacyCbcDecrypt then 4 else 0)
+        ||| (if opts.AllowNonCryptoChecksums then 8 else 0)
+
+    let writeU32Le (buf: int array) (off: int) (v: int) : unit =
+        if off >= 0 && off + 4 <= buf.Length then
+            buf.[off] <- v &&& 255
+            buf.[off + 1] <- (v >>> 8) &&& 255
+            buf.[off + 2] <- (v >>> 16) &&& 255
+            buf.[off + 3] <- (v >>> 24) &&& 255
+
+    let computeOcspCacheKey
+        (opts: PolicyOptions)
+        (ocspRespDer: ReadOnlyView<int>)
+        (issuer: ParsedCertificate)
+        (target: ParsedCertificate)
+        (outKey32: int array) : bool =
+        let tLen = X509Parser.rawDerLength target
+        let iLen = X509Parser.rawDerLength issuer
+        let oLen = View.length ocspRespDer
+        if tLen <= 0 || tLen > X509Parser.maxCertificateBytes
+           || iLen <= 0 || iLen > X509Parser.maxCertificateBytes
+           || oLen <= 0 || oLen > maxOcspBytes || outKey32.Length < 32 then false
+        else
+            // 21 (tag) + 2 (profile/amber) + 12 (3x len) + tLen + iLen + oLen
+            let total = 35 + tLen + iLen + oLen
+            if total <= 35 then false
+            else
+            let buf : int array = Array.zeroCreate total
+            if buf.Length < total then false
+            else
+            // "SAFRSSL-OCSP-CACHE-V1"
+            buf.[0] <- 0x53; buf.[1] <- 0x41; buf.[2] <- 0x46; buf.[3] <- 0x52; buf.[4] <- 0x53; buf.[5] <- 0x53; buf.[6] <- 0x4C
+            buf.[7] <- 0x2D; buf.[8] <- 0x4F; buf.[9] <- 0x43; buf.[10] <- 0x53; buf.[11] <- 0x50; buf.[12] <- 0x2D; buf.[13] <- 0x43
+            buf.[14] <- 0x41; buf.[15] <- 0x43; buf.[16] <- 0x48; buf.[17] <- 0x45; buf.[18] <- 0x2D; buf.[19] <- 0x56; buf.[20] <- 0x31
+            buf.[21] <- cacheProfileCode opts.Profile
+            buf.[22] <- cacheAmberMask opts
+            writeU32Le buf 23 tLen
+            writeU32Le buf 27 iLen
+            writeU32Le buf 31 oLen
+            let tEnd = 35 + tLen - 1
+            let iStart = 35 + tLen
+            let iEnd = iStart + iLen - 1
+            if tEnd < 35 || tEnd >= buf.Length || iStart < 35 || iEnd < iStart || iEnd >= buf.Length then false
+            else
+            let tSlice = View.slice 35 tEnd (View.ofArray buf)
+            let iSlice = View.slice iStart iEnd (View.ofArray buf)
+            match X509Parser.copyRawDerInto target tSlice, X509Parser.copyRawDerInto issuer iSlice with
+            | Ok _, Ok _ ->
+                let oOff = 35 + tLen + iLen
+                let mutable k = 0
+                while k < oLen && oOff + k < buf.Length do
+                    buf.[oOff + k] <- ocspRespDer.[k] &&& 255
+                    k <- k + 1
+                match Sha256.hashInto buf outKey32 with
+                | Ok () -> true
+                | Error _ -> false
+            | _ -> false
+
+    let cacheLookupFresh (cache: RevocationCache) (key32: int array) (now: DerTime) : bool =
+        let ev = cache.EntryValid
+        let ek = cache.EntryKeys
+        let ty = cache.EntryThisYear
+        let tm = cache.EntryThisMonth
+        let td = cache.EntryThisDay
+        let th = cache.EntryThisHour
+        let tn = cache.EntryThisMin
+        let ts = cache.EntryThisSec
+        let tna = cache.EntryThisNano
+        let ey = cache.EntryExpYear
+        let em = cache.EntryExpMonth
+        let ed = cache.EntryExpDay
+        let eh = cache.EntryExpHour
+        let en = cache.EntryExpMin
+        let es = cache.EntryExpSec
+        let ena = cache.EntryExpNano
+        let el = cache.EntryLastSeq
+        if key32.Length < 32 then false
+        else
+        let mutable found = false
+        let mutable doneScan = false
+        let mutable i = 0
+        while i >= 0 && i < revocationCacheMaxEntries && i < ev.Length
+              && i < ty.Length && i < tm.Length && i < td.Length && i < th.Length && i < tn.Length && i < ts.Length && i < tna.Length
+              && i < ey.Length && i < em.Length && i < ed.Length && i < eh.Length && i < en.Length && i < es.Length && i < ena.Length
+              && i < el.Length && not doneScan do
+            if ev.[i] <> 0 then
+                let baseOff = i * 32
+                if baseOff >= 0 && baseOff + 32 <= ek.Length then
+                    let mutable eq = true
+                    let mutable j = 0
+                    while j >= 0 && j < 32 && baseOff + j < ek.Length && j < key32.Length && eq do
+                        if ek.[baseOff + j] <> key32.[j] then eq <- false
+                        j <- j + 1
+                    if eq then
+                        let thisDt : DerTime = {
+                            Year = ty.[i]
+                            Month = tm.[i]
+                            Day = td.[i]
+                            Hour = th.[i]
+                            Minute = tn.[i]
+                            Second = ts.[i]
+                            Nanoseconds = tna.[i]
+                        }
+                        let expDt : DerTime = {
+                            Year = ey.[i]
+                            Month = em.[i]
+                            Day = ed.[i]
+                            Hour = eh.[i]
+                            Minute = en.[i]
+                            Second = es.[i]
+                            Nanoseconds = ena.[i]
+                        }
+                        if X509Parser.compareDerTime now thisDt < 0 then
+                            // Not yet valid: treat as cache miss so uncached path returns exact PkixOcspExpired without evicting
+                            doneScan <- true
+                        elif X509Parser.compareDerTime now expDt <= 0 then
+                            cache.ClockSeq <- cache.ClockSeq + 1
+                            el.[i] <- cache.ClockSeq
+                            found <- true
+                            doneScan <- true
+                        else
+                            ev.[i] <- 0
+                            if cache.ActiveCount > 0 then cache.ActiveCount <- cache.ActiveCount - 1
+                            let mutable z = 0
+                            while z >= 0 && z < 32 && baseOff + z < ek.Length do
+                                ek.[baseOff + z] <- 0
+                                z <- z + 1
+                            doneScan <- true
+            i <- i + 1
+        found
+
+    let cacheInsert (cache: RevocationCache) (key32: int array) (thisUpdate: DerTime) (nextUpdate: DerTime) : unit =
+        let ev = cache.EntryValid
+        let ek = cache.EntryKeys
+        let ty = cache.EntryThisYear
+        let tm = cache.EntryThisMonth
+        let td = cache.EntryThisDay
+        let th = cache.EntryThisHour
+        let tn = cache.EntryThisMin
+        let ts = cache.EntryThisSec
+        let tna = cache.EntryThisNano
+        let ey = cache.EntryExpYear
+        let em = cache.EntryExpMonth
+        let ed = cache.EntryExpDay
+        let eh = cache.EntryExpHour
+        let en = cache.EntryExpMin
+        let es = cache.EntryExpSec
+        let ena = cache.EntryExpNano
+        let el = cache.EntryLastSeq
+        if key32.Length >= 32 && el.Length >= 1 then
+            let mutable slot = -1
+            let mutable lruSlot = 0
+            let mutable lruSeq = el.[0]
+            let mutable i = 0
+            while i >= 0 && i < revocationCacheMaxEntries && i < ev.Length && i < el.Length do
+                if ev.[i] = 0 && slot < 0 then
+                    slot <- i
+                elif ev.[i] <> 0 then
+                    let baseOff = i * 32
+                    if baseOff >= 0 && baseOff + 32 <= ek.Length then
+                        let mutable eq = true
+                        let mutable j = 0
+                        while j >= 0 && j < 32 && baseOff + j < ek.Length && j < key32.Length && eq do
+                            if ek.[baseOff + j] <> key32.[j] then eq <- false
+                            j <- j + 1
+                        if eq then slot <- i
+                        elif el.[i] < lruSeq then
+                            lruSeq <- el.[i]
+                            lruSlot <- i
+                i <- i + 1
+            let targetSlot = if slot >= 0 then slot else lruSlot
+            let baseOff = targetSlot * 32
+            if targetSlot >= 0 && targetSlot < ev.Length
+               && targetSlot < ty.Length && targetSlot < tm.Length && targetSlot < td.Length && targetSlot < th.Length && targetSlot < tn.Length && targetSlot < ts.Length && targetSlot < tna.Length
+               && targetSlot < ey.Length && targetSlot < em.Length && targetSlot < ed.Length
+               && targetSlot < eh.Length && targetSlot < en.Length && targetSlot < es.Length
+               && targetSlot < ena.Length && targetSlot < el.Length && baseOff >= 0 && baseOff + 32 <= ek.Length then
+                let wasActive = ev.[targetSlot] <> 0
+                let mutable j = 0
+                while j >= 0 && j < 32 && baseOff + j < ek.Length && j < key32.Length do
+                    ek.[baseOff + j] <- key32.[j] &&& 255
+                    j <- j + 1
+                ty.[targetSlot] <- thisUpdate.Year
+                tm.[targetSlot] <- thisUpdate.Month
+                td.[targetSlot] <- thisUpdate.Day
+                th.[targetSlot] <- thisUpdate.Hour
+                tn.[targetSlot] <- thisUpdate.Minute
+                ts.[targetSlot] <- thisUpdate.Second
+                tna.[targetSlot] <- thisUpdate.Nanoseconds
+                ey.[targetSlot] <- nextUpdate.Year
+                em.[targetSlot] <- nextUpdate.Month
+                ed.[targetSlot] <- nextUpdate.Day
+                eh.[targetSlot] <- nextUpdate.Hour
+                en.[targetSlot] <- nextUpdate.Minute
+                es.[targetSlot] <- nextUpdate.Second
+                ena.[targetSlot] <- nextUpdate.Nanoseconds
+                cache.ClockSeq <- cache.ClockSeq + 1
+                el.[targetSlot] <- cache.ClockSeq
+                ev.[targetSlot] <- 1
+                if not wasActive then
+                    cache.ActiveCount <- cache.ActiveCount + 1
 
     // Extension validation contexts: 1 = CRL-level, 2 = CRL-entry-level, 3 = OCSP responseExtensions, 4 = OCSP singleExtensions
     let extModeCrl : int = 1
@@ -781,6 +1119,8 @@ module Revocation : gradeZero =
         IkhLen: int
         SerAbsStart: int
         SerLen: int
+        ThisUpdate: DerTime
+        NextUpdate: DerTime
     }
 
     let parseOcspCertStatus (rawRo: ReadOnlyView<int>) (bStart: int) (srDec: FlatDecoder) : Result<int, PkixError> =
@@ -919,8 +1259,8 @@ module Revocation : gradeZero =
                                                                         elif X509Parser.compareDerTime now thisU < 0 || X509Parser.compareDerTime now nextU > 0 then
                                                                             Asn1.retireDecoder srDec
                                                                             Error PkixOcspExpired
-                                                                        else Ok { Status = curStatus; HashKind = hKind; InhAbsStart = inhAbs; InhLen = inhSp.ValueLength; IkhAbsStart = ikhAbs; IkhLen = ikhSp.ValueLength; SerAbsStart = serAbs; SerLen = serSp.ValueLength }
-                                                                    else Ok { Status = -1; HashKind = hKind; InhAbsStart = inhAbs; InhLen = inhSp.ValueLength; IkhAbsStart = ikhAbs; IkhLen = ikhSp.ValueLength; SerAbsStart = serAbs; SerLen = serSp.ValueLength }
+                                                                        else Ok { Status = curStatus; HashKind = hKind; InhAbsStart = inhAbs; InhLen = inhSp.ValueLength; IkhAbsStart = ikhAbs; IkhLen = ikhSp.ValueLength; SerAbsStart = serAbs; SerLen = serSp.ValueLength; ThisUpdate = thisU; NextUpdate = nextU }
+                                                                    else Ok { Status = -1; HashKind = hKind; InhAbsStart = inhAbs; InhLen = inhSp.ValueLength; IkhAbsStart = ikhAbs; IkhLen = ikhSp.ValueLength; SerAbsStart = serAbs; SerLen = serSp.ValueLength; ThisUpdate = zeroDerTime; NextUpdate = zeroDerTime }
                                                                 | _ ->
                                                                     Asn1.retireDecoder srDec
                                                                     Error PkixMalformedOcsp
@@ -1081,14 +1421,14 @@ module Revocation : gradeZero =
         (issuer: ParsedCertificate)
         (iPkBuf: int array)
         (target: ParsedCertificate)
-        (now: DerTime) : Result<unit, PkixError> =
+        (now: DerTime) : Result<DerTime * DerTime, PkixError> =
         if bStart < 0 || bLen <= 0 || bStart + bLen > View.length rawRo then Error PkixMalformedOcsp
         else
         let bView = View.slice bStart (bStart + bLen - 1) rawRo
         match Asn1.initDecoderForSlice bView with
         | Error _ -> Error PkixMalformedOcsp
         | Ok bRoot ->
-            let basicRes : Result<unit, PkixError> =
+            let basicRes : Result<DerTime * DerTime, PkixError> =
                 match DerCodec.enterSequence bRoot with
                 | Error _ -> Error PkixMalformedOcsp
                 | Ok basicDec ->
@@ -1142,6 +1482,8 @@ module Revocation : gradeZero =
                                                         let seenSerS : int array = Array.zeroCreate 32
                                                         let seenSerL : int array = Array.zeroCreate 32
                                                         let mutable foundStatus = -1
+                                                        let mutable foundThisUpdate = zeroDerTime
+                                                        let mutable foundNextUpdate = zeroDerTime
                                                         let mutable sCount = 0
                                                         let mutable inResps = true
                                                         let mutable respErr : Option<PkixError> = None
@@ -1191,7 +1533,10 @@ module Revocation : gradeZero =
                                                                                 seenSerS.[sCount] <- sr.SerAbsStart
                                                                                 seenSerL.[sCount] <- sr.SerLen
                                                                                 sCount <- sCount + 1
-                                                                                if sr.Status >= 0 then foundStatus <- sr.Status
+                                                                                if sr.Status >= 0 then
+                                                                                    foundStatus <- sr.Status
+                                                                                    foundThisUpdate <- sr.ThisUpdate
+                                                                                    foundNextUpdate <- sr.NextUpdate
                                                         if (match respErr with | None -> true | Some _ -> false) then
                                                             match DerCodec.peekTag tbsDec with
                                                             | Ok (Some reT) when reT.TagClass = DerCodec.classContext && reT.Constructed && reT.TagNumber = 1 ->
@@ -1226,23 +1571,23 @@ module Revocation : gradeZero =
                                                                             match verifyOcspSignature opts raw rawRo bStart respStart respLen basicDec tbsV sigAlg sigV issuer iPkBuf now with
                                                                             | Error pe -> Error pe
                                                                             | Ok () ->
-                                                                                if foundStatus = 0 then Ok ()
+                                                                                if foundStatus = 0 then Ok (foundThisUpdate, foundNextUpdate)
                                                                                 elif foundStatus = 1 then Error PkixCertificateRevoked
                                                                                 elif foundStatus = 2 then Error PkixOcspStatusUnknown
                                                                                 else Error PkixMalformedOcsp
                                                     | _ -> Error PkixMalformedOcsp
             match basicRes with
-            | Ok () -> Ok ()
+            | Ok win -> Ok win
             | Error pe ->
                 Asn1.retireDecoder bRoot
                 Error pe
 
-    let verifyOcspStaple
+    let verifyOcspStapleWithWindow
         (opts: PolicyOptions)
         (ocspRespDer: ReadOnlyView<int>)
         (issuer: ParsedCertificate)
         (target: ParsedCertificate)
-        (now: DerTime) : Result<unit, PkixError> =
+        (now: DerTime) : Result<DerTime * DerTime, PkixError> =
         let respLen = View.length ocspRespDer
         if respLen < 16 || respLen > maxOcspBytes then
             Error PkixCapacityExceeded
@@ -1278,11 +1623,11 @@ module Revocation : gradeZero =
                             raw.[ri] <- ocspRespDer.[ri]
                             ri <- ri + 1
                         let rawRo = View.asReadOnly (View.ofArray raw)
-                        let ocspRes : Result<unit, PkixError> =
+                        let ocspRes : Result<DerTime * DerTime, PkixError> =
                             match Asn1.initDecoderForSlice rawRo with
                             | Error e -> Error (PkixAsn1Error e)
                             | Ok rootDec ->
-                                let innerRes : Result<unit, PkixError> =
+                                let innerRes : Result<DerTime * DerTime, PkixError> =
                                     match DerCodec.enterSequence rootDec with
                                     | Error _ -> Error PkixMalformedOcsp
                                     | Ok topDec ->
@@ -1321,9 +1666,55 @@ module Revocation : gradeZero =
                                                                                     verifyBasicOcsp opts raw rawRo basicOct.ValueStart basicOct.ValueLength issuer iPkBuf target now
                                             | _ -> Error PkixMalformedOcsp
                                 match innerRes with
-                                | Ok () -> Ok ()
+                                | Ok win -> Ok win
                                 | Error pe ->
                                     Asn1.retireDecoder rootDec
                                     Error pe
                         Octets.zeroize (View.ofArray iPkBuf)
                         ocspRes
+
+    let verifyOcspStapleWithFreshness
+        (opts: PolicyOptions)
+        (ocspRespDer: ReadOnlyView<int>)
+        (issuer: ParsedCertificate)
+        (target: ParsedCertificate)
+        (now: DerTime) : Result<DerTime, PkixError> =
+        match verifyOcspStapleWithWindow opts ocspRespDer issuer target now with
+        | Ok (_, nextU) -> Ok nextU
+        | Error pe -> Error pe
+
+    let verifyOcspStapleCached
+        (opts: PolicyOptions)
+        (cacheOpt: option<RevocationCache>)
+        (ocspRespDer: ReadOnlyView<int>)
+        (issuer: ParsedCertificate)
+        (target: ParsedCertificate)
+        (now: DerTime) : Result<unit, PkixError> =
+        match cacheOpt with
+        | None ->
+            match verifyOcspStapleWithWindow opts ocspRespDer issuer target now with
+            | Ok _ -> Ok ()
+            | Error pe -> Error pe
+        | Some cache ->
+            let key32 : int array = Array.zeroCreate 32
+            let haveKey = computeOcspCacheKey opts ocspRespDer issuer target key32
+            if haveKey && cacheLookupFresh cache key32 now then
+                cache.HitCount <- cache.HitCount + 1
+                Ok ()
+            else
+                cache.MissCount <- cache.MissCount + 1
+                match verifyOcspStapleWithWindow opts ocspRespDer issuer target now with
+                | Error pe -> Error pe
+                | Ok (thisUpdate, nextUpdate) ->
+                    if haveKey then cacheInsert cache key32 thisUpdate nextUpdate
+                    Ok ()
+
+    let verifyOcspStaple
+        (opts: PolicyOptions)
+        (ocspRespDer: ReadOnlyView<int>)
+        (issuer: ParsedCertificate)
+        (target: ParsedCertificate)
+        (now: DerTime) : Result<unit, PkixError> =
+        match verifyOcspStapleWithFreshness opts ocspRespDer issuer target now with
+        | Ok _ -> Ok ()
+        | Error pe -> Error pe

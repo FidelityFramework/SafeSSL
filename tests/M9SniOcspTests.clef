@@ -1,0 +1,324 @@
+///{ SafrSSL#63 M9 unit suite:
+     Covers ClientHello peekClientHelloSniInto (present + uppercase normalization, absent,
+     truncated), RFC 6066 EXT_STATUS_REQUEST encode/parse + malformed framing rejection,
+     Certificate entry OCSP staple encode/parse + duplicate/malformed rejection, and
+     RevocationCache (miss/insert/hit, tampered staple miss, CNSA-2.0 refusal,
+     policy-profile separation, revoked rejection, thisUpdate/nextUpdate freshness, and reset).
+}///
+module SafrSSL.M9SniOcspTests
+
+open Fidelity.Cryptography.Core.Octets
+open SafrSSL.Policy.Policy
+open SafrSSL.Asn1.DerCodec
+open SafrSSL.Pkix.Pkix
+open SafrSSL.Pkix.X509Parser
+open SafrSSL.Pkix.Revocation
+open SafrSSL.Tls13.Tls13
+open SafrSSL.Tls13.HandshakeCodec
+
+let mutable gPassed = 0
+let mutable gFailed = 0
+
+let assertTrue (name: string) (cond: bool) : unit =
+    if cond then
+        gPassed <- gPassed + 1
+        Console.writeln ("PASS [" + name + "]")
+    else
+        gFailed <- gFailed + 1
+        Console.ewriteln ("FAIL [" + name + "]")
+
+let makePattern (len: int) (seed: int) : int array =
+    let n = if len > 0 then len else 0
+    let buf : int array = Array.zeroCreate n
+    let mutable i = 0
+    while i >= 0 && i < n do
+        buf.[i] <- (seed + i * 19 + 7) &&& 255
+        i <- i + 1
+    buf
+
+let hexVal (b: int) : int =
+    if b >= 48 && b <= 57 then b - 48
+    elif b >= 97 && b <= 102 then b - 97 + 10
+    elif b >= 65 && b <= 70 then b - 65 + 10
+    else -1
+
+let hexToBytes (s: string) : Result<int array, string> =
+    let bs = String.toBytes s
+    let n = bs.Length
+    if n <= 0 || (n &&& 1) <> 0 then Error "odd_or_empty_hex"
+    else
+        let outLen = n / 2
+        let out : int array = Array.zeroCreate outLen
+        let mutable ok = true
+        let mutable i = 0
+        while i >= 0 && i < outLen && ok do
+            let hi = hexVal (bs.[i * 2] &&& 255)
+            let lo = hexVal (bs.[i * 2 + 1] &&& 255)
+            if hi < 0 || lo < 0 then ok <- false
+            else out.[i] <- (hi <<< 4) ||| lo
+            i <- i + 1
+        if ok then Ok out else Error "bad_hex_char"
+
+let parseUtcTime (s: string) : Result<DerTime, string> =
+    // Format: YYYY-MM-DDTHH:MM:SSZ (20 chars)
+    let bs = String.toBytes s
+    if bs.Length < 20 then Error "bad_time_len"
+    else
+        let dig (i: int) : int = (bs.[i] &&& 255) - 48
+        let yr = dig 0 * 1000 + dig 1 * 100 + dig 2 * 10 + dig 3
+        let mo = dig 5 * 10 + dig 6
+        let da = dig 8 * 10 + dig 9
+        let hr = dig 11 * 10 + dig 12
+        let mi = dig 14 * 10 + dig 15
+        let sc = dig 17 * 10 + dig 18
+        Ok { Year = yr; Month = mo; Day = da; Hour = hr; Minute = mi; Second = sc; Nanoseconds = 0 }
+
+let arraysEqual (a: int array) (b: int array) (len: int) : bool =
+    if a.Length < len || b.Length < len then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i >= 0 && i < len do
+            if (a.[i] &&& 255) <> (b.[i] &&& 255) then ok <- false
+            i <- i + 1
+        ok
+
+let bytesEqRo (arr: int array) (len: int) (ro: ReadOnlyView<int>) (off: int) : bool =
+    if arr.Length < len || off < 0 || off + len > View.length ro then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i >= 0 && i < len do
+            if (arr.[i] &&& 255) <> (ro.[off + i] &&& 255) then ok <- false
+            i <- i + 1
+        ok
+
+let runCodecTests () : unit =
+    let emptyArr : int array = Array.zeroCreate 0
+    let emptyRo = View.asReadOnly (View.ofArray emptyArr)
+    let rand32 = makePattern 32 1
+    let sid32 = makePattern 32 2
+    let suites = [ 0x1302 ]
+    let groups = [ Tls13.groupX25519MlKem768 ]
+    let sigs = [ 0x0905 ]
+    let ks1216 = makePattern 1216 3
+    let sniUpper = String.toBytes "Api.SafrSSL.Test"
+    let sniLower = String.toBytes "api.safrssl.test"
+
+    let chBuf : int array = Array.zeroCreate 4096
+    let chParams : ClientHelloBuildParams = {
+        Random32 = View.asReadOnly (View.ofArray rand32)
+        SessionId = View.asReadOnly (View.ofArray sid32)
+        CipherSuites = View.asReadOnly (View.ofArray suites)
+        SupportedGroups = View.asReadOnly (View.ofArray groups)
+        SignatureAlgorithms = View.asReadOnly (View.ofArray sigs)
+        KeyShareGroup = Tls13.groupX25519MlKem768
+        KeySharePayload = View.asReadOnly (View.ofArray ks1216)
+        SniHost = View.asReadOnly (View.ofArray sniUpper)
+        AlpnProtocol = emptyRo
+        IncludePskDheKe = false
+        RequestOcspStaple = true
+        Cookie = emptyRo
+        QuicTransportParams = emptyRo
+        PskIdentity = emptyRo
+        PskObfuscatedAge = 0
+        PskBinder = emptyRo
+    }
+    match HandshakeCodec.encodeClientHelloInto Policy.defaultOptions chParams (View.ofArray chBuf) with
+    | Error _ -> assertTrue "codec.ch_encode_status_request" false
+    | Ok enc ->
+        let chLen = enc.BytesWritten
+        if chLen <= 5 || chLen > chBuf.Length then
+            assertTrue "codec.ch_parse_has_status_request" false
+        else
+        let chRo = View.slice 0 (chLen - 1) (View.asReadOnly (View.ofArray chBuf))
+        match HandshakeCodec.parseClientHello Policy.defaultOptions chRo with
+        | Error _ -> assertTrue "codec.ch_parse_has_status_request" false
+        | Ok pch ->
+            assertTrue "codec.ch_parse_has_status_request" pch.HasStatusRequest
+
+        // peekClientHelloSniInto lowercases ASCII A..Z
+        let outSni : int array = Array.zeroCreate 255
+        match HandshakeCodec.peekClientHelloSniInto chRo (View.ofArray outSni) with
+        | Ok n ->
+            assertTrue "codec.peek_sni_lowercase" (n = sniLower.Length && arraysEqual outSni sniLower n)
+        | Error _ -> assertTrue "codec.peek_sni_lowercase" false
+
+        // Truncated ClientHello rejected
+        let truncRo = View.slice 0 (chLen - 5) (View.asReadOnly (View.ofArray chBuf))
+        assertTrue "codec.peek_sni_reject_truncated" (match HandshakeCodec.peekClientHelloSniInto truncRo (View.ofArray outSni) with | Error _ -> true | Ok _ -> false)
+
+        // Malformed status_request (bad status_type byte = 2 instead of 1) rejected
+        let badCh : int array = Array.zeroCreate chLen
+        let mutable bi = 0
+        while bi >= 0 && bi < chLen && bi < badCh.Length && bi < chBuf.Length do
+            badCh.[bi] <- chBuf.[bi]
+            bi <- bi + 1
+        // Locate EXT_STATUS_REQUEST (00 05 00 05 01 00 00 00 00) and flip status_type byte
+        let mutable flipped = false
+        let mutable si = 0
+        while si >= 0 && si + 8 < chLen && si + 8 < badCh.Length && not flipped do
+            if badCh.[si] = 0 && badCh.[si + 1] = 5 && badCh.[si + 2] = 0 && badCh.[si + 3] = 5 && badCh.[si + 4] = 1 then
+                badCh.[si + 4] <- 2
+                flipped <- true
+            si <- si + 1
+        let badRo = View.slice 0 (chLen - 1) (View.asReadOnly (View.ofArray badCh))
+        assertTrue "codec.ch_reject_bad_status_type" (flipped && (match HandshakeCodec.parseClientHello Policy.defaultOptions badRo with | Error HsIllegalParameter -> true | _ -> false))
+
+    // Absent SNI & RequestOcspStaple=false
+    let chNoSniParams : ClientHelloBuildParams = {
+        Random32 = View.asReadOnly (View.ofArray rand32)
+        SessionId = emptyRo
+        CipherSuites = View.asReadOnly (View.ofArray suites)
+        SupportedGroups = View.asReadOnly (View.ofArray groups)
+        SignatureAlgorithms = View.asReadOnly (View.ofArray sigs)
+        KeyShareGroup = Tls13.groupX25519MlKem768
+        KeySharePayload = View.asReadOnly (View.ofArray ks1216)
+        SniHost = emptyRo
+        AlpnProtocol = emptyRo
+        IncludePskDheKe = false
+        RequestOcspStaple = false
+        Cookie = emptyRo
+        QuicTransportParams = emptyRo
+        PskIdentity = emptyRo
+        PskObfuscatedAge = 0
+        PskBinder = emptyRo
+    }
+    match HandshakeCodec.encodeClientHelloInto Policy.defaultOptions chNoSniParams (View.ofArray chBuf) with
+    | Error _ -> assertTrue "codec.peek_sni_absent_returns_0" false
+    | Ok enc ->
+        if enc.BytesWritten <= 0 || enc.BytesWritten > chBuf.Length then
+            assertTrue "codec.peek_sni_absent_returns_0" false
+        else
+        let chRo = View.slice 0 (enc.BytesWritten - 1) (View.asReadOnly (View.ofArray chBuf))
+        let outSni : int array = Array.zeroCreate 255
+        assertTrue "codec.peek_sni_absent_returns_0" (match HandshakeCodec.peekClientHelloSniInto chRo (View.ofArray outSni) with | Ok 0 -> true | _ -> false)
+        assertTrue "codec.ch_no_status_request" (match HandshakeCodec.parseClientHello Policy.defaultOptions chRo with | Ok pch -> not pch.HasStatusRequest | Error _ -> false)
+
+    // Certificate entry OCSP staple encode/parse roundtrip & bad framing rejection
+    let fakeCert = makePattern 64 11
+    let fakeOcsp = makePattern 48 22
+    let certMsgBuf : int array = Array.zeroCreate 1024
+    let entries : ReadOnlyView<int> array = [ View.asReadOnly (View.ofArray fakeCert) ]
+    match HandshakeCodec.encodeCertificateWithOcspInto false emptyRo entries (View.asReadOnly (View.ofArray fakeOcsp)) (View.ofArray certMsgBuf) with
+    | Error _ -> assertTrue "codec.cert_ocsp_roundtrip" false
+    | Ok mLen ->
+        if mLen <= 0 || mLen > certMsgBuf.Length then
+            assertTrue "codec.cert_ocsp_roundtrip" false
+        else
+        let mRo = View.slice 0 (mLen - 1) (View.asReadOnly (View.ofArray certMsgBuf))
+        match HandshakeCodec.parseCertificate false mRo with
+        | Ok pcm ->
+            assertTrue "codec.cert_ocsp_roundtrip" (pcm.HasLeafOcspResp && pcm.LeafOcspRespLength = 48 && bytesEqRo fakeOcsp 48 mRo pcm.LeafOcspRespOffset)
+        | Error _ -> assertTrue "codec.cert_ocsp_roundtrip" false
+
+        // Flip status_type inside Certificate entry extension -> HsDecodeError
+        let badCertMsg : int array = Array.zeroCreate mLen
+        let mutable ci = 0
+        while ci >= 0 && ci < mLen && ci < badCertMsg.Length && ci < certMsgBuf.Length do
+            badCertMsg.[ci] <- certMsgBuf.[ci]
+            ci <- ci + 1
+        // Header(4)+ctxLen(1)+listLen(3)+certLen(3)+cert(64)+extLen(2)+extType(2)+extDataLen(2) = 81 -> status_type at 81
+        if mLen > 81 && 81 < badCertMsg.Length then badCertMsg.[81] <- 9
+        let badMRo = View.slice 0 (mLen - 1) (View.asReadOnly (View.ofArray badCertMsg))
+        assertTrue "codec.cert_reject_bad_ocsp_status_type" (match HandshakeCodec.parseCertificate false badMRo with | Error HsDecodeError -> true | _ -> false)
+
+    // RevocationCache unit check on empty/reset state
+    let emptyCache = Revocation.createRevocationCache ()
+    assertTrue "ocsp_cache.initial_empty" (Revocation.revocationCacheCount emptyCache = 0 && Revocation.revocationCacheHits emptyCache = 0 && Revocation.revocationCacheMisses emptyCache = 0)
+
+let runOcspCacheTests (caHex: string) (leafHex: string) (revLeafHex: string) (goodOcspHex: string) (revokedOcspHex: string) (beforeStr: string) (nowStr: string) (afterExpStr: string) : unit =
+    match hexToBytes caHex, hexToBytes leafHex, hexToBytes revLeafHex, hexToBytes goodOcspHex, hexToBytes revokedOcspHex, parseUtcTime beforeStr, parseUtcTime nowStr, parseUtcTime afterExpStr with
+    | Ok caDer, Ok leafDer, Ok revLeafDer, Ok goodOcsp, Ok revOcsp, Ok beforeDt, Ok nowDt, Ok afterExpDt ->
+        match X509Parser.parseCertificate (View.asReadOnly (View.ofArray caDer)),
+              X509Parser.parseCertificate (View.asReadOnly (View.ofArray leafDer)),
+              X509Parser.parseCertificate (View.asReadOnly (View.ofArray revLeafDer)) with
+        | Ok caCert, Ok leafCert, Ok revLeafCert ->
+            let cache = Revocation.createRevocationCache ()
+            let goodRo = View.asReadOnly (View.ofArray goodOcsp)
+            let revRo = View.asReadOnly (View.ofArray revOcsp)
+
+            // 1. First verify: miss + insert (count=1, hits=0, misses=1)
+            let r1 = Revocation.verifyOcspStapleCached Policy.defaultOptions (Some cache) goodRo caCert leafCert nowDt
+            assertTrue "ocsp_cache.first_verify_miss_insert" (
+                (match r1 with | Ok () -> true | Error _ -> false)
+                && Revocation.revocationCacheCount cache = 1
+                && Revocation.revocationCacheHits cache = 0
+                && Revocation.revocationCacheMisses cache = 1)
+
+            // 2. Second verify: hit (count=1, hits=1, misses=1)
+            let r2 = Revocation.verifyOcspStapleCached Policy.defaultOptions (Some cache) goodRo caCert leafCert nowDt
+            assertTrue "ocsp_cache.second_verify_hit" (
+                (match r2 with | Ok () -> true | Error _ -> false)
+                && Revocation.revocationCacheCount cache = 1
+                && Revocation.revocationCacheHits cache = 1
+                && Revocation.revocationCacheMisses cache = 1)
+
+            // 3. Tampered OCSP staple misses & fails (never hits cached good!)
+            let tampered : int array = Array.zeroCreate goodOcsp.Length
+            let mutable ti = 0
+            while ti < goodOcsp.Length do
+                tampered.[ti] <- goodOcsp.[ti]
+                ti <- ti + 1
+            if tampered.Length > 20 then tampered.[tampered.Length - 5] <- tampered.[tampered.Length - 5] ^^^ 0xFF
+            let tampRo = View.asReadOnly (View.ofArray tampered)
+            let r3 = Revocation.verifyOcspStapleCached Policy.defaultOptions (Some cache) tampRo caCert leafCert nowDt
+            assertTrue "ocsp_cache.tampered_misses_and_fails" (
+                (match r3 with | Error _ -> true | Ok () -> false)
+                && Revocation.revocationCacheCount cache = 1
+                && Revocation.revocationCacheHits cache = 1
+                && Revocation.revocationCacheMisses cache = 2)
+
+            // 4a. Stricter CNSA-2.0 profile misses cached defaultOptions entry and rejects ML-DSA-65
+            let r4a = Revocation.verifyOcspStapleCached Policy.cnsa20Options (Some cache) goodRo caCert leafCert nowDt
+            assertTrue "ocsp_cache.cnsa20_misses_and_rejects" (
+                (match r4a with | Error (PkixPolicyRejected _) -> true | _ -> false)
+                && Revocation.revocationCacheCount cache = 1
+                && Revocation.revocationCacheHits cache = 1
+                && Revocation.revocationCacheMisses cache = 3)
+
+            // 4b. Different admitted profile (purePqOptions) misses & inserts distinct slot (count=2, hits=1, misses=4)
+            let r4b = Revocation.verifyOcspStapleCached Policy.purePqOptions (Some cache) goodRo caCert leafCert nowDt
+            assertTrue "ocsp_cache.profile_key_separation" (
+                (match r4b with | Ok () -> true | Error _ -> false)
+                && Revocation.revocationCacheCount cache = 2
+                && Revocation.revocationCacheHits cache = 1
+                && Revocation.revocationCacheMisses cache = 4)
+
+            // 5. Revoked staple for revLeafCert rejected with exact PkixCertificateRevoked and never cached
+            let r5 = Revocation.verifyOcspStapleCached Policy.defaultOptions (Some cache) revRo caCert revLeafCert nowDt
+            assertTrue "ocsp_cache.revoked_exact_error_not_cached" (
+                (match r5 with | Error PkixCertificateRevoked -> true | _ -> false)
+                && Revocation.revocationCacheCount cache = 2)
+
+            // 5b. Before thisUpdate (and before freshly issued caCert notBefore): cache MUST NOT return hit
+            // (B3: enforces thisUpdate alongside nextUpdate; misses 5->6; checkIssuerValidity returns exact PkixCertificateNotYetValid)
+            let r5b = Revocation.verifyOcspStapleCached Policy.defaultOptions (Some cache) goodRo caCert leafCert beforeDt
+            assertTrue "ocsp_cache.before_this_update_rejected" (
+                (match r5b with | Error PkixCertificateNotYetValid -> true | _ -> false)
+                && Revocation.revocationCacheCount cache = 2
+                && Revocation.revocationCacheHits cache = 1
+                && Revocation.revocationCacheMisses cache = 6)
+
+            // 6. Expired entry evicted and rejected with exact PkixOcspExpired (checked by mutant M_OCSP_SKIP_CACHE_EXPIRY!)
+            let r6 = Revocation.verifyOcspStapleCached Policy.defaultOptions (Some cache) goodRo caCert leafCert afterExpDt
+            assertTrue "ocsp_cache.expired_entry_evicted_and_rejected" (
+                (match r6 with | Error PkixOcspExpired -> true | _ -> false)
+                && Revocation.revocationCacheCount cache = 1)
+
+            // 7. Reset clears all counts
+            Revocation.resetRevocationCache cache
+            assertTrue "ocsp_cache.reset_clears_all" (
+                Revocation.revocationCacheCount cache = 0
+                && Revocation.revocationCacheHits cache = 0
+                && Revocation.revocationCacheMisses cache = 0)
+        | _ -> assertTrue "ocsp_cache.parse_input_certs" false
+    | _ -> assertTrue "ocsp_cache.decode_input_hex" false
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    runCodecTests ()
+    if argv.Length = 8 then
+        runOcspCacheTests argv.[0] argv.[1] argv.[2] argv.[3] argv.[4] argv.[5] argv.[6] argv.[7]
+    Console.writeln $"=== M9SniOcspTests Summary: {gPassed} passed, {gFailed} failed ==="
+    if gFailed = 0 then 0 else 1

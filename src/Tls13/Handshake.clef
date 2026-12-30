@@ -37,6 +37,7 @@ open SafrSSL.Pkix.Pkix
 open SafrSSL.Pkix.PkixOids
 open SafrSSL.Pkix.X509Parser
 open SafrSSL.Pkix.ChainValidator
+open SafrSSL.Pkix.Revocation
 open SafrSSL.Pkix.PlantsMtc
 open SafrSSL.Tls13.Tls13
 open SafrSSL.Tls13.RecordLayer
@@ -288,6 +289,33 @@ signature
     val sendHalfCloseNotifyInto
         (conn: TlsConnection)
         (outRecord: View<int>) : Result<int, HandshakeError>
+
+    val setServerStekKeyRing
+        (conn: TlsConnection)
+        (ringOpt: option<StekKeyRing>) : Result<unit, HandshakeError>
+
+    val setClientOcspStatusRequest
+        (conn: TlsConnection)
+        (enable: bool)
+        (requireStaple: bool) : Result<unit, HandshakeError>
+
+    val setServerOcspStaple
+        (conn: TlsConnection)
+        (ocspDer: ReadOnlyView<int>) : Result<unit, HandshakeError>
+
+    val setPeerCrls
+        (conn: TlsConnection)
+        (crls: ReadOnlyView<int> array) : Result<unit, HandshakeError>
+
+    val setRevocationCache
+        (conn: TlsConnection)
+        (cacheOpt: option<RevocationCache>) : Result<unit, HandshakeError>
+
+    val connPeerOcspStapleLength (conn: TlsConnection) : int
+
+    val connCopyPeerOcspStapleInto
+        (conn: TlsConnection)
+        (outBuf: View<int>) : Result<int, HandshakeError>
 
     val setAlpnProtocolList
         (conn: TlsConnection)
@@ -616,6 +644,15 @@ module Handshake : gradeZero =
         ServerHrrCookie: BoundedBuf
         TicketStoreOpt: option<ServerTicketStore>
         mutable StekRingOpt: option<StekKeyRing>
+        mutable RequestOcspStaple: bool
+        mutable RequireOcspStaple: bool
+        mutable ClientOfferedStatusRequest: bool
+        mutable ServerOcspStaple: int array
+        mutable PeerOcspStaple: int array
+        mutable PeerOcspStapleLen: int
+        mutable PeerCrls: int array array
+        mutable PeerCrlCount: int
+        mutable RevocationCacheOpt: option<RevocationCache>
         mutable OfferedTicketOpt: option<PskResumptionTicket>
         mutable HasReceivedTicket: bool
         mutable DiscardReceivedTickets: bool
@@ -1116,6 +1153,8 @@ module Handshake : gradeZero =
         | PkixCertificateRevoked -> 44
         | PkixCertificateExpired -> 45
         | PkixCertificateNotYetValid -> 45
+        | PkixOcspExpired -> 45
+        | PkixCrlExpired -> 45
         | PkixUntrustedRoot -> 48
         | PkixSignatureInvalid -> ALERT_DECRYPT_ERROR
         | _ -> ALERT_BAD_CERTIFICATE
@@ -1233,6 +1272,8 @@ module Handshake : gradeZero =
         }
 
     let stekRingNone : option<StekKeyRing> = None
+    let revCacheNone : option<RevocationCache> = None
+    let emptyCrlArr : int array array = [ ]
 
     let stekSuiteCode (suite: TlsCipherSuite) : int =
         match suite with
@@ -1294,6 +1335,92 @@ module Handshake : gradeZero =
             | None ->
                 conn.StekRingOpt <- stekRingNone
                 Ok ()
+
+    let setClientOcspStatusRequest (conn: TlsConnection) (enable: bool) (requireStaple: bool) : Result<unit, HandshakeError> =
+        if stateIsRetired conn.State then
+            Error HsConnectionRetired
+        elif (match conn.Role with | TlsClient -> false | TlsServer -> true) || not (stateIsStart conn.State) then
+            Error HsInvalidConfig
+        elif requireStaple && not enable then
+            Error HsInvalidConfig
+        else
+            conn.RequestOcspStaple <- enable
+            conn.RequireOcspStaple <- requireStaple
+            Ok ()
+
+    let setServerOcspStaple (conn: TlsConnection) (ocspDer: ReadOnlyView<int>) : Result<unit, HandshakeError> =
+        if stateIsRetired conn.State then
+            Error HsConnectionRetired
+        elif (match conn.Role with | TlsServer -> false | TlsClient -> true) || not (stateIsStart conn.State) then
+            Error HsInvalidConfig
+        else
+            let n = View.length ocspDer
+            if n = 0 then
+                conn.ServerOcspStaple <- emptyOctetBuf
+                Ok ()
+            elif n < 16 || n > 65527 || not (Octets.allOctetsValid ocspDer) then
+                Error HsInvalidConfig
+            else
+                let buf : int array = Array.zeroCreate n
+                copyRoToArr ocspDer buf n
+                conn.ServerOcspStaple <- buf
+                Ok ()
+
+    let setPeerCrls (conn: TlsConnection) (crls: ReadOnlyView<int> array) : Result<unit, HandshakeError> =
+        if stateIsRetired conn.State then
+            Error HsConnectionRetired
+        elif not (stateIsStart conn.State) then
+            Error HsInvalidConfig
+        elif crls.Length > 4 then
+            Error HsInvalidConfig
+        elif crls.Length = 0 then
+            conn.PeerCrls <- emptyCrlArr
+            conn.PeerCrlCount <- 0
+            Ok ()
+        else
+            let mutArr : int array array = Array.create 4 emptyOctetBuf
+            let mutable ok = true
+            let mutable i = 0
+            while i < crls.Length && ok do
+                let cl = View.length crls.[i]
+                if cl < 16 || cl > Revocation.maxCrlBytes || not (Octets.allOctetsValid crls.[i]) then
+                    ok <- false
+                else
+                    let cb : int array = Array.zeroCreate cl
+                    copyRoToArr crls.[i] cb cl
+                    mutArr.[i] <- cb
+                i <- i + 1
+            if not ok then
+                Error HsInvalidConfig
+            else
+                conn.PeerCrls <- mutArr
+                conn.PeerCrlCount <- crls.Length
+                Ok ()
+
+    let setRevocationCache (conn: TlsConnection) (cacheOpt: option<RevocationCache>) : Result<unit, HandshakeError> =
+        if stateIsRetired conn.State then
+            Error HsConnectionRetired
+        elif not (stateIsStart conn.State) then
+            Error HsInvalidConfig
+        else
+            conn.RevocationCacheOpt <- cacheOpt
+            Ok ()
+
+    let connPeerOcspStapleLength (conn: TlsConnection) : int =
+        if conn.PeerOcspStapleLen > 0 && conn.PeerOcspStapleLen <= conn.PeerOcspStaple.Length then
+            conn.PeerOcspStapleLen
+        else 0
+
+    let connCopyPeerOcspStapleInto (conn: TlsConnection) (outBuf: View<int>) : Result<int, HandshakeError> =
+        let n = conn.PeerOcspStapleLen
+        if n <= 0 || n > conn.PeerOcspStaple.Length then Ok 0
+        elif View.length outBuf < n then Error HsOutputBufferTooSmall
+        else
+            let mutable i = 0
+            while i < n do
+                outBuf.[i] <- conn.PeerOcspStaple.[i] &&& 255
+                i <- i + 1
+            Ok n
 
     let setClientDiscardReceivedTickets (conn: TlsConnection) (discard: bool) : bool =
         if stateIsRetired conn.State
@@ -1736,6 +1863,8 @@ module Handshake : gradeZero =
         conn.DroppedTicketLen <- 0
         conn.LastIssuedTicketSlot <- -1
         conn.LastIssuedTicketGen <- 0
+        conn.PeerOcspStapleLen <- 0
+        conn.ClientOfferedStatusRequest <- false
         if ownsWs then
             conn.HsReasm.Len <- 0
             conn.Sni.Len <- 0
@@ -2308,6 +2437,15 @@ module Handshake : gradeZero =
             ServerHrrCookie = ws.ServerHrrCookie
             TicketStoreOpt = ticketStoreOpt
             StekRingOpt = stekRingNone
+            RequestOcspStaple = false
+            RequireOcspStaple = false
+            ClientOfferedStatusRequest = false
+            ServerOcspStaple = emptyOctetBuf
+            PeerOcspStaple = emptyOctetBuf
+            PeerOcspStapleLen = 0
+            PeerCrls = emptyCrlArr
+            PeerCrlCount = 0
+            RevocationCacheOpt = revCacheNone
             OfferedTicketOpt = None
             HasReceivedTicket = false
             DiscardReceivedTickets = false
@@ -2897,22 +3035,28 @@ module Handshake : gradeZero =
                     | Ok n -> Ok n
 
     let encodeLocalCertificateInto (conn: TlsConnection) (allowEmpty: bool) (ctxRo: ReadOnlyView<int>) (outMsg: View<int>) : Result<int, HandshakeError> =
+        let stapleRo =
+            if (match conn.Role with | TlsServer -> true | TlsClient -> false)
+               && conn.ClientOfferedStatusRequest
+               && conn.ServerOcspStaple.Length > 0 then
+                View.asReadOnly (View.ofArray conn.ServerOcspStaple)
+            else emptyOctets ()
         match conn.LocalId with
         | NoIdentity ->
-            match HandshakeCodec.encodeCertificateInto allowEmpty ctxRo emptyEntryViews outMsg with
+            match HandshakeCodec.encodeCertificateWithOcspInto allowEmpty ctxRo emptyEntryViews stapleRo outMsg with
             | Error ce -> Error (HsCodecErr ce)
             | Ok n -> Ok n
         | PqSigningIdentity (_, chain, _, _) ->
-            match HandshakeCodec.encodeCertificateInto allowEmpty ctxRo chain outMsg with
+            match HandshakeCodec.encodeCertificateWithOcspInto allowEmpty ctxRo chain stapleRo outMsg with
             | Error ce -> Error (HsCodecErr ce)
             | Ok n -> Ok n
         | FnDsaSigningIdentity (_, chain, _, _, _) ->
-            match HandshakeCodec.encodeCertificateInto allowEmpty ctxRo chain outMsg with
+            match HandshakeCodec.encodeCertificateWithOcspInto allowEmpty ctxRo chain stapleRo outMsg with
             | Error ce -> Error (HsCodecErr ce)
             | Ok n -> Ok n
         | PlantsMtcIdentity (_, leafPayload, _, _) ->
             let entries : ReadOnlyView<int> array = [ leafPayload ]
-            match HandshakeCodec.encodeCertificateInto allowEmpty ctxRo entries outMsg with
+            match HandshakeCodec.encodeCertificateWithOcspInto allowEmpty ctxRo entries stapleRo outMsg with
             | Error ce -> Error (HsCodecErr ce)
             | Ok n -> Ok n
 
@@ -3031,23 +3175,77 @@ module Handshake : gradeZero =
                 | None ->
                     match verifyPeerChainWithCount conn.Opts leafCert interCount c0 c1 c2 c3 c4 c5 c6 anchors now purpose target with
                     | Error pe -> Error (HsPkixErr pe)
-                    | Ok _ ->
-                        let leafAlg = X509Parser.publicKeyAlgorithm leafCert
-                        match X509Parser.copyPublicKeyInto leafCert (View.ofArray conn.PeerLeafPk.Data) with
-                        | Error pe -> Error (HsPkixErr pe)
-                        | Ok pkLen ->
-                            conn.PeerLeafAlg <- leafAlg
-                            conn.PeerLeafPk.Len <- pkLen
-                            conn.HasPeerLeafKey <- true
-                            if leafLen <= 0 || leafLen > MAX_PEER_CERT_DER then
-                                Error HsOutputBufferTooSmall
+                    | Ok vc ->
+                        let mutable leafIssuer = leafCert
+                        if vc.LeafIssuerInterIndex = 0 then leafIssuer <- c0
+                        elif vc.LeafIssuerInterIndex = 1 then leafIssuer <- c1
+                        elif vc.LeafIssuerInterIndex = 2 then leafIssuer <- c2
+                        elif vc.LeafIssuerInterIndex = 3 then leafIssuer <- c3
+                        elif vc.LeafIssuerInterIndex = 4 then leafIssuer <- c4
+                        elif vc.LeafIssuerInterIndex = 5 then leafIssuer <- c5
+                        elif vc.LeafIssuerInterIndex = 6 then leafIssuer <- c6
+                        else
+                            let mutable ai = 0
+                            while ai >= 0 && ai < anchors.Length do
+                                if ai = vc.AnchorIndex then
+                                    leafIssuer <- anchors.[ai]
+                                ai <- ai + 1
+                        let ocspCheck : Result<unit, HandshakeError> =
+                            if pcm.HasLeafOcspResp then
+                                if (match conn.Role with | TlsClient -> true | TlsServer -> false) && not conn.RequestOcspStaple then
+                                    Error (HsCodecErr HsUnsupportedExtension)
+                                elif pcm.LeafOcspRespOffset < 0 || pcm.LeafOcspRespLength <= 0 || pcm.LeafOcspRespOffset + pcm.LeafOcspRespLength > View.length msgRo then
+                                    Error (HsCodecErr HsDecodeError)
+                                else
+                                    let ocspRo = View.slice pcm.LeafOcspRespOffset (pcm.LeafOcspRespOffset + pcm.LeafOcspRespLength - 1) msgRo
+                                    match Revocation.verifyOcspStapleCached conn.Opts conn.RevocationCacheOpt ocspRo leafIssuer leafCert now with
+                                    | Error pe -> Error (HsPkixErr pe)
+                                    | Ok () ->
+                                        let saveBuf : int array = Array.zeroCreate pcm.LeafOcspRespLength
+                                        copyRoRangeToArr msgRo pcm.LeafOcspRespOffset saveBuf 0 pcm.LeafOcspRespLength
+                                        conn.PeerOcspStaple <- saveBuf
+                                        conn.PeerOcspStapleLen <- pcm.LeafOcspRespLength
+                                        Ok ()
+                            elif conn.RequireOcspStaple then
+                                Error (HsPkixErr PkixOcspStatusUnknown)
                             else
-                                match Sha384.sha384Into leafDer (View.ofArray conn.PeerLeafFingerprintBuf) with
-                                | Error _ -> Error HsInvalidConfig
-                                | Ok () ->
-                                    copyRoRangeToArr msgRo leafOff conn.PeerLeafDer.Data 0 leafLen
-                                    conn.PeerLeafDer.Len <- leafLen
-                                    Ok ()
+                                Ok ()
+                        let revCheck : Result<unit, HandshakeError> =
+                            match ocspCheck with
+                            | Error e -> Error e
+                            | Ok () ->
+                                let mutable crlErr : option<PkixError> = pkixErrNone
+                                let mutable ci = 0
+                                while ci < conn.PeerCrlCount && ci < conn.PeerCrls.Length && (match crlErr with | None -> true | Some _ -> false) do
+                                    let crlArr = conn.PeerCrls.[ci]
+                                    if crlArr.Length > 0 then
+                                        let crlRo = View.asReadOnly (View.ofArray crlArr)
+                                        match Revocation.verifyCrlAndCheckCert conn.Opts crlRo leafIssuer leafCert now with
+                                        | Ok () -> ()
+                                        | Error pe -> crlErr <- Some pe
+                                    ci <- ci + 1
+                                match crlErr with
+                                | Some pe -> Error (HsPkixErr pe)
+                                | None -> Ok ()
+                        match revCheck with
+                        | Error e -> Error e
+                        | Ok () ->
+                            let leafAlg = X509Parser.publicKeyAlgorithm leafCert
+                            match X509Parser.copyPublicKeyInto leafCert (View.ofArray conn.PeerLeafPk.Data) with
+                            | Error pe -> Error (HsPkixErr pe)
+                            | Ok pkLen ->
+                                conn.PeerLeafAlg <- leafAlg
+                                conn.PeerLeafPk.Len <- pkLen
+                                conn.HasPeerLeafKey <- true
+                                if leafLen <= 0 || leafLen > MAX_PEER_CERT_DER then
+                                    Error HsOutputBufferTooSmall
+                                else
+                                    match Sha384.sha384Into leafDer (View.ofArray conn.PeerLeafFingerprintBuf) with
+                                    | Error _ -> Error HsInvalidConfig
+                                    | Ok () ->
+                                        copyRoRangeToArr msgRo leafOff conn.PeerLeafDer.Data 0 leafLen
+                                        conn.PeerLeafDer.Len <- leafLen
+                                        Ok ()
 
     let validatePeerCertificateMessage
         (conn: TlsConnection)
@@ -3267,6 +3465,7 @@ module Handshake : gradeZero =
                 SniHost = sniRo
                 AlpnProtocol = alpnRo
                 IncludePskDheKe = true
+                RequestOcspStaple = conn.RequestOcspStaple
                 Cookie = cookieRo
                 QuicTransportParams = quicTpRo
                 PskIdentity = pskIdRo
@@ -4662,6 +4861,7 @@ module Handshake : gradeZero =
                     if pch.HasSni && pch.SniLength > 0 && pch.SniLength <= MAX_SNI_LEN then
                         copyRoRangeToArr msgRo pch.SniOffset conn.Sni.Data 0 pch.SniLength
                         conn.Sni.Len <- pch.SniLength
+                    conn.ClientOfferedStatusRequest <- pch.HasStatusRequest
                 recordPeerSigAlgs conn msgRo pch.SigAlgsOffset pch.SigAlgsLength
 
                 let alpnSelected = pch.HasAlpn && serverMatchAlpn conn msgRo pch.AlpnListOffset pch.AlpnListLength
@@ -5642,7 +5842,10 @@ module Handshake : gradeZero =
                                     match conn.ClientAuthPol with
                                     | ClientAuthNone -> 0
                                     | _ -> wireRecordBytesForMsg (13 + conn.CrCtx.Len + conn.CrSigs.Len * 2) true
-                            let certCvBytes = if willResumePsk then 0 else localIdentityFlightBytes conn.LocalId
+                            let ocspCertExtBytes =
+                                if pch.HasStatusRequest && conn.ServerOcspStaple.Length > 0 then 8 + conn.ServerOcspStaple.Length
+                                else 0
+                            let certCvBytes = if willResumePsk then 0 else localIdentityFlightBytes conn.LocalId + ocspCertExtBytes
                             let finBytes = wireRecordBytesForMsg (4 + hlen) true
                             shBytes + eeBytes + crBytes + certCvBytes + finBytes
 
