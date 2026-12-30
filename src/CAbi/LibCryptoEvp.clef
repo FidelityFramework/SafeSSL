@@ -120,7 +120,8 @@ let mdFetchAlg : int array = Array.zeroCreate EVP_MD_FETCH_CAP
 let mdFetchCtx : int array = Array.zeroCreate EVP_MD_FETCH_CAP
 
 let ensureMdFetchTable () : option<HandleTable> =
-    if Atomic.Acquire.loadAt mdFetchInit 0 = 2 then mdFetchTbl.[0]
+    if mdFetchInit.Length <= 0 || mdFetchTbl.Length <= 0 then None
+    elif Atomic.Acquire.loadAt mdFetchInit 0 = 2 then mdFetchTbl.[0]
     else
         if Atomic.SeqCst.compareExchangeAt mdFetchInit 0 0 1 = 0 then
             match CAbi.createTable EVP_MD_FETCH_CAP with
@@ -202,7 +203,8 @@ let resolveMdHandle (mdHandle: int) : Result<int * int, int> =
         | None -> Error ERR_R_INIT_FAIL
         | Some tbl ->
             match cabiValidateHandle tbl mdHandle TAG_EVP_MD_FETCHED with
-            | Ok slot -> Ok (mdFetchAlg.[slot], mdFetchCtx.[slot])
+            | Ok slot when slot >= 0 && slot < mdFetchAlg.Length && slot < mdFetchCtx.Length -> Ok (mdFetchAlg.[slot], mdFetchCtx.[slot])
+            | Ok _ -> Error ERR_R_INTERNAL_ERROR
             | Error he -> Error (mapHandleErrToReason he)
 
 let evpMdFetch (ctxHandle: int) (algName: string) (propStr: string) : int =
@@ -241,10 +243,13 @@ let evpMdFetch (ctxHandle: int) (algName: string) (propStr: string) : int =
                     | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
                     | Ok h ->
                         match cabiValidateHandle tbl h TAG_EVP_MD_FETCHED with
-                        | Ok slot ->
+                        | Ok slot when slot >= 0 && slot < mdFetchAlg.Length && slot < mdFetchCtx.Length ->
                             mdFetchAlg.[slot] <- algId
                             mdFetchCtx.[slot] <- ctxHandle
                             h
+                        | Ok _ ->
+                            let _ = cabiFreeHandle tbl h TAG_EVP_MD_FETCHED
+                            pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
                         | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
 
 let evpMdFree (mdHandle: int) : unit =
@@ -253,11 +258,12 @@ let evpMdFree (mdHandle: int) : unit =
         | None -> ()
         | Some tbl ->
             match cabiValidateHandle tbl mdHandle TAG_EVP_MD_FETCHED with
-            | Ok slot ->
+            | Ok slot when slot >= 0 && slot < mdFetchAlg.Length && slot < mdFetchCtx.Length ->
                 mdFetchAlg.[slot] <- 0
                 mdFetchCtx.[slot] <- 0
                 let _ = cabiFreeHandle tbl mdHandle TAG_EVP_MD_FETCHED
                 ()
+            | Ok _ -> pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR
             | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he)
 
 let evpGetDigestByName (name: string) : int =
@@ -379,14 +385,15 @@ let mdCtxTbl : option<HandleTable> array = Array.create 1 None
 let mdCtxSlots : MdCtxSlot array = Array.create MD_CTX_CAP (mkEmptyMdCtx ())
 
 let ensureMdCtxTable () : option<HandleTable> =
-    if Atomic.Acquire.loadAt mdCtxInit 0 = 2 then mdCtxTbl.[0]
+    if mdCtxInit.Length <= 0 || mdCtxTbl.Length <= 0 then None
+    elif Atomic.Acquire.loadAt mdCtxInit 0 = 2 then mdCtxTbl.[0]
     else
         if Atomic.SeqCst.compareExchangeAt mdCtxInit 0 0 1 = 0 then
             match CAbi.createTable MD_CTX_CAP with
             | Ok t -> mdCtxTbl.[0] <- Some t; registerHandleTable TAG_EVP_MD_CTX t
             | Error _ -> ()
             let mutable i = 0
-            while i < MD_CTX_CAP do
+            while i < MD_CTX_CAP && i < mdCtxSlots.Length do
                 mdCtxSlots.[i] <- mkEmptyMdCtx ()
                 i <- i + 1
             Atomic.Release.storeAt mdCtxInit 0 2
@@ -402,7 +409,9 @@ let validateMdCtxSlot (ctxHandle: int) : Result<int, int> =
         | Ok slot -> Ok slot
         | Error he -> Error (mapHandleErrToReason he)
 
-let mdCtxSlotAt (slot: int) : MdCtxSlot = mdCtxSlots.[slot]
+let mdCtxSlotAt (slot: int) : Result<MdCtxSlot, int> =
+    if slot >= 0 && slot < mdCtxSlots.Length then Ok mdCtxSlots.[slot]
+    else Error ERR_R_INTERNAL_ERROR
 
 let resetMdCtxSlot (s: MdCtxSlot) : unit =
     zeroizeIntBuf s.Buf
@@ -421,9 +430,12 @@ let evpMdCtxNew () : int =
         | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
         | Ok h ->
             match cabiValidateHandle tbl h TAG_EVP_MD_CTX with
-            | Ok slot ->
+            | Ok slot when slot >= 0 && slot < mdCtxSlots.Length ->
                 resetMdCtxSlot mdCtxSlots.[slot]
                 h
+            | Ok _ ->
+                let _ = cabiFreeHandle tbl h TAG_EVP_MD_CTX
+                pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
             | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
 
 let evpMdCtxFree (ctxHandle: int) : unit =
@@ -432,18 +444,20 @@ let evpMdCtxFree (ctxHandle: int) : unit =
         | None -> ()
         | Some tbl ->
             match cabiValidateHandle tbl ctxHandle TAG_EVP_MD_CTX with
-            | Ok slot ->
+            | Ok slot when slot >= 0 && slot < mdCtxSlots.Length ->
                 resetMdCtxSlot mdCtxSlots.[slot]
                 let _ = cabiFreeHandle tbl ctxHandle TAG_EVP_MD_CTX
                 ()
+            | Ok _ -> pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR
             | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he)
 
 let evpMdCtxReset (ctxHandle: int) : int =
     match validateMdCtxSlot ctxHandle with
     | Error r -> pushError ERR_LIB_EVP r; 0
-    | Ok slot ->
+    | Ok slot when slot >= 0 && slot < mdCtxSlots.Length ->
         resetMdCtxSlot mdCtxSlots.[slot]
         1
+    | Ok _ -> pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
 
 let evpMdCtxCopyEx (outH: int) (inH: int) : int =
     match validateMdCtxSlot outH with
@@ -452,7 +466,9 @@ let evpMdCtxCopyEx (outH: int) (inH: int) : int =
         match validateMdCtxSlot inH with
         | Error r -> pushError ERR_LIB_EVP r; 0
         | Ok iSlot ->
-            if oSlot = iSlot then 1
+            if oSlot < 0 || oSlot >= mdCtxSlots.Length || iSlot < 0 || iSlot >= mdCtxSlots.Length then
+                pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
+            elif oSlot = iSlot then 1
             else
                 let src = mdCtxSlots.[iSlot]
                 let dst = mdCtxSlots.[oSlot]
@@ -463,18 +479,27 @@ let evpMdCtxCopyEx (outH: int) (inH: int) : int =
                 dst.SignMode <- src.SignMode
                 dst.SignPkeyHandle <- src.SignPkeyHandle
                 if src.Len > 0 then
-                    if dst.Buf.Length < src.Len then
-                        let cap = if src.Len < 4096 then 4096 else src.Len
-                        dst.Buf <- Array.zeroCreate cap
-                    let mutable i = 0
-                    while i < src.Len do dst.Buf.[i] <- src.Buf.[i]; i <- i + 1
-                    dst.Len <- src.Len
-                1
+                    if src.Len > src.Buf.Length then
+                        pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
+                    else
+                        if dst.Buf.Length < src.Len then
+                            let cap = if src.Len < 4096 then 4096 else src.Len
+                            dst.Buf <- Array.zeroCreate cap
+                        if dst.Buf.Length < src.Len then
+                            pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
+                        else
+                            let mutable i = 0
+                            while i < src.Len && i < dst.Buf.Length && i < src.Buf.Length do dst.Buf.[i] <- src.Buf.[i]; i <- i + 1
+                            dst.Len <- src.Len
+                            1
+                else 1
 
 let evpDigestInitEx (ctxHandle: int) (mdHandle: int) : int =
     match validateMdCtxSlot ctxHandle with
     | Error r -> pushError ERR_LIB_EVP r; 0
     | Ok slot ->
+        if slot < 0 || slot >= mdCtxSlots.Length then pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
+        else
         let s = mdCtxSlots.[slot]
         let mdRes =
             if mdHandle <> 0 then
@@ -508,6 +533,8 @@ let evpDigestUpdate (ctxHandle: int) (snap: int array) (cnt: int) : int =
         match validateMdCtxSlot ctxHandle with
         | Error r -> pushError ERR_LIB_EVP r; 0
         | Ok slot ->
+            if slot < 0 || slot >= mdCtxSlots.Length then pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
+            else
             let s = mdCtxSlots.[slot]
             if s.AlgId = 0 || s.Finalized then
                 pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL
@@ -540,6 +567,8 @@ let evpDigestFinalEx (ctxHandle: int) (mdOut: int array) (sizeOutCell: int array
     match validateMdCtxSlot ctxHandle with
     | Error r -> pushError ERR_LIB_EVP r; 0
     | Ok slot ->
+        if slot < 0 || slot >= mdCtxSlots.Length then pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
+        else
         let s = mdCtxSlots.[slot]
         if s.AlgId = 0 || s.Finalized then
             pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL
@@ -567,6 +596,8 @@ let evpDigestFinalXof (ctxHandle: int) (mdOut: int array) (reqLen: int) : int =
         match validateMdCtxSlot ctxHandle with
         | Error r -> pushError ERR_LIB_EVP r; 0
         | Ok slot ->
+            if slot < 0 || slot >= mdCtxSlots.Length then pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
+            else
             let s = mdCtxSlots.[slot]
             if s.AlgId = 0 || s.Finalized || not (mdIsXof s.AlgId) then
                 pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL
@@ -642,7 +673,8 @@ let ciphFetchAlg : int array = Array.zeroCreate CIPH_FETCH_CAP
 let ciphFetchCtx : int array = Array.zeroCreate CIPH_FETCH_CAP
 
 let ensureCiphFetchTable () : option<HandleTable> =
-    if Atomic.Acquire.loadAt ciphFetchInit 0 = 2 then ciphFetchTbl.[0]
+    if ciphFetchInit.Length <= 0 || ciphFetchTbl.Length <= 0 then None
+    elif Atomic.Acquire.loadAt ciphFetchInit 0 = 2 then ciphFetchTbl.[0]
     else
         if Atomic.SeqCst.compareExchangeAt ciphFetchInit 0 0 1 = 0 then
             match CAbi.createTable CIPH_FETCH_CAP with
@@ -728,7 +760,8 @@ let resolveCipherHandle (h: int) : Result<int * int, int> =
         | None -> Error ERR_R_INIT_FAIL
         | Some tbl ->
             match cabiValidateHandle tbl h TAG_EVP_CIPH_FETCH with
-            | Ok slot -> Ok (ciphFetchAlg.[slot], ciphFetchCtx.[slot])
+            | Ok slot when slot >= 0 && slot < ciphFetchAlg.Length && slot < ciphFetchCtx.Length -> Ok (ciphFetchAlg.[slot], ciphFetchCtx.[slot])
+            | Ok _ -> Error ERR_R_INTERNAL_ERROR
             | Error he -> Error (mapHandleErrToReason he)
 
 let evpCipherFetch (ctxHandle: int) (algName: string) (_prop: string) : int =
@@ -752,10 +785,13 @@ let evpCipherFetch (ctxHandle: int) (algName: string) (_prop: string) : int =
                     | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
                     | Ok h ->
                         match cabiValidateHandle tbl h TAG_EVP_CIPH_FETCH with
-                        | Ok slot ->
+                        | Ok slot when slot >= 0 && slot < ciphFetchAlg.Length && slot < ciphFetchCtx.Length ->
                             ciphFetchAlg.[slot] <- id
                             ciphFetchCtx.[slot] <- ctxHandle
                             h
+                        | Ok _ ->
+                            let _ = cabiFreeHandle tbl h TAG_EVP_CIPH_FETCH
+                            pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
                         | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
 
 let evpCipherFree (h: int) : unit =
@@ -764,11 +800,12 @@ let evpCipherFree (h: int) : unit =
         | None -> ()
         | Some tbl ->
             match cabiValidateHandle tbl h TAG_EVP_CIPH_FETCH with
-            | Ok slot ->
+            | Ok slot when slot >= 0 && slot < ciphFetchAlg.Length && slot < ciphFetchCtx.Length ->
                 ciphFetchAlg.[slot] <- 0
                 ciphFetchCtx.[slot] <- 0
                 let _ = cabiFreeHandle tbl h TAG_EVP_CIPH_FETCH
                 ()
+            | Ok _ -> pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR
             | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he)
 
 let evpGetCipherByName (name: string) : int =
@@ -825,14 +862,15 @@ let ciphCtxTbl : option<HandleTable> array = Array.create 1 None
 let ciphCtxSlots : CipherCtxSlot array = Array.create CIPH_CTX_CAP (mkEmptyCipherCtx ())
 
 let ensureCiphCtxTable () : option<HandleTable> =
-    if Atomic.Acquire.loadAt ciphCtxInit 0 = 2 then ciphCtxTbl.[0]
+    if ciphCtxInit.Length <= 0 || ciphCtxTbl.Length <= 0 then None
+    elif Atomic.Acquire.loadAt ciphCtxInit 0 = 2 then ciphCtxTbl.[0]
     else
         if Atomic.SeqCst.compareExchangeAt ciphCtxInit 0 0 1 = 0 then
             match CAbi.createTable CIPH_CTX_CAP with
             | Ok t -> ciphCtxTbl.[0] <- Some t; registerHandleTable TAG_EVP_CIPH_CTX t
             | Error _ -> ()
             let mutable i = 0
-            while i < CIPH_CTX_CAP do
+            while i < CIPH_CTX_CAP && i < ciphCtxSlots.Length do
                 ciphCtxSlots.[i] <- mkEmptyCipherCtx ()
                 i <- i + 1
             Atomic.Release.storeAt ciphCtxInit 0 2
@@ -872,9 +910,12 @@ let evpCipherCtxNew () : int =
         | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
         | Ok h ->
             match cabiValidateHandle tbl h TAG_EVP_CIPH_CTX with
-            | Ok slot ->
+            | Ok slot when slot >= 0 && slot < ciphCtxSlots.Length ->
                 resetCipherCtxSlot ciphCtxSlots.[slot]
                 h
+            | Ok _ ->
+                let _ = cabiFreeHandle tbl h TAG_EVP_CIPH_CTX
+                pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
             | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
 
 let evpCipherCtxFree (h: int) : unit =
@@ -883,10 +924,11 @@ let evpCipherCtxFree (h: int) : unit =
         | None -> ()
         | Some tbl ->
             match cabiValidateHandle tbl h TAG_EVP_CIPH_CTX with
-            | Ok slot ->
+            | Ok slot when slot >= 0 && slot < ciphCtxSlots.Length ->
                 resetCipherCtxSlot ciphCtxSlots.[slot]
                 let _ = cabiFreeHandle tbl h TAG_EVP_CIPH_CTX
                 ()
+            | Ok _ -> pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR
             | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he)
 
 let evpCipherCtxReset (h: int) : int =
@@ -896,6 +938,8 @@ let evpCipherCtxReset (h: int) : int =
         match cabiValidateHandle tbl h TAG_EVP_CIPH_CTX with
         | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
         | Ok slot ->
+            if slot < 0 || slot >= ciphCtxSlots.Length then pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
+            else
             resetCipherCtxSlot ciphCtxSlots.[slot]
             1
 
@@ -910,21 +954,31 @@ let evpCipherExpectedKeyLen (ctxH: int) (ciphH: int) : int =
         | None -> 0
         | Some tbl ->
             match cabiValidateHandle tbl ctxH TAG_EVP_CIPH_CTX with
-            | Ok slot -> ciphKeyLenOf ciphCtxSlots.[slot].AlgId
+            | Ok slot ->
+                if slot < 0 || slot >= ciphCtxSlots.Length then
+                    pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR
+                    0
+                else ciphKeyLenOf ciphCtxSlots.[slot].AlgId
             | Error _ -> 0
 
 let evpCipherExpectedIvLen (ctxH: int) (ciphH: int) : int =
     let mutable ivOv = 0
     let mutable ctxAlg = 0
+    let mutable slotOob = false
     match ensureCiphCtxTable () with
     | None -> ()
     | Some tbl ->
         match cabiValidateHandle tbl ctxH TAG_EVP_CIPH_CTX with
         | Ok slot ->
-            ivOv <- ciphCtxSlots.[slot].IvLenOverride
-            ctxAlg <- ciphCtxSlots.[slot].AlgId
+            if slot < 0 || slot >= ciphCtxSlots.Length then
+                pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR
+                slotOob <- true
+            else
+                ivOv <- ciphCtxSlots.[slot].IvLenOverride
+                ctxAlg <- ciphCtxSlots.[slot].AlgId
         | Error _ -> ()
-    if ciphH <> 0 then
+    if slotOob then 0
+    elif ciphH <> 0 then
         match resolveCipherHandle ciphH with
         | Ok (alg, _) -> ciphIvLenOf alg
         | Error _ -> 0
@@ -936,15 +990,22 @@ let evpCipherExpectedIvLenForDir (ctxH: int) (ciphH: int) (enc: int) : int =
     let mutable ivOv = 0
     let mutable ctxAlg = 0
     let mutable ctxEnc = true
+    let mutable slotOob = false
     match ensureCiphCtxTable () with
     | None -> ()
     | Some tbl ->
         match cabiValidateHandle tbl ctxH TAG_EVP_CIPH_CTX with
         | Ok slot ->
-            ivOv <- ciphCtxSlots.[slot].IvLenOverride
-            ctxAlg <- ciphCtxSlots.[slot].AlgId
-            ctxEnc <- ciphCtxSlots.[slot].Encrypting
+            if slot < 0 || slot >= ciphCtxSlots.Length then
+                pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR
+                slotOob <- true
+            else
+                ivOv <- ciphCtxSlots.[slot].IvLenOverride
+                ctxAlg <- ciphCtxSlots.[slot].AlgId
+                ctxEnc <- ciphCtxSlots.[slot].Encrypting
         | Error _ -> ()
+    if slotOob then 0
+    else
     let effAlg =
         if ciphH <> 0 then
             match resolveCipherHandle ciphH with
@@ -968,6 +1029,8 @@ let evpCipherInitEx (ctxH: int) (ciphH: int) (keyArr: int array) (keyPresent: bo
         match cabiValidateHandle tbl ctxH TAG_EVP_CIPH_CTX with
         | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
         | Ok slot ->
+            if slot < 0 || slot >= ciphCtxSlots.Length then pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
+            else
             let s = ciphCtxSlots.[slot]
             let effAlgRes : Result<int * int, int> =
                 if ciphH <> 0 then
@@ -1053,6 +1116,8 @@ let evpCipherCtxCtrl (ctxH: int) (ctrlType: int) (arg: int) (tagBuf: int array) 
         match cabiValidateHandle tbl ctxH TAG_EVP_CIPH_CTX with
         | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
         | Ok slot ->
+            if slot < 0 || slot >= ciphCtxSlots.Length then pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
+            else
             let s = ciphCtxSlots.[slot]
             if ctrlType = EVP_CTRL_AEAD_SET_IVLEN then
                 if arg <= 0 || arg > 512 then pushError ERR_LIB_EVP ERR_R_PASSED_INVALID_ARGUMENT; 0
@@ -1069,7 +1134,7 @@ let evpCipherCtxCtrl (ctxH: int) (ctrlType: int) (arg: int) (tagBuf: int array) 
                 else
                     zeroizeIntBuf s.TagBuf
                     let mutable i = 0
-                    while i < arg do s.TagBuf.[i] <- tagBuf.[i] &&& 255; i <- i + 1
+                    while i < arg && i < s.TagBuf.Length && i < tagBuf.Length do s.TagBuf.[i] <- tagBuf.[i] &&& 255; i <- i + 1
                     s.TagLen <- arg
                     s.HasTag <- true
                     1
@@ -1079,7 +1144,7 @@ let evpCipherCtxCtrl (ctxH: int) (ctrlType: int) (arg: int) (tagBuf: int array) 
                     0
                 else
                     let mutable i = 0
-                    while i < arg do tagBuf.[i] <- s.TagBuf.[i] &&& 255; i <- i + 1
+                    while i < arg && i < tagBuf.Length && i < s.TagBuf.Length do tagBuf.[i] <- s.TagBuf.[i] &&& 255; i <- i + 1
                     1
             else
                 pushError ERR_LIB_EVP ERR_R_UNSUPPORTED
@@ -1092,6 +1157,8 @@ let evpCipherCtxSetPadding (ctxH: int) (pad: int) : int =
         match cabiValidateHandle tbl ctxH TAG_EVP_CIPH_CTX with
         | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
         | Ok slot ->
+            if slot < 0 || slot >= ciphCtxSlots.Length then pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
+            else
             ciphCtxSlots.[slot].Padding <- pad <> 0
             1
 
@@ -1204,6 +1271,8 @@ let evpCipherUpdate (ctxH: int) (outBuf: int array) (outPresent: bool) (outlCell
             match cabiValidateHandle tbl ctxH TAG_EVP_CIPH_CTX with
             | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
             | Ok slot ->
+                if slot < 0 || slot >= ciphCtxSlots.Length then pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
+                else
                 let s = ciphCtxSlots.[slot]
                 if s.AlgId = 0 || s.Retired || s.KeyLen = 0 then
                     pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL
@@ -1304,7 +1373,7 @@ let evpCipherUpdate (ctxH: int) (outBuf: int array) (outPresent: bool) (outlCell
                                     if isAnyAeadAlg alg then
                                         zeroizeIntBuf s.TagBuf
                                         let mutable ti = 0
-                                        while ti < tagLenEff do s.TagBuf.[ti] <- tagOutEnc.[ti]; ti <- ti + 1
+                                        while ti < tagLenEff && ti < s.TagBuf.Length && ti < tagOutEnc.Length do s.TagBuf.[ti] <- tagOutEnc.[ti]; ti <- ti + 1
                                         s.HasTag <- true
                                     zeroizeIntBuf tagOutEnc
                                     let emitStartEnc = s.EmittedLen
@@ -1462,6 +1531,8 @@ let evpCipherFinalEx (ctxH: int) (outBuf: int array) (outlCell: int array) : int
         match cabiValidateHandle tbl ctxH TAG_EVP_CIPH_CTX with
         | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
         | Ok slot ->
+            if slot < 0 || slot >= ciphCtxSlots.Length then pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
+            else
             let s = ciphCtxSlots.[slot]
             if s.AlgId = 0 || s.Retired || s.KeyLen = 0 then
                 pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL
@@ -1510,7 +1581,7 @@ let evpCipherFinalEx (ctxH: int) (outBuf: int array) (outlCell: int array) : int
                                 if isAnyAeadAlg alg then
                                     zeroizeIntBuf s.TagBuf
                                     let mutable tif = 0
-                                    while tif < tagLenEffF do s.TagBuf.[tif] <- tagOutF.[tif]; tif <- tif + 1
+                                    while tif < tagLenEffF && tif < s.TagBuf.Length && tif < tagOutF.Length do s.TagBuf.[tif] <- tagOutF.[tif]; tif <- tif + 1
                                     s.HasTag <- true
                                 zeroizeIntBuf tagOutF
                                 outlCell.[0] <- 0
@@ -1645,7 +1716,8 @@ let macFetchAlg : int array = Array.zeroCreate MAC_FETCH_CAP
 let macFetchCtx : int array = Array.zeroCreate MAC_FETCH_CAP
 
 let ensureMacFetchTable () : option<HandleTable> =
-    if Atomic.Acquire.loadAt macFetchInit 0 = 2 then macFetchTbl.[0]
+    if macFetchInit.Length <= 0 || macFetchTbl.Length <= 0 then None
+    elif Atomic.Acquire.loadAt macFetchInit 0 = 2 then macFetchTbl.[0]
     else
         if Atomic.SeqCst.compareExchangeAt macFetchInit 0 0 1 = 0 then
             match CAbi.createTable MAC_FETCH_CAP with
@@ -1705,10 +1777,13 @@ let evpMacFetch (ctxH: int) (name: string) (_prop: string) : int =
                 | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
                 | Ok h ->
                     match cabiValidateHandle tbl h TAG_EVP_MAC with
-                    | Ok slot ->
+                    | Ok slot when slot >= 0 && slot < macFetchAlg.Length && slot < macFetchCtx.Length ->
                         macFetchAlg.[slot] <- alg
                         macFetchCtx.[slot] <- ctxH
                         h
+                    | Ok _ ->
+                        let _ = cabiFreeHandle tbl h TAG_EVP_MAC
+                        pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
                     | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
 
 let evpMacFree (h: int) : unit =
@@ -1717,11 +1792,12 @@ let evpMacFree (h: int) : unit =
         | None -> ()
         | Some tbl ->
             match cabiValidateHandle tbl h TAG_EVP_MAC with
-            | Ok slot ->
+            | Ok slot when slot >= 0 && slot < macFetchAlg.Length && slot < macFetchCtx.Length ->
                 macFetchAlg.[slot] <- 0
                 macFetchCtx.[slot] <- 0
                 let _ = cabiFreeHandle tbl h TAG_EVP_MAC
                 ()
+            | Ok _ -> pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR
             | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he)
 
 let literal MAC_CTX_CAP = 128
@@ -1747,14 +1823,15 @@ let macCtxTbl : option<HandleTable> array = Array.create 1 None
 let macCtxSlots : MacCtxSlot array = Array.create MAC_CTX_CAP (mkEmptyMacCtx ())
 
 let ensureMacCtxTable () : option<HandleTable> =
-    if Atomic.Acquire.loadAt macCtxInit 0 = 2 then macCtxTbl.[0]
+    if macCtxInit.Length <= 0 || macCtxTbl.Length <= 0 then None
+    elif Atomic.Acquire.loadAt macCtxInit 0 = 2 then macCtxTbl.[0]
     else
         if Atomic.SeqCst.compareExchangeAt macCtxInit 0 0 1 = 0 then
             match CAbi.createTable MAC_CTX_CAP with
             | Ok t -> macCtxTbl.[0] <- Some t; registerHandleTable TAG_EVP_MAC_CTX t
             | Error _ -> ()
             let mutable i = 0
-            while i < MAC_CTX_CAP do macCtxSlots.[i] <- mkEmptyMacCtx (); i <- i + 1
+            while i < MAC_CTX_CAP && i < macCtxSlots.Length do macCtxSlots.[i] <- mkEmptyMacCtx (); i <- i + 1
             Atomic.Release.storeAt macCtxInit 0 2
         else
             while Atomic.Acquire.loadAt macCtxInit 0 <> 2 do ()
@@ -1774,6 +1851,8 @@ let evpMacCtxNew (macH: int) : int =
         match cabiValidateHandle mTbl macH TAG_EVP_MAC with
         | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
         | Ok mSlot ->
+            if mSlot < 0 || mSlot >= macFetchAlg.Length || mSlot >= macFetchCtx.Length then pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
+            else
             let alg = macFetchAlg.[mSlot]
             let libCtxH = macFetchCtx.[mSlot]
             match ensureMacCtxTable () with
@@ -1783,7 +1862,7 @@ let evpMacCtxNew (macH: int) : int =
                 | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
                 | Ok h ->
                     match cabiValidateHandle cTbl h TAG_EVP_MAC_CTX with
-                    | Ok cSlot ->
+                    | Ok cSlot when cSlot >= 0 && cSlot < macCtxSlots.Length ->
                         let s = macCtxSlots.[cSlot]
                         resetMacCtxSlot s
                         s.BaseAlg <- alg
@@ -1791,6 +1870,9 @@ let evpMacCtxNew (macH: int) : int =
                         s.LibCtxHandle <- libCtxH
                         s.OutLen <- macDefaultSizeOf alg
                         h
+                    | Ok _ ->
+                        let _ = cabiFreeHandle cTbl h TAG_EVP_MAC_CTX
+                        pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
                     | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
 
 let evpMacCtxFree (ctxH: int) : unit =
@@ -1799,10 +1881,11 @@ let evpMacCtxFree (ctxH: int) : unit =
         | None -> ()
         | Some tbl ->
             match cabiValidateHandle tbl ctxH TAG_EVP_MAC_CTX with
-            | Ok slot ->
+            | Ok slot when slot >= 0 && slot < macCtxSlots.Length ->
                 resetMacCtxSlot macCtxSlots.[slot]
                 let _ = cabiFreeHandle tbl ctxH TAG_EVP_MAC_CTX
                 ()
+            | Ok _ -> pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR
             | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he)
 
 let evpMacCtxGetSize (ctxH: int) : int =
@@ -1810,7 +1893,8 @@ let evpMacCtxGetSize (ctxH: int) : int =
     | None -> 0
     | Some tbl ->
         match cabiValidateHandle tbl ctxH TAG_EVP_MAC_CTX with
-        | Ok slot -> macCtxSlots.[slot].OutLen
+        | Ok slot when slot >= 0 && slot < macCtxSlots.Length -> macCtxSlots.[slot].OutLen
+        | Ok _ -> pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
         | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
 
 let macInitInternal (ctxH: int) (subAlgStr: string) (keyIn: int array) (customIn: int array) (outLenReq: int) : int =
@@ -1820,6 +1904,8 @@ let macInitInternal (ctxH: int) (subAlgStr: string) (keyIn: int array) (customIn
         match cabiValidateHandle tbl ctxH TAG_EVP_MAC_CTX with
         | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
         | Ok slot ->
+            if slot < 0 || slot >= macCtxSlots.Length then pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
+            else
             let s = macCtxSlots.[slot]
             let effAlg =
                 if subAlgStr.Length > 0 && s.BaseAlg = MAC_HMAC_SHA256 then
@@ -1840,14 +1926,14 @@ let macInitInternal (ctxH: int) (subAlgStr: string) (keyIn: int array) (customIn
                             let kCap = if keyIn.Length < 256 then 256 else keyIn.Length
                             s.Key <- Array.zeroCreate kCap
                         let mutable ki = 0
-                        while ki < keyIn.Length do s.Key.[ki] <- keyIn.[ki] &&& 255; ki <- ki + 1
+                        while ki < keyIn.Length && ki < s.Key.Length do s.Key.[ki] <- keyIn.[ki] &&& 255; ki <- ki + 1
                         s.KeyLen <- keyIn.Length
                         zeroizeIntBuf s.Custom
                         if customIn.Length > s.Custom.Length then
                             let cCap = if customIn.Length < 256 then 256 else customIn.Length
                             s.Custom <- Array.zeroCreate cCap
                         let mutable ci = 0
-                        while ci < customIn.Length do s.Custom.[ci] <- customIn.[ci] &&& 255; ci <- ci + 1
+                        while ci < customIn.Length && ci < s.Custom.Length do s.Custom.[ci] <- customIn.[ci] &&& 255; ci <- ci + 1
                         s.CustomLen <- customIn.Length
                         zeroizeIntBuf s.Data
                         s.EffAlg <- effAlg
@@ -1875,6 +1961,8 @@ let evpMacUpdate (ctxH: int) (dataSnap: int array) (dataLen: int) : int =
             match cabiValidateHandle tbl ctxH TAG_EVP_MAC_CTX with
             | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
             | Ok slot ->
+                if slot < 0 || slot >= macCtxSlots.Length then pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
+                else
                 let s = macCtxSlots.[slot]
                 if s.Retired || s.EffAlg = 0 then pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL; 0
                 elif dataLen = 0 then 1
@@ -1904,6 +1992,8 @@ let evpMacFinal (ctxH: int) (outBuf: int array) (outPresent: bool) (outlCell: in
         match cabiValidateHandle tbl ctxH TAG_EVP_MAC_CTX with
         | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
         | Ok slot ->
+            if slot < 0 || slot >= macCtxSlots.Length then pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
+            else
             let s = macCtxSlots.[slot]
             if s.Retired || s.EffAlg = 0 then pushError ERR_LIB_EVP ERR_R_OPERATION_FAIL; 0
             elif not outPresent then
@@ -1999,7 +2089,8 @@ let kdfFetchAlg : int array = Array.zeroCreate KDF_FETCH_CAP
 let kdfFetchCtx : int array = Array.zeroCreate KDF_FETCH_CAP
 
 let ensureKdfFetchTable () : option<HandleTable> =
-    if Atomic.Acquire.loadAt kdfFetchInit 0 = 2 then kdfFetchTbl.[0]
+    if kdfFetchInit.Length <= 0 || kdfFetchTbl.Length <= 0 then None
+    elif Atomic.Acquire.loadAt kdfFetchInit 0 = 2 then kdfFetchTbl.[0]
     else
         if Atomic.SeqCst.compareExchangeAt kdfFetchInit 0 0 1 = 0 then
             match CAbi.createTable KDF_FETCH_CAP with
@@ -2016,7 +2107,8 @@ let kdfCtxAlg : int array = Array.zeroCreate KDF_FETCH_CAP
 let kdfCtxLib : int array = Array.zeroCreate KDF_FETCH_CAP
 
 let ensureKdfCtxTable () : option<HandleTable> =
-    if Atomic.Acquire.loadAt kdfCtxInit 0 = 2 then kdfCtxTbl.[0]
+    if kdfCtxInit.Length <= 0 || kdfCtxTbl.Length <= 0 then None
+    elif Atomic.Acquire.loadAt kdfCtxInit 0 = 2 then kdfCtxTbl.[0]
     else
         if Atomic.SeqCst.compareExchangeAt kdfCtxInit 0 0 1 = 0 then
             match CAbi.createTable KDF_FETCH_CAP with
@@ -2048,10 +2140,13 @@ let evpKdfFetch (ctxH: int) (name: string) (_prop: string) : int =
                 | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
                 | Ok h ->
                     match cabiValidateHandle tbl h TAG_EVP_KDF with
-                    | Ok slot ->
+                    | Ok slot when slot >= 0 && slot < kdfFetchAlg.Length && slot < kdfFetchCtx.Length ->
                         kdfFetchAlg.[slot] <- alg
                         kdfFetchCtx.[slot] <- ctxH
                         h
+                    | Ok _ ->
+                        let _ = cabiFreeHandle tbl h TAG_EVP_KDF
+                        pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
                     | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
 
 let evpKdfFree (h: int) : unit =
@@ -2060,11 +2155,12 @@ let evpKdfFree (h: int) : unit =
         | None -> ()
         | Some tbl ->
             match cabiValidateHandle tbl h TAG_EVP_KDF with
-            | Ok slot ->
+            | Ok slot when slot >= 0 && slot < kdfFetchAlg.Length && slot < kdfFetchCtx.Length ->
                 kdfFetchAlg.[slot] <- 0
                 kdfFetchCtx.[slot] <- 0
                 let _ = cabiFreeHandle tbl h TAG_EVP_KDF
                 ()
+            | Ok _ -> pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR
             | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he)
 
 let evpKdfCtxNew (kdfH: int) : int =
@@ -2074,6 +2170,8 @@ let evpKdfCtxNew (kdfH: int) : int =
         match cabiValidateHandle fTbl kdfH TAG_EVP_KDF with
         | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
         | Ok fSlot ->
+            if fSlot < 0 || fSlot >= kdfFetchAlg.Length || fSlot >= kdfFetchCtx.Length then pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
+            else
             match ensureKdfCtxTable () with
             | None -> pushError ERR_LIB_EVP ERR_R_INIT_FAIL; 0
             | Some cTbl ->
@@ -2081,10 +2179,13 @@ let evpKdfCtxNew (kdfH: int) : int =
                 | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
                 | Ok h ->
                     match cabiValidateHandle cTbl h TAG_EVP_KDF_CTX with
-                    | Ok cSlot ->
+                    | Ok cSlot when cSlot >= 0 && cSlot < kdfCtxAlg.Length && cSlot < kdfCtxLib.Length ->
                         kdfCtxAlg.[cSlot] <- kdfFetchAlg.[fSlot]
                         kdfCtxLib.[cSlot] <- kdfFetchCtx.[fSlot]
                         h
+                    | Ok _ ->
+                        let _ = cabiFreeHandle cTbl h TAG_EVP_KDF_CTX
+                        pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
                     | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
 
 let evpKdfCtxFree (h: int) : unit =
@@ -2093,11 +2194,12 @@ let evpKdfCtxFree (h: int) : unit =
         | None -> ()
         | Some tbl ->
             match cabiValidateHandle tbl h TAG_EVP_KDF_CTX with
-            | Ok slot ->
+            | Ok slot when slot >= 0 && slot < kdfCtxAlg.Length && slot < kdfCtxLib.Length ->
                 kdfCtxAlg.[slot] <- 0
                 kdfCtxLib.[slot] <- 0
                 let _ = cabiFreeHandle tbl h TAG_EVP_KDF_CTX
                 ()
+            | Ok _ -> pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR
             | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he)
 
 let evpKdfCtxReset (h: int) : unit =
@@ -2117,6 +2219,8 @@ let evpKdfDerive (ctxH: int) (outArr: int array) (outLen: int) (kp: OsslKdfParse
             match cabiValidateHandle tbl ctxH TAG_EVP_KDF_CTX with
             | Error he -> pushError ERR_LIB_EVP (mapHandleErrToReason he); 0
             | Ok slot ->
+                if slot < 0 || slot >= kdfCtxAlg.Length || slot >= kdfCtxLib.Length then pushError ERR_LIB_EVP ERR_R_INTERNAL_ERROR; 0
+                else
                 let alg = kdfCtxAlg.[slot]
                 let libCtxH = kdfCtxLib.[slot]
                 match libCtxPolicyOptions libCtxH with

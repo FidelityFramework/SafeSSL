@@ -241,7 +241,7 @@ audit_pending_dir src/CAbi/SafrSSL.CAbi.fidproj strict src/CAbi/CAbi.clef
 audit_pending_dir src/Pkix/SafrSSL.Pkix.fidproj strict src/Pkix/*.clef
 audit_pending_dir src/Tls13/SafrSSL.Tls13.fidproj strict src/Tls13/*.clef
 audit_pending_dir src/Cli/SafrSSL.Cli.fidproj strict src/Cli/*.clef src/Pkcs/*.clef src/Platform/*.clef src/Platform/Linux/*.clef src/Pkix/*.clef src/Tls13/*.clef src/Asn1/*.clef src/Policy/*.clef
-audit_pending_dir src/CAbi/SafrSSL.LibCrypto.fidproj zone_b src/CAbi/*.clef
+audit_pending_dir src/CAbi/SafrSSL.LibCrypto.fidproj strict src/CAbi/*.clef
 audit_pending_dir src/CAbi/SafrSSL.LibSsl.fidproj strict src/CAbi/*.clef
 echo "PENDING_RECONCILIATION_TOTAL dossier_pending=$TOT_DOSSIER_PEND projected_public_pending=$TOT_PROJ_PEND unprojected_nonpublic_pending=$TOT_UNPROJ_PEND"
 test "$((TOT_PROJ_PEND + TOT_UNPROJ_PEND))" -eq "$TOT_DOSSIER_PEND"
