@@ -16,7 +16,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-FARSCAPE_BIN="${FARSCAPE_BIN:-/home/hhh/repos/Farscape/clef/build/Farscape}"
+FARSCAPE_BIN="${FARSCAPE_BIN:-/home/hhh/repos/Farscape/src/build/Farscape}"
 OSSL_BIN="${OSSL_BIN:-$(command -v openssl)}"
 LOG_DIR="${SAFRSSL_ORACLE_LOG_DIR:-}"
 EXPECTED_CONSUMER_PASSES=271
